@@ -114,7 +114,8 @@ recovery; reinstalling is not a drop-in replacement for reload.
    For **first-time App setup without an advertised `extensions_reload`**, use
    the App session installer before provisioning when available. Otherwise use
    startup discovery when a restart is acceptable: after provisioning above,
-   restart the App session, then run:
+   restart the App session, then run the following for the binding you just
+   provisioned, using its original backend and options:
 
    ```sh
    telex --address <addr> copilot resume --description "<what this session is doing>"
@@ -135,13 +136,45 @@ recovery; reinstalling is not a drop-in replacement for reload.
    path and a pushed message on one Windows App build, not every App build or a
    plain conversation clear. Liveness verification, not an App version, is the gate.
 
-   For recovery, re-provision with `copilot resume` and use the supported live
-   loader, or use the attach/restart/resume path above. If a restart is
-   unacceptable or liveness does not verify, use the supported pull fallback
-   below, or detach with `telex --address <addr> copilot detach`.
+   If a bridge needs loading, use the supported live loader or the
+   attach/restart/resume path above for a binding you own and intend to keep.
+   If a restart is unacceptable or liveness does not verify, use the supported
+   pull fallback below, or detach with `telex --address <addr> copilot detach`.
    The App installer has the existing-name restriction above; do not call it
    after provisioning and assume it reloads an existing bridge.
    Do not repeat unavailable-tool calls or claim push is live.
+
+   **If an already-loaded bridge stops receiving turns:** `telex_bridge_info`
+   shows that the bridge responds, not that the daemon is reachable or push is
+   attended. Check both without starting a daemon:
+
+   ```sh
+   telex --backend <backend> --json daemon status
+   telex --backend <backend> --address <addr> --json status
+   ```
+
+   A successful daemon status response with an `instance_id` identifies the
+   authenticated daemon that answered. `running: false` means no authenticated
+   status was obtained; it can also mean the capability file was missing.
+   Only a check that confirms no endpoint is present establishes absence at
+   that moment, not a process exit or its cause. Authentication, identity,
+   timeout, transport, or protocol errors leave daemon status unverified.
+   For the binding, check for a `daemon_members` entry for your session and
+   verify `station_health: attended_push` and `push_registered: true` on that
+   member. `durable_lease_live` is a separate observation: a lease can outlast
+   the daemon. Without a daemon snapshot, plain address `status` reports
+   membership as unknown; an empty JSON `daemon_members` list alone does not
+   distinguish unavailable status from a verified empty snapshot. Neither
+   outcome establishes whether a binding was intentionally stopped.
+
+   If push attendance needs restoring, first confirm that the original push
+   binding is still desired and authorized for this session. Only then run
+   `telex --backend <backend> --address <addr> copilot resume` with the same
+   backend, address, and original options (including `--wake-on-cc` if set).
+   Keep a bridge that is already loaded. Repeat both status checks after
+   resuming. Do not resume a stopped or detached binding, a binding owned by
+   another session, or one whose ownership or intent you cannot verify. Report
+   what is unknown and ask the binding owner to verify it.
 
    On CLI hosts supporting `/clear` and `extensions_reload`, after `/clear`
    (which clears the conversation), **re-provision first** --

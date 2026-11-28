@@ -26,12 +26,14 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         },
     });
 
+    let mut daemon_status_unavailable = false;
     if let Some(addr) = ctx.address.clone() {
         let occ = backend
             .occupancy(&addr, ctx.cfg.liveness_window_secs)
             .await?;
         let lease = backend.get_lease(&addr).await?;
         let daemon_status = daemon_detail(ctx).await?;
+        daemon_status_unavailable = daemon_status.is_none();
         let daemon_members = daemon_status
             .as_ref()
             .map(|status| {
@@ -170,8 +172,8 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
                 occ["occupied"], occ["age_secs"]
             );
         }
-        if let Some(members) = info.get("daemon_members").and_then(|v| v.as_array()) {
-            println!("daemon_members {}", members.len());
+        if let Some(line) = daemon_members_line(daemon_status_unavailable, &info) {
+            println!("{line}");
         }
         if let Some(intents) = info.get("station_intents").and_then(|v| v.as_array()) {
             for intent in intents {
@@ -202,25 +204,8 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
                 );
             }
         }
-        if info
-            .get("live_intent_missing_member")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            println!(
-                "station_intent WARNING live_intent_missing_member: push is desired here but not armed; \
-                 run `telex --address <station> copilot resume` (messages stay durable)"
-            );
-        }
-        if info
-            .get("intent_protocol_incompatible")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            println!(
-                "station_intent WARNING intent_protocol_incompatible: this daemon cannot reconcile the recorded intent; \
-                 re-provision with `telex --address <station> copilot resume`"
-            );
+        for note in push_intent_notes(&info) {
+            println!("{note}");
         }
         if info
             .get("member_missing_live_producer")
@@ -285,14 +270,44 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
                 println!("foreign_sessions {}", foreign.len());
             }
         }
-        if let Some(waiters) = info.get("live_waiters").and_then(|v| v.as_array()) {
-            println!("live_waiters {}", waiters.len());
+        if !daemon_status_unavailable {
+            if let Some(waiters) = info.get("live_waiters").and_then(|v| v.as_array()) {
+                println!("live_waiters {}", waiters.len());
+            }
         }
         if let Some(warning) = info.get("backend_warning").and_then(|v| v.as_str()) {
             println!("warning  {warning}");
         }
     });
     Ok(0)
+}
+
+fn daemon_members_line(
+    daemon_status_unavailable: bool,
+    info: &serde_json::Value,
+) -> Option<String> {
+    if daemon_status_unavailable {
+        return Some(
+            "daemon_members unknown (daemon status unavailable; push attendance could not be verified)"
+                .to_string(),
+        );
+    }
+    info["daemon_members"]
+        .as_array()
+        .map(|members| format!("daemon_members {}", members.len()))
+}
+
+fn push_intent_notes(info: &serde_json::Value) -> impl Iterator<Item = &'static str> {
+    [
+        (info["live_intent_missing_member"].as_bool() == Some(true)).then_some(
+            "station_intent WARNING live_intent_missing_member: a recorded push intent has no member in this snapshot",
+        ),
+        (info["intent_protocol_incompatible"].as_bool() == Some(true)).then_some(
+            "station_intent WARNING intent_protocol_incompatible: this daemon cannot reconcile the recorded intent",
+        ),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 fn alternate_backend_activity(
@@ -376,4 +391,48 @@ async fn daemon_detail(ctx: &Ctx) -> Result<Option<DaemonStatus>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{daemon_members_line, push_intent_notes};
+    use serde_json::json;
+
+    #[test]
+    fn push_attendance_missing_daemon_snapshot_does_not_infer_health_from_lease() {
+        for live_lease in [true, false] {
+            let info = json!({
+                "durable_lease_live": live_lease,
+                "daemon_members": [],
+            });
+            assert_eq!(
+                daemon_members_line(true, &info).as_deref(),
+                Some("daemon_members unknown (daemon status unavailable; push attendance could not be verified)")
+            );
+            assert_eq!(
+                daemon_members_line(false, &info).as_deref(),
+                Some("daemon_members 0")
+            );
+        }
+        assert!(daemon_members_line(false, &json!({})).is_none());
+    }
+
+    #[test]
+    fn push_attendance_intent_warnings_do_not_authorize_recovery() {
+        // Address status may expose someone else's recorded intent.
+        let info = json!({
+            "live_intent_missing_member": true,
+            "intent_protocol_incompatible": true,
+        });
+        let notes: Vec<_> = push_intent_notes(&info).collect();
+        assert_eq!(notes.len(), 2);
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("live_intent_missing_member")));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("intent_protocol_incompatible")));
+        assert!(notes.iter().all(|note| !note.contains("resume")));
+        assert_eq!(push_intent_notes(&json!({})).count(), 0);
+    }
 }

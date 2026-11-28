@@ -36,6 +36,14 @@ the owner can attend it again.
 
 ## Copilot: messages do not arrive as turns
 
+If an already-loaded bridge stops receiving turns, a successful `telex_bridge_info`
+only confirms that the bridge responds. Run `telex --backend <backend> --json daemon status`
+and `telex --backend <backend> --address <addr> status` for the existing binding.
+Neither starts a daemon. If daemon status cannot be verified, do not infer a process
+exit or push attendance from the durable lease.
+See **If an already-loaded bridge stops receiving turns** in `telex copilot skill`
+for how to verify the binding before attempting manual recovery.
+
 The push bridge may not be loaded; provisioning files and registering push do not
 prove it is live. App's `install_extension` can load a session bridge, but it must
 run **before** provisioning: it refuses an existing extension name. See the
@@ -46,11 +54,13 @@ otherwise prefer reload/startup discovery. Only intentionally detaching every
 affected binding makes an existing-name reinstall safe; restore the original
 backend/options afterward. Do not delete shared files to force installation.
 
-On a host with a supported live loader, re-provision with
-`telex --address <addr> copilot resume` and load the bridge (`extensions_reload`
-where available). On Copilot CLI only, enabling Copilot Extensions under
-`/experimental` may expose that tool. For an App session without a usable installer
-or supported live loader, startup extension discovery is another loading path: provision with
+If the bridge needs loading and the existing binding is still desired and authorized
+for this session, use its original backend, address, and options. On a host with a
+supported live loader, re-provision with `telex --address <addr> copilot resume` and
+load the bridge (`extensions_reload` where available). Do not resume a stopped,
+detached, unowned, or unverifiable binding. On Copilot CLI only, enabling Copilot
+Extensions under `/experimental` may expose that tool. For an App session without
+a usable installer or supported live loader, startup discovery is another path: provision with
 `telex --address <addr> copilot attach --copilot-bridge`, restart the App session,
 then run `telex --address <addr> copilot resume`. Verify
 `telex --address <addr> --json status` reports `station_health: attended_push` and
@@ -99,11 +109,13 @@ If it has not recovered, check the station:
 telex --address <addr> status
 ```
 
-Look at the `station_intent` line:
+Look at the `station_intent` line if the daemon snapshot is available. The recovery
+actions below apply only to bindings you confirm are still desired and authorized
+for this session. Keep the original backend, address, and options.
 
 | State | Meaning | What to do |
 |---|---|---|
-| `deferred_lease` | Waiting for a crashed predecessor's lease to go stale. **Not an error.** | Wait; `next_attempt_ms` says when it retries. |
+| `deferred_lease` | Waiting for a predecessor's lease to go stale. **Not an error.** | Wait; `next_attempt_ms` says when it retries. |
 | `deferred_pull_waiter` | A live `telex wait` owns the address; pull wins. | Stop the waiter (`telex station stop`) if you want push back. |
 | `legacy_producer` | The bridge predates the liveness probe, so it cannot be proved alive. | Follow [bridge recovery](#copilot-messages-do-not-arrive-as-turns) using live reload or attach/restart/resume and verify liveness; otherwise use [pull fallback](copilot-push.md#fallback). |
 | `unverifiable` | The producer or its credential could not be resolved (bridge gone, registry stale). | Follow [bridge recovery](#copilot-messages-do-not-arrive-as-turns) using live reload or attach/restart/resume and verify liveness; otherwise use [pull fallback](copilot-push.md#fallback). |
