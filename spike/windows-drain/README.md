@@ -110,12 +110,23 @@ Measured hardened-source SHA256:
 `718f477bf59b126cf2ddda988b8ac6144f6fd3844a529679834b644948d46e64`.
 Timings are samples from one run, not thresholds that subsequent runs must meet.
 
+An exact-committed-source attempt at
+`8d2837a7a2a87dcb4cf33de0af1c82f4cf6a8e9c` stopped after six controls and two
+held-at-exit trials: the next `open-write` setup returned
+`ERROR_OPLOCK_NOT_GRANTED` (300). Its three failure-path checks had passed.
+No fixture process or directory remained after the refusal. This was a setup
+failure, not a measured exit timeout, and is not included in the complete-run
+table. The harness does not automatically retry denied grants. The specific
+cause was not captured; [Windows may refuse a level-1 oplock when another handle
+is open, or for other reasons](https://learn.microsoft.com/en-us/windows/win32/fileio/types-of-opportunistic-locks#level-1-opportunistic-locks).
+No antivirus, driver, or other process is identified as the cause.
+
 ## Limits
 
 This is evidence for a diagnostics-drain engineering choice, not a latency SLA
 or a proof for arbitrary drivers, filter drivers, antivirus, remote filesystems,
-DLL teardown, or filesystem calls generally. Native filesystem setup and cleanup calls are
-synchronous; their behavior under a wedged driver is not bounded by these wait
+DLL teardown, or filesystem calls generally. Native filesystem setup and cleanup
+calls are synchronous; their behavior under a wedged driver is not bounded by these wait
 ceilings. A kill-on-close job also cannot promise instantaneous kernel teardown
 under such a driver. Small local samples do not establish tail latency.
 
