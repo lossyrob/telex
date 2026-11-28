@@ -162,7 +162,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
    For the binding, check for a `daemon_members` entry for your session and
    verify `station_health: attended_push` and `push_registered: true` on that
    member. `durable_lease_live` is a separate observation: a lease can outlast
-   the daemon. Without a daemon snapshot, plain address `status` reports
+   the daemon. Without a daemon snapshot, address `status --text` reports
    membership as unknown; an empty JSON `daemon_members` list alone does not
    distinguish unavailable status from a verified empty snapshot. Neither
    outcome establishes whether a binding was intentionally stopped.

@@ -72,6 +72,10 @@ pub type Result<T> = std::result::Result<T, DaemonError>;
 pub mod reconcile;
 
 #[cfg(windows)]
+#[path = "daemon_lifecycle.rs"]
+mod lifecycle;
+
+#[cfg(windows)]
 const WINDOWS_ELEVATION_MISMATCH_HINT: &str = "On Windows, this usually means the telex daemon and this process are running at different elevations (Administrator vs non-Administrator), so they cannot authenticate over the daemon named pipe. Stop the existing daemon from a matching-elevation terminal, or restart/attach from the same elevation as this session (for an elevated session, start telex from an Administrator terminal).";
 
 fn daemon_handshake_eof_message() -> String {
@@ -429,6 +433,8 @@ pub struct DaemonState {
     wait_fetch_delay_ms: AtomicU64,
     next_waiter_id: AtomicU64,
     recent_errors: Arc<Mutex<VecDeque<RecentErrorStatus>>>,
+    #[cfg(windows)]
+    lifecycle_history: std::sync::OnceLock<lifecycle::History>,
     ended_sessions: Mutex<BTreeMap<SessionKey, EndedSessionRecord>>,
     draining: AtomicBool,
     on_deliver: OnDeliverState,
@@ -3149,6 +3155,19 @@ pub async fn serve() -> Result<()> {
     // child's own shared lease for the entire serve lifetime.
     crate::daemon_bootstrap::release_after_readiness_publication(bootstrap_admission);
 
+    #[cfg(windows)]
+    match lifecycle::History::start(
+        &state.paths,
+        &state.instance_id,
+        state.recent_errors.clone(),
+    ) {
+        Ok(history) => {
+            history.record(lifecycle::Observation::EndpointPublished);
+            let _ = state.lifecycle_history.set(history);
+        }
+        Err(_) => state.push_recent_error("LifecycleHistory", "diagnostic thread unavailable"),
+    }
+
     // Startup scan (trigger (a) of ADR 0052). Spawned, never awaited: the daemon accepts
     // connections immediately, so a large or corrupt intent scope cannot delay readiness.
     reconcile::spawn_startup_scan(state.clone());
@@ -3172,6 +3191,10 @@ pub async fn serve() -> Result<()> {
             }
             _ = drain_rx.recv() => break,
         }
+    }
+    #[cfg(windows)]
+    if let Some(history) = state.lifecycle_history.get() {
+        history.record(lifecycle::Observation::ExitIntent);
     }
     heartbeat_task.abort();
     // Fault hook (issue #212): drop the endpoint, then keep this process -- and with it every
@@ -3228,6 +3251,8 @@ fn new_state(
         wait_fetch_delay_ms: AtomicU64::new(0),
         next_waiter_id: AtomicU64::new(1),
         recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+        #[cfg(windows)]
+        lifecycle_history: std::sync::OnceLock::new(),
         ended_sessions: Mutex::new(BTreeMap::new()),
         draining: AtomicBool::new(false),
         on_deliver: OnDeliverState::default(),
@@ -4889,6 +4914,10 @@ async fn handle_request_with_capabilities(
         Request::Drain { proof } => {
             if let Err(response) = state.check_admin_cap(proof.as_deref()) {
                 return (response, ClientAction::Continue);
+            }
+            #[cfg(windows)]
+            if let Some(history) = state.lifecycle_history.get() {
+                history.record(lifecycle::Observation::AuthenticatedDrainRequested);
             }
             // Computed from in-memory members plus the cached intent index, *before* the
             // lease-release loop, so it describes what a successor will find and cannot push the
@@ -8179,6 +8208,8 @@ mod p3_tests {
             wait_fetch_delay_ms: AtomicU64::new(0),
             next_waiter_id: AtomicU64::new(1),
             recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(windows)]
+            lifecycle_history: std::sync::OnceLock::new(),
             ended_sessions: Mutex::new(BTreeMap::new()),
             draining: AtomicBool::new(false),
             on_deliver: OnDeliverState::default(),
@@ -15066,6 +15097,8 @@ pub mod test_support {
                 wait_fetch_delay_ms: AtomicU64::new(0),
                 next_waiter_id: AtomicU64::new(1),
                 recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+                #[cfg(windows)]
+                lifecycle_history: std::sync::OnceLock::new(),
                 ended_sessions: Mutex::new(BTreeMap::new()),
                 draining: AtomicBool::new(false),
                 on_deliver: OnDeliverState::default(),

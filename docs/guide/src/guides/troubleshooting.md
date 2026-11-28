@@ -38,7 +38,7 @@ the owner can attend it again.
 
 If an already-loaded bridge stops receiving turns, a successful `telex_bridge_info`
 only confirms that the bridge responds. Run `telex --backend <backend> --json daemon status`
-and `telex --backend <backend> --address <addr> status` for the existing binding.
+and `telex --backend <backend> --address <addr> --text status` for the existing binding.
 Neither starts a daemon. If daemon status cannot be verified, do not infer a process
 exit or push attendance from the durable lease.
 See **If an already-loaded bridge stops receiving turns** in `telex copilot skill`
@@ -60,7 +60,7 @@ supported live loader, re-provision with `telex --address <addr> copilot resume`
 load the bridge (`extensions_reload` where available). Do not resume a stopped,
 detached, unowned, or unverifiable binding. On Copilot CLI only, enabling Copilot
 Extensions under `/experimental` may expose that tool. For an App session without
-a usable installer or supported live loader, startup discovery is another path: provision with
+a usable installer or supported live loader, use startup extension discovery: provision with
 `telex --address <addr> copilot attach --copilot-bridge`, restart the App session,
 then run `telex --address <addr> copilot resume`. Verify
 `telex --address <addr> --json status` reports `station_health: attended_push` and
@@ -95,6 +95,30 @@ identity.
 - `telex station status --session <id>`: attended addresses, waiter counts, and
   station health for a session.
 - `telex daemon status`: daemon internals.
+
+### Windows daemon lifecycle history
+
+Look in `%LOCALAPPDATA%\telex\telex-daemon-lifecycle` by default, or in the
+`telex-daemon-lifecycle` directory next to a custom `TELEX_RUN_DIR`, not inside it. Read
+`daemon-<hash>.lifecycle.ndjson` as text, for example with `Get-Content` in
+PowerShell. Use the same hash as the singleton's `daemon-<hash>.cap` file name
+in the run directory; do not read or share the capability file. If several
+singletons share the directory, use the `instance_id` from the last
+authenticated `daemon status` to match observations. The history is private
+to the local user and is not a status API.
+
+- `endpoint_published`: the daemon bound its endpoint and published its capability. An authenticated `daemon status` response, not this row, verifies readiness.
+- `authenticated_drain_requested`: the daemon accepted an authenticated drain request for processing, not necessarily successfully.
+- `exit_intent`: the serve loop took the intentional exit path. Only the exact-process observer used by a successful `daemon stop --drain` confirms termination.
+
+The writer retains up to 64 KiB of complete rows per singleton. It does not delay
+readiness or drain and may omit records, including the final one. Missing or
+incomplete history does not prove that an event did not occur or why a daemon
+disappeared. An unsafe history directory, invalid history, or existing
+`.lifecycle.stage` file disables recording rather than repairing or replacing
+suspect evidence. Leave those files in place when collecting diagnostics; the
+stage is not published history. Do not stop or resume a binding based on these
+records alone.
 
 ## Copilot: push was working, then stopped after an upgrade or daemon restart
 
