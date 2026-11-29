@@ -35,6 +35,7 @@ const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration 
     Follow `telex copilot skill` for pinned installer arguments and no-spawn status checks; do not install a second bridge under another name. \
     Before recovering an existing binding, confirm it is still desired and authorized for this session. \
     Do not resume a stopped, detached, unowned, or unverifiable binding. Keep the original backend, address, and options. \
+    Use the original named profile for `--backend`, or omit `--backend` for implicit SQLite and preserve its original database selection. \
     If this host exposes a supported live bridge loader, re-provision with `telex --backend <backend> --address <station> copilot resume` \
     and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
     In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: \

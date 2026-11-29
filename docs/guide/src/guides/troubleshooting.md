@@ -55,15 +55,17 @@ affected binding makes an existing-name reinstall safe; restore the original
 backend/options afterward. Do not delete shared files to force installation.
 
 If the bridge needs loading and the existing binding is still desired and authorized
-for this session, use its original backend, address, and options. On a host with a
-supported live loader, re-provision with `telex --address <addr> copilot resume` and
+for this session, use its original backend, address, and options. For implicit
+SQLite, omit `--backend` and keep any original `--db` or `TELEX_DB` selection.
+On a host with a supported live loader, re-provision with
+`telex --backend <backend> --address <addr> copilot resume` and
 load the bridge (`extensions_reload` where available). Do not resume a stopped,
 detached, unowned, or unverifiable binding. On Copilot CLI only, enabling Copilot
 Extensions under `/experimental` may expose that tool. For an App session without
 a usable installer or supported live loader, use startup extension discovery: provision with
-`telex --address <addr> copilot attach --copilot-bridge`, restart the App session,
-then run `telex --address <addr> copilot resume`. Verify
-`telex --address <addr> --json status` reports `station_health: attended_push` and
+`telex --backend <backend> --address <addr> copilot attach --copilot-bridge`,
+restart the App session, then run `telex --backend <backend> --address <addr> copilot resume`.
+Verify `telex --backend <backend> --address <addr> --json status` reports `station_health: attended_push` and
 `push_registered: true`; where available, call `telex_bridge_info` for supporting
 bridge evidence.
 

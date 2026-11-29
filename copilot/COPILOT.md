@@ -122,6 +122,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    telex --backend <backend> --address <addr> --json status
    ```
 
+   Use the original named profile for `<backend>` throughout; for implicit
+   SQLite, omit `--backend` and keep any original `--db` or `TELEX_DB` selection.
+
    `copilot resume` re-provisions the same push bridge registration that `copilot
    attach --copilot-bridge` creates, re-arms daemon attendance and re-scans queued
    unacked backlog. It does not load the extension itself. Normal close/resume
