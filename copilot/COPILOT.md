@@ -115,11 +115,11 @@ recovery; reinstalling is not a drop-in replacement for reload.
    the App session installer before provisioning when available. Otherwise use
    startup discovery when a restart is acceptable: after provisioning above,
    restart the App session, then run the following for the binding you just
-   provisioned, using its original backend and options:
+   provisioned, adding its original options (including `--wake-on-cc` if set):
 
    ```sh
-   telex --address <addr> copilot resume --description "<what this session is doing>"
-   telex --address <addr> --json status
+   telex --backend <backend> --address <addr> copilot resume --description "<what this session is doing>"
+   telex --backend <backend> --address <addr> --json status
    ```
 
    `copilot resume` re-provisions the same push bridge registration that `copilot

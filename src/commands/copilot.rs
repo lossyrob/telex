@@ -35,19 +35,21 @@ const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration 
     Follow `telex copilot skill` for pinned installer arguments and no-spawn status checks; do not install a second bridge under another name. \
     Before recovering an existing binding, confirm it is still desired and authorized for this session. \
     Do not resume a stopped, detached, unowned, or unverifiable binding. Keep the original backend, address, and options. \
-    If this host exposes a supported live bridge loader, re-provision with `telex --address <station> copilot resume` \
+    If this host exposes a supported live bridge loader, re-provision with `telex --backend <backend> --address <station> copilot resume` \
     and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
     In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: \
-    if a restart is acceptable, provision with `telex --address <station> copilot attach --copilot-bridge`, \
-    restart the App session, then run `telex --address <station> copilot resume`. \
-    After loading, verify the authenticated daemon with `telex --json daemon status` and push attendance with `telex --address <station> --json status`: \
+    if a restart is acceptable, provision with `telex --backend <backend> --address <station> copilot attach --copilot-bridge`, \
+    restart the App session, then run `telex --backend <backend> --address <station> copilot resume`. \
+    Include the binding's existing options (including `--wake-on-cc` if set). \
+    After loading, verify the authenticated daemon with `telex --backend <backend> --json daemon status` \
+    and push attendance with `telex --backend <backend> --address <station> --json status`: \
     require `station_health: attended_push` and `push_registered: true` for this session; where available, call `telex_bridge_info` for supporting bridge evidence. \
     A restart is not proof by itself. Startup loading was reported on one Windows App build, not every App build or a plain conversation clear. \
     Liveness is not end-to-end delivery proof. If a live bridge is unavailable and a restart is unacceptable or liveness does not verify, \
-    use the supported pull fallback: run `telex --address <station> copilot fallback prepare` and launch exactly one returned command as a detached task; \
+    use the supported pull fallback: run `telex --backend <backend> --address <station> copilot fallback prepare` and launch exactly one returned command as a detached task; \
     follow `telex copilot skill` for completion artifacts, ack/deduplication, re-arming and stopping. \
     Preparation is not wakeup proof; report setup/backend failures. Do not use --force unless intentionally downgrading. \
-    Or detach with `telex --address <station> copilot detach`.";
+    Or detach with `telex --backend <backend> --address <station> copilot detach`.";
 const TURN_GUARD_DISABLED: &str = "turn_guard_disabled";
 const HOOK_LOG_FILE: &str = "hook-events.ndjson";
 const HOOK_LOG_ROTATE_BYTES: u64 = 1_048_576;
@@ -4789,6 +4791,10 @@ mod tests {
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("installation must precede provisioning"));
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("refuses an existing extension name"));
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("do not install a second bridge"));
+        assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE
+            .contains("telex --backend <backend> --json daemon status"));
+        assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE
+            .contains("telex --backend <backend> --address <station> --json status"));
     }
 
     #[test]

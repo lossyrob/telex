@@ -153,8 +153,10 @@ A normative state machine for the daemon process:
 
 On Windows, a separate per-singleton lifecycle history records best-effort
 self-reports of endpoint publication, an authenticated drain request, and the
-serve loop's exit intent. It is not the reconciliation log, readiness proof,
-or a termination receipt. The daemon only tries to enqueue observations; a
+serve loop's exit intent. PID and process start identity reuse capability
+publication values; a compiled source revision is included when available.
+This is not the reconciliation log, readiness proof, or a termination
+receipt. The daemon only tries to enqueue observations; a
 detached OS thread does filesystem work without a join, a retry, or a drain
 deadline change. Windows ACL repair can block on child-file oplocks, so the
 writer uses a private directory next to, not inside, the daemon run directory.

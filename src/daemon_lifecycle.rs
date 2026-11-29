@@ -28,6 +28,12 @@ struct Record {
     at_ms: i64,
     singleton_hash: String,
     instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_start_time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_id: Option<String>,
     observation: Observation,
 }
 
@@ -40,6 +46,8 @@ impl History {
     pub(super) fn start(
         paths: &DaemonPaths,
         instance_id: &str,
+        server_pid: Option<u32>,
+        server_start_time: Option<u64>,
         errors: Arc<Mutex<VecDeque<RecentErrorStatus>>>,
     ) -> io::Result<Self> {
         let run_dir = paths.run_dir.clone();
@@ -54,7 +62,17 @@ impl History {
                 .name("telex-lifecycle-history".into())
                 .spawn(move || {
                     let result = HistoryFiles::open(&run_dir, &singleton_hash).and_then(|files| {
-                        files.run(&instance_id, receiver, || {
+                        let identity = Record {
+                            at_ms: 0,
+                            singleton_hash,
+                            instance_id,
+                            server_pid,
+                            server_start_time,
+                            build_id: (env!("TELEX_SOURCE_REVISION") != "unknown")
+                                .then(|| env!("TELEX_SOURCE_REVISION").to_owned()),
+                            observation: Observation::EndpointPublished,
+                        };
+                        files.run(identity, receiver, || {
                             if worker_dropped.swap(false, Ordering::Relaxed) {
                                 push_recent_error_to_queue(
                                     &errors,
@@ -120,7 +138,7 @@ impl HistoryFiles {
 
     fn run(
         &self,
-        instance_id: &str,
+        mut record: Record,
         receiver: mpsc::Receiver<(i64, Observation)>,
         report_dropped: impl Fn(),
     ) -> WriteResult<()> {
@@ -128,12 +146,9 @@ impl HistoryFiles {
             .map_err(|_| "diagnostic lock unavailable")?;
         for (at_ms, observation) in receiver {
             report_dropped();
-            self.append(&Record {
-                at_ms,
-                singleton_hash: self.singleton_hash.clone(),
-                instance_id: instance_id.to_owned(),
-                observation,
-            })?;
+            record.at_ms = at_ms;
+            record.observation = observation;
+            self.append(&record)?;
         }
         Ok(())
     }
@@ -170,6 +185,12 @@ impl HistoryFiles {
             if old.singleton_hash != self.singleton_hash
                 || !valid_instance(&old.instance_id)
                 || old.at_ms < 0
+                || old.server_pid == Some(0)
+                || old.server_start_time == Some(0)
+                || old
+                    .build_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_build_id(id))
             {
                 return Err("diagnostic history attribution invalid; left unchanged");
             }
@@ -190,12 +211,19 @@ impl HistoryFiles {
 }
 
 fn valid_instance(instance_id: &str) -> bool {
-    instance_id.strip_prefix("inst-").is_some_and(|suffix| {
-        suffix.len() == 64
-            && suffix
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    instance_id
+        .strip_prefix("inst-")
+        .is_some_and(|suffix| suffix.len() == 64 && is_lower_hex(suffix))
+}
+
+fn valid_build_id(build_id: &str) -> bool {
+    matches!(build_id.len(), 40 | 64) && is_lower_hex(build_id)
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -224,6 +252,9 @@ mod tests {
             at_ms: 1,
             singleton_hash: files.singleton_hash.clone(),
             instance_id: random_token("inst").unwrap(),
+            server_pid: Some(53),
+            server_start_time: Some(123_456_789),
+            build_id: Some("a".repeat(40)),
             observation: Observation::EndpointPublished,
         };
         (cleanup, files, record)
@@ -261,6 +292,22 @@ mod tests {
             assert_eq!(fs::read(&files.history).unwrap(), bytes);
             assert!(!files.stage.exists());
         }
+    }
+
+    #[test]
+    fn lifecycle_history_rejects_an_invalid_prior_build_identifier() {
+        let (_scratch, files, mut record) = fixture();
+        record.build_id = Some("custom-build-label".to_owned());
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        bytes.push(b'\n');
+        platform_fs::write_owner_only_file_exact(&files.history, &bytes).unwrap();
+        record.build_id = None;
+        assert_eq!(
+            files.append(&record),
+            Err("diagnostic history attribution invalid; left unchanged")
+        );
+        assert_eq!(fs::read(&files.history).unwrap(), bytes);
+        assert!(!files.stage.exists());
     }
 
     #[test]

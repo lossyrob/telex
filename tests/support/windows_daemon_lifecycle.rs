@@ -135,9 +135,24 @@ fn check_ready_history(env: &ProcessEnv, status: &Value) -> PathBuf {
     let rows = read_history(&path);
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
-    assert_eq!(row.as_object().expect("diagnostic record").len(), 4);
+    let build_id = env!("TELEX_SOURCE_REVISION");
+    let expected_fields = if build_id == "unknown" {
+        assert!(row.get("build_id").is_none());
+        6
+    } else {
+        assert_eq!(row["build_id"], build_id);
+        7
+    };
+    assert_eq!(
+        row.as_object().expect("diagnostic record").len(),
+        expected_fields
+    );
     assert_eq!(row["singleton_hash"], hash);
     assert_eq!(row["instance_id"], status["instance_id"]);
+    assert_eq!(row["server_pid"], cap["server_pid"]);
+    assert_eq!(row["server_start_time"], cap["server_start_time"]);
+    assert!(row["server_pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert!(row["server_start_time"].as_u64().is_some_and(|at| at > 0));
     assert_eq!(row["observation"], "endpoint_published");
     assert!(row["at_ms"].as_i64().is_some_and(|ms| ms > 0));
     path
@@ -192,7 +207,9 @@ fn ready_and_intentional_drain_produce_attributed_self_reports() {
         let observations: Vec<_> = rows
             .iter()
             .map(|row| {
-                assert_eq!(row["instance_id"], status["instance_id"]);
+                for field in ["instance_id", "server_pid", "server_start_time", "build_id"] {
+                    assert_eq!(row.get(field), rows[0].get(field));
+                }
                 row["observation"].as_str().expect("observation")
             })
             .collect();
@@ -256,6 +273,9 @@ fn abrupt_loss_leaves_bridge_live_and_does_not_invent_an_exit_or_restart() {
     let gone = env.daemon_status();
     gone.assert_success("no-spawn daemon check after abrupt loss");
     assert_eq!(gone.json("no-spawn daemon status")["running"], false);
+    let gone_text = env.run(["--text", "daemon", "status"], Duration::from_secs(5));
+    gone_text.assert_success("daemon text status without authenticated status");
+    assert!(gone_text.stdout.contains("daemon  unverified"));
     let down = env.run(
         ["--text", "--address", address, "status"],
         Duration::from_secs(5),

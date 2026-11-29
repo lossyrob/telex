@@ -3145,7 +3145,8 @@ pub async fn serve() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))).await;
         }
     }
-    let state = Arc::new(new_state(paths, bootstrap_evidence)?);
+    let cap = publish_capability(&paths, bootstrap_evidence)?;
+    let state = Arc::new(new_state(paths, cap.instance_id, cap.admin_cap));
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let heartbeat_task = tokio::spawn(heartbeat_loop(state.clone()));
     // Readiness is now published: endpoint is bound, capability file is
@@ -3159,6 +3160,8 @@ pub async fn serve() -> Result<()> {
     match lifecycle::History::start(
         &state.paths,
         &state.instance_id,
+        cap.server_pid,
+        cap.server_start_time,
         state.recent_errors.clone(),
     ) {
         Ok(history) => {
@@ -3214,27 +3217,28 @@ pub async fn serve() -> Result<()> {
     Ok(())
 }
 
-fn new_state(
-    paths: DaemonPaths,
+fn publish_capability(
+    paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
-) -> Result<DaemonState> {
-    let instance_id = random_token("inst")?;
-    let admin_cap = random_token("cap")?;
-    let server_start_time = current_process_start_time_for_cap()?;
+) -> Result<CapFile> {
     let cap = CapFile {
-        instance_id: instance_id.clone(),
-        admin_cap: admin_cap.clone(),
+        instance_id: random_token("inst")?,
+        admin_cap: random_token("cap")?,
         singleton_hash: paths.singleton_hash.clone(),
         protocol_major: paths.singleton.protocol_major,
         server_pid: Some(std::process::id()),
-        server_start_time,
+        server_start_time: current_process_start_time_for_cap()?,
         bootstrap_admission_version: bootstrap_evidence
             .and_then(|evidence| evidence.admission_version),
         startup_executable_file_identity: bootstrap_evidence
             .map(|evidence| evidence.startup_executable_file_identity.into()),
     };
     write_cap_file(&paths.cap_path, &cap)?;
-    Ok(DaemonState {
+    Ok(cap)
+}
+
+fn new_state(paths: DaemonPaths, instance_id: String, admin_cap: String) -> DaemonState {
+    DaemonState {
         paths,
         instance_id,
         admin_cap,
@@ -3257,7 +3261,7 @@ fn new_state(
         draining: AtomicBool::new(false),
         on_deliver: OnDeliverState::default(),
         intents: reconcile::IntentRuntime::default(),
-    })
+    }
 }
 
 fn current_process_start_time_for_cap() -> Result<Option<u64>> {
