@@ -1,0 +1,43 @@
+name: Bounded Watcher registry270 experiment
+
+on:
+  push:
+    branches:
+      - lossyrob-telex-watcher-coordinator-v2
+    paths:
+      - .github/workflows/watcher-registry270-experiment.yml
+      - tests/watcher_registry270_experiment.mjs
+      - telex-watcher/src/registry_tests.rs
+
+permissions:
+  contents: read
+
+jobs:
+  fixture-only:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+      RUST_BACKTRACE: full
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run bounded instrumented parallel and serial conditions
+        env:
+          EXPECTED_EXPERIMENT_HEAD: ${{ github.sha }}
+        run: node tests/watcher_registry270_experiment.mjs
+      - name: Retain diagnostic evidence even when a test fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watcher-registry270-experiment-${{ github.sha }}
+          path: registry270-evidence/
+          if-no-files-found: error
+          retention-days: 14

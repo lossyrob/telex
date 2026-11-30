@@ -526,6 +526,12 @@ fn maintenance_restore_kill_at_each_boundary_is_atomic_and_rerunnable() {
             .finish_direct(&attempt.id, json!({"cursor":9999}), false, 4001)
             .unwrap();
         drop(registry);
+        eprintln!(
+            "registry270 spawn-begin restore phase={phase} parent={} path={} at={:?}",
+            std::process::id(),
+            fixture.path().display(),
+            std::time::SystemTime::now()
+        );
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -541,6 +547,11 @@ fn maintenance_restore_kill_at_each_boundary_is_atomic_and_rerunnable() {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        eprintln!(
+            "registry270 spawn-return restore child={} phase={phase} at={:?}",
+            child.id(),
+            std::time::SystemTime::now()
+        );
         let deadline = Instant::now() + Duration::from_secs(30);
         while !fixture.root.join("reached").exists() && Instant::now() < deadline {
             if child.try_wait().unwrap().is_some() {
@@ -551,6 +562,11 @@ fn maintenance_restore_kill_at_each_boundary_is_atomic_and_rerunnable() {
         let reached = fixture.root.join("reached").exists();
         let _ = child.kill();
         child.wait().unwrap();
+        eprintln!(
+            "registry270 reaped restore child={} phase={phase} at={:?}",
+            child.id(),
+            std::time::SystemTime::now()
+        );
         assert!(reached, "restore did not reach {phase}");
         let registry = fixture.open();
         let watch = registry.get("watch").unwrap().unwrap();
@@ -717,6 +733,7 @@ impl Fixture {
     fn path(&self) -> std::path::PathBuf {
         self.root.join("registry.sqlite")
     }
+    #[track_caller]
     fn open(&self) -> Registry {
         Registry::open(&self.path(), 10_000, 10_000_000).unwrap()
     }
@@ -1046,6 +1063,12 @@ fn macos_physical_registry_owner_excludes_other_processes_and_releases_on_kill()
         .unwrap();
     let binary = std::env::current_exe().unwrap();
     assert!(binary.is_absolute());
+    eprintln!(
+        "registry270 spawn-begin owner parent={} path={} at={:?}",
+        std::process::id(),
+        fixture.path().display(),
+        std::time::SystemTime::now()
+    );
     let mut owner = OwnerProcess(
         Command::new(binary)
             .args(["--exact", "registry_v2::tests::registry_ownership_child"])
@@ -1059,6 +1082,11 @@ fn macos_physical_registry_owner_excludes_other_processes_and_releases_on_kill()
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
+    );
+    eprintln!(
+        "registry270 spawn-return owner child={} at={:?}",
+        owner.0.id(),
+        std::time::SystemTime::now()
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     while !fixture.root.join("owner-ready").exists() {
@@ -1081,6 +1109,11 @@ fn macos_physical_registry_owner_excludes_other_processes_and_releases_on_kill()
     assert_eq!(before, std::fs::read(fixture.path()).unwrap());
     owner.0.kill().unwrap();
     let status = owner.0.wait().unwrap();
+    eprintln!(
+        "registry270 reaped owner child={} status={status} at={:?}",
+        owner.0.id(),
+        std::time::SystemTime::now()
+    );
     assert!(!status.success());
     let reopened = fixture.open();
     assert!(reopened.get("persisted").unwrap().is_some());
@@ -1714,6 +1747,25 @@ fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
          BEGIN SELECT RAISE(ABORT,'revision-failed'); END;",
     ] {
         let fixture = Fixture::new();
+        let case = if failure.contains("audit-failed") {
+            "audit"
+        } else {
+            "revision"
+        };
+        let open = |phase: &str| {
+            Registry::open(&fixture.path(), 10_000, 10_000_000).unwrap_or_else(|error| {
+                eprintln!(
+                    "registry270 failure: case={case} phase={phase} pid={} thread={:?} path={} identity={:?} error={error:#}",
+                    std::process::id(),
+                    std::thread::current().id(),
+                    fixture.path().display(),
+                    crate::ownership::physical_identity(&fixture.path()),
+                );
+                #[cfg(target_os = "macos")]
+                registry270_lock_snapshot(&fixture.path());
+                panic!("registry270 case={case} phase={phase}: {error:#}");
+            })
+        };
         let raw = r#"{"checksum":18446744073709551615}"#;
         let connection = Connection::open(fixture.path()).unwrap();
         connection
@@ -1723,7 +1775,7 @@ fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
             .execute("INSERT INTO watches VALUES('old-watch',?1)", [raw])
             .unwrap();
         drop(connection);
-        let mut registry = fixture.open();
+        let mut registry = open("first-open-after-raw-sqlite-close");
         let mut original = registry.get("old-watch").unwrap().unwrap();
         original.registration_revision = 7;
         save_watch(&registry.connection, &original).unwrap();
@@ -1746,7 +1798,7 @@ fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
         }));
         drop(registry);
 
-        let mut registry = fixture.open();
+        let mut registry = open("reopen-after-registry-drop");
         assert_eq!(
             serde_json::to_value(registry.get("old-watch").unwrap().unwrap()).unwrap(),
             serde_json::to_value(&original).unwrap()
@@ -1793,6 +1845,99 @@ fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
                 "stateHashReason": "unsupported-registration-version"
             })]
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn registry270_lock_snapshot(path: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("registry270 snapshot open failed: {error:#}");
+            return;
+        }
+    };
+    match file.metadata() {
+        Ok(metadata) => {
+            eprintln!(
+                "registry270 snapshot: dev={} ino={} size={} query-fd={}",
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                file.as_raw_fd()
+            );
+            match std::fs::read_dir("/dev/fd") {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                eprintln!("registry270 fd entry failed: {error:#}");
+                                continue;
+                            }
+                        };
+                        let Some(fd) = entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|s| s.parse::<i32>().ok())
+                        else {
+                            continue;
+                        };
+                        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::fstat(fd, &mut stat) } == 0
+                            && stat.st_dev as u64 == metadata.dev()
+                            && stat.st_ino == metadata.ino()
+                        {
+                            eprintln!(
+                                "registry270 matching current-process fd={fd} fd-flags={}",
+                                unsafe { libc::fcntl(fd, libc::F_GETFD) }
+                            );
+                        }
+                    }
+                }
+                Err(error) => eprintln!("registry270 fd enumeration failed: {error:#}"),
+            }
+        }
+        Err(error) => eprintln!("registry270 snapshot metadata failed: {error:#}"),
+    }
+    let mut query = libc::flock {
+        l_start: i64::MAX - 1,
+        l_len: 1,
+        l_pid: 0,
+        l_type: libc::F_WRLCK,
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    let status = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut query) };
+    if status == -1 {
+        eprintln!(
+            "registry270 F_GETLK failed: {}",
+            std::io::Error::last_os_error()
+        );
+    } else {
+        eprintln!(
+            "registry270 F_GETLK: type={} start={} len={} pid={} (OFD pid=-1 is not an owner process id)",
+            query.l_type, query.l_start, query.l_len, query.l_pid
+        );
+    }
+    match std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-b", "-FpcfDin"])
+        .arg(path)
+        .output()
+    {
+        Ok(output) => eprintln!(
+            "registry270 failure-only lsof status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(error) => eprintln!("registry270 lsof failed: {error:#}"),
     }
 }
 
