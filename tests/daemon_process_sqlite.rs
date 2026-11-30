@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[path = "support/windows_daemon_lifecycle.rs"]
+mod windows_daemon_lifecycle;
+
 static NEXT_ENV: AtomicUsize = AtomicUsize::new(1);
 static NEXT_CAPTURE: AtomicUsize = AtomicUsize::new(1);
 

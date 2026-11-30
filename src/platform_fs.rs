@@ -499,6 +499,12 @@ pub fn ensure_owner_private_dir(path: &Path) -> Result<PathBuf> {
     imp::ensure_owner_private_dir(path)
 }
 
+/// Create a private directory if absent; refuse rather than repair an existing ACL.
+#[cfg(windows)]
+pub(crate) fn open_or_create_owner_private_dir(path: &Path) -> Result<PathBuf> {
+    imp::open_or_create_owner_private_dir(path)
+}
+
 /// Windows SIDs this process token may stamp as an object's owner.
 ///
 /// Elevated tokens commonly use `Administrators` as their default owner even
@@ -1768,6 +1774,22 @@ mod imp {
             .map_err(|e| io_err("canonicalizing daemon directory", e))?;
         validate_owner_private_dir_shape(&canonical)?;
         set_owner_only_dir_security(&canonical)?;
+        validate_owner_private_dir_security(&canonical, true)?;
+        Ok(canonical)
+    }
+
+    pub(super) fn open_or_create_owner_private_dir(path: &Path) -> Result<PathBuf> {
+        let parent = path.parent().ok_or_else(|| {
+            super::unsupported("owner-private directory", "a directory parent is required")
+        })?;
+        validate_local_advisory_path(parent)?;
+        if !super::path_present(path)? {
+            create_owner_only_dir(path)?;
+        }
+        validate_owner_private_dir_shape(path)?;
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| io_err("canonicalizing owner-private directory", e))?;
+        validate_owner_private_dir_shape(&canonical)?;
         validate_owner_private_dir_security(&canonical, true)?;
         Ok(canonical)
     }

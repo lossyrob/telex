@@ -151,6 +151,22 @@ A normative state machine for the daemon process:
   flush in-flight EMIT→ACK→MARK, hand off owned epochs in order (**Postgres**: live owner-directed
   transfer; **SQLite**: release + next-call respawn — [§11.4](#114-ordered-handoff--owner-directed-atomic-transfer-sf3)), then exit.
 
+On Windows, a separate per-singleton lifecycle history records best-effort
+self-reports of endpoint publication, an authenticated drain request, and the
+serve loop's exit intent. PID and process start identity reuse capability
+publication values; a compiled source revision is included when available.
+This is not the reconciliation log, readiness proof, or a termination
+receipt. The daemon only tries to enqueue observations; a
+detached OS thread does filesystem work without a join, a retry, or a drain
+deadline change. Windows ACL repair can block on child-file oplocks, so the
+writer uses a private directory next to, not inside, the daemon run directory.
+A private advisory lock (at most 4 KiB) serializes a fixed 64 KiB history and a
+single `CREATE_NEW` stage (at most 64 KiB). Replacement does not unlink the
+previous history first. A suspect history or existing stage is preserved and
+recording stops. A stalled or terminated writer can leave records missing;
+the existing authenticated acknowledgment and identity-pinned stop observer
+still determine the outcome of an intentional drain.
+
 ### 3.1 Retry / backoff / crashloop
 
 A client's connect-or-spawn uses bounded exponential backoff (jittered) and a

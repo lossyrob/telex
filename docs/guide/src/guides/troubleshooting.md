@@ -36,6 +36,14 @@ the owner can attend it again.
 
 ## Copilot: messages do not arrive as turns
 
+If an already-loaded bridge stops receiving turns, a successful `telex_bridge_info`
+only confirms that the bridge responds. Run `telex --backend <backend> --json daemon status`
+and `telex --backend <backend> --address <addr> --text status` for the existing binding.
+Neither starts a daemon. If daemon status cannot be verified, do not infer a process
+exit or push attendance from the durable lease.
+See **If an already-loaded bridge stops receiving turns** in `telex copilot skill`
+for how to verify the binding before attempting manual recovery.
+
 The push bridge may not be loaded; provisioning files and registering push do not
 prove it is live. App's `install_extension` can load a session bridge, but it must
 run **before** provisioning: it refuses an existing extension name. See the
@@ -46,14 +54,18 @@ otherwise prefer reload/startup discovery. Only intentionally detaching every
 affected binding makes an existing-name reinstall safe; restore the original
 backend/options afterward. Do not delete shared files to force installation.
 
+If the bridge needs loading and the existing binding is still desired and authorized
+for this session, use its original backend, address, and options. For implicit
+SQLite, omit `--backend` and keep any original `--db` or `TELEX_DB` selection.
 On a host with a supported live loader, re-provision with
-`telex --address <addr> copilot resume` and load the bridge (`extensions_reload`
-where available). On Copilot CLI only, enabling Copilot Extensions under
-`/experimental` may expose that tool. For an App session without a usable installer
-or supported live loader, startup extension discovery is another loading path: provision with
-`telex --address <addr> copilot attach --copilot-bridge`, restart the App session,
-then run `telex --address <addr> copilot resume`. Verify
-`telex --address <addr> --json status` reports `station_health: attended_push` and
+`telex --backend <backend> --address <addr> copilot resume` and
+load the bridge (`extensions_reload` where available). Do not resume a stopped,
+detached, unowned, or unverifiable binding. On Copilot CLI only, enabling Copilot
+Extensions under `/experimental` may expose that tool. For an App session without
+a usable installer or supported live loader, use startup extension discovery: provision with
+`telex --backend <backend> --address <addr> copilot attach --copilot-bridge`,
+restart the App session, then run `telex --backend <backend> --address <addr> copilot resume`.
+Verify `telex --backend <backend> --address <addr> --json status` reports `station_health: attended_push` and
 `push_registered: true`; where available, call `telex_bridge_info` for supporting
 bridge evidence.
 
@@ -86,6 +98,39 @@ identity.
   station health for a session.
 - `telex daemon status`: daemon internals.
 
+### Windows daemon lifecycle history
+
+Look in `%LOCALAPPDATA%\telex\telex-daemon-lifecycle` by default, or in the
+`telex-daemon-lifecycle` directory next to a custom `TELEX_RUN_DIR`, not inside it. Read
+`daemon-<hash>.lifecycle.ndjson` as text, for example with PowerShell's
+`Get-Content` on an offline copy. A live reader that denies delete sharing can
+block replacement and disable recording. Use the same hash as the
+singleton's `daemon-<hash>.cap` file name
+in the run directory; do not read or share the capability file. If several
+singletons share the directory, use the `instance_id` from the last
+authenticated `daemon status` to match observations. Records also carry the
+daemon PID and process start identity from startup, and the compiled source
+revision when known. These are correlation fields, not independent evidence
+of readiness, exit, or cause. The history is private to the local user and is
+not a status API.
+
+- `endpoint_published`: the daemon bound its endpoint and published its capability. An authenticated `daemon status` response, not this row, verifies readiness.
+- `authenticated_drain_requested`: the daemon accepted an authenticated drain request for processing, not necessarily successfully.
+- `exit_intent`: the serve loop took the intentional exit path. Only the exact-process observer used by a successful `daemon stop --drain` confirms termination.
+
+The writer retains up to 64 KiB of complete rows per singleton. The daemon
+does not wait for the writer on readiness or drain. Missing or
+incomplete history does not prove that an event did not occur or why a daemon
+disappeared. An unsafe history directory, invalid history, or existing
+`.lifecycle.stage` file disables future recording rather than repairing or
+replacing suspect evidence. A daemon can exit before the writer publishes a
+row, leaving a stage file even after a normal stop. The stage is not published
+history. After independently confirming the daemon is stopped, preserve any
+history and stage before deliberately moving a blocking stage or invalid
+history out of the active directory. Recording can then resume the next
+time the daemon starts normally. Do not stop or resume a binding based on
+these records alone.
+
 ## Copilot: push was working, then stopped after an upgrade or daemon restart
 
 This should recover on its own. A push-attended station records a durable **station intent**, and a
@@ -99,11 +144,13 @@ If it has not recovered, check the station:
 telex --address <addr> status
 ```
 
-Look at the `station_intent` line:
+Look at the `station_intent` line if the daemon snapshot is available. The recovery
+actions below apply only to bindings you confirm are still desired and authorized
+for this session. Keep the original backend, address, and options.
 
 | State | Meaning | What to do |
 |---|---|---|
-| `deferred_lease` | Waiting for a crashed predecessor's lease to go stale. **Not an error.** | Wait; `next_attempt_ms` says when it retries. |
+| `deferred_lease` | Waiting for a predecessor's lease to go stale. **Not an error.** | Wait; `next_attempt_ms` says when it retries. |
 | `deferred_pull_waiter` | A live `telex wait` owns the address; pull wins. | Stop the waiter (`telex station stop`) if you want push back. |
 | `legacy_producer` | The bridge predates the liveness probe, so it cannot be proved alive. | Follow [bridge recovery](#copilot-messages-do-not-arrive-as-turns) using live reload or attach/restart/resume and verify liveness; otherwise use [pull fallback](copilot-push.md#fallback). |
 | `unverifiable` | The producer or its credential could not be resolved (bridge gone, registry stale). | Follow [bridge recovery](#copilot-messages-do-not-arrive-as-turns) using live reload or attach/restart/resume and verify liveness; otherwise use [pull fallback](copilot-push.md#fallback). |

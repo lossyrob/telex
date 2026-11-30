@@ -22,11 +22,24 @@ fn main() {
         );
     }
 
-    let build_id = env_build_id("TELEX_BUILD_ID")
-        .or_else(|| env_build_id("GITHUB_SHA"))
-        .or_else(|| git_root.as_deref().and_then(git_build_id))
-        .unwrap_or_else(|| UNKNOWN_BUILD_ID.to_string());
+    let source_revision = git_root.as_deref().and_then(git_build_id);
+    let configured_build_id = env_build_id("TELEX_BUILD_ID").or_else(|| env_build_id("GITHUB_SHA"));
+    let build_id = configured_build_id
+        .as_deref()
+        .or(source_revision.as_deref())
+        .unwrap_or(UNKNOWN_BUILD_ID);
     println!("cargo:rustc-env=TELEX_BUILD_ID={build_id}");
+    // Lifecycle evidence must not persist caller-supplied build labels.
+    let lifecycle_revision = source_revision
+        .as_deref()
+        .filter(|value| {
+            matches!(value.len(), 40 | 64)
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .unwrap_or(UNKNOWN_BUILD_ID);
+    println!("cargo:rustc-env=TELEX_SOURCE_REVISION={lifecycle_revision}");
 }
 
 fn env_build_id(name: &str) -> Option<String> {
@@ -102,6 +115,13 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo)
+        // Resolve this checkout, not a parent Git process's repository context.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .output()
         .ok()?;
     if !output.status.success() {

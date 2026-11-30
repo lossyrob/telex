@@ -72,6 +72,10 @@ pub type Result<T> = std::result::Result<T, DaemonError>;
 pub mod reconcile;
 
 #[cfg(windows)]
+#[path = "daemon_lifecycle.rs"]
+mod lifecycle;
+
+#[cfg(windows)]
 const WINDOWS_ELEVATION_MISMATCH_HINT: &str = "On Windows, this usually means the telex daemon and this process are running at different elevations (Administrator vs non-Administrator), so they cannot authenticate over the daemon named pipe. Stop the existing daemon from a matching-elevation terminal, or restart/attach from the same elevation as this session (for an elevated session, start telex from an Administrator terminal).";
 
 fn daemon_handshake_eof_message() -> String {
@@ -429,6 +433,8 @@ pub struct DaemonState {
     wait_fetch_delay_ms: AtomicU64,
     next_waiter_id: AtomicU64,
     recent_errors: Arc<Mutex<VecDeque<RecentErrorStatus>>>,
+    #[cfg(windows)]
+    lifecycle_history: std::sync::OnceLock<lifecycle::History>,
     ended_sessions: Mutex<BTreeMap<SessionKey, EndedSessionRecord>>,
     draining: AtomicBool,
     on_deliver: OnDeliverState,
@@ -3139,7 +3145,8 @@ pub async fn serve() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))).await;
         }
     }
-    let state = Arc::new(new_state(paths, bootstrap_evidence)?);
+    let cap = publish_capability(&paths, bootstrap_evidence)?;
+    let state = Arc::new(new_state(paths, cap.instance_id, cap.admin_cap));
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let heartbeat_task = tokio::spawn(heartbeat_loop(state.clone()));
     // Readiness is now published: endpoint is bound, capability file is
@@ -3148,6 +3155,21 @@ pub async fn serve() -> Result<()> {
     // rollback exclusive-before-drain acquisition is not deadlocked by the
     // child's own shared lease for the entire serve lifetime.
     crate::daemon_bootstrap::release_after_readiness_publication(bootstrap_admission);
+
+    #[cfg(windows)]
+    match lifecycle::History::start(
+        &state.paths,
+        &state.instance_id,
+        cap.server_pid,
+        cap.server_start_time,
+        state.recent_errors.clone(),
+    ) {
+        Ok(history) => {
+            history.record(lifecycle::Observation::EndpointPublished);
+            let _ = state.lifecycle_history.set(history);
+        }
+        Err(_) => state.push_recent_error("LifecycleHistory", "diagnostic thread unavailable"),
+    }
 
     // Startup scan (trigger (a) of ADR 0052). Spawned, never awaited: the daemon accepts
     // connections immediately, so a large or corrupt intent scope cannot delay readiness.
@@ -3173,6 +3195,10 @@ pub async fn serve() -> Result<()> {
             _ = drain_rx.recv() => break,
         }
     }
+    #[cfg(windows)]
+    if let Some(history) = state.lifecycle_history.get() {
+        history.record(lifecycle::Observation::ExitIntent);
+    }
     heartbeat_task.abort();
     // Fault hook (issue #212): drop the endpoint, then keep this process -- and with it every
     // store lock `state` still owns -- alive for a bounded window. This widens the natural
@@ -3191,27 +3217,28 @@ pub async fn serve() -> Result<()> {
     Ok(())
 }
 
-fn new_state(
-    paths: DaemonPaths,
+fn publish_capability(
+    paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
-) -> Result<DaemonState> {
-    let instance_id = random_token("inst")?;
-    let admin_cap = random_token("cap")?;
-    let server_start_time = current_process_start_time_for_cap()?;
+) -> Result<CapFile> {
     let cap = CapFile {
-        instance_id: instance_id.clone(),
-        admin_cap: admin_cap.clone(),
+        instance_id: random_token("inst")?,
+        admin_cap: random_token("cap")?,
         singleton_hash: paths.singleton_hash.clone(),
         protocol_major: paths.singleton.protocol_major,
         server_pid: Some(std::process::id()),
-        server_start_time,
+        server_start_time: current_process_start_time_for_cap()?,
         bootstrap_admission_version: bootstrap_evidence
             .and_then(|evidence| evidence.admission_version),
         startup_executable_file_identity: bootstrap_evidence
             .map(|evidence| evidence.startup_executable_file_identity.into()),
     };
     write_cap_file(&paths.cap_path, &cap)?;
-    Ok(DaemonState {
+    Ok(cap)
+}
+
+fn new_state(paths: DaemonPaths, instance_id: String, admin_cap: String) -> DaemonState {
+    DaemonState {
         paths,
         instance_id,
         admin_cap,
@@ -3228,11 +3255,13 @@ fn new_state(
         wait_fetch_delay_ms: AtomicU64::new(0),
         next_waiter_id: AtomicU64::new(1),
         recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+        #[cfg(windows)]
+        lifecycle_history: std::sync::OnceLock::new(),
         ended_sessions: Mutex::new(BTreeMap::new()),
         draining: AtomicBool::new(false),
         on_deliver: OnDeliverState::default(),
         intents: reconcile::IntentRuntime::default(),
-    })
+    }
 }
 
 fn current_process_start_time_for_cap() -> Result<Option<u64>> {
@@ -4889,6 +4918,10 @@ async fn handle_request_with_capabilities(
         Request::Drain { proof } => {
             if let Err(response) = state.check_admin_cap(proof.as_deref()) {
                 return (response, ClientAction::Continue);
+            }
+            #[cfg(windows)]
+            if let Some(history) = state.lifecycle_history.get() {
+                history.record(lifecycle::Observation::AuthenticatedDrainRequested);
             }
             // Computed from in-memory members plus the cached intent index, *before* the
             // lease-release loop, so it describes what a successor will find and cannot push the
@@ -8179,6 +8212,8 @@ mod p3_tests {
             wait_fetch_delay_ms: AtomicU64::new(0),
             next_waiter_id: AtomicU64::new(1),
             recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(windows)]
+            lifecycle_history: std::sync::OnceLock::new(),
             ended_sessions: Mutex::new(BTreeMap::new()),
             draining: AtomicBool::new(false),
             on_deliver: OnDeliverState::default(),
@@ -15066,6 +15101,8 @@ pub mod test_support {
                 wait_fetch_delay_ms: AtomicU64::new(0),
                 next_waiter_id: AtomicU64::new(1),
                 recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+                #[cfg(windows)]
+                lifecycle_history: std::sync::OnceLock::new(),
                 ended_sessions: Mutex::new(BTreeMap::new()),
                 draining: AtomicBool::new(false),
                 on_deliver: OnDeliverState::default(),

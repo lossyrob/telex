@@ -445,7 +445,7 @@ fn build_id_rebuilds_when_packed_branch_gains_a_loose_ref() {
     std::fs::write(root.join("build.rs"), read("build.rs")).expect("write fixture build.rs");
     std::fs::write(
         root.join("src").join("main.rs"),
-        "fn main() { println!(\"{}\", env!(\"TELEX_BUILD_ID\")); }\n",
+        "fn main() { println!(\"{}\\n{}\", env!(\"TELEX_BUILD_ID\"), env!(\"TELEX_SOURCE_REVISION\")); }\n",
     )
     .expect("write fixture main");
     std::fs::write(root.join("tracked.txt"), "one\n").expect("write fixture source");
@@ -520,10 +520,14 @@ fn build_id_rebuilds_when_packed_branch_gains_a_loose_ref() {
             "fixture executable failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let id = String::from_utf8(output.stdout)
-            .expect("fixture output utf8")
+        let actual = String::from_utf8(output.stdout).expect("fixture output utf8");
+        let (id, revision) = actual
             .trim()
-            .to_string();
+            .split_once('\n')
+            .expect("build and source IDs");
+        let expected = git(&["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"]);
+        assert_eq!(revision, String::from_utf8(expected.stdout).unwrap().trim());
+        let id = id.to_owned();
         (id, fresh)
     };
 
@@ -645,6 +649,18 @@ fn build_id_rebuilds_when_packed_branch_gains_a_loose_ref() {
     assert_ne!(second, linked_head, "linked fixture HEAD must advance");
     assert_eq!(run(&linked, &[]), (linked_head.clone(), false));
     assert_eq!(run(&linked, &[]), (linked_head, true));
+    let main_metadata = root.join(".git");
+    assert_eq!(
+        run(
+            &linked,
+            &[
+                ("GIT_DIR", main_metadata.to_str().unwrap()),
+                ("GIT_WORK_TREE", linked_path),
+                ("TELEX_BUILD_ID", "configured-label"),
+            ],
+        ),
+        ("configured-label".to_owned(), false)
+    );
     std::fs::remove_dir_all(root).expect("remove build-ID fixtures");
 }
 

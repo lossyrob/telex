@@ -28,7 +28,29 @@ pub mod session_state;
 pub mod stall_detect;
 
 const DEFAULT_TURN_GUARD_MAX_NUDGES: u32 = 3;
-const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration do not prove the bridge loaded. Keep an already-loaded, live bridge in push mode. App `install_extension` can load a version-matched bridge with scope `session` and name `telex-bridge`, but installation must precede provisioning: it refuses an existing extension name. Follow `telex copilot skill` for pinned installer arguments and safe existing-binding recovery; do not install a second bridge under another name. If this host exposes a supported live bridge loader, re-provision with `telex --address <station> copilot resume` and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: if a restart is acceptable, provision with `telex --address <station> copilot attach --copilot-bridge`, restart the App session, then run `telex --address <station> copilot resume`. After loading, verify bridge liveness with `telex --address <station> --json status`: require `station_health: attended_push` and `push_registered: true`; where available, call `telex_bridge_info` for supporting bridge evidence. A restart is not proof by itself. Startup loading was reported on one Windows App build, not every App build or a plain conversation clear. Liveness is not end-to-end delivery proof. If a live bridge is unavailable and a restart is unacceptable or liveness does not verify, use the supported pull fallback: run `telex --address <station> copilot fallback prepare` and launch exactly one returned command as a detached task; follow `telex copilot skill` for completion artifacts, ack/deduplication, re-arming and stopping. Preparation is not wakeup proof; report setup/backend failures. Do not use --force unless intentionally downgrading. Or detach with `telex --address <station> copilot detach`.";
+const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration do not prove the bridge loaded. \
+    Keep an already-loaded, live bridge in push mode; a bridge response does not verify daemon readiness or push attendance. \
+    App `install_extension` can load a version-matched bridge with scope `session` and name `telex-bridge`, \
+    but installation must precede provisioning: it refuses an existing extension name. \
+    Follow `telex copilot skill` for pinned installer arguments and no-spawn status checks; do not install a second bridge under another name. \
+    Before recovering an existing binding, confirm it is still desired and authorized for this session. \
+    Do not resume a stopped, detached, unowned, or unverifiable binding. Keep the original backend, address, and options. \
+    Use the original named profile for `--backend`, or omit `--backend` for implicit SQLite and preserve its original database selection. \
+    If this host exposes a supported live bridge loader, re-provision with `telex --backend <backend> --address <station> copilot resume` \
+    and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
+    In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: \
+    if a restart is acceptable, provision with `telex --backend <backend> --address <station> copilot attach --copilot-bridge`, \
+    restart the App session, then run `telex --backend <backend> --address <station> copilot resume`. \
+    Include the binding's existing options (including `--wake-on-cc` if set). \
+    After loading, verify the authenticated daemon with `telex --backend <backend> --json daemon status` \
+    and push attendance with `telex --backend <backend> --address <station> --json status`: \
+    require `station_health: attended_push` and `push_registered: true` for this session; where available, call `telex_bridge_info` for supporting bridge evidence. \
+    A restart is not proof by itself. Startup loading was reported on one Windows App build, not every App build or a plain conversation clear. \
+    Liveness is not end-to-end delivery proof. If a live bridge is unavailable and a restart is unacceptable or liveness does not verify, \
+    use the supported pull fallback: run `telex --backend <backend> --address <station> copilot fallback prepare` and launch exactly one returned command as a detached task; \
+    follow `telex copilot skill` for completion artifacts, ack/deduplication, re-arming and stopping. \
+    Preparation is not wakeup proof; report setup/backend failures. Do not use --force unless intentionally downgrading. \
+    Or detach with `telex --backend <backend> --address <station> copilot detach`.";
 const TURN_GUARD_DISABLED: &str = "turn_guard_disabled";
 const HOOK_LOG_FILE: &str = "hook-events.ndjson";
 const HOOK_LOG_ROTATE_BYTES: u64 = 1_048_576;
@@ -4699,6 +4721,41 @@ mod tests {
     }
 
     #[test]
+    fn push_attendance_copilot_skill_checks_daemon_and_ownership_before_resume() {
+        let doc = render_copilot_skill(None);
+        let recovery = doc
+            .split_once("**If an already-loaded bridge stops receiving turns:**")
+            .expect("guidance for an already-loaded bridge")
+            .1
+            .split_once("On CLI hosts supporting")
+            .expect("loaded-bridge recovery is separate from loading")
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_in_order(
+            &recovery,
+            &[
+                "`telex_bridge_info`",
+                "telex --backend <backend> --json daemon status",
+                "telex --backend <backend> --address <addr> --json status",
+                "`running: false` means no authenticated status was obtained",
+                "Only a check that confirms no endpoint is present establishes absence at that moment",
+                "Authentication, identity, timeout, transport, or protocol errors leave daemon status unverified",
+                "a `daemon_members` entry for your session",
+                "station_health: attended_push",
+                "push_registered: true",
+                "`durable_lease_live` is a separate observation",
+                "first confirm that the original push binding is still desired and authorized for this session. Only then run",
+                "telex --backend <backend> --address <addr> copilot resume",
+                "original options (including `--wake-on-cc` if set)",
+                "Repeat both status checks",
+                "Do not resume a stopped or detached binding, a binding owned by another session, or one whose ownership or intent you cannot verify",
+            ],
+        );
+    }
+
+    #[test]
     fn copilot_skill_app_installer_precedes_bind_and_preserves_existing_bindings() {
         let doc = render_copilot_skill(None);
         let installer = doc
@@ -4735,6 +4792,10 @@ mod tests {
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("installation must precede provisioning"));
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("refuses an existing extension name"));
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("do not install a second bridge"));
+        assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE
+            .contains("telex --backend <backend> --json daemon status"));
+        assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE
+            .contains("telex --backend <backend> --address <station> --json status"));
     }
 
     #[test]
@@ -5860,6 +5921,9 @@ mod tests {
                             "installation must precede provisioning",
                             "refuses an existing extension name",
                             "do not install a second bridge under another name",
+                            "confirm it is still desired and authorized for this session",
+                            "Do not resume a stopped, detached, unowned, or unverifiable binding",
+                            "Keep the original backend, address, and options",
                             "If this host exposes a supported live bridge loader",
                             "copilot resume",
                             "extensions_reload` where available",
@@ -5870,6 +5934,7 @@ mod tests {
                             "copilot attach --copilot-bridge",
                             "restart the App session",
                             "copilot resume",
+                            "--json daemon status",
                             "--json status",
                             "station_health: attended_push",
                             "push_registered: true",
