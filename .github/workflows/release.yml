@@ -108,8 +108,8 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} --features entra
 
       - name: Build Windows x64 Watcher
-        # No macOS containment support or native Windows ARM Watcher proof yet.
-        # Linux packaging remains Telex-only (Watcher also needs its process guard).
+        # Unix archives remain Telex-only; source-built Unix Watcher also needs its guard.
+        # Windows ARM Watcher packaging still has no native archive proof.
         if: matrix.target == 'x86_64-pc-windows-msvc'
         env:
           TELEX_BUILD_ID: ${{ github.sha }}
@@ -353,12 +353,28 @@ jobs:
     # job -- even if it is pointed at a tag ref -- because of the event_name guard.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
+      - name: Checkout exact release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: telex-*
           merge-multiple: true
+
+      - name: Download native verification receipts
+        if: needs.verify-version.outputs.prerelease == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: native-evidence
+          pattern: release-evidence-*
 
       - name: Verify every archive has a checksum sidecar (and no orphan sidecars)
         # The in-binary `telex upgrade` release path is fail-closed: it refuses to install an
@@ -419,19 +435,35 @@ jobs:
           prerelease: ${{ needs.verify-version.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.verify-version.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
+          body_path: ${{ needs.verify-version.outputs.prerelease == 'true' && format('docs/releases/{0}.md', github.ref_name) || '' }}
           fail_on_unmatched_files: true
           files: |
             dist/telex-${{ github.ref_name }}-*
 
-      - name: Publish the fully uploaded prerelease draft
+      - name: Verify the uploaded prerelease draft bytes
         if: needs.verify-version.outputs.prerelease == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.release.outputs.id }}
         run: |
-          set -euo pipefail
-          test -n "$RELEASE_ID"
-          draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq .draft)"
-          test "$draft" = true
-          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-            -F draft=false -F prerelease=true -f make_latest=false
+          python tests/release_draft.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" \
+            --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --release-id "$RELEASE_ID"
+
+      - name: Retain the prepublication draft verification
+        if: always() && needs.verify-version.outputs.prerelease == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: draft-verification-${{ github.ref_name }}
+          path: evidence/draft-verification.json
+          if-no-files-found: error
+
+      - name: Publish the fully verified prerelease draft
+        if: success() && needs.verify-version.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: |
+          python tests/release_draft.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" \
+            --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --release-id "$RELEASE_ID" --finalize

@@ -45,7 +45,7 @@ jobs:
       - name: Test release proof isolation and failure reporting
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python tests/release_candidate_test.py
+        run: python tests/release_candidate_test.py && python tests/release_draft_test.py
 
       - name: Test Watcher guardian artifact staging
         env:

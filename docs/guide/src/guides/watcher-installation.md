@@ -1,11 +1,12 @@
 # Install and launch Watcher
 
-Watcher is a separate per-user process with **Windows x86_64 initial support**.
-Linux has automated SQLite/PostgreSQL runtime coverage, not a clean-host
-production-soak claim; macOS fails closed before detector launch. This procedure
+Watcher is a separate per-user process. Windows x86_64 release archives include
+Watcher; Linux and macOS require a trusted source build with its adjacent process
+guard. Native SQLite/PostgreSQL runtime coverage is not a clean-host field-soak
+or universal App acceptance claim. This procedure
 creates a discoverable installation record, then starts the ordinary runtime.
-It requires **PowerShell 7.4 or newer on either platform**. It does not install a
-service or restart supervisor. macOS bootstrap remains unsupported.
+It requires **PowerShell 7.4 or newer**. It does not install a service or restart
+supervisor.
 
 An agent reads an operator-supplied absolute record path, or otherwise exactly
 `<config root>/watcher/installation.json`. The config root is `TELEX_HOME` when
@@ -41,7 +42,7 @@ Choose and record the exact trusted binaries before running bootstrap:
   is included in that Windows archive, but not installed by the single-binary
   Telex installer. ARM/macOS archives omit Watcher. Record the source/archive
   commit and build command with your operational evidence.
-- On **Linux**, also retain the executable `watcher_process_guard` from that
+- On **Linux and macOS**, also retain the executable `watcher_process_guard` from that
   same build in the **same directory** as the retained Watcher. This existing
   containment helper is required to execute detectors. Bootstrap refuses a
   missing/non-executable helper and pins its hash. Do not copy only `telex-watcher`.
@@ -52,7 +53,7 @@ Choose and record the exact trusted binaries before running bootstrap:
   never a member's receive address. Watcher attaches it as send-only when a watch
   is registered; an empty runtime does not establish sender/backend readiness.
 
-A standalone copy of Watcher starts and attaches but cannot run detectors on Linux.
+A standalone copy of Watcher cannot run detectors on Linux or macOS.
 
 For the existing Entra authentication path, **both packages need `entra`**:
 
@@ -141,7 +142,7 @@ The record contains only these fields:
 | `telexBuildId` | Selected Telex's reported build identity. |
 | `watcherSha256` | Hash of the retained Watcher binary. |
 | `verificationToolSha256` | SHA-256 of the owner-only `installation.ps1` beside this record. |
-| `processGuardSha256` | Linux: SHA-256 of the adjacent `watcher_process_guard` executable; Windows: `null` (uses native Job Objects). |
+| `processGuardSha256` | Linux/macOS: SHA-256 of the adjacent `watcher_process_guard` executable; Windows: `null` (uses native Job Objects). |
 
 The record is configuration, not a live-process claim or credential store.
 It does not contain tokens, connection strings, password commands or environment

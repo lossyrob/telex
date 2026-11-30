@@ -21,8 +21,11 @@ Pushing a `v*` tag triggers `release.yml`, which:
 4. After **all** matrix legs succeed, a single `publish` job verifies that every
    archive has a paired `.sha256` sidecar (so the fail-closed in-binary
    `telex upgrade` never meets a sidecar-less release), then creates the GitHub
-   release and uploads every asset at once. The separate Linux/PostgreSQL proof
-   must also pass before publication.
+   draft and uploads every asset. For prereleases it then downloads all uploaded
+   draft bytes through the authenticated asset API, checks them against the exact
+   native archive/payload/source receipts, and retains the verification artifact
+   **before** publishing that draft. The separate Linux/PostgreSQL proof must
+   also pass before publication. Stable release behavior is unchanged.
 
 The build matrix (the supported targets), the archive grammar, and the checksum
 format are defined in `release.yml` and asserted by `tests/release_contract.rs` —
@@ -56,9 +59,13 @@ to the matrix and an install.sh case arm is a self-contained follow-up.
   `prerelease: true` and `make_latest: false`; build metadata alone does not.
   Stable releases use `prerelease: false` and `make_latest: true`, preserving
   GitHub's default for newly published stable releases.
-- Prerelease assets upload to a draft using the pinned release action. Only a
-  later successful step publishes that exact draft ID, retaining prerelease
-  and not-Latest flags. An upload failure leaves the draft unpublished; an
+- Prerelease assets and curated `docs/releases/<tag>.md` cautions upload to a draft
+  using the pinned release action. `tests/release_draft.py` requires exactly five
+  archives and five sidecars, actual uploaded-byte equality, native source/build/
+  payload receipts and unchanged stable Latest, then retains
+  `draft-verification-<tag>` before finalization. A later successful step rechecks
+  that exact draft ID/source/asset identities/body/Latest and publishes it,
+  retaining prerelease and not-Latest flags. Verification failure leaves the draft unpublished; an
   already-public prerelease is refused before asset mutation. Stable releases
   keep the action's existing draft/upload/finalize path. Dispatch skips the
   entire publish job, including draft creation and finalization.
