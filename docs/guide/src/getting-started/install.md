@@ -75,32 +75,32 @@ wanted addresses after ordered daemon replacement.
 ### Opt into a prerelease
 
 The default installers and `telex upgrade` select GitHub's latest stable release.
-They do not opt you into `v0.3.0-rc.1`. That candidate is preparation-only until
-separately tagged and published; the following commands require its published
-release assets.
+They do not opt you into `v0.3.0-rc.3`. The following commands require its
+published release assets; preparation/build-only artifacts are not installable
+through this public release path.
 
-For an existing installation, use `telex upgrade --version v0.3.0-rc.1`.
+For an existing installation, use `telex upgrade --version v0.3.0-rc.3`.
 For a fresh install, pin both the installer source and the requested version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.1/install.sh |
-  TELEX_VERSION=v0.3.0-rc.1 sh
+curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.3/install.sh |
+  TELEX_VERSION=v0.3.0-rc.3 sh
 ```
 
 ```powershell
 $previousTelexVersion = $env:TELEX_VERSION
 try {
-    $env:TELEX_VERSION = 'v0.3.0-rc.1'
-    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.1/install.ps1 | iex
+    $env:TELEX_VERSION = 'v0.3.0-rc.3'
+    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.3/install.ps1 | iex
 } finally {
     $env:TELEX_VERSION = $previousTelexVersion
 }
 ```
 
 Pin the CLI plugin marketplace to the same tag:
-`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.1`, followed by
+`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.3`, followed by
 `copilot plugin install telex@telex`. See the
-[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.1.md)
+[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.3.md)
 for platform limits and rollback cautions. For Copilot App, use the separate
 [installer-first bridge procedure](../guides/copilot-push.md#app-session-installer):
 INSTALL, then ATTACH, then VERIFY; the CLI plugin command is not an App loader.
@@ -129,10 +129,13 @@ contains `telex-watcher.exe`; the ordinary Telex installer and updater still
 install only Telex, not a running Watcher. Other release archives are Telex-only,
 including both macOS targets. The
 [Watcher installation and launch guide](../guides/watcher-installation.md)
-provides its supported Windows/Linux bootstrap, default discovery record,
+provides its Windows/Linux/macOS bootstrap, default discovery record,
 backend/authentication prerequisites, shutdown and rollback. Session-group stall
 monitoring starts from that verified record. Both Telex and Watcher need the
 `entra` feature when the existing backend profile uses Entra.
+Source-built Linux and macOS Watcher deployments also require the same-build
+`watcher_process_guard` executable beside Watcher; those binaries are not added
+to the Telex-only Unix release archives.
 
 ## Copilot CLI plugin
 

@@ -1066,15 +1066,23 @@ fn release_workflow_enforces_the_version_and_publish_guards() {
         .nth(1)
         .expect("draft upload step");
     let (stage, finalize) = upload
-        .split_once("      - name: Publish the fully uploaded prerelease draft\n")
-        .expect("separate finalization after successful uploads");
+        .split_once("      - name: Verify the uploaded prerelease draft bytes\n")
+        .expect("separate byte verification after successful uploads");
     assert!(stage.contains("id: release"));
     assert!(stage.contains("draft: ${{ needs.verify-version.outputs.prerelease == 'true' }}"));
     assert!(stage.contains("softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65"));
-    assert!(finalize.contains("if: needs.verify-version.outputs.prerelease == 'true'"));
-    assert!(!finalize.contains("always()") && !finalize.contains("continue-on-error"));
-    assert!(finalize.contains("RELEASE_ID: ${{ steps.release.outputs.id }}"));
-    assert!(finalize.contains("-F draft=false -F prerelease=true -f make_latest=false"));
+    assert!(finalize.contains("tests/release_draft.py"));
+    let (verification, publication) = finalize
+        .split_once("      - name: Publish the fully verified prerelease draft\n")
+        .expect("actual uploaded bytes must be verified before publication");
+    assert!(verification.contains("Retain the prepublication draft verification"));
+    assert!(verification.contains("path: evidence/draft-verification.json"));
+    assert!(
+        publication.contains("if: success() && needs.verify-version.outputs.prerelease == 'true'")
+    );
+    assert!(!publication.contains("always()") && !publication.contains("continue-on-error"));
+    assert!(publication.contains("RELEASE_ID: ${{ steps.release.outputs.id }}"));
+    assert!(publication.contains("--finalize"));
 }
 
 #[test]
