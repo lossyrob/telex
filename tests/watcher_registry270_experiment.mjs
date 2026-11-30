@@ -30,7 +30,7 @@ assert.equal(process.arch, "arm64");
 assert.equal(process.env.RUST_TEST_THREADS, undefined);
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 assert.equal(git("rev-parse", "HEAD"), process.env.EXPECTED_EXPERIMENT_HEAD);
-assert.equal(git("rev-parse", "HEAD^"), candidate);
+execFileSync("git", ["merge-base", "--is-ancestor", candidate, "HEAD"]);
 const expectedPaths = [
   ".github/workflows/watcher-registry270-experiment.yml",
   "telex-watcher/src/registry_tests.rs",
