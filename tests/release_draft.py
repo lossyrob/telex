@@ -151,6 +151,17 @@ def local_manifest(args, tree):
                     and rc3["entrypoint_selected_successor"]
                     and rc3["completion_preserved_selected_files"],
                     "genuine public RC3 installed-entrypoint completion proof missing")
+            bootstrap = rc3["same_root_bootstrap"]
+            record = bootstrap["record"]
+            require(bootstrap["verified"] and bootstrap["preflight"]
+                    and record["telexBuildId"] == args.source_sha
+                    and record["watcherSha256"] == watcher_hash
+                    and record["configRoot"] == rc3["fixture_bindings"]["TELEX_HOME"]
+                    and record["installRoot"] == rc3["fixture_bindings"]["TELEX_INSTALL_ROOT"]
+                    and record["telexExecutable"] == rc3["selected_successor"]["current_binary"]
+                    and record["verificationToolSha256"] == bootstrap["companion_sha256"]
+                    == sha((ROOT / "telex-watcher/installation.ps1").read_bytes()),
+                    "RC3 same-root documented bootstrap proof mismatch")
         require(sha(binary) == proof["candidate"]["binary_sha256"], "archive binary/native proof mismatch")
         require(all((ROOT / "copilot/bridge" / module).read_bytes() in binary for module in MODULES),
                 "embedded bridge differs from tagged source")

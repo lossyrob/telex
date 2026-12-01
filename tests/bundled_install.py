@@ -233,11 +233,17 @@ def rc3_first_hop(fixture, args, candidate, bundle, server, report):
     completion = json.loads(fixture.telex(entrypoint, launcher_env, *server.upgrade_args).stdout)
     require(completion["status"] == "bundle_completed", "successor did not complete through the installed entrypoint")
     require(snapshot(root) == unchanged, "completion changed selected files")
-    verify_installed(fixture, entrypoint, launcher_env, bundle)
+    installed, watcher = verify_installed(fixture, entrypoint, launcher_env, bundle)
     # The actual old reader, not a copied struct, must accept additive bundle metadata.
     fixture.telex(old, control_env, "version", "--root", root)
     repeat = json.loads(fixture.telex(entrypoint, launcher_env, *server.upgrade_args).stdout)
     require(repeat["status"] == "already_current", "completed public-first-hop repeat changed version")
+    fixture.bootstrap(ROOT / "telex-watcher" / "installation.ps1", installed, watcher, launcher_env)
+    record = Path(launcher_env["TELEX_HOME"]) / "watcher" / "installation.json"
+    bootstrap = {"record": json.loads(record.read_text(encoding="utf-8")),
+                 "record_sha256": digest(record.read_bytes()),
+                 "companion_sha256": digest(record.with_name("installation.ps1").read_bytes()),
+                 "verified": True, "preflight": True}
     report["rc3"] = {
         "release_url": release["html_url"], "release_id": RC3_RELEASE_ID, "source_sha": RC3_SHA,
         "annotated_tag_objects": tag_objects,
@@ -249,6 +255,7 @@ def rc3_first_hop(fixture, args, candidate, bundle, server, report):
         "forced_old_skip_drain_immutable_stderr": old_immutable.stderr,
         "completion": completion, "repeat": repeat, "selected_files": unchanged,
         "entrypoint_selected_successor": True, "completion_preserved_selected_files": True,
+        "same_root_bootstrap": bootstrap,
         "qualification": "Genuine public RC3; exact-source release-packaged candidate served on loopback. "
                          "Two invocations, not one-command or real-agent uptake proof.",
     }
