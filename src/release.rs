@@ -484,6 +484,25 @@ pub fn safe_extract(kind: ArchiveKind, archive: &[u8], out_dir: &Path) -> Result
     Ok(dest)
 }
 
+/// Extract and verify the entire same-platform release bundle, never arbitrary members.
+pub fn safe_extract_bundle(kind: ArchiveKind, archive: &[u8], out_dir: &Path) -> Result<PathBuf> {
+    let names = crate::bundle::member_names();
+    for name in names.iter().copied().chain([crate::bundle::MANIFEST_NAME]) {
+        let destination = out_dir.join(name);
+        match kind {
+            ArchiveKind::Zip => extract_zip(archive, name, &destination, MAX_EXTRACTED_BYTES)?,
+            ArchiveKind::TarGz => extract_tar_gz(archive, name, &destination, MAX_EXTRACTED_BYTES)?,
+        }
+        #[cfg(unix)]
+        if names.contains(&name) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let bundle = crate::bundle::BundleManifest::read(out_dir)?;
+    bundle.verify(out_dir, &bundle.build_id, false)?;
+    Ok(out_dir.join(install::exe_name()))
+}
 /// True if a tar entry path escapes the extraction dir (absolute, prefix, or `..`).
 fn path_component_is_unsafe(path: &Path) -> bool {
     path.components().any(|c| {

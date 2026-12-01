@@ -1990,6 +1990,7 @@ fn parse_probe_metadata(
         )?,
         copilot_bridge_protocol: 0,
         min_compatible_plugin_version: String::new(),
+        bundle: None,
     })
 }
 
@@ -3290,6 +3291,7 @@ mod tests {
             copilot_bridge_protocol: 0,
             min_compatible_plugin_version: "0.0.0".to_string(),
             previous_tag: None,
+            bundle: None,
         }
     }
 

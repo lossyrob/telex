@@ -1,7 +1,8 @@
 # Install
 
-Telex is a single binary. Install a prebuilt binary, or build from source with
-Rust.
+Published Telex bundles install Telex and a matching Watcher, plus the adjacent
+process guard on Linux and macOS. Installation copies verified files; it does
+not start Watcher or create/change its runtime installation record.
 
 ## macOS / Linux
 
@@ -23,6 +24,9 @@ cargo install --git https://github.com/lossyrob/telex --features entra
 
 The `entra` feature adds Azure Entra authentication for Postgres backends; the
 published release binaries include it. Omit the feature if you do not need it.
+`cargo install` builds only the requested package, not the release bundle. For
+source-built Watcher and its Unix guard, follow the
+[Watcher installation guide](../guides/watcher-installation.md).
 
 Prebuilt binaries are also attached to each
 [GitHub release](https://github.com/lossyrob/telex/releases).
@@ -61,9 +65,11 @@ telex upgrade
 ```
 
 This discovers the latest GitHub release, downloads this platform's asset, verifies its
-SHA-256 checksum, and installs it through the versioned layout (keeping the previous version
-for `telex rollback`). Pin an explicit release with `telex upgrade --version vX.Y.Z`, or
-install a local build with `telex upgrade --from <binary>`. See
+SHA-256 checksum, and installs the complete same-build bundle through the
+versioned layout (keeping the previous version for `telex rollback`). Pin an
+explicit release with `telex upgrade --version vX.Y.Z`. A local
+`telex upgrade --from <binary>` remains Telex-only; pass an extracted complete
+bundle directory to install its companions. See
 [Operating telex](../guides/operating.md) for details, including the fail-closed behavior and
 `GITHUB_TOKEN` for higher API rate limits.
 
@@ -75,32 +81,39 @@ wanted addresses after ordered daemon replacement.
 ### Opt into a prerelease
 
 The default installers and `telex upgrade` select GitHub's latest stable release.
-They do not opt you into `v0.3.0-rc.3`. The following commands require its
+They do not opt you into `v0.3.0-rc.4`. The following commands require its
 published release assets; preparation/build-only artifacts are not installable
 through this public release path.
 
-For an existing installation, use `telex upgrade --version v0.3.0-rc.3`.
+For an existing installation, use `telex upgrade --version v0.3.0-rc.4`.
+**When upgrading from published RC3, run that command twice.** RC3's immutable
+updater installs only the successor Telex on the first invocation. The second
+invocation through the ordinary installed launcher runs the successor, verifies
+the matching archive again and completes its Watcher bundle. An RC3 same-tag
+repeat is a no-op, and RC3 `--force` refuses the immutable version; neither
+repairs it. This is two invocations, not immediate one-command agent pickup.
+
 For a fresh install, pin both the installer source and the requested version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.3/install.sh |
-  TELEX_VERSION=v0.3.0-rc.3 sh
+curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.4/install.sh |
+  TELEX_VERSION=v0.3.0-rc.4 sh
 ```
 
 ```powershell
 $previousTelexVersion = $env:TELEX_VERSION
 try {
-    $env:TELEX_VERSION = 'v0.3.0-rc.3'
-    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.3/install.ps1 | iex
+    $env:TELEX_VERSION = 'v0.3.0-rc.4'
+    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.4/install.ps1 | iex
 } finally {
     $env:TELEX_VERSION = $previousTelexVersion
 }
 ```
 
 Pin the CLI plugin marketplace to the same tag:
-`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.3`, followed by
+`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.4`, followed by
 `copilot plugin install telex@telex`. See the
-[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.3.md)
+[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.4.md)
 for platform limits and rollback cautions. For Copilot App, use the separate
 [installer-first bridge procedure](../guides/copilot-push.md#app-session-installer):
 INSTALL, then ATTACH, then VERIFY; the CLI plugin command is not an App loader.
@@ -124,18 +137,22 @@ environment variables with `$env:` instead of `export`, for example
 
 ## Watcher runtime
 
-Watcher is a separate application. The Windows x64 candidate archive also
-contains `telex-watcher.exe`; the ordinary Telex installer and updater still
-install only Telex, not a running Watcher. Other release archives are Telex-only,
-including both macOS targets. The
+Watcher remains a separate application and process. All five release targets
+install its verified executable under `versions/<tag>/watcher/`; Unix bundles
+also install `watcher_process_guard` in that same directory. Read
+`version.install.current_watcher` from `telex --json version` for the exact path.
+It is `null` for a legacy Telex-only version or interrupted, unpublished
+completion; a `watcher` directory alone does not establish a complete bundle.
+Probes and discovery never complete an installation implicitly. The
 [Watcher installation and launch guide](../guides/watcher-installation.md)
 provides its Windows/Linux/macOS bootstrap, default discovery record,
 backend/authentication prerequisites, shutdown and rollback. Session-group stall
 monitoring starts from that verified record. Both Telex and Watcher need the
 `entra` feature when the existing backend profile uses Entra.
 Source-built Linux and macOS Watcher deployments also require the same-build
-`watcher_process_guard` executable beside Watcher; those binaries are not added
-to the Telex-only Unix release archives.
+`watcher_process_guard` executable beside Watcher. Installing files does not
+establish backend readiness, preserve a running installation record across a
+selector change, or prove that an already-open or fresh agent discovered them.
 
 ## Copilot CLI plugin
 

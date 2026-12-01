@@ -107,7 +107,7 @@ class WatcherArchiveTests(unittest.TestCase):
                 shutil.rmtree(root)
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "native Windows packaging")
-    def test_release_packaging_block_includes_x64_watcher_but_excludes_arm_even_if_stale(self):
+    def test_release_packaging_block_includes_complete_bundles_on_both_windows_targets(self):
         workflow = (proof.ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         step = workflow.split("      - name: Package Windows binary\n", 1)[1]
         body = textwrap.dedent(step.split("        run: |\n", 1)[1].split(
@@ -118,6 +118,10 @@ class WatcherArchiveTests(unittest.TestCase):
                 release.mkdir(parents=True)
                 (release / "telex.exe").write_bytes(b"fixture Telex; not executable")
                 (release / "telex-watcher.exe").write_bytes(b"fixture Watcher; not executable")
+                contents = {name: (release / name).read_bytes()
+                            for name in proof.release_bundle.member_names(target)}
+                (release / "bundle.json").write_text(json.dumps(
+                    proof.release_bundle.manifest(contents, target, "fixture-build")), encoding="utf-8")
                 (root / "LICENSE").write_text("fixture license", encoding="ascii")
                 package = root / "package"
                 package.mkdir()
@@ -132,9 +136,7 @@ class WatcherArchiveTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 archive = root / "dist" / f"telex-fixture-{target}.zip"
                 with zipfile.ZipFile(archive) as zipped:
-                    expected = {"telex.exe", "LICENSE"}
-                    if target == proof.TARGET:
-                        expected.add("telex-watcher.exe")
+                    expected = {"telex.exe", "telex-watcher.exe", "bundle.json", "LICENSE"}
                     self.assertEqual(set(zipped.namelist()), expected)
                 if target == proof.TARGET:
                     _, watcher = proof.unpack_archive(archive, root / "extracted", target)
@@ -157,6 +159,9 @@ class WatcherArchiveTests(unittest.TestCase):
                             package.writestr("telex-watcher.exe", b"other")
                         if case == "traversal":
                             package.writestr("../escaped.exe", b"bad")
+                        contents = {"telex.exe": b"telex", "telex-watcher.exe": b"watcher"}
+                        package.writestr("bundle.json", json.dumps(
+                            proof.release_bundle.manifest(contents, proof.TARGET, "fixture-build")))
                 digest = "0" * 64 if case == "bad-checksum" else proof.sha256(archive)
                 name = "other.zip" if case == "wrong-sidecar-name" else archive.name
                 archive.with_suffix(".zip.sha256").write_text(f"{digest}  {name}", encoding="ascii")

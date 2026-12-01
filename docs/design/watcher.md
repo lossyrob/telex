@@ -1203,10 +1203,15 @@ count until an operator-approved offline vacuum. Permanent evidence grows with
 events; bounded disposable history is not unlimited-duration total-size retention.
 
 The initial operating target is 100 watches with default concurrency four.
-Windows x86_64 is the initial distribution. Linux and macOS have automated
-SQLite/PostgreSQL lifecycle and health coverage; this is not a production
-soak. macOS uses the non-detaching detector contract and a matching adjacent
-guard in source builds; release-archive packaging remains separate.
+Telex release bundles distribute Watcher on Windows x64/ARM64, Linux x64 and
+macOS Apple Silicon/Intel. Unix bundles include the matching adjacent process
+guard. Linux and macOS automated SQLite/PostgreSQL lifecycle and health coverage
+is not a production soak. Bundle installation does not start or cut over the
+runtime: the separate installation record remains its exclusive path/hash trust
+anchor. Additive complete-bundle metadata is published only after companion
+verification; legacy Telex-only versions remain readable and reversible.
+Bundle-aware gc conservatively retains pinned-capable version directories,
+requiring explicit named removal; older gc implementations ignore that metadata.
 
 ### Snapshot authority and restore fencing
 

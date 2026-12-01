@@ -527,7 +527,7 @@ pub struct VersionArgs {
 
 #[derive(Args)]
 pub struct UpgradeArgs {
-    /// Local telex binary or directory containing telex(.exe) to install (manual/local
+    /// Local telex binary or complete bundle directory to install (manual/local
     /// upgrade path). Omit to discover, download, verify, and install the latest
     /// compatible public GitHub release.
     #[arg(long = "from", value_name = "PATH")]
@@ -537,8 +537,8 @@ pub struct UpgradeArgs {
     /// binary's package version).
     #[arg(long)]
     pub version: Option<String>,
-    /// Bypass the already-current shortcut to repair a missing immutable version target.
-    /// An existing version directory is never overwritten.
+    /// Re-fetch an already-current release. Complete a Telex-only version with its
+    /// matching bundle, without replacing Telex or changing selectors/runtime.
     #[arg(long)]
     pub force: bool,
     /// GitHub repository (owner/name) to fetch releases from. Hidden: for tests and
@@ -592,6 +592,10 @@ pub struct GcArgs {
     /// previous, or the active process version.
     #[arg(long)]
     pub force: bool,
+    /// Remove only this stale bundle after explicitly stopping/unpinning its files.
+    /// Current, previous and active versions remain protected.
+    #[arg(long, value_name = "TAG")]
+    pub remove_bundle: Option<String>,
 }
 
 #[derive(Args)]

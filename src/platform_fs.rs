@@ -248,6 +248,59 @@ pub fn write_owner_only_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ))
 }
 
+/// Replace an existing record atomically, never unlinking the original on failure.
+pub(crate) fn replace_owner_only_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = sibling_tmp_path(path);
+    write_owner_only_file_exact(&tmp, bytes)?;
+    #[cfg(windows)]
+    let replace = || {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let source: Vec<_> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let target: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let result = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(not(windows))]
+    let replace = || std::fs::rename(&tmp, path);
+    let mut result = replace();
+    for _ in 1..10 {
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        result = replace();
+    }
+    if let Err(error) = result {
+        let cleanup = std::fs::remove_file(&tmp);
+        return Err(io_err(
+            "atomically replacing existing owner-only file",
+            match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => {
+                    std::io::Error::other(format!("{error}; temporary cleanup failed: {cleanup}"))
+                }
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn sibling_tmp_path(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);

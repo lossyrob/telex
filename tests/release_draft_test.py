@@ -114,8 +114,11 @@ class DraftTests(unittest.TestCase):
         name = f"telex-{self.args.tag}-{target}" + (".zip" if "windows" in target else ".tar.gz")
         archive = self.args.dist / name
         members = {"telex.exe" if "windows" in target else "telex": self.binary, "LICENSE": b"license"}
-        if target == draft.TARGETS[0]:
-            members["telex-watcher.exe"] = b"watcher"
+        members["telex-watcher.exe" if "windows" in target else "telex-watcher"] = b"watcher"
+        if "windows" not in target:
+            members["watcher_process_guard"] = b"guard"
+        bundle = draft.release_bundle.manifest(members, target, self.args.source_sha)
+        members["bundle.json"] = json.dumps(bundle).encode()
         if "windows" in target:
             with zipfile.ZipFile(archive, "w") as package:
                 for path, data in members.items():
@@ -136,6 +139,22 @@ class DraftTests(unittest.TestCase):
             "binary": {"version": {"build_id": self.args.source_sha, "package_version": "0.3.0-rc.3"}},
         })
         self.json(base + "release-proof.json", self.proof(target))
+        self.json(base + "bundled-install-proof.json", {
+            "status": "passed", "source_sha": self.args.source_sha, "target": target,
+            "candidate": {"sha256": draft.sha(archive.read_bytes()),
+                          "sidecar_sha256": draft.sha((archive.with_name(name + ".sha256")).read_bytes()),
+                          "bundle": bundle},
+            "cleanup": [{"fixture_root": "fixture", "removed": True}],
+            "proofs": [{"scenario": value} for value in (
+                "fresh-bundle-install", "legacy-completion", "bundled-upgrade-pinned-runtime",
+                "bundle-retention-and-rollback")],
+            "rc3": {"source_sha": "63caf6bb1339e4066886982554af2c2103f09854",
+                    "first_hop": {"watcher_absent": True},
+                    "forced_old_same_tag": {"status": "already_current"},
+                    "completion": {"status": "bundle_completed"},
+                    "entrypoint_selected_successor": True,
+                    "completion_preserved_selected_files": True},
+        })
         if "windows" in target:
             self.json(base + "native-file-observer.json", {"status": "passed", "tests_run": 4, "skipped": 0})
             self.json(base + "bridge-windows.json", {

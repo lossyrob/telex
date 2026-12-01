@@ -107,16 +107,13 @@ jobs:
           TELEX_BUILD_ID: ${{ github.sha }}
         run: cargo build --release --target ${{ matrix.target }} --features entra
 
-      - name: Build Windows x64 Watcher
-        # Unix archives remain Telex-only; source-built Unix Watcher also needs its guard.
-        # Windows ARM Watcher packaging still has no native archive proof.
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+      - name: Build matching Watcher and process guard
         env:
           TELEX_BUILD_ID: ${{ github.sha }}
         run: >-
           cargo build --release --locked --target ${{ matrix.target }}
           -p telex-watcher --no-default-features --features sqlite,postgres,entra
-          --bin telex-watcher
+          --bin telex-watcher --bin watcher_process_guard
 
       - name: Verify release binary build identity
         shell: pwsh
@@ -157,6 +154,18 @@ jobs:
             binary = $metadata
           } | ConvertTo-Json -Depth 20 | Set-Content evidence/build.json -Encoding utf8
 
+      - name: Install Python for isolated release proof
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify and record the complete same-build bundle
+        shell: pwsh
+        run: |
+          python tests/release_bundle.py --binary-directory "target/${{ matrix.target }}/release" `
+            --target "${{ matrix.target }}" --source-sha "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { throw "same-build bundle verification failed" }
+
       - name: Package Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
@@ -166,11 +175,9 @@ jobs:
           $archive = "telex-$tag-$target.zip"
           New-Item -ItemType Directory -Force -Path dist, package | Out-Null
           Copy-Item "target\$target\release\telex.exe" "package\telex.exe" -Force
-          $members = @("package\telex.exe", "package\LICENSE")
-          if ($target -eq "x86_64-pc-windows-msvc") {
-            Copy-Item "target\$target\release\telex-watcher.exe" "package\telex-watcher.exe" -Force
-            $members += "package\telex-watcher.exe"
-          }
+          Copy-Item "target\$target\release\telex-watcher.exe" "package\telex-watcher.exe" -Force
+          Copy-Item "target\$target\release\bundle.json" "package\bundle.json" -Force
+          $members = @("package\telex.exe", "package\telex-watcher.exe", "package\bundle.json", "package\LICENSE")
           Copy-Item "LICENSE" "package\LICENSE" -Force
           Compress-Archive -LiteralPath $members -DestinationPath "dist\$archive" -Force
           $hash = (Get-FileHash "dist\$archive" -Algorithm SHA256).Hash.ToLower()
@@ -186,14 +193,12 @@ jobs:
           archive="telex-${tag}-${target}.tar.gz"
           mkdir -p dist package
           cp "target/${target}/release/telex" package/telex
+          cp "target/${target}/release/telex-watcher" package/telex-watcher
+          cp "target/${target}/release/watcher_process_guard" package/watcher_process_guard
+          cp "target/${target}/release/bundle.json" package/bundle.json
           cp LICENSE package/LICENSE
-          tar -C package -czf "dist/${archive}" telex LICENSE
+          tar -C package -czf "dist/${archive}" telex telex-watcher watcher_process_guard bundle.json LICENSE
           ( cd dist && shasum -a 256 "${archive}" > "${archive}.sha256" )
-
-      - name: Install Python for isolated release proof
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
 
       - name: Prove genuine v0.1.2 upgrade and fresh installation
         shell: pwsh
@@ -206,6 +211,19 @@ jobs:
             --tag "${{ steps.ver.outputs.candidate_tag }}" `
             --report evidence/release-proof.json
           if ($LASTEXITCODE -ne 0) { throw "native release proof failed" }
+
+      - name: Prove native bundled installation and RC3 first hop
+        shell: pwsh
+        env:
+          TELEX_PROOF_GITHUB_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python tests/bundled_install.py `
+            --archive "dist/telex-${{ steps.ver.outputs.v }}-${{ matrix.target }}.${{ matrix.archive }}" `
+            --target "${{ matrix.target }}" --source-sha "${{ github.sha }}" `
+            --tag "${{ steps.ver.outputs.candidate_tag }}" `
+            --report evidence/bundled-install-proof.json
+          if ($LASTEXITCODE -ne 0) { throw "native bundle install proof failed" }
 
       - name: Prove macOS exit watch without parent reaping
         if: runner.os == 'macOS'

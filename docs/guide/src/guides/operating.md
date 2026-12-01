@@ -60,6 +60,9 @@ shells use the selected one.
 <install-root>/
   bin/telex(.exe)
   versions/<tag>/telex(.exe)
+  versions/<tag>/watcher/telex-watcher(.exe)
+  versions/<tag>/watcher/watcher_process_guard  # Unix only
+  versions/<tag>/manifest.json
   current
   previous
 ```
@@ -77,6 +80,8 @@ telex upgrade --version vX.Y.Z
 
 # Install a local/manual build (no download):
 telex upgrade --from <path-to-telex-binary> --version vX.Y.Z
+# Install Telex and companions from a verified complete local bundle:
+telex upgrade --from <extracted-bundle-directory> --version vX.Y.Z
 
 telex rollback
 telex gc --dry-run
@@ -92,8 +97,60 @@ rate limit. Prebuilt binaries are published for Windows (x86_64, ARM64), Linux (
 macOS (Apple Silicon, Intel); on other platforms install from source with
 `cargo install --git https://github.com/lossyrob/telex --features entra`. If telex is already on
 the resolved release it reports "already current" and does nothing. `--force`
-may repair a missing target, but it never overwrites an existing immutable
-version directory; publish a new version tag instead.
+may install a missing target, but never replaces an existing version member.
+Release archives must contain the complete same-build bundle and a valid
+`bundle.json`; absent members, mixed build IDs and hash mismatches are refusals.
+A binary-only local source (or legacy binary-only directory) remains Telex-only.
+The new updater refuses pre-bundle release archives: use a retained compatible
+version for rollback or its tag-pinned older installer. Install scripts recognize
+older downloaded binaries and retain their Telex-only installation behavior,
+including stable Latest until a bundle-aware stable release is published.
+
+The only completion of an existing version is adding the verified Watcher
+companions to a selected Telex-only version with exactly the archive's Telex
+hash, package and build. A normal explicit same-release `upgrade --version`
+completes it; a local bundle directory uses that version with `--force`.
+Completion publishes all companions together and its additive manifest metadata
+last, without draining/restarting the daemon, refreshing the launcher or changing
+`current`/`previous`. A retry verifies any previously published companion directory
+without overwriting members, then publishes metadata; a mismatch refuses.
+An identical complete bundle stays unchanged.
+
+Published RC3 cannot do that completion. Its first hop to RC4 selects the new
+Telex but discards archive companions. Repeat
+`telex upgrade --version v0.3.0-rc.4` through the installed launcher so the new
+updater can complete the bundle. This is two invocations. Forcing the original
+RC3 binary remains an immutable-version refusal, not a bootstrap.
+
+`telex --json version` reports the verified `current_watcher` path only after
+complete bundle metadata exists. File installation never edits a Watcher
+installation record, registry, profile, credentials, sender or running process.
+Existing records remain pinned to their exact binaries; a changed Telex selector
+makes old record verification refuse until an explicit reviewed cutover. See
+[Watcher installation and launch](watcher-installation.md).
+
+### Retain and remove a bundled version
+
+Ordinary `gc`, including `--force`, lists every retained bundled version with
+`action: keep` and a reason. It also retains an interrupted Watcher directory.
+After the operator stops the exact Watcher owner, preserves registry/receipts
+and removes all record pins to one obsolete version, name only that version:
+
+```sh
+telex gc --dry-run --remove-bundle v0.3.0-rc.4
+telex gc --remove-bundle v0.3.0-rc.4
+```
+
+Current, previous and this Telex process's active version are always refused.
+The command does not discover or stop Watcher owners: explicit removal is the
+operator's confirmation that the named bundle is no longer pinned or running.
+Do not delete `versions/` files manually.
+
+**After rolling back to a pre-bundle binary such as RC3, do not run that old
+binary's `gc` while any record points into `versions/`.** It ignores additive
+bundle metadata and can delete pinned companions. Use the retained bundle-aware
+Telex's absolute path for deliberate cleanup, still respecting its active-version
+protection.
 
 `telex upgrade` reads the downloaded (checksum-verified) binary's own metadata by running it
 once (`telex --json version`) before installing; in locked-down environments an OS quarantine

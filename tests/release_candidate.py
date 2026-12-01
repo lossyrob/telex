@@ -639,8 +639,7 @@ class Proof:
             "checksum_verified": True, "persistent_user_path_modified": False,
             "requests": server.requests[before_requests:],
         })
-        # Keep the script's existing best-effort missing-sidecar policy; only
-        # checksum mismatch is asserted fail-closed here.
+        # A corrupt sidecar must not activate any version.
         bad_env, _ = self.environment("fresh-tampered")
         bad_env.update(TELEX_UPGRADE_API_BASE=server.url, TELEX_UPGRADE_DOWNLOAD_BASE=server.url)
         if server.prerelease:
@@ -743,7 +742,7 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--tag", default="v0.3.0-rc.3")
+    parser.add_argument("--tag", default="v0.3.0-rc.4")
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--postgres-url")
     parser.add_argument("--disposable-postgres", action="store_true")

@@ -14,10 +14,11 @@ page cannot silently drift from them:
 Pushing a `v*` tag triggers `release.yml`, which:
 
 1. Verifies the tag matches the `Cargo.toml` version (fails fast on mismatch).
-2. Builds the batteries-included binary (`--features entra`) for every target in
-   the build matrix.
-3. Packages each build as `telex-<tag>-<target>.{zip,tar.gz}` with a sibling
-   `<asset>.sha256` checksum.
+2. Builds batteries-included Telex and Watcher (`entra`) for every target in
+   the build matrix, plus the same-source process guard on Unix.
+3. Packages each complete bundle as `telex-<tag>-<target>.{zip,tar.gz}` with
+   `LICENSE`, exact-name/hash/build `bundle.json`, and a sibling `<asset>.sha256`
+   checksum. `tests/release_bundle.py` probes the actual executables' build IDs.
 4. After **all** matrix legs succeed, a single `publish` job verifies that every
    archive has a paired `.sha256` sidecar (so the fail-closed in-binary
    `telex upgrade` never meets a sidecar-less release), then creates the GitHub
@@ -25,7 +26,7 @@ Pushing a `v*` tag triggers `release.yml`, which:
    draft bytes through the authenticated asset API, checks them against the exact
    native archive/payload/source receipts, and retains the verification artifact
    **before** publishing that draft. The separate Linux/PostgreSQL proof must
-   also pass before publication. Stable release behavior is unchanged.
+   also pass before publication. The stable publication policy is unchanged.
 
 The build matrix (the supported targets), the archive grammar, and the checksum
 format are defined in `release.yml` and asserted by `tests/release_contract.rs` —
@@ -112,9 +113,9 @@ published sidecars against downloaded bytes, and executes the old payload.
 It records the old and candidate executable hashes, commands, results, loopback
 requests, installed manifest, daemon identities, and cleanup receipts.
 
-The proof step uses the workflow's read-only token as
+The proof steps use the workflow's read-only token as
 `TELEX_PROOF_GITHUB_TOKEN` to avoid shared-runner anonymous API limits. It is
-sent only on the two fixed upstream GitHub metadata requests, never forwarded
+sent only on the fixed upstream GitHub metadata requests, never forwarded
 on redirects or used for archive/mirror requests. The child environment
 whitelist removes it before executing any old or candidate binary, installer,
 or daemon. Local proof can omit this optional token; an API rate-limit failure
@@ -133,9 +134,20 @@ For a prerelease, the fixture advertises `prerelease: true`; the genuine old
 upgrader uses `--version <candidate-tag>` and fresh installers use
 `TELEX_VERSION=<candidate-tag>`. Both old and candidate binaries must refuse a
 prerelease advertised as latest without opt-in. Stable candidates retain their
-default latest-discovery proof. Installer checksum handling is unchanged: the
-fresh-install proof checks a present sidecar and rejects a mismatch; it does not
-claim the scripts reject a missing sidecar.
+default latest-discovery proof. Installers and the updater require a checksum
+sidecar and reject mismatches before installation.
+
+Every native leg also runs `tests/bundled_install.py` against the actual packaged
+archive. Its receipt binds the bundle hashes to fresh installation, matching
+Telex-only completion, a running pinned Watcher and retained receipt, and
+gc/rollback. The Windows x64 leg downloads genuine published RC3 (release
+463923890, source `63caf6bb1339e4066886982554af2c2103f09854`), verifies its tag,
+GitHub digests and sidecar, and runs its real installed launcher on one disposable
+root. The receipt distinguishes its missing-Watcher first hop, forced-original
+RC3 controls, successor-selected normal completion, repeat and unchanged selected
+files. Candidate bytes are release-packaged but served on loopback; this is not
+public RC4 or already-open/fresh-agent acceptance. The draft validator requires
+this receipt on every target, preserving all prior archive/source/native gates.
 
 Build-only archives retain the slash-sanitized branch/ref name. The loopback
 server serves those *identical bytes* under the candidate version's asset name;

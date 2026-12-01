@@ -45,6 +45,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Package the current telex binary into the platform archive format.
 fn pack(kind: ArchiveKind, binary: &[u8]) -> Vec<u8> {
     let exe = install::exe_name();
+    let mut members = vec![(exe, binary)];
+    for name in telex::bundle::member_names() {
+        if name != exe {
+            members.push((name, b"same-build companion".as_slice()));
+        }
+    }
+    let bundle = serde_json::json!({
+        "schema_version": 1, "build_id": install::BUILD_ID,
+        "members": members.iter().map(|(name, bytes)| serde_json::json!({
+            "name": name, "sha256": sha256_hex(bytes), "build_id": install::BUILD_ID,
+        })).collect::<Vec<_>>(),
+    });
+    let manifest = serde_json::to_vec(&bundle).unwrap();
+    members.push((telex::bundle::MANIFEST_NAME, &manifest));
+    members.push(("LICENSE", b"MIT"));
     match kind {
         ArchiveKind::Zip => {
             let mut buf = Vec::new();
@@ -52,10 +67,10 @@ fn pack(kind: ArchiveKind, binary: &[u8]) -> Vec<u8> {
                 let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
                 let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated);
-                w.start_file(exe, opts).unwrap();
-                w.write_all(binary).unwrap();
-                w.start_file("LICENSE", opts).unwrap();
-                w.write_all(b"MIT").unwrap();
+                for (name, bytes) in members {
+                    w.start_file(name, opts).unwrap();
+                    w.write_all(bytes).unwrap();
+                }
                 w.finish().unwrap();
             }
             buf
@@ -66,19 +81,13 @@ fn pack(kind: ArchiveKind, binary: &[u8]) -> Vec<u8> {
             let mut gz = GzEncoder::new(Vec::new(), Compression::default());
             {
                 let mut builder = tar::Builder::new(&mut gz);
-                let mut header = tar::Header::new_gnu();
-                header.set_size(binary.len() as u64);
-                header.set_mode(0o755);
-                header.set_cksum();
-                builder.append_data(&mut header, exe, binary).unwrap();
-                let license = b"MIT";
-                let mut lheader = tar::Header::new_gnu();
-                lheader.set_size(license.len() as u64);
-                lheader.set_mode(0o644);
-                lheader.set_cksum();
-                builder
-                    .append_data(&mut lheader, "LICENSE", &license[..])
-                    .unwrap();
+                for (name, bytes) in members {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(bytes.len() as u64);
+                    header.set_mode(0o755);
+                    header.set_cksum();
+                    builder.append_data(&mut header, name, bytes).unwrap();
+                }
                 builder.finish().unwrap();
             }
             gz.finish().unwrap()
@@ -210,6 +219,9 @@ fn run_upgrade_args(port: u16, root: &PathBuf, extra: &[&str]) -> std::process::
         .env(install::LAUNCHER_GUARD_ENV, "1")
         // Deterministic install root regardless of the host environment.
         .env("TELEX_INSTALL_ROOT", root.to_string_lossy().to_string())
+        .env("TELEX_HOME", root.join("home"))
+        .env("TELEX_DB", root.join("store.sqlite"))
+        .env("LOCALAPPDATA", root.join("local"))
         .output()
         .expect("run telex upgrade")
 }
@@ -278,6 +290,14 @@ fn release_upgrade_downloads_verifies_installs_and_switches() {
         "expected installed binary at {}",
         installed_binary.display()
     );
+    let manifest = install::read_manifest(&install::layout_for_root(&root), TAG).unwrap();
+    assert!(manifest.bundle.is_some());
+    assert!(root
+        .join("versions")
+        .join(TAG)
+        .join(telex::bundle::WATCHER_DIRECTORY)
+        .join(telex::bundle::watcher_name())
+        .is_file());
 
     std::fs::remove_dir_all(&root).ok();
 }
@@ -453,14 +473,19 @@ fn release_upgrade_already_current_preserves_immutable_version() {
         "already-current output omits the release envelope"
     );
 
-    // --force bypasses the shortcut but cannot overwrite an immutable
-    // versioned target that may be the selected process image.
+    // --force re-verifies an identical bundle without replacing an immutable member.
+    let before = std::fs::read(root.join("versions").join(TAG).join("manifest.json")).unwrap();
     let forced = run_upgrade_args(port, &root, &["--force"]);
     assert!(
-        !forced.status.success(),
-        "forced reinstall must not overwrite an existing version target"
+        forced.status.success(),
+        "identical bundle verification should succeed"
     );
-    assert!(String::from_utf8_lossy(&forced.stderr).contains("immutable"));
+    let value: Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(value["status"], "already_bundled");
+    assert_eq!(
+        before,
+        std::fs::read(root.join("versions").join(TAG).join("manifest.json")).unwrap()
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
