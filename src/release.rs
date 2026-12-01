@@ -490,9 +490,15 @@ pub fn safe_extract_bundle(kind: ArchiveKind, archive: &[u8], out_dir: &Path) ->
     for name in names.iter().copied().chain([crate::bundle::MANIFEST_NAME]) {
         let destination = out_dir.join(name);
         match kind {
-            ArchiveKind::Zip => extract_zip(archive, name, &destination, MAX_EXTRACTED_BYTES)?,
-            ArchiveKind::TarGz => extract_tar_gz(archive, name, &destination, MAX_EXTRACTED_BYTES)?,
+            ArchiveKind::Zip => extract_zip(archive, name, &destination, MAX_EXTRACTED_BYTES),
+            ArchiveKind::TarGz => extract_tar_gz(archive, name, &destination, MAX_EXTRACTED_BYTES),
         }
+        .with_context(|| {
+            format!(
+                "release requires a complete same-build Telex/Watcher bundle; \
+                 Telex-only releases are unsupported by this updater (extracting {name})"
+            )
+        })?;
         #[cfg(unix)]
         if names.contains(&name) {
             use std::os::unix::fs::PermissionsExt;
