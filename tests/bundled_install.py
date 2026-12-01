@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import shutil
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 
@@ -79,6 +80,9 @@ def verify_installed(fixture, binary, env, bundle):
 
 def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted):
     env = fixture.environment("fresh-bundle")
+    if os.name != "nt":
+        # Management rejects writable ancestors and needs room for its 64-byte socket key.
+        env["HOME"] = env["USERPROFILE"] = str(fixture.root)
     env.update(TELEX_VERSION=args.tag, TELEX_UPGRADE_API_BASE=server.url,
                TELEX_UPGRADE_DOWNLOAD_BASE=server.url)
     command = ([fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", ROOT / "install.ps1"]
@@ -272,7 +276,9 @@ def main():
     args.archive, args.report = args.archive.resolve(), args.report.resolve()
     report = {"status": "failed", "source_sha": args.source_sha, "target": args.target,
               "host": platform.platform(), "commands": [], "daemons": [], "cleanup": [], "proofs": []}
-    root, fixture, admitted = create_fixture_root(), None, []
+    root = (create_fixture_root() if os.name == "nt" else
+            Path(tempfile.mkdtemp(prefix="t", dir=Path.home().resolve())))
+    fixture, admitted = None, []
     try:
         fixture = WatcherArchiveProof(root, report)
         archive, sidecar = args.archive.read_bytes(), Path(str(args.archive) + ".sha256").read_bytes()
