@@ -626,6 +626,27 @@
       ]
     },
     {
+      "id": "watcher-bundled-install-upgrade",
+      "type": "task",
+      "title": "Bundle Watcher with Telex install and upgrade",
+      "summary": "Planned product implementation under #271: ordinary Telex installation and telex upgrade deliver matching Watcher, with all five release targets assessed and a matching adjacent Unix watcher_process_guard wherever Watcher ships. Cover fresh and existing installations, the actual Windows x64 RC3 first-hop/old extractor, failure and rollback, and pinned/running Watcher installations. No implicit runtime, credential, registry or installation-record cutover. See tasks/watcher-bundled-install-upgrade.md and #271. Owner is not yet bound; this node does not launch a writer or authorize release publication. Preserve #232 as the usability gate and all existing acceptance, closure, debt and historical nodes.",
+      "status": "planned",
+      "attention": "focus",
+      "repoIds": [
+        "telex"
+      ],
+      "tracker": {
+        "type": "github",
+        "owner": "lossyrob",
+        "repo": "telex",
+        "number": 271
+      },
+      "dependsOn": [
+        "watcher-runtime-core",
+        "watcher-installation-bootstrap"
+      ]
+    },
+    {
       "id": "watcher-runtime-failure-diagnostics",
       "type": "task",
       "title": "Report the cause of Watcher runtime-failed startup and run errors",
