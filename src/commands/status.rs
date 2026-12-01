@@ -152,6 +152,9 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
 
     emit(ctx.fmt, &info, || {
         println!("telex   {}", env!("CARGO_PKG_VERSION"));
+        if let Some(error) = info["version"]["install"]["bundle_verification_error"].as_str() {
+            println!("warning bundled Watcher unavailable: {error}");
+        }
         if let Some(current) = info
             .get("version")
             .and_then(|v| v.get("install"))

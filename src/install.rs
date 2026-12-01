@@ -93,6 +93,7 @@ pub struct InstallInfo {
     pub current_binary: Option<String>,
     pub current_manifest: Option<VersionManifest>,
     pub current_watcher: Option<String>,
+    pub bundle_verification_error: Option<String>,
     pub layout_detected: bool,
 }
 
@@ -277,19 +278,24 @@ pub fn version_info(root: Option<PathBuf>) -> Result<VersionInfo> {
     let current_manifest = current_tag
         .as_deref()
         .and_then(|tag| read_manifest(&layout, tag).ok());
-    let current_watcher = match &current_manifest {
+    let (current_watcher, bundle_verification_error) = match &current_manifest {
         Some(manifest) if manifest.bundle.is_some() => {
             let directory = layout.versions_dir.join(&manifest.tag);
-            verify_installed_bundle(&directory, manifest)?;
-            Some(
-                directory
-                    .join(bundle::WATCHER_DIRECTORY)
-                    .join(bundle::watcher_name())
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+            match verify_installed_bundle(&directory, manifest) {
+                Ok(()) => (
+                    Some(
+                        directory
+                            .join(bundle::WATCHER_DIRECTORY)
+                            .join(bundle::watcher_name())
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    None,
+                ),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            }
         }
-        _ => None,
+        _ => (None, None),
     };
     Ok(VersionInfo {
         package_version: env!("CARGO_PKG_VERSION"),
@@ -312,6 +318,7 @@ pub fn version_info(root: Option<PathBuf>) -> Result<VersionInfo> {
             current_binary: current_binary.map(|p| p.to_string_lossy().into_owned()),
             current_manifest,
             current_watcher,
+            bundle_verification_error,
             layout_detected: layout.current_path.exists() && layout.versions_dir.exists(),
         },
     })
@@ -1095,6 +1102,37 @@ mod tests {
         assert!(!watcher.exists());
         assert!(layout.versions_dir.join("next").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_selected_bundle_preserves_version_metadata_and_strict_selection() {
+        for name in bundle::member_names().into_iter().skip(1) {
+            for missing in [false, true] {
+                let root = temp_root("damaged-selected");
+                let layout = layout_for_root(&root);
+                let (source, metadata) = bundled_source(&root);
+                install_binary(&layout, "previous", &source, "test", true, None).unwrap();
+                install_binary(&layout, "broken", &source, "test", true, Some(metadata)).unwrap();
+                let member = layout
+                    .versions_dir
+                    .join("broken")
+                    .join("watcher")
+                    .join(name);
+                if missing {
+                    fs::remove_file(member).unwrap();
+                } else {
+                    fs::write(member, b"damaged").unwrap();
+                }
+                let info = version_info(Some(root.clone())).unwrap().install;
+                assert_eq!(info.current_tag.as_deref(), Some("broken"));
+                assert_eq!(info.previous_tag.as_deref(), Some("previous"));
+                assert!(info.current_watcher.is_none());
+                assert!(info.bundle_verification_error.unwrap().contains(name));
+                assert!(switch_to(&layout, "broken").is_err());
+                switch_to(&layout, "previous").unwrap();
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
     }
 
     #[test]

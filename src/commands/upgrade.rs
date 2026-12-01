@@ -41,6 +41,9 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
         if let Some(watcher) = info.install.current_watcher.as_deref() {
             println!("current_watcher {watcher}");
         }
+        if let Some(error) = &info.install.bundle_verification_error {
+            println!("warning bundled Watcher unavailable: {error}");
+        }
         println!(
             "protocol {}.{}",
             daemon_metadata.protocol_version.major, daemon_metadata.protocol_version.minor
@@ -152,6 +155,7 @@ async fn upgrade_release(
                 (release::normalize_tag(cur), release::normalize_tag(&tag))
             {
                 if cur_norm == tag_norm
+                    && current.current_watcher.is_some()
                     && current
                         .current_manifest
                         .as_ref()

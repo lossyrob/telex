@@ -143,6 +143,10 @@ also install `watcher_process_guard` in that same directory. Read
 `version.install.current_watcher` from `telex --json version` for the exact path.
 It is `null` for a legacy Telex-only version or interrupted, unpublished
 completion; a `watcher` directory alone does not establish a complete bundle.
+If a selected member is missing or damaged, it is also `null` and
+`version.install.bundle_verification_error` explains the failure. Version/status
+and recovery remain available; bootstrap and selection of the damaged bundle
+still refuse.
 Probes and discovery never complete an installation implicitly. The
 [Watcher installation and launch guide](../guides/watcher-installation.md)
 provides its Windows/Linux/macOS bootstrap, default discovery record,

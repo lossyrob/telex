@@ -123,7 +123,12 @@ updater can complete the bundle. This is two invocations. Forcing the original
 RC3 binary remains an immutable-version refusal, not a bootstrap.
 
 `telex --json version` reports the verified `current_watcher` path only after
-complete bundle metadata exists. File installation never edits a Watcher
+complete bundle metadata exists. A damaged selected bundle reports a null path plus
+`version.install.bundle_verification_error`; version/status and rollback to a
+valid predecessor or upgrade to a new version remain available. Selecting or
+completing that damaged immutable bundle still refuses.
+
+File installation never edits a Watcher
 installation record, registry, profile, credentials, sender or running process.
 Existing records remain pinned to their exact binaries; a changed Telex selector
 makes old record verification refuse until an explicit reviewed cutover. See
