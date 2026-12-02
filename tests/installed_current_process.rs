@@ -177,6 +177,33 @@ async fn connect(iso: &Isolation, responsibility: &str, db: &Path) -> Applicatio
         .unwrap_or_else(|e| panic!("connect {responsibility}: {e}"))
 }
 
+async fn assert_initial_send_only_attach(client: &ApplicationClient, address: &str) {
+    let outcome = client
+        .attach(&[spec(address, ApplicationCapability::SendOnly)])
+        .await;
+    if !outcome.ready {
+        let error = match outcome.results.get(address) {
+            Some(telex::application_client::AddressLifecycleResult::Failed(error)) => Some(error),
+            _ => outcome.validation_error.as_ref(),
+        };
+        // Free-form backend errors can contain connection details. Report the typed
+        // variant, not its payload, except for enum-valued bootstrap reasons.
+        let reason = match error {
+            Some(ApplicationClientError::DaemonBootstrap(reason)) => {
+                format!("DaemonBootstrap({reason:?})")
+            }
+            Some(error) => serde_json::to_value(error)
+                .expect("serialize typed attach error")
+                .as_object()
+                .and_then(|object| object.keys().next())
+                .expect("externally tagged attach error")
+                .clone(),
+            None => "no per-address or validation error".into(),
+        };
+        panic!("initial SendOnly attach for {address} was not ready: {reason}");
+    }
+}
+
 fn bootstrap_failure(error: &ApplicationClientError) -> DaemonBootstrapFailure {
     match error {
         ApplicationClientError::DaemonBootstrap(failure) => *failure,
@@ -667,12 +694,7 @@ async fn installed_current_upgrade_and_rollback_move_the_selector() {
     let first_tag = iso.tag.clone();
 
     let client = connect(&iso, "proof", &db).await;
-    assert!(
-        client
-            .attach(&[spec("ic:upgrade:a", ApplicationCapability::SendOnly)])
-            .await
-            .ready
-    );
+    assert_initial_send_only_attach(&client, "ic:upgrade:a").await;
     let first_pid = iso.daemon_pid().expect("first selected daemon pid");
 
     // Exercise the production upgrade path: it takes exclusive selector
@@ -755,12 +777,7 @@ async fn installed_current_selector_movement_fails_closed_at_resolution_and_spaw
     let tag = iso.tag.clone();
 
     let client = connect(&iso, "proof", &db).await;
-    assert!(
-        client
-            .attach(&[spec("ic:move:a", ApplicationCapability::SendOnly)])
-            .await
-            .ready
-    );
+    assert_initial_send_only_attach(&client, "ic:move:a").await;
     iso.stop_daemon();
 
     // The selector disappears between calls: resolution fails closed.
