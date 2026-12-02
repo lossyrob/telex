@@ -132,7 +132,9 @@ disappeared. An unsafe history directory, invalid history, or existing
 `.lifecycle.stage` file disables future recording rather than repairing or
 replacing suspect evidence. A daemon can exit before the writer publishes a
 row, leaving a stage file even after a normal stop. The stage is not published
-history. After independently confirming the daemon is stopped, preserve any
+history. The store-scoped `daemon status` response omits daemon-wide writer
+errors, so an empty `recent_errors` list does not rule out a blocked writer.
+After independently confirming the daemon is stopped, preserve any
 history and stage before deliberately moving a blocking stage or invalid
 history out of the active directory. Recording can then resume the next
 time the daemon starts normally. Do not stop or resume a binding based on
