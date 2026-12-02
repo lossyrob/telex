@@ -420,6 +420,9 @@ jobs:
   macos-short-proofs:
     name: Native macOS short proofs
     runs-on: macos-latest
+    # Step deadlines total 112 minutes. Leave room for teardown and cache saves
+    # even if independent groups exhaust their budgets on the same runner.
+    timeout-minutes: 150
     outputs:
       fallback: ${{ steps.reconcile.outcome }}
       credential: ${{ steps.credential.outcome }}
@@ -428,12 +431,14 @@ jobs:
     steps:
       - name: Checkout exact source head
         id: head
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Checkout provider revision for fallback and credential tests
         id: provider
+        timeout-minutes: 5
         if: ${{ !cancelled() }}
         uses: actions/checkout@v4
         with:
@@ -441,6 +446,7 @@ jobs:
 
       - name: Install Rust stable
         id: rust
+        timeout-minutes: 15
         if: ${{ !cancelled() && (steps.head.outcome == 'success' || steps.provider.outcome == 'success') }}
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -451,6 +457,7 @@ jobs:
 
       - name: Exercise generated fallback launcher
         id: launcher
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.provider.outcome == 'success' && steps.rust.outcome == 'success' }}
         working-directory: provider
         env: &macos-fallback-state
@@ -461,6 +468,7 @@ jobs:
 
       - name: Exercise station-intent reconciliation
         id: reconcile
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
         working-directory: provider
         env: *macos-fallback-state
@@ -468,6 +476,7 @@ jobs:
 
       - name: Run credential owner unit and OS lifecycle tests
         id: credential
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.provider.outcome == 'success' && steps.rust.outcome == 'success' }}
         working-directory: provider
         env:
@@ -480,6 +489,7 @@ jobs:
 
       - name: Test Watcher diagnostics, registry and ownership at the direct head
         id: diagnostics
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.head.outcome == 'success' && steps.rust.outcome == 'success' }}
         env:
           EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -494,6 +504,7 @@ jobs:
 
       - name: Verify station source identity and isolate runtime state
         id: station_env
+        timeout-minutes: 2
         if: ${{ !cancelled() && steps.head.outcome == 'success' && steps.rust.outcome == 'success' }}
         env:
           EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -508,6 +519,7 @@ jobs:
 
       - name: Exercise station-intent lock boundary
         id: station_units
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.station_env.outcome == 'success' }}
         uses: ./.github/actions/station-intent
 
