@@ -91,6 +91,9 @@ on the owning host means there is no process watch, not necessarily that the
 session has stopped working: inspect waiters and push delivery separately.
 `inactive` means no live lease; `unknown` means the live owner cannot be inspected
 locally. An absent remote PID is not evidence that the remote session is dead.
+Address status reports local delivery and waiter fields only when the member's
+owner and epoch match the durable lease. These fields describe the daemon, not
+heartbeat freshness; check `durable_lease_live` for the latter.
 
 ## Two-phase attention
 

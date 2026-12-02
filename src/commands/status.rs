@@ -273,11 +273,10 @@ fn project_attendance(
     members: &[MemberStatus],
 ) {
     let current = members.iter().find(|m| {
-        occupied
-            && lease.is_some_and(|l| {
-                l.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
-                    && l.lease_epoch == Some(m.lease_epoch)
-            })
+        lease.is_some_and(|l| {
+            l.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
+                && l.lease_epoch == Some(m.lease_epoch)
+        })
     });
     info["session_binding"] = serde_json::json!(if !occupied {
         "inactive"
@@ -455,6 +454,10 @@ mod tests {
         let before = backend.get_lease(address).await.unwrap().unwrap();
         let snapshot = source.status().await;
         assert_eq!(project(&before, &snapshot.members)["push_registered"], true);
+        let mut expired = json!({});
+        super::project_attendance(&mut expired, false, Some(&before), &snapshot.members);
+        assert_eq!(expired["session_binding"], "inactive");
+        assert_eq!(expired["push_registered"], true);
         backend
             .takeover_epoch(address, &owner_instance_id, lease_epoch, "remote", "s")
             .await
