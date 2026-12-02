@@ -322,6 +322,36 @@ struct HeldOplock {
     pending: Box<OVERLAPPED>,
 }
 
+#[test]
+fn successor_records_exact_predecessor_after_abrupt_loss() {
+    let env = ProcessEnv::new("lifecycle-successor");
+    let _scratch = Scratch(env.root.clone());
+    let (mut predecessor, first) = start(&env, false);
+    let path = check_ready_history(&env, &first);
+    let published_at = read_history(&path)[0]["at_ms"].as_i64().unwrap();
+    predecessor.0.kill().expect("kill owned predecessor");
+    predecessor.0.wait().expect("reap owned predecessor");
+
+    let (mut successor, second) = start(&env, false);
+    assert_ne!(first["instance_id"], second["instance_id"]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(record) = read_history(&path).into_iter().find(|row| {
+            row["instance_id"] == second["instance_id"]
+                && row["observation"] == "endpoint_published"
+        }) {
+            let gap = &record["previous_without_recorded_exit"];
+            assert_eq!(gap["instance_id"], first["instance_id"]);
+            assert_eq!(gap["last_observation_ms"].as_i64(), Some(published_at));
+            assert!(published_at <= record["at_ms"].as_i64().unwrap());
+            break;
+        }
+        assert!(Instant::now() < deadline, "successor publication missing");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop(&env, &mut successor);
+}
+
 impl HeldOplock {
     fn request(path: &Path) -> Self {
         // A test-owned level-1 NTFS oplock; only dropping this handle acknowledges the break.
