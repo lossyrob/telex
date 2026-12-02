@@ -21,6 +21,11 @@ telex backend add staging \
 Telex fetches the token itself. On a laptop it uses your `az login`; on a devbox
 or VM with a managed identity, use `--entra-cred managed`.
 
+On Windows, Telex suppresses console windows for the Azure CLI and Azure
+Developer CLI subprocesses used by `cli`, `auto`, and `developer` credentials,
+including repeated token acquisition by background delivery processes. This
+does not change the selected account, credential fallback, or token refresh.
+
 ```sh
 telex backend add prod \
   --postgres "host=myserver.postgres.database.azure.com port=5432 user=me@example.com dbname=postgres sslmode=require" \
