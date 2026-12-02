@@ -742,7 +742,7 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--tag", default="v0.3.0-rc.4")
+    parser.add_argument("--tag", default="v0.3.0-rc.5")
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--postgres-url")
     parser.add_argument("--disposable-postgres", action="store_true")
