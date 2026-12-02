@@ -15,7 +15,11 @@ pub async fn run(ctx: &Ctx, args: InboxArgs) -> Result<i32> {
     });
     emit(ctx.fmt, &out, || {
         if items.is_empty() {
-            println!("(empty)");
+            if args.all {
+                println!("(empty)");
+            } else {
+                println!("(no actionable messages; use inbox --all to include notes)");
+            }
             return;
         }
         for it in &items {

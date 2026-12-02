@@ -32,6 +32,7 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
             .occupancy(&addr, ctx.cfg.liveness_window_secs)
             .await?;
         let lease = backend.get_lease(&addr).await?;
+        info["last_handoff"] = serde_json::to_value(backend.last_handoff(&addr).await?)?;
         let daemon_status = daemon_detail(ctx).await?;
         daemon_status_unavailable = daemon_status.is_none();
         let daemon_members = daemon_status
@@ -78,6 +79,19 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         info["occupancy"] = serde_json::to_value(&occ)?;
         info["durable_lease_live"] = serde_json::json!(occ.occupied);
         info["daemon_member_present"] = serde_json::json!(daemon_member_present);
+        info["session_binding"] = serde_json::json!(if !occ.occupied {
+            "inactive"
+        } else {
+            daemon_members
+                .iter()
+                .find(|m| {
+                    lease.as_ref().is_some_and(|l| {
+                        l.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
+                            && l.lease_epoch == Some(m.lease_epoch)
+                    })
+                })
+                .map_or("unknown", |m| m.session_binding())
+        });
         if daemon_member_present {
             info["station_health"] = serde_json::json!(daemon_members[0].station_health);
             info["delivery_mode"] = serde_json::json!(daemon_members[0].delivery_mode);
@@ -177,6 +191,18 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         }
         if let Some(line) = daemon_members_line(daemon_status_unavailable, &info) {
             println!("{line}");
+        }
+        if let Some(binding) = info["session_binding"].as_str() {
+            println!("session_binding {binding}");
+        }
+        if let Some(handoff) = info["last_handoff"].as_object() {
+            println!(
+                "last_handoff {} -> {} epoch={} at_ms={}",
+                handoff["old_instance"],
+                handoff["new_instance"],
+                handoff["lease_epoch"],
+                handoff["at_ms"]
+            );
         }
         if let Some(intents) = info.get("station_intents").and_then(|v| v.as_array()) {
             for intent in intents {

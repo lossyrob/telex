@@ -55,6 +55,43 @@ Drive the loop from the agent's turn cycle, one wait per delivery:
 
 Do not wrap `wait` in an infinite shell loop.
 
+## Move a station to another host
+
+On the destination host, select the same backend and address. Inspect
+`telex --address ADDR --json status` for `lease.owner_instance_id` and
+`lease.lease_epoch`. If the old session has moved but its daemon still renews
+that generation, an operator can transfer it without stopping the old daemon:
+
+```sh
+telex --address ADDR station takeover --from-instance OLD_INSTANCE --from-epoch EPOCH --session SESSION
+```
+
+This is an explicit operator override, not session-ID authentication. Confirm the
+address, backend and old owner before running it. It requires the destination
+daemon's private admin capability (read by the CLI); on PostgreSQL the connected
+role must also own the leases table or inherit the owner's privileges. SQLite
+uses the local OS-user/file-access trust boundary, not a network-shared database.
+A shared PostgreSQL owner credential grants this authority to all its holders.
+
+Only the specified generation is transferred. A second attempt with those
+values fails; ordinary `attach` still refuses a live foreign owner. The new
+station starts in pull mode: arm `wait`, or provision a fresh local push
+handler. Old watches and commands are not copied across hosts. `status` shows
+the latest durable handoff even after the daemons restart.
+
+Upgrade both daemons for immediate fencing of sends and replies. An older
+source daemon still loses its lease and demotes on its next heartbeat, but
+its outbound writes do not verify the epoch until it demotes. A handoff does
+not cancel external handler work already in progress.
+
+Use `--session-pid PID` or `TELEX_SESSION_PID` to bind the new station to the
+long-lived session process, **not** to the one-shot CLI. Without a watch PID
+the daemon can keep renewing a lease indefinitely. `session_binding: unbound`
+on the owning host means there is no process watch, not necessarily that the
+session has stopped working: inspect waiters and push delivery separately.
+`inactive` means no live lease; `unknown` means the live owner cannot be inspected
+locally. An absent remote PID is not evidence that the remote session is dead.
+
 ## Two-phase attention
 
 While actively working, arm a phase-1 waiter with `--min-attention interrupt`; it

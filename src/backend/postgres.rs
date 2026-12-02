@@ -212,6 +212,10 @@ CREATE TABLE IF NOT EXISTS messages (
     sent_at_ms    bigint NOT NULL,
     created_at_ms bigint NOT NULL
 );
+CREATE TABLE IF NOT EXISTS station_handoffs (
+    address text PRIMARY KEY, old_instance text NOT NULL, new_instance text NOT NULL,
+    lease_epoch bigint NOT NULL, at_ms bigint NOT NULL
+);
 CREATE INDEX IF NOT EXISTS messages_to_id_idx ON messages(to_addr, id);
 CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages(thread_id, id);
 CREATE TABLE IF NOT EXISTS dispositions (
@@ -1265,6 +1269,67 @@ impl PgBackend {
 
 #[async_trait]
 impl Backend for PgBackend {
+    async fn takeover_epoch(
+        &self,
+        address: &str,
+        old_instance: &str,
+        old_epoch: i64,
+        new_instance: &str,
+    ) -> Result<EpochClaimed> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let allowed: bool = tx
+            .query_one(
+                "SELECT pg_catalog.pg_has_role(current_user, relowner, 'USAGE')
+                   FROM pg_catalog.pg_class WHERE oid='leases'::regclass",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !allowed {
+            return Err(super::HandoffRefusal::NotOwnerRole.into());
+        }
+        let now = pg_tx_now_ms(&tx).await?;
+        let row = tx
+            .query_opt(
+                "UPDATE leases SET owner_instance_id=$1, lease_epoch=lease_epoch+1,
+                                   since_ms=$2, heartbeat_at_ms=$2
+                  WHERE address=$3 AND owner_instance_id=$4 AND lease_epoch=$5 AND $1<>$4
+                  RETURNING lease_epoch",
+                &[&new_instance, &now, &address, &old_instance, &old_epoch],
+            )
+            .await?
+            .ok_or(super::HandoffRefusal::WrongGeneration)?;
+        let epoch: i64 = row.get(0);
+        tx.execute(
+            "INSERT INTO station_handoffs(address,old_instance,new_instance,lease_epoch,at_ms)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT(address) DO UPDATE SET
+               old_instance=excluded.old_instance, new_instance=excluded.new_instance,
+               lease_epoch=excluded.lease_epoch, at_ms=excluded.at_ms",
+            &[&address, &old_instance, &new_instance, &epoch, &now],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(EpochClaimed {
+            lease_epoch: epoch,
+            owner_instance_id: new_instance.to_owned(),
+            legacy_cutover: false,
+        })
+    }
+
+    async fn last_handoff(&self, address: &str) -> Result<Option<StationHandoff>> {
+        let row = self.client().await?.query_opt(
+            "SELECT old_instance,new_instance,lease_epoch,at_ms FROM station_handoffs WHERE address=$1",
+            &[&address],
+        ).await?;
+        Ok(row.map(|r| StationHandoff {
+            old_instance: r.get(0),
+            new_instance: r.get(1),
+            lease_epoch: r.get(2),
+            at_ms: r.get(3),
+        }))
+    }
+
     fn kind(&self) -> &'static str {
         "postgres"
     }
@@ -2455,6 +2520,24 @@ impl Backend for PgBackend {
         let message = pg_insert_message(&tx, m, None).await?;
         tx.commit().await?;
         Ok(message)
+    }
+
+    async fn insert_owned_message(
+        &self,
+        m: &NewMessage,
+        op: Option<&ApplicationMessageOperation>,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<Option<MessageRow>> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        if tx.query_opt("SELECT 1 FROM leases WHERE address=$1 AND owner_instance_id=$2 AND lease_epoch=$3 FOR SHARE",
+            &[&m.from_addr, &owner, &epoch]).await?.is_none() {
+            return Ok(None);
+        }
+        let message = pg_insert_message(&tx, m, op).await?;
+        tx.commit().await?;
+        Ok(Some(message))
     }
 
     async fn insert_application_message(

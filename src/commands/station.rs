@@ -8,6 +8,51 @@ use crate::output::emit;
 
 pub async fn run(ctx: &Ctx, cmd: StationCmd) -> Result<i32> {
     match cmd {
+        StationCmd::Takeover(args) => {
+            let address = ctx.cfg.require_address(&ctx.address)?;
+            let store_key = ctx.store_key()?;
+            let session_id = resolve_session_id(args.session.as_deref())?;
+            let mut client = crate::daemon::connect_or_spawn(&store_key).await?;
+            if !client
+                .ack
+                .capabilities
+                .iter()
+                .any(|c| c == crate::daemon_ipc::CAP_STATION_TAKEOVER)
+            {
+                anyhow::bail!("the destination daemon does not support station takeover; upgrade it before transferring the station");
+            }
+            let proof = crate::daemon::read_cap_file(&client.paths.cap_path)?.admin_cap;
+            let response = client
+                .request(&Request::StationTakeover {
+                    store_key,
+                    address: address.clone(),
+                    session_id: session_id.clone(),
+                    occupant: crate::identity::default_occupant(),
+                    watch_pids: args
+                        .session_pid
+                        .map(crate::daemon_ipc::WatchPidSpec::anchor)
+                        .into_iter()
+                        .collect(),
+                    from_instance: args.from_instance.clone(),
+                    from_epoch: args.from_epoch,
+                    proof,
+                })
+                .await?;
+            match response {
+                Response::Registered {
+                    lease_epoch,
+                    owner_instance_id,
+                } => {
+                    let out = json!({ "address": address, "session_id": session_id, "old_instance": args.from_instance, "owner_instance_id": owner_instance_id, "lease_epoch": lease_epoch });
+                    emit(ctx.fmt, &out, || {
+                        println!("transferred {address} from {} to {owner_instance_id} at epoch {lease_epoch}", args.from_instance)
+                    });
+                    Ok(0)
+                }
+                Response::Error { code, message, .. } => Err(anyhow!("{code}: {message}")),
+                _ => Err(anyhow!("unexpected station takeover response")),
+            }
+        }
         StationCmd::Status(args) => status(ctx, args).await,
         StationCmd::Stop(args) => stop(ctx, args).await,
     }
@@ -58,6 +103,7 @@ async fn status(ctx: &Ctx, args: StationStatusArgs) -> Result<i32> {
                         "foreign_session": foreign_session,
                         "address": member.address,
                         "station_health": member.station_health,
+                        "session_binding": member.session_binding(),
                         "delivery_mode": member.delivery_mode,
                         "health_detail": member.health_detail,
                         "waiters": member.waiters,
@@ -107,7 +153,7 @@ async fn status(ctx: &Ctx, args: StationStatusArgs) -> Result<i32> {
                             String::new()
                         };
                         println!(
-                            "{} session={}{} mode={} waiters={} pending={} health={}{}{}",
+                            "{} session={}{} mode={} waiters={} pending={} health={} binding={}{}{}",
                             station["address"].as_str().unwrap_or("?"),
                             station["session_id"].as_str().unwrap_or("?"),
                             if station["foreign_session"].as_bool().unwrap_or(false) {
@@ -119,6 +165,7 @@ async fn status(ctx: &Ctx, args: StationStatusArgs) -> Result<i32> {
                             station["live_waiters_count"],
                             station["pending_unconsumed_count"],
                             station["station_health"].as_str().unwrap_or("?"),
+                            station["session_binding"].as_str().unwrap_or("unknown"),
                             push,
                             if station["deaf_warn"].as_bool().unwrap_or(false) {
                                 " DEAF"

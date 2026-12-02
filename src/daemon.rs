@@ -4981,6 +4981,49 @@ async fn handle_request_with_capabilities(
                 },
             }
         }
+        Request::StationTakeover {
+            store_key,
+            address,
+            session_id,
+            occupant,
+            watch_pids,
+            from_instance,
+            from_epoch,
+            proof,
+        } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            if from_epoch < 1 || from_instance.is_empty() || from_instance == state.instance_id {
+                return (
+                    proto::error_response(
+                        proto::ERROR_INCOMPATIBLE,
+                        "takeover requires a foreign owner and a positive epoch",
+                    ),
+                    ClientAction::Continue,
+                );
+            }
+            register_member(
+                state.clone(),
+                store_key,
+                address,
+                session_id,
+                occupant,
+                None,
+                None,
+                None,
+                watch_pids,
+                false,
+                false,
+                None,
+                false,
+                false,
+                None,
+                None,
+                Some((from_instance, from_epoch)),
+            )
+            .await
+        }
         Request::Register {
             store_key,
             address,
@@ -5011,6 +5054,7 @@ async fn handle_request_with_capabilities(
                 on_deliver,
                 replace_on_deliver,
                 on_deliver_wake_on_cc,
+                None,
                 None,
                 None,
             )
@@ -5046,6 +5090,7 @@ async fn handle_request_with_capabilities(
                 false,
                 Some(application_responsibility),
                 Some(capability),
+                None,
             )
             .await
         }
@@ -5291,6 +5336,7 @@ async fn register_member(
     on_deliver_wake_on_cc: bool,
     application_responsibility: Option<String>,
     capability: Option<StationCapability>,
+    takeover: Option<(String, i64)>,
 ) -> Response {
     if state.is_draining() {
         return proto::error_response(proto::ERROR_NOT_RUNNING, "daemon is draining");
@@ -5361,6 +5407,12 @@ async fn register_member(
     }
 
     if let Some(existing) = state.get_member(&store_key, &session_id, &address) {
+        if takeover.is_some() {
+            return proto::error_response(
+                proto::ERROR_COLLISION,
+                "station already has a local member; inspect status before retrying",
+            );
+        }
         let backend = match state.backend_for(&store_key).await {
             Ok(backend) => backend,
             Err(response) => return response,
@@ -5572,6 +5624,9 @@ async fn register_member(
                 );
             }
             reconcile::LiveIntentLookup::Live(intent) => {
+                if takeover.is_some() {
+                    return proto::incompatible("takeover would replace a local push intent; detach it explicitly before transferring the station");
+                }
                 let outcome = reconcile::reconcile_intent_locked(state.clone(), &intent).await;
                 reconcile::apply_inline_success_projection(&state, &intent, &outcome);
                 match outcome {
@@ -5681,37 +5736,57 @@ async fn register_member(
             }
         }
     }
-    if let Err(e) = backend
-        .ensure_address(
-            &address,
-            description.as_deref(),
-            scope.as_deref(),
-            tags.as_deref(),
-        )
-        .await
-    {
-        return proto::internal(format!("ensuring address {address}: {e:#}"));
-    }
-
-    let claimed = match backend
-        .claim_epoch_lease(&address, &state.instance_id, liveness_window_secs())
-        .await
-    {
-        Ok(EpochClaimResult::Claimed(claimed)) => claimed,
-        Ok(EpochClaimResult::AlreadyOwned {
-            lease_epoch,
-            owner_instance_id,
-            lease_row,
-        }) => {
-            return proto::error_response(
-                proto::ERROR_INCOMPATIBLE,
-                format!(
-                    "address {} is already owned at epoch {} by {} ({:?})",
-                    address, lease_epoch, owner_instance_id, lease_row.occupant
-                ),
-            );
+    let claimed = if let Some((old, epoch)) = takeover {
+        match backend
+            .takeover_epoch(&address, &old, epoch, &state.instance_id)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(e) => {
+                use crate::backend::HandoffRefusal;
+                let detail = format!("taking over {address}: {e:#}");
+                return match e.downcast_ref::<HandoffRefusal>() {
+                    Some(HandoffRefusal::NotOwnerRole) => proto::unauthorized(detail),
+                    Some(HandoffRefusal::WrongGeneration) => proto::incompatible(detail),
+                    None => proto::internal(detail),
+                };
+            }
         }
-        Err(e) => return proto::unsupported(format!("claiming epoch lease for {address}: {e:#}")),
+    } else {
+        if let Err(e) = backend
+            .ensure_address(
+                &address,
+                description.as_deref(),
+                scope.as_deref(),
+                tags.as_deref(),
+            )
+            .await
+        {
+            return proto::internal(format!("ensuring address {address}: {e:#}"));
+        }
+
+        match backend
+            .claim_epoch_lease(&address, &state.instance_id, liveness_window_secs())
+            .await
+        {
+            Ok(EpochClaimResult::Claimed(claimed)) => claimed,
+            Ok(EpochClaimResult::AlreadyOwned {
+                lease_epoch,
+                owner_instance_id,
+                lease_row,
+            }) => {
+                return proto::error_response(
+                    proto::ERROR_INCOMPATIBLE,
+                    format!(
+                        "address {} is already owned at epoch {} by {} ({:?})",
+                        address, lease_epoch, owner_instance_id, lease_row.occupant
+                    ),
+                );
+            }
+            Err(e) => {
+                return proto::unsupported(format!("claiming epoch lease for {address}: {e:#}"))
+            }
+        }
     };
     if claimed.legacy_cutover {
         state.push_recent_error(
@@ -7841,7 +7916,7 @@ async fn send_message(
         Ok(backend) => backend,
         Err(response) => return response,
     };
-    let from = match resolve_sender(
+    let sender = match resolve_sender(
         &state,
         &backend,
         &store_key,
@@ -7857,6 +7932,7 @@ async fn send_message(
         Ok(recipients) => recipients,
         Err(response) => return response,
     };
+    let from = sender.address.clone();
     let new = NewMessage {
         parent_id: None,
         from_addr: Some(from.clone()),
@@ -7888,25 +7964,10 @@ async fn send_message(
         }
         Err(e) => return proto::internal(format!("checking destination {to_addr}: {e:#}")),
     }
-    let row = match application_operation {
-        Some((logical_store_id, application_responsibility, operation_id, payload_fingerprint)) => {
-            backend
-                .insert_application_message(
-                    &new,
-                    &ApplicationMessageOperation {
-                        logical_store_id,
-                        application_responsibility,
-                        operation_id,
-                        payload_fingerprint,
-                    },
-                )
-                .await
-        }
-        None => backend.insert_message(&new).await,
-    };
+    let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
-        Err(e) => return proto::internal(format!("inserting message: {e:#}")),
+        Err(response) => return response,
     };
     if let Err(e) = backend.notify_new(&to_addr, row.id, row.sent_at_ms).await {
         state.push_recent_error(
@@ -7968,7 +8029,7 @@ async fn reply_message(
         Ok(backend) => backend,
         Err(response) => return response,
     };
-    let from = match resolve_sender(
+    let sender = match resolve_sender(
         &state,
         &backend,
         &store_key,
@@ -7980,6 +8041,7 @@ async fn reply_message(
         Ok(from) => from,
         Err(response) => return response,
     };
+    let from = sender.address.clone();
     let parent = match backend.get_message(message_id).await {
         Ok(Some(parent)) => parent,
         Ok(None) => {
@@ -8025,25 +8087,10 @@ async fn reply_message(
     if let Err(e) = backend.ensure_address(&to, None, None, None).await {
         return proto::internal(format!("ensuring reply destination {to}: {e:#}"));
     }
-    let row = match application_operation {
-        Some((logical_store_id, application_responsibility, operation_id, payload_fingerprint)) => {
-            backend
-                .insert_application_message(
-                    &new,
-                    &ApplicationMessageOperation {
-                        logical_store_id,
-                        application_responsibility,
-                        operation_id,
-                        payload_fingerprint,
-                    },
-                )
-                .await
-        }
-        None => backend.insert_message(&new).await,
-    };
+    let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
-        Err(e) => return proto::internal(format!("inserting reply: {e:#}")),
+        Err(response) => return response,
     };
     if let Err(e) = backend.notify_new(&to, row.id, row.sent_at_ms).await {
         state.push_recent_error(
@@ -8082,14 +8129,14 @@ async fn resolve_sender(
     store_key: &str,
     session_id: &str,
     from_addr: Option<&str>,
-) -> std::result::Result<String, Response> {
+) -> std::result::Result<MemberRecord, Response> {
     let from_addr = from_addr.filter(|addr| !addr.trim().is_empty());
     if let Some(addr) = from_addr {
         if let Some(member) = state
             .get_member(store_key, session_id, addr)
             .filter(|m| !m.idle)
         {
-            return Ok(member.address);
+            return Ok(member);
         }
         return Err(needs_attach_for_missing_member(
             state,
@@ -8113,7 +8160,7 @@ async fn resolve_sender(
                 NeedsAttachReason::RestartLost,
             ))
         }
-        [one] => Ok(one.address.clone()),
+        [one] => Ok(one.clone()),
         many => Err(proto::ambiguous(format!(
             "session {session_id} attends multiple addresses in {store_key}: {}",
             many.iter()
@@ -8121,6 +8168,44 @@ async fn resolve_sender(
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
+    }
+}
+
+async fn insert_from_member(
+    state: &DaemonState,
+    backend: &Arc<dyn Backend>,
+    member: &MemberRecord,
+    message: &NewMessage,
+    operation: Option<(String, String, String, String)>,
+) -> std::result::Result<MessageRow, Response> {
+    let operation = operation.map(
+        |(logical_store_id, application_responsibility, operation_id, payload_fingerprint)| {
+            ApplicationMessageOperation {
+                logical_store_id,
+                application_responsibility,
+                operation_id,
+                payload_fingerprint,
+            }
+        },
+    );
+    match backend
+        .insert_owned_message(
+            message,
+            operation.as_ref(),
+            &member.owner_instance_id,
+            member.lease_epoch,
+        )
+        .await
+    {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => {
+            self_demote_member(state, member, "sender lease no longer current");
+            Err(proto::error_response(
+                proto::ERROR_NOT_OWNER,
+                "sender lease no longer current",
+            ))
+        }
+        Err(e) => Err(proto::internal(format!("inserting message: {e:#}"))),
     }
 }
 

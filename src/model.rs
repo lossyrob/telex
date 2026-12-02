@@ -279,6 +279,14 @@ pub struct EpochClaimed {
     pub legacy_cutover: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StationHandoff {
+    pub old_instance: String,
+    pub new_instance: String,
+    pub lease_epoch: i64,
+    pub at_ms: i64,
+}
+
 /// Outcome of an epoch lease claim attempt.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]

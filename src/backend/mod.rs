@@ -9,6 +9,25 @@ use std::sync::Mutex;
 
 use crate::model::*;
 
+#[derive(Debug)]
+pub enum HandoffRefusal {
+    NotOwnerRole,
+    WrongGeneration,
+}
+
+impl fmt::Display for HandoffRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotOwnerRole => "handoff requires the PostgreSQL leases table owner role",
+            Self::WrongGeneration => {
+                "handoff refused: expected a different current owner at the specified epoch"
+            }
+        })
+    }
+}
+
+impl std::error::Error for HandoffRefusal {}
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "sqlite")]
@@ -196,6 +215,17 @@ impl WaitCandidate {
 
 #[async_trait]
 pub trait Backend: Send + Sync {
+    /// Operator-only compare-and-swap. Never fall back to an ordinary claim on mismatch.
+    async fn takeover_epoch(
+        &self,
+        address: &str,
+        old_instance: &str,
+        old_epoch: i64,
+        new_instance: &str,
+    ) -> Result<EpochClaimed>;
+
+    async fn last_handoff(&self, address: &str) -> Result<Option<StationHandoff>>;
+
     fn kind(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
     fn supports_wake_on_cc(&self) -> bool {
@@ -497,6 +527,15 @@ pub trait Backend: Send + Sync {
         Ok(false)
     }
     async fn insert_message(&self, m: &NewMessage) -> Result<MessageRow>;
+    /// Validate the sender lease and insert in one transaction. None means the
+    /// sender lost its generation before this write.
+    async fn insert_owned_message(
+        &self,
+        m: &NewMessage,
+        operation: Option<&ApplicationMessageOperation>,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<Option<MessageRow>>;
     async fn insert_application_message(
         &self,
         _message: &NewMessage,
