@@ -1771,14 +1771,26 @@ async fn recover_session(session: &str) -> Result<()> {
         return Ok(());
     }
     probe_local_bridge(session, &identity, &secret).await?;
-    // Refresh before bootstrap so the successor's first scan sees the new bridge. No
-    // Register or force-attach: a concurrent revocation wins under the finalize lock.
-    for intent in mine.iter().filter(|intent| needs_refresh(intent)) {
-        finalize_probed_intent(&store, &intent.id(), &identity, None)?;
+    // Nothing from the scan alone authorizes bootstrap: recheck admission under the
+    // binding lock. A lost race on one address doesn't invalidate a verified sibling.
+    let mut bootstrap_store = None;
+    let mut failures = Vec::new();
+    for intent in &mine {
+        match finalize_probed_intent(&store, &intent.id(), &identity, None) {
+            Ok(()) => {
+                bootstrap_store.get_or_insert(&intent.store_key);
+            }
+            Err(error) => failures.push(format!("{}: {error}", intent.address)),
+        }
     }
-    // The daemon is a singleton across stores; the handshake needs one real store key,
-    // not the hook shell's (possibly different) default profile.
-    crate::daemon::connect_or_spawn(&first.store_key).await?;
+    if let Some(key) = bootstrap_store {
+        crate::daemon::connect_or_spawn(key).await?;
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "bindings deferred: {}",
+        failures.join("; ")
+    );
     Ok(())
 }
 

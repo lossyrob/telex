@@ -326,7 +326,25 @@ def main():
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             wait_for(lambda: json.loads(read_identity_text(registry))["pid"] == node.pid,
                      "replacement bridge did not publish its new identity")
-            proof.telex(binary, recovery_env, "copilot", "session-start")
+            # Keep one sibling readable but unwritable through its actual per-intent
+            # lock. It must not authorize its own refresh or starve the healthy address.
+            import msvcrt
+            intents = Path(env["TELEX_RUN_DIR"]) / "intents"
+            sibling_path = next(p for p in intents.rglob("*.intent.json")
+                                if json.loads(read_identity_text(p))["address"] == "fixture:concurrent")
+            with open(str(sibling_path) + ".lock", "r+b") as held:
+                msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+                proof.telex(binary, recovery_env, "copilot", "session-start")
+                sibling = json.loads(proof.telex(binary, env, "--address", "fixture:concurrent", "status").stdout)
+                require(sibling["daemon_status_available"] and not sibling["daemon_member_present"],
+                        "one locked sibling blocked bootstrap or was incorrectly restored")
+                require(json.loads(read_identity_text(sibling_path))["producer"]["pid"] != node.pid,
+                        "locked sibling producer was replaced")
+                hook_log = Path(env["TELEX_RUN_DIR"]) / "copilot" / "hook-events.ndjson"
+                require(any(row.get("reason_code") == "recovery_deferred" and
+                            "fixture:concurrent" in row.get("detail", "") for row in
+                            map(json.loads, read_identity_text(hook_log).splitlines())),
+                        "locked sibling was not reported")
             def deferred():
                 nonlocal restored
                 restored = json.loads(proof.telex(binary, env, "--address", "fixture:existing", "status").stdout)
