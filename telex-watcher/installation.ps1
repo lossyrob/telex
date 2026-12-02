@@ -254,6 +254,17 @@ function Assert-Record($Record, [switch]$Installed) {
         $version.build_id -ne $Record.telexBuildId) {
         throw 'Telex must be the exact selected versioned binary in the recorded install root.'
     }
+    if (-not $Installed) {
+        $relativeWatcher = [IO.Path]::GetRelativePath(
+            (Join-Path $Record.installRoot 'versions'), $Record.watcherExecutable)
+        if (-not [IO.Path]::IsPathRooted($relativeWatcher) -and $relativeWatcher -ne '..' -and
+            -not $relativeWatcher.StartsWith("..$([IO.Path]::DirectorySeparatorChar)")) {
+            if (-not $version.install.ContainsKey('current_watcher') -or
+                $version.install.current_watcher -ne $Record.watcherExecutable) {
+                throw 'Watcher under versions must match the selected complete bundle metadata; complete the bundle or select a complete version before bootstrap.'
+            }
+        }
+    }
     $null = & $Record.telexExecutable copilot stall-detect --help
     if ($LASTEXITCODE -ne 0) { throw 'Telex lacks copilot stall-detect; use the existing upgrade surface.' }
     $watcherVersion = (& $Record.watcherExecutable --version) -join "`n"

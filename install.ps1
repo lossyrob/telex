@@ -61,19 +61,27 @@ try {
     $zip = Join-Path $tmp $asset
     Invoke-WebRequest -Headers $headers -Uri $url -OutFile $zip
 
-    # Best-effort checksum verification.
-    try {
-        $sumFile = "$zip.sha256"
-        Invoke-WebRequest -Headers $headers -Uri "$url.sha256" -OutFile $sumFile -ErrorAction Stop
-        $expected = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0].ToLower()
-        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-        if ($expected -ne $actual) { throw "checksum mismatch for $asset" }
-        Write-Host 'Checksum OK.'
-    } catch [System.Net.WebException] { } # no checksum published; skip
+    $sumFile = "$zip.sha256"
+    Invoke-WebRequest -Headers $headers -Uri "$url.sha256" -OutFile $sumFile -ErrorAction Stop
+    $expected = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0].ToLower()
+    $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    if ($expected -ne $actual) { throw "checksum mismatch for $asset" }
+    Write-Host 'Checksum OK.'
 
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
     $payload = Join-Path $tmp 'telex.exe'
-    & $payload --json upgrade --from $payload --version $tag --root $installRoot | Out-Null
+    $metadata = & $payload --json version --root $installRoot | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'downloaded Telex metadata probe failed' }
+    $bundled = $null -ne $metadata.version.install.PSObject.Properties['current_watcher']
+    if ($bundled) {
+        foreach ($member in @('telex.exe', 'telex-watcher.exe', 'bundle.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $tmp $member) -PathType Leaf)) {
+                throw "incomplete release bundle: missing $member"
+            }
+        }
+    }
+    $source = if ($bundled) { $tmp } else { $payload }
+    & $payload --json upgrade --from $source --version $tag --root $installRoot --force | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "downloaded telex $tag could not run the versioned installer; install a newer release or use cargo install"
     }
@@ -81,6 +89,12 @@ try {
     Write-Host ""
     Write-Host "Installed telex $tag under $installRoot"
     Write-Host "Launcher: $binDir\telex.exe"
+    if ($bundled) {
+        Write-Host "Watcher files: $installRoot\versions\$tag\watcher\telex-watcher.exe"
+        Write-Host "Watcher runtime setup/cutover remains explicit; see the Watcher installation guide."
+    } else {
+        Write-Host 'Legacy release: Telex only; no Watcher bundle installed.'
+    }
 
     # Add to the user PATH if it is not already there.
     if ($env:TELEX_NO_MODIFY_PATH -ne '1') {

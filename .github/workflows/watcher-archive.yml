@@ -64,6 +64,9 @@ jobs:
           Copy-Item target\x86_64-pc-windows-msvc\release\telex.exe package\telex.exe
           Copy-Item target\x86_64-pc-windows-msvc\release\telex-watcher.exe package\telex-watcher.exe
           Copy-Item LICENSE package\LICENSE
+          python tests/release_bundle.py --binary-directory package `
+            --target x86_64-pc-windows-msvc --source-sha "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { throw "Verified archive bundle manifest generation failed" }
           $archive = "telex-ci-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path package\* -DestinationPath "dist\$archive"
           $hash = (Get-FileHash "dist\$archive" -Algorithm SHA256).Hash.ToLowerInvariant()

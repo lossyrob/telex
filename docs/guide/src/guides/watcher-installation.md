@@ -1,8 +1,8 @@
 # Install and launch Watcher
 
-Watcher is a separate per-user process. Windows x86_64 release archives include
-Watcher; Linux and macOS require a trusted source build with its adjacent process
-guard. Native SQLite/PostgreSQL runtime coverage is not a clean-host field-soak
+Watcher is a separate per-user process. Telex release bundles install it on
+Windows x64/ARM64, Linux x64 and macOS Apple Silicon/Intel; Unix bundles include
+the matching adjacent process guard. Native SQLite/PostgreSQL runtime coverage is not a clean-host field-soak
 or universal App acceptance claim. This procedure
 creates a discoverable installation record, then starts the ordinary runtime.
 It requires **PowerShell 7.4 or newer**. It does not install a service or restart
@@ -36,12 +36,18 @@ Choose and record the exact trusted binaries before running bootstrap:
   the exact selected versioned executable from `telex --json version --root
   <root>` (`version.install.current_binary`), not the mutable `bin` launcher.
   `copilot stall-detect --help` must succeed for session-group monitoring.
-- Obtain **Watcher** from the Windows x86_64 release archive, or build it
-  from a trusted pinned checkout, and retain its executable
-  outside `target` so subsequent builds cannot replace a running binary. Watcher
-  is included in that Windows archive, but not installed by the single-binary
-  Telex installer. ARM/macOS archives omit Watcher. Record the source/archive
-  commit and build command with your operational evidence.
+- Read **Watcher** from `version.install.current_watcher` in that same JSON
+  response. It names the verified selected bundle's immutable
+  `versions/<tag>/watcher/telex-watcher(.exe)` path. A null value means no complete
+  bundle, even if a leftover directory exists. Never search PATH or pin an
+  unpublished directory. From published RC3, invoke
+  `telex upgrade --version v0.3.0-rc.4` twice through the installed launcher:
+  the old updater installs only Telex, then the successor completes the bundle.
+  Bootstrap starts only after `current_watcher` is non-null.
+- Alternatively build Watcher from a trusted pinned checkout and retain it
+  outside `target` and outside the Telex versions tree, so later builds cannot
+  replace a running binary. Record the source/archive commit and build command
+  with your operational evidence.
 - On **Linux and macOS**, also retain the executable `watcher_process_guard` from that
   same build in the **same directory** as the retained Watcher. This existing
   containment helper is required to execute detectors. Bootstrap refuses a
@@ -301,9 +307,14 @@ state move before registering on the candidate; never copy a live registry or di
 procedure does not infer a registry/state migration. A new empty registry does
 not preserve an old watch's recurrence history.
 
-At upgrade or rollback, retain, copy, verify and swap Watcher and its Linux guard
-as one same-build pair in a separate directory. Preserve the previous pair for
-reversal; never leave a new Watcher beside an old guard or replace a running pair.
+At upgrade or rollback, retain Watcher and its Unix guard as one same-build set.
+Bundled versions already provide separate immutable directories; source copies
+must preserve that adjacency themselves. Never mix a new Watcher with an old
+guard or replace a running member. Telex rollback selects an existing complete
+bundle, or a valid legacy Telex-only version without inventing a Watcher.
+Ordinary bundle-aware `gc` retains both old and new bundles even with `--force`.
+For explicit named cleanup and the **pre-bundle/RC3 gc hazard**, follow the
+[operating guide](operating.md#retain-and-remove-a-bundled-version).
 
 For a forward upgrade that preserves the existing registry, stop its exact owner
 and preserve an owner-only compatible registry snapshot, the old executable(s),

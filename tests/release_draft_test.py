@@ -67,6 +67,7 @@ class DraftTests(unittest.TestCase):
         self.json(".github/plugin/marketplace.json", {"metadata": {"version": "0.3.0-rc.3"},
                   "plugins": [{"name": "telex", "version": "0.3.0-rc.3"}]})
         self.write("docs/releases/v0.3.0-rc.3.md", "Required cautions\n")
+        self.write("telex-watcher/installation.ps1", "fixture bootstrap")
         for module in draft.MODULES:
             self.write("copilot/bridge/" + module, "source for " + module)
         self.binary = b"binary " + b" ".join((self.root / "copilot/bridge" / m).read_bytes() for m in draft.MODULES)
@@ -114,8 +115,11 @@ class DraftTests(unittest.TestCase):
         name = f"telex-{self.args.tag}-{target}" + (".zip" if "windows" in target else ".tar.gz")
         archive = self.args.dist / name
         members = {"telex.exe" if "windows" in target else "telex": self.binary, "LICENSE": b"license"}
-        if target == draft.TARGETS[0]:
-            members["telex-watcher.exe"] = b"watcher"
+        members["telex-watcher.exe" if "windows" in target else "telex-watcher"] = b"watcher"
+        if "windows" not in target:
+            members["watcher_process_guard"] = b"guard"
+        bundle = draft.release_bundle.manifest(members, target, self.args.source_sha)
+        members["bundle.json"] = json.dumps(bundle).encode()
         if "windows" in target:
             with zipfile.ZipFile(archive, "w") as package:
                 for path, data in members.items():
@@ -136,6 +140,32 @@ class DraftTests(unittest.TestCase):
             "binary": {"version": {"build_id": self.args.source_sha, "package_version": "0.3.0-rc.3"}},
         })
         self.json(base + "release-proof.json", self.proof(target))
+        self.json(base + "bundled-install-proof.json", {
+            "status": "passed", "source_sha": self.args.source_sha, "target": target,
+            "candidate": {"sha256": draft.sha(archive.read_bytes()),
+                          "sidecar_sha256": draft.sha((archive.with_name(name + ".sha256")).read_bytes()),
+                          "bundle": bundle},
+            "cleanup": [{"fixture_root": "fixture", "removed": True}],
+            "proofs": [{"scenario": value} for value in (
+                "fresh-bundle-install", "legacy-completion", "bundled-upgrade-pinned-runtime",
+                "bundle-retention-and-rollback")],
+            "rc3": {"source_sha": "63caf6bb1339e4066886982554af2c2103f09854",
+                    "first_hop": {"watcher_absent": True},
+                    "forced_old_same_tag": {"status": "already_current"},
+                    "completion": {"status": "bundle_completed"},
+                    "entrypoint_selected_successor": True,
+                    "completion_preserved_selected_files": True,
+                    "fixture_bindings": {"TELEX_HOME": "fixture/home", "TELEX_INSTALL_ROOT": "fixture/install"},
+                    "selected_successor": {"current_binary": "fixture/install/versions/candidate/telex.exe"},
+                    "same_root_bootstrap": {
+                        "verified": True, "preflight": True,
+                        "companion_sha256": draft.sha(b"fixture bootstrap"),
+                        "record": {"configRoot": "fixture/home", "installRoot": "fixture/install",
+                                   "telexExecutable": "fixture/install/versions/candidate/telex.exe",
+                                   "telexBuildId": self.args.source_sha,
+                                   "watcherSha256": draft.sha(b"watcher"),
+                                   "verificationToolSha256": draft.sha(b"fixture bootstrap")}}},
+        })
         if "windows" in target:
             self.json(base + "native-file-observer.json", {"status": "passed", "tests_run": 4, "skipped": 0})
             self.json(base + "bridge-windows.json", {
@@ -175,6 +205,21 @@ class DraftTests(unittest.TestCase):
         result = draft.finalize(self.client, self.args, "b" * 40)
         self.assertEqual(result["release_id"], 42)
         self.assertEqual(self.client.patches, [{"draft": False, "prerelease": True, "make_latest": "false"}])
+
+    def test_rc3_bootstrap_must_verify_the_same_root_build_payload_and_tool(self):
+        path = self.args.evidence / f"release-evidence-{draft.TARGETS[0]}" / "bundled-install-proof.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        for field in ("verified", "configRoot", "telexBuildId", "watcherSha256", "verificationToolSha256"):
+            with self.subTest(field=field):
+                proof = copy.deepcopy(original)
+                bootstrap = proof["rc3"]["same_root_bootstrap"]
+                if field == "verified":
+                    bootstrap[field] = False
+                else:
+                    bootstrap["record"][field] = "different"
+                path.write_text(json.dumps(proof), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "RC3 same-root"):
+                    draft.local_manifest(self.args, "b" * 40)
 
     def test_missing_extra_duplicate_incomplete_and_tampered_assets_never_publish(self):
         original = copy.deepcopy(self.client.assets)
