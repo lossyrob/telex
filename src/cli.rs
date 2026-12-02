@@ -861,12 +861,14 @@ fn parse_watch_pid(raw: &str) -> std::result::Result<WatchPidSpec, String> {
             return Ok(WatchPidSpec {
                 pid: parse_pid(b)?,
                 role,
+                binding_lifetime: false,
             });
         }
         if let Ok(role) = parse_role(b) {
             return Ok(WatchPidSpec {
                 pid: parse_pid(a)?,
                 role,
+                binding_lifetime: false,
             });
         }
         return Err(format!(

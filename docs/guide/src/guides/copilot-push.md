@@ -312,6 +312,8 @@ If startup runs before bridge discovery, the enabled turn-stop drain retries.
 Neither hook creates a binding from bridge files alone or overrides a detach
 or a recorded session end. A binding withdrawn at shutdown needs an explicit,
 authorized `copilot resume` with its original backend and options.
+When the turn-complete hook binds attendance to a Windows bridge host, loss of
+that process releases the station lease without withdrawing its push intent.
 While the App session is unloaded it cannot accept pushed turns; after resume,
 check `--address <addr> --json status` for this session's `attended_push` member.
 A loaded bridge alone is not attendance. Check `session_recovery` events in

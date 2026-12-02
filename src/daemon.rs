@@ -608,6 +608,7 @@ struct WatchPidRecord {
     pid: u32,
     start_time: Option<u64>,
     role: WatchPidRole,
+    binding_lifetime: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1808,6 +1809,7 @@ impl WatchPidRecord {
         WatchPidStatus {
             pid: self.pid,
             role: self.role,
+            binding_lifetime: self.binding_lifetime,
             alive: crate::session_watch::process_alive_with_start_time(self.pid, self.start_time),
             start_time: self.start_time,
         }
@@ -4478,6 +4480,12 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             continue;
         }
         if let Some(reason) = watch_pid_reap_reason(&member.watch_pids) {
+            if member.watch_pids.iter().all(|watch| watch.binding_lifetime) {
+                if let Err(detail) = release_unloaded_binding(&state, &member).await {
+                    state.push_recent_error("BindingLifetime", detail);
+                }
+                continue;
+            }
             let _ = end_session_members(
                 state.clone(),
                 member.store_key.clone(),
@@ -4581,6 +4589,41 @@ fn watch_pid_reap_reason(watch_pids: &[WatchPidRecord]) -> Option<String> {
     None
 }
 
+async fn release_unloaded_binding(
+    state: &DaemonState,
+    observed: &MemberRecord,
+) -> std::result::Result<(), String> {
+    let (store, session, address) = (&observed.store_key, &observed.session_id, &observed.address);
+    let _admission = state
+        .admit_binding(store, session, address, reconcile::TEARDOWN_DEADLINE)
+        .await?;
+    let Some(current) = state.get_member(store, session, address) else {
+        return Ok(());
+    };
+    if current.idle
+        || current.watch_pids.is_empty()
+        || !current
+            .watch_pids
+            .iter()
+            .all(|watch| watch.binding_lifetime)
+        || watch_pid_reap_reason(&current.watch_pids).is_none()
+    {
+        return Ok(());
+    }
+    // Unlike an explicit session end, unload must not write a detach tombstone
+    // or revoke the intent. Reconciliation still has to verify a live producer.
+    let backend = state
+        .backend_for(store)
+        .await
+        .map_err(|e| format!("unload {address}: {e:?}"))?;
+    backend
+        .release_epoch_lease(address, &current.owner_instance_id, current.lease_epoch)
+        .await
+        .map_err(|e| format!("unload {address}: {e}"))?;
+    state.remove_member_if_current(&current);
+    Ok(())
+}
+
 fn capture_watch_pids(watch_pids: Vec<WatchPidSpec>) -> Vec<WatchPidRecord> {
     watch_pids
         .into_iter()
@@ -4589,6 +4632,7 @@ fn capture_watch_pids(watch_pids: Vec<WatchPidSpec>) -> Vec<WatchPidRecord> {
             pid: watch.pid,
             start_time: crate::session_watch::capture_process_start_time(watch.pid),
             role: watch.role,
+            binding_lifetime: watch.binding_lifetime,
         })
         .collect()
 }
@@ -14793,6 +14837,7 @@ mod p3_tests {
                 WatchPidSpec {
                     pid: 2_000_000_000,
                     role: WatchPidRole::Anchor,
+                    binding_lifetime: false,
                 },
             ];
         }

@@ -265,9 +265,26 @@ def main():
         require(snapshot(unbound_extension) == before and unbound_registry.exists() and unbound_node.poll() is None,
                 "unbound installer producer was removed on refusal")
         report["proofs"].append({"scenario": "installer-unbound-refusal-preserved"})
+        # Model a single-process bridge host: the fixture runner itself must not be the
+        # watched parent. Use the actual turn-end adapter before killing the watched PID.
+        finalized("fixture:withdrawn")
+        proof.telex(binary, env, "--address", "fixture:withdrawn", "copilot", "detach", "--session", session)
+        watch_registry = json.loads(read_identity_text(registry))
+        watch_registry["lifecyclePid"] = node.pid
+        registry.write_text(json.dumps(watch_registry), encoding="utf-8")
+        completion = subprocess.run(
+            [str(binary), "--json", "copilot", "session-end"], env=env, cwd=root,
+            input=json.dumps({"sessionId": session, "reason": "complete"}), capture_output=True,
+            text=True, timeout=15, check=True)
+        require(json.loads(completion.stdout)["bridge_lifecycle_pid"] == node.pid,
+                "turn completion did not bind the fixture host")
+        predecessor = json.loads(proof.telex(binary, env, "daemon", "status").stdout)["instance_id"]
         # Oversized/non-regular registries refuse before matching module/binding mutation.
         node.terminate()
         node.wait(timeout=10)
+        wait_for(lambda: not json.loads(proof.telex(binary, env, "--address", "fixture:existing",
+                                                    "status").stdout)["daemon_member_present"],
+                 "heartbeat did not release unloaded attendance", interval=1)
         original = registry.read_bytes()
         binding_bytes = registry.with_name(session + ".bindings.json").read_bytes()
         for label in ("oversized", "directory"):
@@ -319,6 +336,8 @@ def main():
             wait_for(deferred, "resumed busy bridge never deferred the queued message", timeout=90, interval=1)
             require(restored["station_health"] == "attended_push" and restored["push_registered"],
                     "hook failed to restore push attendance")
+            withdrawn = json.loads(proof.telex(binary, env, "--address", "fixture:withdrawn", "status").stdout)
+            require(not withdrawn["daemon_member_present"], "session-start undid explicit detach")
             marker.touch()
             wait_for(lambda: "FIXTURE_IDLE" in log_path.read_text(errors="replace"), "SDK fixture did not end turn")
             drained = json.loads(proof.telex(binary, recovery_env, "copilot", "drain").stdout)
@@ -330,7 +349,7 @@ def main():
             records = [json.loads(line) for line in read_identity_text(history).splitlines()]
             successor = next(row for row in records if row["instance_id"] == restored["lease"]["owner_instance_id"])
             gap = successor["previous_without_recorded_exit"]
-            require(gap["instance_id"] == down["lease"]["owner_instance_id"]
+            require(gap["instance_id"] == predecessor
                     and 0 < gap["last_observation_ms"] <= successor["at_ms"],
                     "successor failed to identify its abruptly terminated predecessor")
             report["proofs"].append({"scenario": "simulated-app-idle-unload", "queued_push": True,

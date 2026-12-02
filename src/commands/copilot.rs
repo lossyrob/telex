@@ -2775,8 +2775,8 @@ async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
     // Copilot App emits sessionEnd(reason=complete) whenever a turn finishes and the durable App
     // session becomes idle. One-shot CLI runs also use `complete`, so reason alone is insufficient.
     // A live bridge proves the session can still receive turns; refresh every member with that
-    // exact bridge process as an anchor. App attendance remains live, while a true CLI/App teardown
-    // kills the bridge and the daemon's ordinary watch-pid reaper ends the session.
+    // exact host process as an anchor. On Windows this host can unload and return, so losing
+    // the anchor releases attendance but does not end the durable session.
     if reason.as_deref() == Some("complete") {
         if let Some(lifecycle_pid) = live_bridge_lifecycle_pid(&session) {
             match bind_session_to_bridge_lifecycle(ctx, &session, lifecycle_pid).await {
@@ -2813,6 +2813,14 @@ async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
                     ));
                     bridge_watch_failure = Some(e);
                 }
+            }
+            if cfg!(windows) {
+                // A failed watch refresh is not evidence that the durable session ended.
+                print_json(
+                    &serde_json::json!({"session_end": false, "session_id": session,
+                    "outcome": "bridge_watch_failed", "detail": bridge_watch_failure}),
+                );
+                return Ok(0);
             }
         }
     }
@@ -3315,6 +3323,14 @@ async fn bind_session_to_bridge_lifecycle(
     let store_key = ctx.store_key().map_err(|e| e.to_string())?;
     let (mut client, cap) = connect_existing_with_cap(&store_key).await?;
     let status = daemon_status(&mut client, &store_key, &cap.admin_cap).await?;
+    if cfg!(windows)
+        && !status
+            .capabilities
+            .iter()
+            .any(|c| c == crate::daemon_ipc::CAP_BINDING_LIFETIME)
+    {
+        return Err("daemon does not support resumable binding lifetime; update it before binding the bridge host".into());
+    }
     let members = active_session_members(&status, &store_key, session);
     let mut bound = 0usize;
     for member in members {
@@ -3330,7 +3346,10 @@ async fn bind_session_to_bridge_lifecycle(
                 description: member.description,
                 scope: member.scope,
                 tags: member.tags,
-                watch_pids: vec![WatchPidSpec::anchor(lifecycle_pid)],
+                watch_pids: vec![WatchPidSpec {
+                    binding_lifetime: cfg!(windows),
+                    ..WatchPidSpec::anchor(lifecycle_pid)
+                }],
                 replace_watch_pids: true,
                 recovery: false,
                 on_deliver: None,
@@ -3356,10 +3375,9 @@ async fn bind_session_to_bridge_lifecycle(
     let verified = active_session_members(&verified_status, &store_key, session)
         .iter()
         .filter(|member| {
-            member
-                .watch_pids
-                .iter()
-                .any(|watch| watch.pid == lifecycle_pid)
+            member.watch_pids.iter().any(|watch| {
+                watch.pid == lifecycle_pid && (!cfg!(windows) || watch.binding_lifetime)
+            })
         })
         .count();
     if verified != bound {
