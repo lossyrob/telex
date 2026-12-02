@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,12 +10,20 @@ pub struct PgLatencyProxy {
     pub port: u16,
     delay_ms: Arc<AtomicU64>,
     connect_delay_ms: Arc<AtomicU64>,
-    drop_reply_port: Arc<AtomicU16>,
     task: JoinHandle<std::io::Result<()>>,
 }
 
 impl PgLatencyProxy {
     pub async fn start(host: String, port: u16) -> Self {
+        Self::listen(host, port, false).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn plaintext_commit_fault(host: String, port: u16) -> Self {
+        Self::listen(host, port, true).await
+    }
+
+    async fn listen(host: String, port: u16, commit_fault: bool) -> Self {
         assert!(
             host == "localhost"
                 || host
@@ -29,8 +37,6 @@ impl PgLatencyProxy {
         let delay = delay_ms.clone();
         let connect_delay_ms = Arc::new(AtomicU64::new(0));
         let connect_delay = connect_delay_ms.clone();
-        let drop_reply_port = Arc::new(AtomicU16::new(0));
-        let fault = drop_reply_port.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -40,18 +46,20 @@ impl PgLatencyProxy {
                         let host = host.clone();
                         let delay = delay.clone();
                         let connect_delay = connect_delay.load(Ordering::SeqCst);
-                        let fault = fault.clone();
                         connections.spawn(async move {
                             if connect_delay != 0 {
                                 tokio::time::sleep(Duration::from_millis(connect_delay)).await;
                             }
                             let server = TcpStream::connect((host.as_str(), port)).await?;
-                            let port = server.local_addr()?.port();
                             client.set_nodelay(true)?;
                             server.set_nodelay(true)?;
                             let (cr, cw) = client.into_split();
                             let (sr, sw) = server.into_split();
-                            tokio::try_join!(pipe(cr, sw, delay.clone(), None), pipe(sr, cw, delay, Some((port, fault))))?;
+                            if commit_fault {
+                                tokio::try_join!(pipe(cr, sw, delay), forward_until_marked_commit(sr, cw))?;
+                            } else {
+                                tokio::try_join!(pipe(cr, sw, delay.clone()), pipe(sr, cw, delay))?;
+                            }
                             Ok::<_, std::io::Error>(())
                         });
                     }
@@ -70,7 +78,6 @@ impl PgLatencyProxy {
             port: local_port,
             delay_ms,
             connect_delay_ms,
-            drop_reply_port,
             task,
         }
     }
@@ -86,12 +93,6 @@ impl PgLatencyProxy {
     pub fn set_connect_delay(&self, ms: u64) {
         self.connect_delay_ms.store(ms, Ordering::SeqCst);
     }
-
-    #[allow(dead_code)]
-    pub fn drop_next_server_reply(&self, client_port: u16) {
-        assert_ne!(client_port, 0);
-        self.drop_reply_port.store(client_port, Ordering::SeqCst);
-    }
 }
 
 impl Drop for PgLatencyProxy {
@@ -104,7 +105,6 @@ async fn pipe(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     delay: Arc<AtomicU64>,
-    fault: Option<(u16, Arc<AtomicU16>)>,
 ) -> std::io::Result<()> {
     let mut bytes = vec![0; 65536];
     loop {
@@ -112,17 +112,45 @@ async fn pipe(
         if size == 0 {
             return writer.shutdown().await;
         }
-        if fault.as_ref().is_some_and(|(port, target)| {
-            target
-                .compare_exchange(*port, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        }) {
-            return Err(std::io::ErrorKind::ConnectionAborted.into());
-        }
         let ms = delay.load(Ordering::SeqCst);
         if ms != 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
+
         writer.write_all(&bytes[..size]).await?;
     }
+}
+
+// Only used on sslmode=disable connections. Arm on the deferred trigger's
+// NoticeResponse, then withhold its CommandComplete, not an earlier packet.
+async fn forward_until_marked_commit(
+    reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut tag = [0];
+    let mut body = Vec::new();
+    let mut armed = false;
+    while reader.read(&mut tag).await? != 0 {
+        let len = reader.read_u32().await?;
+        if !(4..=16_777_216).contains(&len) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        body.resize((len - 4) as usize, 0);
+        reader.read_exact(&mut body).await?;
+        if tag == *b"N"
+            && body
+                .split(|&b| b == 0)
+                .any(|field| field == b"Mtelex-test-drop-commit")
+        {
+            armed = true;
+        }
+        if armed && tag == *b"C" && body == b"COMMIT\0" {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        writer.write_all(&tag).await?;
+        writer.write_u32(len).await?;
+        writer.write_all(&body).await?;
+    }
+    writer.shutdown().await
 }
