@@ -7695,6 +7695,13 @@ async fn ack_message_inner(
                 drain_intents: None,
             }
         }
+        #[cfg(feature = "postgres")]
+        Err(e) if e.is::<crate::backend::postgres::AckCommitUnconfirmed>() => {
+            proto::error_response(
+                proto::ERROR_ACK_COMMIT_UNCONFIRMED,
+                format!("acking message {message_id}: {e:#}"),
+            )
+        }
         Err(e) => proto::unsupported(format!("acking message {message_id}: {e:#}")),
     }
 }

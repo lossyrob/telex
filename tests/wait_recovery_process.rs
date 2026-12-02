@@ -617,6 +617,66 @@ async fn postgres_ack_process_distinguishes_rollback_from_slow_commit() {
         "already-consumed"
     );
     proxy.set_delay(0);
+    // Keep CLI IPC intact. Hold a deferred trigger inside COMMIT, then cut
+    // only that database connection as its next server response arrives.
+    fixture.run(
+        "command",
+        &["send", "--to", "addr:pull", "--body", "lose commit reply"],
+        0,
+    );
+    let third: i64 = control
+        .query_one(
+            "SELECT id FROM messages WHERE body='lose commit reply'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    control
+        .batch_execute(&format!(
+            "DROP TRIGGER ack_fault ON deliveries;
+        CREATE CONSTRAINT TRIGGER ack_fault AFTER UPDATE ON deliveries
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ack_fault();
+        SELECT pg_advisory_lock({key})"
+        ))
+        .await
+        .unwrap();
+    let mut command = fixture.command(
+        "command",
+        &Fixture::args(&["ack", "--id", &third.to_string()]),
+    );
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let client = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let port: i32 = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(row) = control.query_opt("SELECT client_port FROM pg_stat_activity
+                WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)) AND upper(query) LIKE 'COMMIT%'", &[]).await.unwrap() {
+                break row.get(0);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("deferred ack trigger blocked in COMMIT");
+    proxy.drop_next_server_reply(port.try_into().unwrap());
+    control
+        .batch_execute("SELECT pg_advisory_unlock_all()")
+        .await
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(25), client.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["delivery_outcome"],
+        "already-consumed"
+    );
     fixture.stop();
     proxy.assert_running();
     control

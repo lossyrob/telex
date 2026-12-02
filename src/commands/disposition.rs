@@ -202,7 +202,15 @@ async fn ack_attempts<C: AckConnector>(
         )
         .await
         .map_err(|_| anyhow!("ack request/response timed out after {ACK_REQUEST_TIMEOUT:?}"))
-        .and_then(|result| result.context("ack request/response"));
+        .and_then(|result| result.context("ack request/response"))
+        .and_then(|response| match response {
+            Response::Error { code, message, .. }
+                if code == crate::daemon_ipc::ERROR_ACK_COMMIT_UNCONFIRMED =>
+            {
+                Err(anyhow!("{code}: {message}"))
+            }
+            response => Ok(response),
+        });
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -680,6 +688,23 @@ mod tests {
         assert!(err
             .to_string()
             .contains("retry: ack request/response timed out"));
+        assert_eq!(connector.request_ops(), ["ack", "ack"]);
+    }
+
+    #[tokio::test]
+    async fn two_unconfirmed_database_commits_remain_unknown() {
+        let unconfirmed = || {
+            vec![ScriptAction::Response(crate::daemon_ipc::error_response(
+                crate::daemon_ipc::ERROR_ACK_COMMIT_UNCONFIRMED,
+                "lost COMMIT reply",
+            ))]
+        };
+        let mut connector = ScriptConnector::new()
+            .client(unconfirmed())
+            .client(unconfirmed());
+        let error = ack_loop(&mut connector, &cfg()).await.unwrap_err();
+        assert!(error.is::<AckOutcomeUnknown>());
+        assert!(error.to_string().contains("lost COMMIT reply"));
         assert_eq!(connector.request_ops(), ["ack", "ack"]);
     }
 

@@ -79,6 +79,7 @@ pub const ERROR_NOT_RUNNING: &str = "DaemonNotRunning";
 pub const ERROR_INTERNAL: &str = "Internal";
 pub const ERROR_NEEDS_ATTACH: &str = "NeedsAttach";
 pub const ERROR_AMBIGUOUS: &str = "Ambiguous";
+pub const ERROR_ACK_COMMIT_UNCONFIRMED: &str = "AckCommitUnconfirmed";
 pub const ERROR_UNSUPPORTED: &str = "Unsupported";
 pub const ERROR_NOT_OWNER: &str = "NotOwner";
 pub const ERROR_COLLISION: &str = "Collision";
