@@ -221,10 +221,28 @@ pub struct DetachArgs {
 
 #[derive(Subcommand)]
 pub enum StationCmd {
+    /// Operator recovery: transfer the specified foreign lease generation to this daemon.
+    Takeover(StationTakeoverArgs),
     /// Show this session's attended addresses and waiter state.
     Status(StationStatusArgs),
     /// Stop this session's station: release membership and drain its live waiters.
     Stop(StationStopArgs),
+}
+
+#[derive(Args)]
+pub struct StationTakeoverArgs {
+    /// Current owner_instance_id from address status.
+    #[arg(long)]
+    pub from_instance: String,
+    /// Current lease_epoch from address status.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    pub from_epoch: i64,
+    /// Session to attend the station after the transfer (not an authorization credential).
+    #[arg(long, env = "TELEX_SESSION_ID")]
+    pub session: Option<String>,
+    /// Bind the new pull station to its long-lived session process.
+    #[arg(long, env = "TELEX_SESSION_PID", value_parser = clap::value_parser!(u32).range(1..))]
+    pub session_pid: Option<u32>,
 }
 
 #[derive(Args)]

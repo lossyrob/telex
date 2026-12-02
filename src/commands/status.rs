@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 
 use crate::cli::Ctx;
-use crate::daemon_ipc::{DaemonStatus, Request, Response, ERROR_UNAUTHORIZED};
+use crate::daemon_ipc::{DaemonStatus, MemberStatus, Request, Response, ERROR_UNAUTHORIZED};
 use crate::identity::optional_session_id;
 use crate::output::emit;
 
@@ -32,6 +32,7 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
             .occupancy(&addr, ctx.cfg.liveness_window_secs)
             .await?;
         let lease = backend.get_lease(&addr).await?;
+        info["last_handoff"] = serde_json::to_value(backend.last_handoff(&addr).await?)?;
         let daemon_status = daemon_detail(ctx).await?;
         daemon_status_unavailable = daemon_status.is_none();
         let daemon_members = daemon_status
@@ -72,38 +73,12 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
             })
             .cloned()
             .collect();
-        let deaf_warn = daemon_members.iter().any(|member| member.deaf_warn);
         let daemon_member_present = !daemon_members.is_empty();
         info["address"] = serde_json::json!(addr);
         info["occupancy"] = serde_json::to_value(&occ)?;
         info["durable_lease_live"] = serde_json::json!(occ.occupied);
         info["daemon_member_present"] = serde_json::json!(daemon_member_present);
-        if daemon_member_present {
-            info["station_health"] = serde_json::json!(daemon_members[0].station_health);
-            info["delivery_mode"] = serde_json::json!(daemon_members[0].delivery_mode);
-            info["health_detail"] = serde_json::json!(daemon_members[0].health_detail);
-            info["pending_unconsumed_count"] =
-                serde_json::json!(daemon_members[0].pending_unconsumed_count);
-            info["live_waiters_count"] = serde_json::json!(daemon_members[0].live_waiters_count);
-            info["unattended_since_ms"] = serde_json::json!(daemon_members[0].unattended_since_ms);
-            info["unattended_for_ms"] = serde_json::json!(daemon_members[0].unattended_for_ms);
-            info["deaf_since_ms"] = serde_json::json!(daemon_members[0].deaf_since_ms);
-            info["deaf_for_ms"] = serde_json::json!(daemon_members[0].deaf_for_ms);
-            info["deaf_warn"] = serde_json::json!(deaf_warn);
-            info["push_registered"] = serde_json::json!(daemon_members[0].push_registered);
-            info["push_delivery"] = serde_json::json!(daemon_members[0].push_delivery);
-            info["push_wake_on_cc"] = serde_json::json!(daemon_members[0].push_wake_on_cc);
-            info["push_deferred_count"] = serde_json::json!(daemon_members[0].push_deferred_count);
-            info["push_suppressed_count"] =
-                serde_json::json!(daemon_members[0].push_suppressed_count);
-            info["watch_pids"] = serde_json::to_value(&daemon_members[0].watch_pids)?;
-            info["last_waiter_outcome"] = serde_json::json!(daemon_members[0].last_waiter_outcome);
-            info["last_waiter_exit_code"] =
-                serde_json::json!(daemon_members[0].last_waiter_exit_code);
-            info["last_waiter_detail"] =
-                serde_json::json!(daemon_members[0].last_waiter_detail.clone());
-            info["last_waiter_pid"] = serde_json::json!(daemon_members[0].last_waiter_pid);
-        }
+        project_attendance(&mut info, occ.occupied, lease.as_ref(), &daemon_members);
         info["lease"] = serde_json::to_value(&lease)?;
         info["daemon_members"] = serde_json::to_value(&daemon_members)?;
         info["foreign_members"] = serde_json::to_value(&foreign_members)?;
@@ -131,12 +106,6 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         info["live_intent_missing_member"] = serde_json::json!(station_intents
             .iter()
             .any(|intent| !intent.has_member && intent.state.is_recoverable()));
-        info["member_missing_live_producer"] =
-            serde_json::json!(daemon_members.iter().any(|member| member.push_registered
-                && matches!(
-                    member.push_delivery,
-                    crate::daemon_ipc::PushDeliveryHealth::StaleAccepted
-                )));
         info["intent_protocol_incompatible"] =
             serde_json::json!(station_intents.iter().any(|intent| matches!(
                 intent.state,
@@ -177,6 +146,18 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         }
         if let Some(line) = daemon_members_line(daemon_status_unavailable, &info) {
             println!("{line}");
+        }
+        if let Some(binding) = info["session_binding"].as_str() {
+            println!("session_binding {binding}");
+        }
+        if let Some(handoff) = info["last_handoff"].as_object() {
+            println!(
+                "last_handoff {} -> {} epoch={} at_ms={}",
+                handoff["old_instance"],
+                handoff["new_instance"],
+                handoff["lease_epoch"],
+                handoff["at_ms"]
+            );
         }
         if let Some(intents) = info.get("station_intents").and_then(|v| v.as_array()) {
             for intent in intents {
@@ -283,6 +264,50 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         }
     });
     Ok(0)
+}
+
+fn project_attendance(
+    info: &mut serde_json::Value,
+    occupied: bool,
+    lease: Option<&crate::model::LeaseRow>,
+    members: &[MemberStatus],
+) {
+    let current = members.iter().find(|m| {
+        lease.is_some_and(|l| {
+            l.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
+                && l.lease_epoch == Some(m.lease_epoch)
+        })
+    });
+    info["session_binding"] = serde_json::json!(if !occupied {
+        "inactive"
+    } else {
+        current.map_or("unknown", MemberStatus::session_binding)
+    });
+    info["member_missing_live_producer"] = serde_json::json!(current
+        .is_some_and(|m| m.push_registered
+            && m.push_delivery == crate::daemon_ipc::PushDeliveryHealth::StaleAccepted));
+    if let Some(m) = current {
+        info["station_health"] = serde_json::json!(m.station_health);
+        info["delivery_mode"] = serde_json::json!(m.delivery_mode);
+        info["health_detail"] = serde_json::json!(m.health_detail);
+        info["pending_unconsumed_count"] = serde_json::json!(m.pending_unconsumed_count);
+        info["live_waiters_count"] = serde_json::json!(m.live_waiters_count);
+        info["unattended_since_ms"] = serde_json::json!(m.unattended_since_ms);
+        info["unattended_for_ms"] = serde_json::json!(m.unattended_for_ms);
+        info["deaf_since_ms"] = serde_json::json!(m.deaf_since_ms);
+        info["deaf_for_ms"] = serde_json::json!(m.deaf_for_ms);
+        info["deaf_warn"] = serde_json::json!(m.deaf_warn);
+        info["push_registered"] = serde_json::json!(m.push_registered);
+        info["push_delivery"] = serde_json::json!(m.push_delivery);
+        info["push_wake_on_cc"] = serde_json::json!(m.push_wake_on_cc);
+        info["push_deferred_count"] = serde_json::json!(m.push_deferred_count);
+        info["push_suppressed_count"] = serde_json::json!(m.push_suppressed_count);
+        info["watch_pids"] = serde_json::json!(m.watch_pids);
+        info["last_waiter_outcome"] = serde_json::json!(m.last_waiter_outcome);
+        info["last_waiter_exit_code"] = serde_json::json!(m.last_waiter_exit_code);
+        info["last_waiter_detail"] = serde_json::json!(m.last_waiter_detail);
+        info["last_waiter_pid"] = serde_json::json!(m.last_waiter_pid);
+    }
 }
 
 fn daemon_members_line(
@@ -400,6 +425,61 @@ async fn daemon_detail(ctx: &Ctx) -> Result<Option<DaemonStatus>> {
 mod tests {
     use super::{daemon_members_line, push_intent_notes};
     use serde_json::json;
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stale_source_snapshot_does_not_project_push_after_takeover() {
+        use crate::daemon::test_support::{register_request, TestDaemon};
+        use crate::daemon_ipc::{Request, Response};
+        let source = TestDaemon::new("source-status");
+        let store = source.store_key("handoff");
+        let address = "station:moved";
+        let mut register = register_request(&store, "s", address);
+        if let Request::Register { on_deliver, .. } = &mut register {
+            *on_deliver = Some(vec!["unused-handler".into()]);
+        }
+        let Response::Registered {
+            lease_epoch,
+            owner_instance_id,
+        } = source.request(register).await
+        else {
+            panic!("source registration failed");
+        };
+        let backend = source.open_backend(&store).await;
+        let project = |lease: &crate::model::LeaseRow, members: &[super::MemberStatus]| {
+            let mut info = json!({});
+            super::project_attendance(&mut info, true, Some(lease), members);
+            info
+        };
+        let before = backend.get_lease(address).await.unwrap().unwrap();
+        let snapshot = source.status().await;
+        assert_eq!(project(&before, &snapshot.members)["push_registered"], true);
+        let mut expired = json!({});
+        super::project_attendance(&mut expired, false, Some(&before), &snapshot.members);
+        assert_eq!(expired["session_binding"], "inactive");
+        assert_eq!(expired["push_registered"], true);
+        backend
+            .takeover_epoch(address, &owner_instance_id, lease_epoch, "remote", "s")
+            .await
+            .unwrap();
+        let after = backend.get_lease(address).await.unwrap().unwrap();
+        let snapshot = source.status().await;
+        assert!(snapshot.members[0].push_registered);
+        let info = project(&after, &snapshot.members);
+        assert_eq!(info["session_binding"], "unknown");
+        for field in [
+            "station_health",
+            "delivery_mode",
+            "push_registered",
+            "push_delivery",
+            "live_waiters_count",
+        ] {
+            assert!(
+                info.get(field).is_none(),
+                "{field} describes the fenced source"
+            );
+        }
+    }
 
     #[test]
     fn push_attendance_missing_daemon_snapshot_does_not_infer_health_from_lease() {

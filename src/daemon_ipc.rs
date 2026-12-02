@@ -50,6 +50,7 @@ pub const ON_DELIVER_DEFERRED_EXIT: i32 = 4;
 pub const CAP_ON_DELIVER_DEFERRED: &str = "on_deliver_deferred_v1";
 pub const CAP_APPLICATION_CLIENT_V1: &str = "application_client_v1";
 pub const CAP_DELIVERY_QUARANTINE_V1: &str = "delivery_quarantine_v1";
+pub const CAP_STATION_TAKEOVER: &str = "station_takeover_v1";
 pub const CAP_WAIT_BACKEND_RECOVERY: &str = "wait-backend-recovery";
 
 /// Advertised (not required): the daemon owns durable station intents and reconciles them
@@ -199,6 +200,16 @@ pub struct HelloAck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    StationTakeover {
+        store_key: String,
+        address: String,
+        session_id: String,
+        occupant: String,
+        watch_pids: Vec<WatchPidSpec>,
+        from_instance: String,
+        from_epoch: i64,
+        proof: String,
+    },
     Register {
         store_key: String,
         address: String,
@@ -835,6 +846,34 @@ pub struct EpochStatus {
     pub idle: bool,
 }
 
+impl MemberStatus {
+    /// Process binding is independent of delivery coverage: a healthy waiter or push
+    /// handler can serve an unbound station, and a live PID does not prove delivery.
+    pub fn session_binding(&self) -> &'static str {
+        if self.idle {
+            "inactive"
+        } else if self.watch_pids.is_empty() {
+            "unbound"
+        } else if self
+            .watch_pids
+            .iter()
+            .any(|p| p.role == WatchPidRole::Required && !p.alive)
+            || (self
+                .watch_pids
+                .iter()
+                .any(|p| p.role == WatchPidRole::Anchor)
+                && !self
+                    .watch_pids
+                    .iter()
+                    .any(|p| p.role == WatchPidRole::Anchor && p.alive))
+        {
+            "no-live-watch"
+        } else {
+            "bound"
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberStatus {
     pub store_key: String,
@@ -1144,6 +1183,7 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_STATION_INTENT.to_string());
     caps.push(CAP_APPLICATION_CLIENT_V1.to_string());
     caps.push(CAP_DELIVERY_QUARANTINE_V1.to_string());
+    caps.push(CAP_STATION_TAKEOVER.to_string());
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
     caps
 }

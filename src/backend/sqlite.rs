@@ -1091,6 +1091,12 @@ fn ensure_v2_invariants(c: &Connection) -> Result<()> {
 
 fn ensure_v3_invariants(c: &Connection) -> Result<()> {
     ensure_v2_invariants(c)?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS station_handoffs (
+        address TEXT PRIMARY KEY, old_instance TEXT NOT NULL, new_instance TEXT NOT NULL,
+        lease_epoch INTEGER NOT NULL, at_ms INTEGER NOT NULL
+    );",
+    )?;
     if table_exists(c, "dispositions")? && !has_column(c, "dispositions", "origin")? {
         c.execute_batch("ALTER TABLE dispositions ADD COLUMN origin TEXT;")?;
     }
@@ -1867,6 +1873,68 @@ fn claim_epoch_inner(
 
 #[async_trait]
 impl Backend for SqliteBackend {
+    async fn takeover_epoch(
+        &self,
+        address: &str,
+        old_instance: &str,
+        old_epoch: i64,
+        new_instance: &str,
+        session_id: &str,
+    ) -> Result<EpochClaimed> {
+        let session_id = session_id.to_owned();
+        let (addr, old, new) = (
+            address.to_owned(),
+            old_instance.to_owned(),
+            new_instance.to_owned(),
+        );
+        self.run(move |c| {
+            with_immediate_transaction(c, |c| {
+                let epoch = old_epoch.checked_add(1).context("lease epoch exhausted")?;
+                let now = next_clock_hwm(c)?;
+                let n = c.execute(
+                    "UPDATE leases SET owner_instance_id=?1, lease_epoch=?2, since_ms=?3,
+                                       heartbeat_at_ms=?3, daemon_fence_token=daemon_fence_token+1
+                      WHERE address=?4 AND owner_instance_id=?5 AND lease_epoch=?6 AND ?1<>?5",
+                    params![new, epoch, now, addr, old, old_epoch],
+                )?;
+                if n != 1 {
+                    return Err(super::HandoffRefusal::WrongGeneration.into());
+                }
+                c.execute(
+                    "INSERT INTO station_handoffs(address,old_instance,new_instance,lease_epoch,at_ms)
+                     VALUES (?1,?2,?3,?4,?5) ON CONFLICT(address) DO UPDATE SET
+                       old_instance=excluded.old_instance, new_instance=excluded.new_instance,
+                       lease_epoch=excluded.lease_epoch, at_ms=excluded.at_ms",
+                    params![addr, old, new, epoch, now],
+                )?;
+                c.execute(
+                    "DELETE FROM detach_tombstones WHERE session_id=?1 AND address=?2",
+                    params![session_id, addr],
+                )?;
+                persist_clock_hwm(c, now)?;
+                Ok(EpochClaimed {
+                    lease_epoch: epoch,
+                    owner_instance_id: new.clone(),
+                    legacy_cutover: false,
+                })
+            })
+        }).await
+    }
+
+    async fn last_handoff(&self, address: &str) -> Result<Option<StationHandoff>> {
+        let address = address.to_owned();
+        self.run(move |c| {
+            Ok(c.query_row(
+                "SELECT old_instance,new_instance,lease_epoch,at_ms FROM station_handoffs WHERE address=?1",
+                [address],
+                |r| Ok(StationHandoff {
+                    old_instance: r.get(0)?, new_instance: r.get(1)?,
+                    lease_epoch: r.get(2)?, at_ms: r.get(3)?,
+                }),
+            ).optional()?)
+        }).await
+    }
+
     fn kind(&self) -> &'static str {
         "sqlite"
     }
@@ -2933,6 +3001,22 @@ impl Backend for SqliteBackend {
         let m = m.clone();
         self.run(move |c| with_immediate_transaction(c, |c| insert_message_inner(c, &m, None)))
             .await
+    }
+
+    async fn insert_owned_message(
+        &self,
+        m: &NewMessage,
+        op: Option<&ApplicationMessageOperation>,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<Option<MessageRow>> {
+        let (m, op, owner) = (m.clone(), op.cloned(), owner.to_owned());
+        self.run(move |c| with_immediate_transaction(c, |c| {
+            let current: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM leases WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3)",
+                params![m.from_addr, owner, epoch], |r| r.get(0))?;
+            if !current { return Ok(None); }
+            insert_message_inner(c, &m, op.as_ref()).map(Some)
+        })).await
     }
 
     async fn insert_application_message(
