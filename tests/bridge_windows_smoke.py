@@ -102,8 +102,9 @@ def main():
     def wait_for(predicate, label, timeout=20, interval=0.05):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if predicate():
-                return
+            result = predicate()
+            if result:
+                return result
             time.sleep(interval)
         raise RuntimeError(label)
 
@@ -111,6 +112,19 @@ def main():
         return {str(path.relative_to(directory)): (hashlib.sha256(path.read_bytes()).hexdigest(),
                                                    path.stat().st_mtime_ns)
                 for path in directory.rglob("*") if path.is_file()}
+
+    def published_instance(instance_id):
+        # Lifecycle evidence is written asynchronously, independent of daemon readiness.
+        def find_record():
+            directory = Path(env["TELEX_RUN_DIR"]).parent / "telex-daemon-lifecycle"
+            for history in directory.glob("*.lifecycle.ndjson"):
+                for line in read_identity_text(history).splitlines():
+                    row = json.loads(line)
+                    if row["instance_id"] == instance_id and row["observation"] == "endpoint_published":
+                        return row
+            return None
+
+        return wait_for(find_record, f"no endpoint publication for {instance_id}", interval=0.1)
 
     def finalized(address):
         result = proof.telex(binary, env, "--address", address, "copilot", "attach",
@@ -279,6 +293,7 @@ def main():
         require(json.loads(completion.stdout)["bridge_lifecycle_pid"] == node.pid,
                 "turn completion did not bind the fixture host")
         predecessor = json.loads(proof.telex(binary, env, "daemon", "status").stdout)["instance_id"]
+        published_instance(predecessor)
         # Oversized/non-regular registries refuse before matching module/binding mutation.
         node.terminate()
         node.wait(timeout=10)
@@ -363,9 +378,7 @@ def main():
                     "healthy reconcile did not lead to successful idle drain")
             wait_for(lambda: queued in log_path.read_text(errors="replace"),
                      "idle drain did not deliver the queued message")
-            history = next((Path(env["TELEX_RUN_DIR"]).parent / "telex-daemon-lifecycle").glob("*.ndjson"))
-            records = [json.loads(line) for line in read_identity_text(history).splitlines()]
-            successor = next(row for row in records if row["instance_id"] == restored["lease"]["owner_instance_id"])
+            successor = published_instance(restored["lease"]["owner_instance_id"])
             gap = successor["previous_without_recorded_exit"]
             require(gap["instance_id"] == predecessor
                     and 0 < gap["last_observation_ms"] <= successor["at_ms"],
