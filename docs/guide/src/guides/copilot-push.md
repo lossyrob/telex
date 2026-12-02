@@ -305,6 +305,28 @@ the full artifact, timeout, recovery, and re-arm procedure.
 
 ## Compatibility
 
+On Windows, the plugin's `sessionStart` hook checks this session's existing live
+or previously armed push intents. It verifies the current bridge, refreshes its
+process identity, and connects to the daemon (starting it normally if missing).
+If startup runs before bridge discovery, the enabled turn-stop drain retries.
+Neither hook creates a binding from bridge files alone or overrides a detach
+or a recorded session end. A binding withdrawn at shutdown needs an explicit,
+authorized `copilot resume` with its original backend and options.
+While the App session is unloaded it cannot accept pushed turns; after resume,
+check `--address <addr> --json status` for this session's `attended_push` member.
+A loaded bridge alone is not attendance. Check `session_recovery` events in
+the Copilot hook log if it stays unattended.
+
+`daemon_host_contained: true` in authenticated status means Windows reports
+that the daemon itself is in a kill-on-close job. When the host unloads, other
+sessions using the same daemon can lose push too. Missing or null means unknown,
+not independent. For a daemon independent of the App, use the installed `telex`
+in your own ordinary Windows terminal **outside the App**, and run `telex daemon
+reconcile` there when no daemon is running. It uses normal bootstrap and does
+not move an existing daemon out of a job. No scheduled task or service is installed.
+In Windows lifecycle history, `previous_without_recorded_exit` identifies the
+last observed predecessor and timestamp, not its time or cause of death.
+
 `telex copilot skill` prints the installed version and source build identifier, the
 bridge protocol version, and the minimum compatible plugin version, and warns if the
 plugin is older than the binary supports. `telex --version` includes the same build

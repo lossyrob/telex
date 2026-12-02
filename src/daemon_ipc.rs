@@ -769,6 +769,9 @@ pub struct SentReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// Windows daemon's own kill-on-close observation. None means unknown/not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_host_contained: Option<bool>,
     /// Optional capabilities this daemon advertises, so a client can gate on the capability
     /// string as well as on the protocol minor (the minor is the axis most likely to be reused
     /// for an unrelated additive change later). Absent from an older daemon's status.

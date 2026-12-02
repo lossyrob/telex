@@ -145,7 +145,11 @@ fn check_ready_history(env: &ProcessEnv, status: &Value) -> PathBuf {
     };
     assert_eq!(
         row.as_object().expect("diagnostic record").len(),
-        expected_fields
+        expected_fields + usize::from(row.get("daemon_host_contained").is_some())
+    );
+    assert_eq!(
+        row["daemon_host_contained"],
+        status["daemon_host_contained"]
     );
     assert_eq!(row["singleton_hash"], hash);
     assert_eq!(row["instance_id"], status["instance_id"]);

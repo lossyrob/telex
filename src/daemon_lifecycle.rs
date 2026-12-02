@@ -14,6 +14,39 @@ const QUEUE_LIMIT: usize = 8;
 const ERROR_KIND: &str = "LifecycleHistory";
 const DIRECTORY: &str = "telex-daemon-lifecycle";
 
+/// Query the daemon itself, not the client launching or inspecting it. Windows exposes
+/// the immediate job; a negative limit flag cannot rule out a containing ancestor job.
+pub(super) fn host_contained() -> Option<bool> {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut in_job = 0;
+    // Both output buffers are initialized and live for the duration of their calls.
+    unsafe {
+        if IsProcessInJob(GetCurrentProcess(), 0, &mut in_job) == 0 {
+            return None;
+        }
+        if in_job == 0 {
+            return Some(false);
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        if QueryInformationJobObject(
+            0,
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return None;
+        }
+        (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
+            .then_some(true)
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Observation {
@@ -22,7 +55,7 @@ pub(super) enum Observation {
     ExitIntent,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     at_ms: i64,
@@ -35,6 +68,17 @@ struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     build_id: Option<String>,
     observation: Observation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon_host_contained: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_without_recorded_exit: Option<PreviousInstance>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviousInstance {
+    instance_id: String,
+    last_observation_ms: i64,
 }
 
 pub(super) struct History {
@@ -71,6 +115,8 @@ impl History {
                             build_id: (env!("TELEX_SOURCE_REVISION") != "unknown")
                                 .then(|| env!("TELEX_SOURCE_REVISION").to_owned()),
                             observation: Observation::EndpointPublished,
+                            daemon_host_contained: host_contained(),
+                            previous_without_recorded_exit: None,
                         };
                         files.run(identity, receiver, || {
                             if worker_dropped.swap(false, Ordering::Relaxed) {
@@ -160,11 +206,6 @@ impl HistoryFiles {
             Err(_) => return Err("diagnostic stage presence unverifiable"),
         }
 
-        let mut next = serde_json::to_vec(record).map_err(|_| "diagnostic record invalid")?;
-        next.push(b'\n');
-        if next.len() > HISTORY_LIMIT {
-            return Err("diagnostic record too large");
-        }
         let bytes = match std::fs::symlink_metadata(&self.history) {
             Ok(_) => {
                 let bytes = platform_fs::read_owner_only_file(&self.history, HISTORY_LIMIT as u64)
@@ -178,13 +219,17 @@ impl HistoryFiles {
             Err(_) => return Err("diagnostic history presence unverifiable"),
         };
 
-        let mut evict = 0;
+        let mut previous = None;
         for line in bytes.split_inclusive(|&byte| byte == b'\n') {
             let old = serde_json::from_slice::<Record>(line)
                 .map_err(|_| "diagnostic history malformed; left unchanged")?;
             if old.singleton_hash != self.singleton_hash
                 || !valid_instance(&old.instance_id)
                 || old.at_ms < 0
+                || old
+                    .previous_without_recorded_exit
+                    .as_ref()
+                    .is_some_and(|p| !valid_instance(&p.instance_id) || p.last_observation_ms < 0)
                 || old.server_pid == Some(0)
                 || old.server_start_time == Some(0)
                 || old
@@ -194,9 +239,31 @@ impl HistoryFiles {
             {
                 return Err("diagnostic history attribution invalid; left unchanged");
             }
-            if bytes.len() - evict + next.len() > HISTORY_LIMIT {
-                evict += line.len();
+            previous = Some(old);
+        }
+        let mut record = record.clone();
+        if matches!(record.observation, Observation::EndpointPublished) {
+            record.previous_without_recorded_exit = previous
+                .filter(|old| {
+                    old.instance_id != record.instance_id
+                        && !matches!(old.observation, Observation::ExitIntent)
+                })
+                .map(|old| PreviousInstance {
+                    instance_id: old.instance_id,
+                    last_observation_ms: old.at_ms,
+                });
+        }
+        let mut next = serde_json::to_vec(&record).map_err(|_| "diagnostic record invalid")?;
+        next.push(b'\n');
+        if next.len() > HISTORY_LIMIT {
+            return Err("diagnostic record too large");
+        }
+        let mut evict = 0;
+        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if bytes.len() - evict + next.len() <= HISTORY_LIMIT {
+                break;
             }
+            evict += line.len();
         }
 
         let mut replacement = bytes;
@@ -256,6 +323,8 @@ mod tests {
             server_start_time: Some(123_456_789),
             build_id: Some("a".repeat(40)),
             observation: Observation::EndpointPublished,
+            daemon_host_contained: None,
+            previous_without_recorded_exit: None,
         };
         (cleanup, files, record)
     }

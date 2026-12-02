@@ -99,12 +99,12 @@ def main():
     unbound_log = None
     lock_processes = []
 
-    def wait_for(predicate, label, timeout=20):
+    def wait_for(predicate, label, timeout=20, interval=0.05):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if predicate():
                 return
-            time.sleep(0.05)
+            time.sleep(interval)
         raise RuntimeError(label)
 
     def snapshot(directory):
@@ -145,8 +145,12 @@ def main():
             '{"name":"@github/copilot-sdk","type":"module","exports":{"./extension":"./extension.mjs"}}',
             encoding="ascii")
         (sdk / "extension.mjs").write_text(
+            "import {existsSync} from 'node:fs';"
             "export async function joinSession(){return {sessionId:process.env.ACL_SESSION,"
-            "on(){},async log(x){console.log(x)},async send(x){console.log('FIXTURE_SEND '+x.prompt);"
+            "on(cb){if(process.env.IDLE_MARKER){cb({type:'assistant.turn_start'});"
+            "const t=setInterval(()=>{if(existsSync(process.env.IDLE_MARKER)){clearInterval(t);"
+            "cb({type:'assistant.turn_end'});console.log('FIXTURE_IDLE')}},50)}},"
+            "async log(x){console.log(x)},async send(x){console.log('FIXTURE_SEND '+x.prompt);"
             "return 'fixture-message'}}}", encoding="ascii")
         log_path = root / "producer.log"
         log = log_path.open("wb")
@@ -203,7 +207,7 @@ def main():
         require(push.returncode == 0 and nonce in log_path.read_text(errors="replace"),
                 "authenticated push did not reach actual source bridge")
         proof.stop_daemon(current_daemon, binary, env)
-        proof.start_daemon(binary, env, 5)
+        current_daemon = proof.start_daemon(binary, env, 5)
         reconciled = json.loads(proof.telex(binary, env, "daemon", "reconcile").stdout)
         report["reconcile"] = reconciled
         status = json.loads(proof.telex(binary, env, "--address", "fixture:existing", "status").stdout)
@@ -282,6 +286,59 @@ def main():
                 registry.rmdir()
             registry.write_bytes(original)
             report["proofs"].append({"scenario": "registry-" + label + "-refused"})
+        # Simulate the App unloading its host. The bridge above is already dead. Queue a
+        # delivery while it is unloaded, then hard-stop only our own fixture daemon.
+        queued = "idle-unload-" + uuid.uuid4().hex
+        proof.telex(binary, env, "--address", "fixture:sender", "attach",
+                    "--session", "fixture-sender", "--description", "recovery test")
+        proof.telex(binary, env, "send", "--session", "fixture-sender", "--from", "fixture:sender",
+                    "--to", "fixture:existing", "--body", queued)
+        current_daemon.kill()
+        current_daemon.wait(timeout=10)
+        recovery_env = dict(env, COPILOT_AGENT_SESSION_ID=session)
+        try:
+            proof.telex(binary, dict(env, COPILOT_AGENT_SESSION_ID=unbound), "copilot", "session-start")
+            down = json.loads(proof.telex(binary, env, "--address", "fixture:existing", "status").stdout)
+            require(not down["daemon_status_available"] and not down["daemon_member_present"],
+                    "unloaded fixture falsely reported verified attendance")
+            require("instance_id" not in json.loads(proof.telex(binary, env, "daemon", "status").stdout),
+                    "unbound session started a daemon")
+            marker = root / "resume-turn-ended"
+            node = subprocess.Popen([shutil.which("node"), str(extension / "extension.mjs")],
+                                    env=dict(env, IDLE_MARKER=str(marker)), cwd=root,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            wait_for(lambda: json.loads(read_identity_text(registry))["pid"] == node.pid,
+                     "replacement bridge did not publish its new identity")
+            proof.telex(binary, recovery_env, "copilot", "session-start")
+            def deferred():
+                nonlocal restored
+                restored = json.loads(proof.telex(binary, env, "--address", "fixture:existing", "status").stdout)
+                return restored.get("push_deferred_count", 0) > 0
+
+            restored = {}
+            wait_for(deferred, "resumed busy bridge never deferred the queued message", timeout=90, interval=1)
+            require(restored["station_health"] == "attended_push" and restored["push_registered"],
+                    "hook failed to restore push attendance")
+            marker.touch()
+            wait_for(lambda: "FIXTURE_IDLE" in log_path.read_text(errors="replace"), "SDK fixture did not end turn")
+            drained = json.loads(proof.telex(binary, recovery_env, "copilot", "drain").stdout)
+            require(drained["drain"] and drained["reconcile"].startswith("pass="),
+                    "healthy reconcile did not lead to successful idle drain")
+            wait_for(lambda: queued in log_path.read_text(errors="replace"),
+                     "idle drain did not deliver the queued message")
+            history = next((Path(env["TELEX_RUN_DIR"]).parent / "telex-daemon-lifecycle").glob("*.ndjson"))
+            records = [json.loads(line) for line in read_identity_text(history).splitlines()]
+            successor = next(row for row in records if row["instance_id"] == restored["lease"]["owner_instance_id"])
+            gap = successor["previous_without_recorded_exit"]
+            require(gap["instance_id"] == down["lease"]["owner_instance_id"]
+                    and 0 < gap["last_observation_ms"] <= successor["at_ms"],
+                    "successor failed to identify its abruptly terminated predecessor")
+            report["proofs"].append({"scenario": "simulated-app-idle-unload", "queued_push": True,
+                                     "attended_after_session_start": True, "drain": drained})
+        finally:
+            # This singleton is unique to the disposable run root; don't use a PID lookup.
+            if "instance_id" in json.loads(proof.telex(binary, env, "daemon", "status").stdout):
+                proof.telex(binary, env, "daemon", "stop", "--drain")
         report["status"] = "passed"
     except Exception as error:
         report["error"] = repr(error)

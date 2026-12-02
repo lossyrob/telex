@@ -45,6 +45,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_postgres::AsyncMessage;
 
 pub const READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HOST_CONTAINMENT_WARNING: &str =
+    "warning: the daemon is in a Windows kill-on-close job. Unloading its host can interrupt push for every session using it.";
 pub const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 pub const BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 pub const BACKOFF_MAX: Duration = Duration::from_millis(500);
@@ -673,6 +675,7 @@ impl DaemonState {
 
     fn status_minimal(&self) -> DaemonStatus {
         DaemonStatus {
+            daemon_host_contained: None,
             capabilities: proto::daemon_capabilities(),
             protocol_version: current_protocol_version(),
             daemon_version: proto::DAEMON_VERSION.to_string(),
@@ -930,6 +933,10 @@ impl DaemonState {
         let intent_index = self.intent_index_snapshot();
         let intents = self.intent_statuses(None);
         DaemonStatus {
+            #[cfg(windows)]
+            daemon_host_contained: lifecycle::host_contained(),
+            #[cfg(not(windows))]
+            daemon_host_contained: None,
             capabilities: proto::daemon_capabilities(),
             protocol_version: current_protocol_version(),
             daemon_version: proto::DAEMON_VERSION.to_string(),

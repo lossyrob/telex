@@ -34,6 +34,10 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         let lease = backend.get_lease(&addr).await?;
         let daemon_status = daemon_detail(ctx).await?;
         daemon_status_unavailable = daemon_status.is_none();
+        info["daemon_status_available"] = serde_json::json!(!daemon_status_unavailable);
+        info["daemon_host_contained"] = serde_json::json!(daemon_status
+            .as_ref()
+            .and_then(|status| status.daemon_host_contained));
         let daemon_members = daemon_status
             .as_ref()
             .map(|status| {
@@ -165,6 +169,9 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         }
         println!("backend  {} ({})", name, backend.kind());
         println!("target   {}", profile.target());
+        if info["daemon_host_contained"] == true {
+            println!("{}", crate::daemon::HOST_CONTAINMENT_WARNING);
+        }
         println!(
             "address  {}",
             ctx.address.clone().unwrap_or_else(|| "(none)".into())

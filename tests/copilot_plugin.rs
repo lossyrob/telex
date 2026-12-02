@@ -63,6 +63,12 @@ fn hook_manifest_wires_session_end_and_agent_stop_adapters() {
     let hooks: Value = serde_json::from_str(include_str!("../copilot/plugin/hooks.json"))
         .expect("hooks.json parses");
     assert_eq!(hooks["version"], 1);
+    for shell in ["powershell", "bash"] {
+        assert_eq!(
+            hooks["hooks"]["sessionStart"][0][shell],
+            "telex --json copilot session-start"
+        );
+    }
     let session_end = &hooks["hooks"]["sessionEnd"][0];
     assert_eq!(session_end["type"], "command");
     assert!(session_end["powershell"]

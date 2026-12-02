@@ -491,6 +491,9 @@ pub enum CopilotCmd {
     /// Re-provision this Copilot session's push bridge and re-register the address after resume.
     #[command(alias = "repair")]
     Resume(CopilotResumeArgs),
+    /// Recover previously armed push bindings for the local session-start hook.
+    #[command(hide = true)]
+    SessionStart,
     /// Handle Copilot sessionEnd by non-destructively ending this session in the daemon.
     #[command(hide = true)]
     SessionEnd(CopilotSessionEndArgs),
