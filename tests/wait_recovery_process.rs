@@ -187,6 +187,10 @@ struct Fixture {
     sequence: usize,
 }
 
+#[allow(dead_code)]
+#[path = "fixtures/pg_latency_proxy.rs"]
+mod pg_latency_proxy;
+
 impl Fixture {
     fn new(legacy: bool, url: &str, password: &str) -> Self {
         let suffix = format!(
@@ -443,19 +447,189 @@ fn wire_response(output: &ProcessOutput) -> &Value {
         .expect("actual wire response")["response"]
 }
 
+fn postgres_test_url() -> Option<String> {
+    let url = std::env::var("TELEX_PG_URL").ok().filter(|s| !s.is_empty());
+    if url.is_none() {
+        let required = std::env::var("TELEX_PG_REQUIRE").unwrap_or_default();
+        assert!(
+            required != "1" && !required.eq_ignore_ascii_case("true"),
+            "TELEX_PG_REQUIRE set but TELEX_PG_URL missing"
+        );
+        eprintln!("TELEX_PG_URL unset; skipping process proof");
+    }
+    url
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_ack_process_distinguishes_rollback_from_slow_commit() {
+    let Some(url) = postgres_test_url() else {
+        return;
+    };
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    if let Ok(password) = std::env::var("TELEX_PG_PASSWORD") {
+        cfg.password(password);
+    }
+    let host = match &cfg.get_hosts()[0] {
+        tokio_postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
+        _ => panic!("ack latency fixture needs loopback TCP"),
+    };
+    let proxy =
+        pg_latency_proxy::PgLatencyProxy::start(host, *cfg.get_ports().first().unwrap_or(&5432))
+            .await;
+    let quote = |v: &str| v.replace('\\', "\\\\").replace('\'', "\\'");
+    let proxied = format!(
+        "host=127.0.0.1 port={} user='{}' dbname='{}' sslmode=disable",
+        proxy.port,
+        quote(cfg.get_user().unwrap()),
+        quote(cfg.get_dbname().unwrap_or("postgres"))
+    );
+    let mut fixture = Fixture::new(
+        false,
+        &proxied,
+        std::str::from_utf8(cfg.get_password().unwrap_or(b"local-test")).unwrap(),
+    );
+    fixture.start();
+    fixture.run(
+        "command",
+        &["send", "--to", "addr:pull", "--body", "ack me"],
+        0,
+    );
+    let (control, connection) = cfg.connect(make_tls().unwrap()).await.unwrap();
+    tokio::spawn(async move { connection.await.unwrap() });
+    control
+        .batch_execute(&format!(
+            "SET search_path TO {}, public;
+        CREATE FUNCTION ack_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected ack rollback'; END $$;
+        CREATE TRIGGER ack_fault BEFORE UPDATE OF consumed_at_ms ON deliveries
+        FOR EACH ROW EXECUTE FUNCTION ack_fault()",
+            fixture.schema
+        ))
+        .await
+        .unwrap();
+    let id: i64 = control
+        .query_one("SELECT id FROM messages WHERE body='ack me'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let id = id.to_string();
+    let args = ["ack", "--id", &id];
+    proxy.set_delay(23); // approximately 46 ms RTT, before database processing
+    let missing = fixture.run("command", &["ack", "--id", "999999"], 1);
+    let missing: Value = serde_json::from_str(&missing.stdout).unwrap();
+    assert_eq!(missing["state"], "not-acknowledged");
+    assert_eq!(missing["delivery_outcome"], "ack-no-op");
+    let failed = fixture.run("command", &args, 1);
+    assert!(
+        failed.stderr.contains("injected ack rollback"),
+        "{}",
+        failed.stderr
+    );
+    let pending = fixture.run("command", &["wait", "--timeout-ms", "3000"], 0);
+    assert!(pending.stdout.contains("ack me"), "{}", pending.stdout);
+    let count_consumed = "SELECT count(*) FROM deliveries WHERE recipient='addr:pull' AND consumed_at_ms IS NOT NULL";
+    assert_eq!(
+        control
+            .query_one(count_consumed, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+
+    // Controlled server-side stall, not a claim about what delayed the field transaction.
+    control
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION ack_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(3.1); RETURN NEW; END $$",
+        )
+        .await
+        .unwrap();
+    let ack = fixture.run("command", &args, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&ack.stdout).unwrap()["delivery_outcome"],
+        "marked"
+    );
+    assert_eq!(
+        control
+            .query_one(count_consumed, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    let replay = fixture.run("command", &args, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&replay.stdout).unwrap()["delivery_outcome"],
+        "already-consumed"
+    );
+    // Drop a real client while its transaction is blocked. Its missing response
+    // is not a rollback: release the lock, then reconcile using the same ack.
+    proxy.set_delay(0);
+    fixture.run(
+        "command",
+        &["send", "--to", "addr:pull", "--body", "lose reply"],
+        0,
+    );
+    let second: i64 = control
+        .query_one("SELECT id FROM messages WHERE body='lose reply'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let second = second.to_string();
+    let args = ["ack", "--id", &second];
+    let key: i32 = control
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    control
+        .batch_execute(&format!(
+            "SELECT pg_advisory_lock({key});
+        CREATE OR REPLACE FUNCTION ack_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NEW; END $$"
+        ))
+        .await
+        .unwrap();
+    proxy.set_delay(23);
+    let mut client = fixture
+        .command("command", &Fixture::args(&args))
+        .spawn()
+        .unwrap();
+    let blocked = tokio::time::timeout(Duration::from_secs(8), async {
+        while !control.query_one("SELECT EXISTS(SELECT FROM pg_stat_activity
+            WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)) AND query LIKE 'UPDATE deliveries%')", &[])
+            .await.unwrap().get::<_, bool>(0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await;
+    client.kill().unwrap();
+    client.wait().unwrap();
+    blocked.expect("Ack reached the delivery update");
+    control
+        .batch_execute("SELECT pg_advisory_unlock_all()")
+        .await
+        .unwrap();
+    let replay = fixture.run("command", &args, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&replay.stdout).unwrap()["delivery_outcome"],
+        "already-consumed"
+    );
+    proxy.set_delay(0);
+    fixture.stop();
+    proxy.assert_running();
+    control
+        .batch_execute(&format!("DROP SCHEMA {} CASCADE", fixture.schema))
+        .await
+        .unwrap();
+    fs::remove_dir_all(&fixture.root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_wait_recovery_historical_and_current_process_outcomes() {
-    let url = match std::env::var("TELEX_PG_URL") {
-        Ok(url) if !url.is_empty() => url,
-        _ => {
-            let required = std::env::var("TELEX_PG_REQUIRE").unwrap_or_default();
-            assert!(
-                required != "1" && !required.eq_ignore_ascii_case("true"),
-                "TELEX_PG_REQUIRE set but TELEX_PG_URL missing"
-            );
-            eprintln!("TELEX_PG_URL unset; skipping process proof");
-            return;
-        }
+    let Some(url) = postgres_test_url() else {
+        return;
     };
     let mut cfg: tokio_postgres::Config = url.parse().unwrap();
     if let Ok(password) = std::env::var("TELEX_PG_PASSWORD") {

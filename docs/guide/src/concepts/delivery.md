@@ -20,6 +20,16 @@ telex ack --address <addr> --id <message-id>
 Printing or displaying a message is transport only; it is not consumption. This
 is deliberate: the safe failure direction is a duplicate, never a silent loss.
 
+`telex ack` uses the reconnect grace (3 seconds by default) to reach and
+authenticate the daemon. Once connected, it waits up to 15 seconds for the
+ack request and reply, independently of connection setup. If that reply is
+lost or times out, the CLI retries the same message, address and session once.
+Only `marked` or `already-consumed` confirms consumption. If the retry cannot
+confirm it, the command exits nonzero and `--json` reports `outcome-unknown`
+in the `state` field. Retry the same ack; do not assume that it failed to commit.
+If the first connection never succeeded, no ack was sent. Unconsumed work
+remains eligible for push redelivery in either case.
+
 ## Ack is per recipient
 
 Ack consumes `(message_id, recipient-address)`. Acking for address A does not

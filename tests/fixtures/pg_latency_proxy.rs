@@ -51,7 +51,12 @@ impl PgLatencyProxy {
                         });
                     }
                     Some(result) = connections.join_next(), if !connections.is_empty() => {
-                        result.expect("proxy connection task").expect("proxy connection I/O");
+                        if let Err(e) = result.expect("proxy connection task") {
+                            // A CLI/daemon exiting can close its socket mid-forward.
+                            assert!(matches!(e.kind(), std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe), "proxy connection I/O: {e}");
+                        }
                     }
                 }
             }
