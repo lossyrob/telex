@@ -1879,7 +1879,9 @@ impl Backend for SqliteBackend {
         old_instance: &str,
         old_epoch: i64,
         new_instance: &str,
+        session_id: &str,
     ) -> Result<EpochClaimed> {
+        let session_id = session_id.to_owned();
         let (addr, old, new) = (
             address.to_owned(),
             old_instance.to_owned(),
@@ -1904,6 +1906,10 @@ impl Backend for SqliteBackend {
                        old_instance=excluded.old_instance, new_instance=excluded.new_instance,
                        lease_epoch=excluded.lease_epoch, at_ms=excluded.at_ms",
                     params![addr, old, new, epoch, now],
+                )?;
+                c.execute(
+                    "DELETE FROM detach_tombstones WHERE session_id=?1 AND address=?2",
+                    params![session_id, addr],
                 )?;
                 persist_clock_hwm(c, now)?;
                 Ok(EpochClaimed {

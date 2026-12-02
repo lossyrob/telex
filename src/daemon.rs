@@ -5736,9 +5736,9 @@ async fn register_member(
             }
         }
     }
-    let claimed = if let Some((old, epoch)) = takeover {
+    let claimed = if let Some((old, epoch)) = &takeover {
         match backend
-            .takeover_epoch(&address, &old, epoch, &state.instance_id)
+            .takeover_epoch(&address, old, *epoch, &state.instance_id, &session_id)
             .await
         {
             Ok(claimed) => claimed,
@@ -5857,7 +5857,7 @@ async fn register_member(
                 ));
             }
         }
-    } else {
+    } else if takeover.is_none() {
         if let Err(e) = backend.clear_detach_tombstone(&session_id, &address).await {
             let _ = backend
                 .release_epoch_lease(&address, &claimed.owner_instance_id, claimed.lease_epoch)

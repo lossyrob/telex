@@ -1275,6 +1275,7 @@ impl Backend for PgBackend {
         old_instance: &str,
         old_epoch: i64,
         new_instance: &str,
+        session_id: &str,
     ) -> Result<EpochClaimed> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
@@ -1307,6 +1308,11 @@ impl Backend for PgBackend {
                old_instance=excluded.old_instance, new_instance=excluded.new_instance,
                lease_epoch=excluded.lease_epoch, at_ms=excluded.at_ms",
             &[&address, &old_instance, &new_instance, &epoch, &now],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM detach_tombstones WHERE session_id=$1 AND address=$2",
+            &[&session_id, &address],
         )
         .await?;
         tx.commit().await?;

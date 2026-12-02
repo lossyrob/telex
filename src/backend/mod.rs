@@ -222,6 +222,7 @@ pub trait Backend: Send + Sync {
         old_instance: &str,
         old_epoch: i64,
         new_instance: &str,
+        session_id: &str,
     ) -> Result<EpochClaimed>;
 
     async fn last_handoff(&self, address: &str) -> Result<Option<StationHandoff>>;

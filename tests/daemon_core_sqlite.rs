@@ -80,7 +80,36 @@ async fn station_takeover_sqlite_checks_admin_generation_and_atomic_winner() {
         proto::ERROR_INCOMPATIBLE,
     );
     assert!(backend.last_handoff(address).await.unwrap().is_none());
+    backend
+        .record_detach_tombstone(session, address, "detach")
+        .await
+        .unwrap();
+    let db =
+        rusqlite::Connection::open(test_support::store_path_from_key(&store).unwrap()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_cleanup BEFORE DELETE ON detach_tombstones
+                      BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;",
+    )
+    .unwrap();
+    assert_error_code(
+        daemon.request(takeover(daemon.admin_cap(), 1)).await,
+        proto::ERROR_INTERNAL,
+    );
+    assert!(backend.heartbeat_epoch(address, "host-a", 1).await.unwrap());
+    assert!(backend.last_handoff(address).await.unwrap().is_none());
+    assert!(backend
+        .detach_tombstone(session, address)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(!daemon.has_member(&store, session, address));
+    db.execute_batch("DROP TRIGGER refuse_cleanup").unwrap();
     let registered = daemon.request(takeover(daemon.admin_cap(), 1)).await;
+    assert!(backend
+        .detach_tombstone(session, address)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(
         assert_registered(registered),
         (2, daemon.instance_id().into())
@@ -114,8 +143,8 @@ async fn station_takeover_sqlite_checks_admin_generation_and_atomic_winner() {
     )
     .unwrap();
     let (b, c) = tokio::join!(
-        rival.takeover_epoch(address, daemon.instance_id(), 2, "host-b"),
-        backend.takeover_epoch(address, daemon.instance_id(), 2, "host-c")
+        rival.takeover_epoch(address, daemon.instance_id(), 2, "host-b", session),
+        backend.takeover_epoch(address, daemon.instance_id(), 2, "host-c", session)
     );
     assert_ne!(b.is_ok(), c.is_ok());
     daemon.heartbeat_once().await;

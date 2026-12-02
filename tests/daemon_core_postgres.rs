@@ -1762,7 +1762,7 @@ async fn competing_daemon_epoch(takeover: bool) {
             .await
             .unwrap();
         let denied = restricted
-            .takeover_epoch("addr:a", first.instance_id(), epoch1, "denied")
+            .takeover_epoch("addr:a", first.instance_id(), epoch1, "denied", "s1")
             .await
             .unwrap_err();
         assert!(
