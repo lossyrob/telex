@@ -3794,15 +3794,17 @@ mod tests {
         let store = IntentStore::open(&run_dir, "hash").expect("store");
         for i in 0..STATION_INTENT_MAX_COUNT {
             let intent = sample_intent("sqlite:/a", "sess", &format!("addr-{i}"));
-            store.write_atomic(&intent).expect("write under cap");
+            store
+                .write_atomic_fixture(&intent)
+                .expect("write under cap");
         }
         let overflow = sample_intent("sqlite:/a", "sess", "one-too-many");
         assert!(matches!(
-            store.write_atomic(&overflow),
+            store.write_atomic_fixture(&overflow),
             Err(IntentError::CapExceeded { .. })
         ));
         let guidance = store
-            .write_atomic(&overflow)
+            .write_atomic_fixture(&overflow)
             .expect_err("the cap must remain enforced")
             .to_string();
         assert!(guidance.contains("seven-day terminal TTL"), "{guidance}");
@@ -3816,7 +3818,9 @@ mod tests {
         // always be revoked and GC'd back down.
         let mut existing = sample_intent("sqlite:/a", "sess", "addr-0");
         existing.generation = 2;
-        store.write_atomic(&existing).expect("rewrite at cap");
+        store
+            .write_atomic_fixture(&existing)
+            .expect("rewrite at cap");
         let _ = std::fs::remove_dir_all(&run_dir);
     }
 
