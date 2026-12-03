@@ -170,6 +170,11 @@ For the schema-3 upgrade, v0.1.2's retained executable is not a downgrade path:
 the new binary rejects its schema-2 manifest, and v0.1.2 itself refuses the
 migrated store. There is no automatic reverse schema migration.
 
+On a shared Postgres backend whose clients connect with runtime-only roles, run
+the new version's `telex init --backend <name>` as the schema owner before
+upgrading those clients, and keep them on releases that support runtime roles
+(see [Schema and privileges](postgres.md#schema-and-privileges)).
+
 Use the old daemon's owning binary for drain and let that process finish before
 starting the selected new image. A `draining` acknowledgement alone does not
 prove exit. Protocol 1.4 and 1.5 share a singleton major; avoid mixed explicit

@@ -18,8 +18,9 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         profiles::save(&cfg)?;
     }
 
-    // Building the backend initializes its schema.
-    let backend = ctx.backend().await?;
+    // Building the backend applies its schema setup, re-applying it even on a store that
+    // records it as current so the owner can repair drifted objects.
+    let backend = ctx.backend_repairing_schema().await?;
     let info = serde_json::json!({
         "initialized": true,
         "telex_home": home.to_string_lossy(),

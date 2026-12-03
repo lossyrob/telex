@@ -91,16 +91,51 @@ The first backend added becomes the default; change it with `--default` on add o
 
 ## Schema and privileges
 
-Set the schema for telex tables with `--schema` when adding the backend. The
-configured database role needs privileges to create objects in that schema on
-first use (or to use an existing one). Pre-create and validate the schema:
+Set the schema for telex tables with `--schema` when adding the backend. Create
+the schema and tables as the role that will own them:
 
 ```sh
 telex init --backend <name>
 ```
 
-This connects with the configured credentials, creates the schema and tables if
-they are absent, and surfaces connection or permission errors early.
+This connects with the configured credentials, creates the schema and tables or
+repairs any that are missing, and surfaces connection or permission errors early.
+It needs `CREATE` on the database when the schema does not exist yet, `CREATE` on
+the schema, and ownership of its tables. Run it as the same owner every time.
+
+On a store whose owner has run `telex init` with the current telex version,
+ordinary commands only read the recorded setup and run no DDL. Clients can then
+connect with a runtime role that has only these grants (replace `telex`,
+`telex_owner`, and `telex_app` with your schema and roles):
+
+```sql
+GRANT USAGE ON SCHEMA telex TO telex_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA telex TO telex_app;
+REVOKE INSERT, UPDATE, DELETE
+    ON telex.telex_schema_version, telex.telex_schema_meta,
+       telex.application_store_identity
+    FROM telex_app;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA telex TO telex_app;
+-- Cover tables and sequences that a later `telex init` adds:
+ALTER DEFAULT PRIVILEGES FOR ROLE telex_owner IN SCHEMA telex
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO telex_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE telex_owner IN SCHEMA telex
+    GRANT USAGE ON SEQUENCES TO telex_app;
+```
+
+The schema version and setup records stay read-only for the runtime role because
+they decide whether setup runs.
+
+A telex upgrade can add schema objects that a runtime role cannot create; its
+commands then fail with an error that names `telex init`. Before upgrading
+runtime-role hosts, run the new version's `telex init --backend <name>` as the
+owner. Hosts still on an older version that supports runtime roles keep working
+on the store, as long as the schema version is unchanged. Releases from before
+runtime-role support run setup on every command, so don't roll a runtime-role
+host back to one.
+
+`station takeover` additionally requires owning the `leases` table or inheriting
+its owner's privileges (see [Coordinate multiple sessions](multi-session.md)).
 
 ## TLS
 
