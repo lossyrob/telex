@@ -92,3 +92,27 @@ jobs:
             cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib \
               "registry_v2::tests::$condition" -- --exact --nocapture
           done
+          # A failed durable assertion in the isolated process must still fail
+          # the public test; a mistyped selector (zero tests) must fail too.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("telex-watcher/src/registry_tests.rs")
+          s = p.read_text()
+          key = "        assert_eq!(registry.revision().unwrap(), before_revision);"
+          start = s.index("fn isolated_legacy_removal_rollback()")
+          i = s.index(key, start)
+          p.write_text(s[:i] + s[i:].replace(key, key.replace("before_revision);", 'before_revision + 1, "negative control: durable revision");'), 1))
+          PY
+          run_negative() {
+            outcome=0
+            cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib \
+              registry_v2::tests::legacy_removal_rolls_back_when_audit_or_registry_revision_fails \
+              -- --exact --nocapture > "$RUNNER_TEMP/negative.log" 2>&1 || outcome=$?
+            tail -35 "$RUNNER_TEMP/negative.log"
+            test "$outcome" = 101
+            grep -q "$1" "$RUNNER_TEMP/negative.log"
+            grep -q 'test result: FAILED. 0 passed; 1 failed' "$RUNNER_TEMP/negative.log"
+          }
+          run_negative 'negative control: durable revision'
+          sed -i '' 's/"registry_v2::tests::isolated_legacy_removal_rollback"/"registry_v2::tests::absent_negative_control"/' telex-watcher/src/registry_tests.rs
+          run_negative 'running 0 tests'
