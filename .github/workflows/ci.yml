@@ -445,17 +445,26 @@ jobs:
       diagnostics: ${{ steps.diagnostics.outcome }}
       station: ${{ steps.management.outcome }}
     steps:
+      # Verify using the workflow revision, even when the direct PR head
+      # predates the verifier. Then replace this checkout with the test source.
+      - &checkout-mac-verifier
+        name: Checkout host verifier from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/actions/check-mac
+          persist-credentials: false
+      - id: host
+        uses: ./.github/actions/check-mac
+        with:
+          label: macos-26
+
       - name: Checkout exact source head
         id: head
         timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - id: host
-        uses: ./.github/actions/check-mac
-        with:
-          label: macos-26
 
       - name: Checkout provider revision for fallback and credential tests
         id: provider
@@ -604,14 +613,15 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
     steps:
+      - *checkout-mac-verifier
+      - uses: ./.github/actions/check-mac
+        with:
+          label: ${{ matrix.os }}
+
       - name: Checkout exact source head
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - uses: ./.github/actions/check-mac
-        with:
-          label: ${{ matrix.os }}
 
       - name: Record the actual host this evidence covers
         env:
@@ -708,14 +718,15 @@ jobs:
       TELEX_V021_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
       TELEX_V021_ARTIFACT_NAME: macos-bootstrap-${{ github.event.pull_request.head.sha || github.sha }}
     steps:
+      - *checkout-mac-verifier
+      - uses: ./.github/actions/check-mac
+        with:
+          label: macos-26
+
       - name: Checkout exact source head
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - uses: ./.github/actions/check-mac
-        with:
-          label: macos-26
 
       - name: Record host and isolate runtime state
         run: |

@@ -13,7 +13,8 @@ class Routing(unittest.TestCase):
         git.return_value = CompletedProcess([], 0, b"docs/guide.md\0src/output.rs\0")
         self.assertEqual(select("pull_request", pr), ROUTINE)
         self.assertEqual(git.call_args.args[0][-1], "base...head")
-        for path in ["src/platform_fs.rs", "telex-watcher/src/process_macos.rs", "Cargo.lock", "install.sh"]:
+        for path in ["src/platform_fs.rs", "telex-watcher/src/process_macos.rs", "Cargo.lock", "install.sh",
+                     "telex-watcher/tests/macos/conformance.rs", "telex-watcher/tests/cli_v2.rs"]:
             git.return_value = CompletedProcess([], 0, path.encode() + b"\0")
             self.assertEqual(select("push", push), FULL)
             self.assertEqual(git.call_args.args[0][-1], "old..new")

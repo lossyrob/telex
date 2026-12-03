@@ -22,6 +22,7 @@ def native_risk(path):
             "telex-watcher/src/process", "telex-watcher/src/bin/", "telex-watcher/src/transport",
             "telex-watcher/src/runtime", "telex-watcher/src/ownership", "telex-watcher/src/management",
             "telex-watcher/src/registry", "telex-watcher/src/staging", "telex-watcher/tests/process",
+            "telex-watcher/tests/macos/", "telex-watcher/tests/cli_v2.rs",
             "telex-watcher/tests/installation", "telex-watcher/tests/runtime",
             "tests/bundled_install", "tests/daemon_", "tests/installed_current",
             "tests/stage_watcher", "tests/watcher_", "tests/release_", "tests/credential_command",
