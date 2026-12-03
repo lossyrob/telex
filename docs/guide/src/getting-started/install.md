@@ -81,11 +81,11 @@ wanted addresses after ordered daemon replacement.
 ### Opt into a prerelease
 
 The default installers and `telex upgrade` select GitHub's latest stable release.
-They do not opt you into `v0.3.0-rc.4`. The following commands require its
+They do not opt you into `v0.3.0-rc.5`. The following commands require its
 published release assets; preparation/build-only artifacts are not installable
 through this public release path.
 
-For an existing installation, use `telex upgrade --version v0.3.0-rc.4`.
+For an existing installation, use `telex upgrade --version v0.3.0-rc.5`.
 **When upgrading from published RC3, run that command twice.** RC3's immutable
 updater installs only the successor Telex on the first invocation. The second
 invocation through the ordinary installed launcher runs the successor, verifies
@@ -96,24 +96,24 @@ repairs it. This is two invocations, not immediate one-command agent pickup.
 For a fresh install, pin both the installer source and the requested version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.4/install.sh |
-  TELEX_VERSION=v0.3.0-rc.4 sh
+curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.5/install.sh |
+  TELEX_VERSION=v0.3.0-rc.5 sh
 ```
 
 ```powershell
 $previousTelexVersion = $env:TELEX_VERSION
 try {
-    $env:TELEX_VERSION = 'v0.3.0-rc.4'
-    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.4/install.ps1 | iex
+    $env:TELEX_VERSION = 'v0.3.0-rc.5'
+    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.5/install.ps1 | iex
 } finally {
     $env:TELEX_VERSION = $previousTelexVersion
 }
 ```
 
 Pin the CLI plugin marketplace to the same tag:
-`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.4`, followed by
+`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.5`, followed by
 `copilot plugin install telex@telex`. See the
-[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.4.md)
+[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.5.md)
 for platform limits and rollback cautions. For Copilot App, use the separate
 [installer-first bridge procedure](../guides/copilot-push.md#app-session-installer):
 INSTALL, then ATTACH, then VERIFY; the CLI plugin command is not an App loader.
