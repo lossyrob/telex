@@ -1717,6 +1717,31 @@ fn legacy_removal_retains_opaque_state_tombstones_and_explicit_audit() {
 
 #[test]
 fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
+    // A concurrent sibling spawn can retain an inherited registry descriptor
+    // across drop/reopen. Exercise the real restart in its own test process.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "registry_v2::tests::isolated_legacy_removal_rollback",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == ROLLBACK_VERIFIED),
+        "rollback child {}:\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const ROLLBACK_VERIFIED: &str = "verified both durable legacy removal rollback cases";
+
+#[test]
+#[ignore = "invoked by the legacy removal rollback test in a separate process"]
+fn isolated_legacy_removal_rollback() {
     for failure in [
         "CREATE TRIGGER fail_removal BEFORE INSERT ON watcher_v2_audits
          WHEN NEW.action='remove' BEGIN SELECT RAISE(ABORT,'audit-failed'); END;",
@@ -1804,6 +1829,7 @@ fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
             })]
         );
     }
+    println!("{ROLLBACK_VERIFIED}");
 }
 
 #[test]
