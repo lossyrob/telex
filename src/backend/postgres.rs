@@ -19,6 +19,14 @@ use crate::model::*;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
+/// Revision of the idempotent setup `init_schema` applies within `CURRENT_SCHEMA_VERSION`.
+/// A store whose version and recorded revision are both current skips the setup DDL entirely,
+/// so routine connects need no ownership privileges and take no schema locks. Bump this
+/// whenever that setup changes (objects, columns, indexes or one-time backfills) without a
+/// `CURRENT_SCHEMA_VERSION` bump, so stores marked current by an older build run it once more.
+const SCHEMA_SETUP_REVISION: i64 = 1;
+const SCHEMA_SETUP_REVISION_KEY: &str = "postgres_schema_setup_revision";
+
 #[derive(Debug)]
 pub(crate) struct AckCommitUnconfirmed;
 
@@ -997,6 +1005,73 @@ async fn publish_schema_version(client: &(impl GenericClient + Sync)) -> Result<
     Ok(())
 }
 
+async fn stored_schema_setup_revision(client: &(impl GenericClient + Sync)) -> Result<i64> {
+    let exists: bool = client
+        .query_one("SELECT to_regclass('telex_schema_meta') IS NOT NULL", &[])
+        .await?
+        .get(0);
+    if !exists {
+        return Ok(0);
+    }
+    let value: Option<String> = client
+        .query_opt(
+            "SELECT value FROM telex_schema_meta WHERE key=$1",
+            &[&SCHEMA_SETUP_REVISION_KEY],
+        )
+        .await?
+        .map(|row| row.get(0));
+    Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Whether the store already has this build's schema setup. Reads only; rejects a store
+/// whose schema version is newer than this build supports.
+async fn schema_setup_is_current(client: &(impl GenericClient + Sync)) -> Result<bool> {
+    let schema_version = current_schema_version(client).await?;
+    if schema_version > CURRENT_SCHEMA_VERSION {
+        bail!(
+            "Postgres schema version {schema_version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        );
+    }
+    Ok(schema_version == CURRENT_SCHEMA_VERSION
+        && stored_schema_setup_revision(client).await? >= SCHEMA_SETUP_REVISION)
+}
+
+/// Callers hold the migration lock and have observed an older revision, so this never
+/// lowers a revision recorded by a newer build.
+async fn publish_schema_setup_revision(client: &(impl GenericClient + Sync)) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO telex_schema_meta(key, value) VALUES ($1, $2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            &[
+                &SCHEMA_SETUP_REVISION_KEY,
+                &SCHEMA_SETUP_REVISION.to_string(),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Select `schema` for this session, creating it only when it is missing.
+/// `CREATE SCHEMA IF NOT EXISTS` checks the database-level CREATE privilege even when the
+/// schema already exists, which a runtime-only role does not have.
+async fn enter_schema(client: &tokio_postgres::Client, schema: &str) -> Result<()> {
+    let schema = sanitize_ident(schema)?;
+    let exists: bool = client
+        .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
+        .await?
+        .get(0);
+    if !exists {
+        client
+            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+            .await?;
+    }
+    client
+        .batch_execute(&format!("SET search_path TO {schema}, public"))
+        .await?;
+    Ok(())
+}
+
 impl PgBackend {
     /// Connect using a fully-built config (host/user/db/password) and an optional schema
     /// to isolate telex tables in. The password is resolved by the caller (profile).
@@ -1100,11 +1175,7 @@ impl PgBackend {
             .await
             .context("pinning READ COMMITTED isolation")?;
         if let Some(s) = schema {
-            let s = sanitize_ident(s)?;
-            client
-                .batch_execute(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS {s}; SET search_path TO {s}, public;"
-                ))
+            enter_schema(&client, s)
                 .await
                 .context("setting schema search_path")?;
         }
@@ -1135,11 +1206,7 @@ impl PgBackend {
             .await
             .context("initializing PostgreSQL release session")?;
         if let Some(schema) = schema {
-            let schema = sanitize_ident(schema)?;
-            client
-                .batch_execute(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}, public;"
-                ))
+            enter_schema(&client, schema)
                 .await
                 .context("setting PostgreSQL release schema search_path")?;
         }
@@ -1381,15 +1448,29 @@ impl Backend for PgBackend {
 
     async fn init_schema(&self) -> Result<()> {
         let mut client = self.client().await?;
+        // Every command builds a backend, so a current store must not take the migration lock
+        // or run DDL: `ALTER TABLE` takes ACCESS EXCLUSIVE locks that block (and can deadlock
+        // with) concurrent clients, and it requires table ownership.
+        if schema_setup_is_current(&*client).await? {
+            return Ok(());
+        }
         let tx = client.transaction().await?;
         acquire_schema_migration_lock(&tx).await?;
-        let schema_version = current_schema_version(&tx).await?;
-        if schema_version > CURRENT_SCHEMA_VERSION {
-            bail!(
-                "Postgres schema version {schema_version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
-            );
+        if schema_setup_is_current(&tx).await? {
+            return Ok(());
         }
-        tx.batch_execute(SCHEMA).await?;
+        tx.batch_execute(SCHEMA).await.map_err(|err| {
+            let needs_owner = err.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE);
+            let err = anyhow::Error::new(err);
+            if needs_owner {
+                err.context(
+                    "creating or upgrading the Postgres schema needs the schema owner's \
+                     privileges; run `telex init --backend <name>` as the owner",
+                )
+            } else {
+                err
+            }
+        })?;
         let store_id = new_logical_store_id()?;
         tx.execute(
             "INSERT INTO application_store_identity(singleton, logical_store_id)
@@ -1439,6 +1520,7 @@ impl Backend for PgBackend {
         backfill_terminal_disposition_consumption_once(&tx).await?;
         raise_clock_hwm_to_existing_timestamps(&tx).await?;
         publish_schema_version(&tx).await?;
+        publish_schema_setup_revision(&tx).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -1434,6 +1434,209 @@ mod postgres_fixture {
             .expect("post-test schema drop");
     }
 
+    /// `TELEX_PG_URL`-derived config for the schema-setup tests below; `None` means skip.
+    fn pg_test_config(test: &str) -> Option<tokio_postgres::Config> {
+        let require = std::env::var("TELEX_PG_REQUIRE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let url = match std::env::var("TELEX_PG_URL") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => {
+                assert!(
+                    !require,
+                    "TELEX_PG_REQUIRE is set but TELEX_PG_URL is unset/empty; \
+                     refusing to skip the {test}."
+                );
+                eprintln!("[conformance] TELEX_PG_URL not set; skipping the {test}.");
+                return None;
+            }
+        };
+        let mut cfg: tokio_postgres::Config = url
+            .parse()
+            .expect("TELEX_PG_URL must be a libpq URI or key=value DSN");
+        if let Ok(pw) = std::env::var("TELEX_PG_PASSWORD") {
+            if !pw.is_empty() {
+                cfg.password(pw);
+            }
+        }
+        Some(cfg)
+    }
+
+    /// Create `schema` and bring it to the current schema as the connecting (owner) role.
+    async fn init_owned_schema(cfg: &tokio_postgres::Config, schema: &str) {
+        PgBackend::connect_with(cfg.clone(), Some(schema))
+            .await
+            .expect("connect as owner")
+            .init_schema()
+            .await
+            .expect("owner init schema");
+    }
+
+    /// Issue #273: once an owner has set the store up, a runtime role with only DML grants (no
+    /// database CREATE, no table ownership) can connect and run the per-command
+    /// `init_schema`, then use the inbox.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_current_schema_needs_no_ddl_privileges() {
+        let Some(cfg) = pg_test_config("runtime-role schema test") else {
+            return;
+        };
+        let suffix = format!("{}_{}", std::process::id(), now_ms());
+        let schema = sanitize_ident(&format!("telex_runtime_{suffix}")).unwrap();
+        let role = sanitize_ident(&format!("telex_runtime_role_{suffix}")).unwrap();
+
+        init_owned_schema(&cfg, &schema).await;
+        admin_exec(
+            &cfg,
+            &format!(
+                "CREATE ROLE {role} NOLOGIN;
+                 GRANT USAGE ON SCHEMA {schema} TO {role};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role};
+                 GRANT USAGE ON ALL SEQUENCES IN SCHEMA {schema} TO {role};"
+            ),
+        )
+        .await
+        .expect("create runtime role");
+
+        let mut runtime_cfg = cfg.clone();
+        runtime_cfg.options(format!("-c role={role}"));
+        let outcome: anyhow::Result<(usize, anyhow::Result<()>)> = async {
+            let backend = PgBackend::connect_with(runtime_cfg, Some(&schema)).await?;
+            backend.init_schema().await?;
+            backend.ensure_address("rt:a", None, None, None).await?;
+            backend.insert_message(&new_msg("rt:a")).await?;
+            let inbox_len = backend.inbox("rt:a", true, 10).await?.len();
+            // Setup still pending (e.g. after an upgrade) needs the owner.
+            admin_exec(
+                &cfg,
+                &format!(
+                    "DELETE FROM {schema}.telex_schema_meta \
+                     WHERE key = 'postgres_schema_setup_revision'"
+                ),
+            )
+            .await?;
+            Ok((inbox_len, backend.init_schema().await))
+        }
+        .await;
+
+        admin_exec(
+            &cfg,
+            &format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role};"
+            ),
+        )
+        .await
+        .expect("post-test cleanup");
+        let (inbox_len, pending_setup) =
+            outcome.expect("runtime role must not need DDL privileges");
+        assert_eq!(inbox_len, 1);
+        let err = pending_setup.expect_err("runtime role cannot apply pending schema setup");
+        assert!(
+            format!("{err:#}").contains("telex init --backend"),
+            "pending setup error should name the owner remedy: {err:#}"
+        );
+    }
+
+    /// Issue #284: `init_schema` on a current store must not wait on readers. Every command
+    /// used to re-run `ALTER TABLE leases ...`, whose ACCESS EXCLUSIVE lock queues behind any
+    /// open transaction that has read `leases` (and blocks every reader queued after it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_current_schema_init_does_not_wait_on_readers() {
+        let Some(cfg) = pg_test_config("schema-init lock test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!(
+            "telex_initlock_{}_{}",
+            std::process::id(),
+            now_ms()
+        ))
+        .unwrap();
+        init_owned_schema(&cfg, &schema).await;
+
+        let (reader, connection) = cfg.connect(make_tls().unwrap()).await.expect("connect");
+        let reader_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        reader
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {schema}.leases, {schema}.deliveries, {schema}.dispositions \
+                 IN ACCESS SHARE MODE"
+            ))
+            .await
+            .expect("hold reader locks");
+
+        let backend = PgBackend::connect_with(cfg.clone(), Some(&schema))
+            .await
+            .expect("connect backend");
+        let init = tokio::time::timeout(Duration::from_secs(10), backend.init_schema()).await;
+
+        reader.batch_execute("ROLLBACK").await.expect("release");
+        drop(reader);
+        let _ = reader_handle.await;
+        drop(backend);
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        init.expect("init_schema waited on a reader's ACCESS SHARE lock")
+            .expect("init_schema");
+    }
+
+    /// Stores marked v3 before the setup-revision marker existed can lack objects added since
+    /// (e.g. `station_handoffs`); the next owner init repairs them and records the revision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_schema_setup_revision_repairs_older_v3_store() {
+        let Some(cfg) = pg_test_config("schema setup revision test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!(
+            "telex_setuprev_{}_{}",
+            std::process::id(),
+            now_ms()
+        ))
+        .unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        admin_exec(
+            &cfg,
+            &format!(
+                "DROP TABLE {schema}.station_handoffs;
+                 DELETE FROM {schema}.telex_schema_meta
+                 WHERE key = 'postgres_schema_setup_revision';"
+            ),
+        )
+        .await
+        .expect("simulate an older v3 store");
+
+        init_owned_schema(&cfg, &schema).await;
+
+        let (client, connection) = cfg.connect(make_tls().unwrap()).await.expect("connect");
+        let handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let row = client
+            .query_one(
+                &format!(
+                    "SELECT to_regclass('{schema}.station_handoffs') IS NOT NULL AS repaired,
+                            (SELECT value FROM {schema}.telex_schema_meta
+                             WHERE key = 'postgres_schema_setup_revision') AS revision,
+                            (SELECT version FROM {schema}.telex_schema_version) AS version"
+                ),
+                &[],
+            )
+            .await
+            .expect("read setup state");
+        drop(client);
+        let _ = handle.await;
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+
+        assert!(row.get::<_, bool>("repaired"), "station_handoffs recreated");
+        assert_eq!(
+            row.get::<_, Option<String>>("revision").as_deref(),
+            Some("1")
+        );
+        assert_eq!(row.get::<_, i64>("version"), 3);
+    }
+
     /// Issue #18, against real Postgres MVCC: a lower id committed AFTER a higher id (reverse commit
     /// order) must still be delivered by the LIVE holder with no restart. Two independent
     /// connections insert to one address; connection A holds the LOWER id in an open transaction

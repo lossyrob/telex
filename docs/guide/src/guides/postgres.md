@@ -91,16 +91,28 @@ The first backend added becomes the default; change it with `--default` on add o
 
 ## Schema and privileges
 
-Set the schema for telex tables with `--schema` when adding the backend. The
-configured database role needs privileges to create objects in that schema on
-first use (or to use an existing one). Pre-create and validate the schema:
+Set the schema for telex tables with `--schema` when adding the backend. Create
+the schema and tables with a role that can own them:
 
 ```sh
 telex init --backend <name>
 ```
 
 This connects with the configured credentials, creates the schema and tables if
-they are absent, and surfaces connection or permission errors early.
+they are absent, and surfaces connection or permission errors early. Setup needs
+`CREATE` on the database when the schema does not exist yet, and ownership of
+the schema's tables. Run it once more as the owner after upgrading telex, since
+an upgrade can add schema objects.
+
+Once the store is set up, ordinary commands only read the stored schema version
+and run no DDL, so they can use a runtime role with:
+
+- `USAGE` on the schema;
+- `SELECT`, `INSERT`, `UPDATE`, `DELETE` on its tables;
+- `USAGE` on its sequences.
+
+`station takeover` additionally requires owning the `leases` table or inheriting
+its owner's privileges (see [Coordinate multiple sessions](multi-session.md)).
 
 ## TLS
 
