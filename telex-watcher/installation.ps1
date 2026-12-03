@@ -1,12 +1,13 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-Create, verify or preflight a non-secret Watcher installation record. Never installs binaries or starts a runtime.
+Create, prepare an upgrade for, verify or preflight a Watcher installation record. Never starts a runtime.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('create', 'verify', 'preflight')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('create', 'prepare-upgrade', 'verify', 'preflight')][string]$Action,
     [string]$RecordPath,
+    [string]$CandidateRecordPath,
     [string]$TelexExecutable,
     [string]$WatcherExecutable,
     [string]$WatcherRegistry,
@@ -180,7 +181,7 @@ function Get-ProcessGuardHash([string]$Watcher) {
     (Get-FileHash -LiteralPath $guard -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Assert-Record($Record, [switch]$Installed) {
+function Assert-Record($Record, [switch]$Installed, [switch]$Predecessor) {
     $keys = @('schemaVersion', 'configRoot', 'telexExecutable', 'watcherExecutable',
         'watcherRegistry', 'installRoot', 'backendProfile', 'sender', 'pollIntervalSeconds',
         'environmentNames', 'telexBuildId', 'watcherSha256', 'verificationToolSha256', 'processGuardSha256')
@@ -250,7 +251,7 @@ function Assert-Record($Record, [switch]$Installed) {
     }
     $version = (Read-JsonCommand $Record.telexExecutable @('--json', 'version', '--root', $Record.installRoot)).version
     if (-not $version.install.layout_detected -or
-        $version.install.current_binary -ne $Record.telexExecutable -or
+        (-not $Predecessor -and $version.install.current_binary -ne $Record.telexExecutable) -or
         $version.build_id -ne $Record.telexBuildId) {
         throw 'Telex must be the exact selected versioned binary in the recorded install root.'
     }
@@ -284,6 +285,7 @@ function Assert-Record($Record, [switch]$Installed) {
     if ($profile.password_env -and $profile.password_env -notin $Record.environmentNames) {
         throw 'Include the profile password environment name in EnvironmentNames.'
     }
+    if ($Predecessor) { return $version.install }
 }
 
 $configRoot = if (Test-Path Env:TELEX_HOME) {
@@ -296,6 +298,9 @@ $RecordPath = Assert-Absolute $RecordPath
 $directory = Split-Path -Parent $RecordPath
 $verificationTool = Join-Path $directory 'installation.ps1'
 if ($RecordPath -eq $verificationTool) { throw 'RecordPath must not name the companion installation.ps1 tool.' }
+if ($Action -ne 'prepare-upgrade' -and $PSBoundParameters.ContainsKey('CandidateRecordPath')) {
+    throw 'CandidateRecordPath is only for prepare-upgrade.'
+}
 if ($Action -ne 'create') {
     Assert-Private $directory
     Assert-Private $RecordPath
@@ -310,7 +315,38 @@ if ($Action -ne 'create') {
         }
     } finally { $document.Dispose() }
     $record = $text | ConvertFrom-Json -AsHashtable
-    Assert-Record $record -Installed
+    if ($Action -eq 'prepare-upgrade') {
+        if (@($PSBoundParameters.Keys | Where-Object { $_ -in @('TelexExecutable', 'WatcherExecutable',
+            'WatcherRegistry', 'InstallRoot', 'BackendProfile', 'Sender', 'PollIntervalSeconds', 'EnvironmentNames') }).Count) {
+            throw 'Upgrade preparation inherits installation identity; overrides are not allowed.'
+        }
+        $selected = Assert-Record $record -Installed -Predecessor
+        if (-not (Test-Path -LiteralPath $record.watcherRegistry -PathType Leaf)) {
+            throw 'Upgrade requires the registry already named in the predecessor record.'
+        }
+        $registryFile = Get-Item -LiteralPath $record.watcherRegistry
+        if ($registryFile.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Upgrade registry must not be a link.'
+        }
+        Assert-AuthorityAncestors $registryFile.Directory
+        if (-not $selected.current_watcher -or $selected.current_binary -eq $record.telexExecutable) {
+            throw 'Select a different complete Telex/Watcher bundle before preparing an upgrade.'
+        }
+        $RecordPath = Assert-Absolute $CandidateRecordPath
+        $directory = Split-Path -Parent $RecordPath
+        $verificationTool = Join-Path $directory 'installation.ps1'
+        if ($directory -eq (Join-Path $configRoot 'watcher') -or $RecordPath -eq $verificationTool -or
+            (Test-Path -LiteralPath $directory)) {
+            throw 'Upgrade candidate requires a new, non-default record directory.'
+        }
+        $record.telexExecutable = $selected.current_binary
+        $record.watcherExecutable = $selected.current_watcher
+        $record.telexBuildId = (Read-JsonCommand $record.telexExecutable @('--json', 'version', '--root', $record.installRoot)).version.build_id
+        $record.watcherSha256 = (Get-FileHash -LiteralPath $record.watcherExecutable).Hash.ToLowerInvariant()
+        $record.processGuardSha256 = Get-ProcessGuardHash $record.watcherExecutable
+    } else {
+        Assert-Record $record -Installed
+    }
     if ($Action -eq 'preflight') { Assert-LaunchEnvironment $record }
 } else {
     if (Test-Path -LiteralPath $RecordPath) { throw 'Installation record already exists; verify it or choose an explicit new path.' }
@@ -319,7 +355,6 @@ if ($Action -ne 'create') {
         $null = Assert-Absolute $path
     }
     if (Test-Path -LiteralPath $WatcherRegistry) { throw 'Initial bootstrap requires a new registry; preserve the existing registry.' }
-    $toolBytes = [IO.File]::ReadAllBytes($PSCommandPath)
     $version = (Read-JsonCommand $TelexExecutable @('--json', 'version', '--root', $InstallRoot)).version
     $record = [ordered]@{
         schemaVersion = 1
@@ -334,9 +369,12 @@ if ($Action -ne 'create') {
         environmentNames = @($EnvironmentNames)
         telexBuildId = $version.build_id
         watcherSha256 = (Get-FileHash -LiteralPath $WatcherExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
-        verificationToolSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($toolBytes)).ToLowerInvariant()
         processGuardSha256 = Get-ProcessGuardHash $WatcherExecutable
     }
+}
+if ($Action -in @('create', 'prepare-upgrade')) {
+    $toolBytes = [IO.File]::ReadAllBytes($PSCommandPath)
+    $record.verificationToolSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($toolBytes)).ToLowerInvariant()
     Assert-Record $record
     Assert-LaunchEnvironment $record
     New-PrivateDirectory $directory

@@ -316,17 +316,43 @@ Ordinary bundle-aware `gc` retains both old and new bundles even with `--force`.
 For explicit named cleanup and the **pre-bundle/RC3 gc hazard**, follow the
 [operating guide](operating.md#retain-and-remove-a-bundled-version).
 
-For a forward upgrade that preserves the existing registry, stop its exact owner
-and preserve an owner-only compatible registry snapshot, the old executable(s),
-installation record and logs before first candidate startup. Start the new binary
-against that same registry only after the approved cutover; verify the retained
-watch IDs, state/sequence marks, receipts and pending operation identities.
+**Prepare the candidate before stopping anything.** Once Telex has selected a
+different complete bundle, run the reviewed `installation.ps1` that supports
+`prepare-upgrade` (the RC6 release script does not). Set the predecessor's launch
+environment as for preflight. Pass the original record and a file in a **new**
+private sibling directory; use an existing trusted parent:
+
+```powershell
+& $tool -Action prepare-upgrade -RecordPath $recordPath -CandidateRecordPath $candidatePath
+$candidateTool = Join-Path (Split-Path -Parent $candidatePath) 'installation.ps1'
+& $candidateTool -Action preflight -RecordPath $candidatePath
+```
+
+This leaves `create`'s existing-registry refusal intact. Preparation verifies
+the predecessor and companion pins without requiring the old selector to still
+be current. It derives new executable and hash pins from the selected bundle;
+the registry, config/install roots, profile, sender, cadence and environment
+names must not change. It neither opens the registry database nor launches,
+stops or replaces its owner. Review both records, candidate hashes and
+preflight output. Success here does **not** authorize a cutover or prove delivery.
+
+At approved cutover, use the **running predecessor** to record watch IDs, states,
+sequence marks, receipts and pending operation IDs, and `backup FILE` to a new
+owner-private path. Retain the old executable(s), record, companion and logs.
+Shut down that exact owner, confirm exit and `runtime-not-running`, then preflight
+the candidate again and launch once against the unchanged registry. Check its
+actual image, `productionReady`, retained watches, receipts, pending operations
+and any work committed since the snapshot. Prove a new event reaches its
+intended recipient and is acknowledged before reporting delivery restored.
 This build migrates Watcher registry metadata from 2 to **3**, independently of
 Telex backend schema and detector schema v2. Earlier binaries refuse schema 3,
 including marked backups and restored fenced registries. A binary swap alone is
 not rollback. Restoring any older registry may lose post-snapshot detector state
 and reuse event sequences: inspect post-backup sends and receiver dedupe history
-before individually resuming watches. Use the
+before individually resuming watches. Until first candidate startup, rollback
+can simply retain the running predecessor and its original files; restore the
+old Telex selector if needed for old-record verification. After candidate
+startup, never assume that the old binary can open the registry. Use the
 [backup/restore and recovery runbook](https://github.com/lossyrob/telex/blob/main/docs/watcher-runtime.md#backup-and-restore);
 never remove version checks, copy a live SQLite main file without its journal
 state, or silently start an empty replacement registry.

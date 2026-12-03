@@ -129,6 +129,28 @@ def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted)
         env, expected=1)
     require("exact selected versioned binary" in stale.stderr,
             "changed selector did not produce the explicit record cutover signal")
+    candidate_record = record.parent.with_name("watcher-candidate") / record.name
+    prepare = [fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", ROOT / "telex-watcher" / "installation.ps1",
+               "-Action", "prepare-upgrade", "-RecordPath", record, "-CandidateRecordPath", candidate_record]
+    changed = fixture.cli.run([*prepare, "-Sender", "wrong:identity"], env, expected=1)
+    require("overrides are not allowed" in changed.stderr and not candidate_record.parent.exists(),
+            "candidate preparation accepted an identity override")
+    fixture.cli.run(prepare, env)
+    prepared = json.loads(candidate_record.read_text())
+    old_record = json.loads(record.read_text())
+    for field in ("watcherRegistry", "backendProfile", "sender", "environmentNames", "configRoot",
+                  "installRoot", "pollIntervalSeconds", "schemaVersion"):
+        require(prepared[field] == old_record[field], f"candidate changed {field}")
+    new_telex, new_watcher = verify_installed(fixture, entrypoint, env, bundle)
+    require(Path(prepared["telexExecutable"]) == new_telex and Path(prepared["watcherExecutable"]) == new_watcher,
+            "candidate did not pin the selected bundle")
+    preflight = [fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", candidate_record.with_name("installation.ps1"),
+                 "-Action", "preflight", "-RecordPath", candidate_record]
+    fixture.cli.run(preflight, env)
+    fixture.cli.run(prepare, env, expected=1)
+    require(host.poll() is None and fixture.evidence(watcher, env) == evidence
+            and all(digest(Path(path).read_bytes()) == value for path, value in pinned.items()),
+            "candidate preparation affected the predecessor or its registry evidence")
     report["proofs"].append({
         "scenario": "bundled-upgrade-pinned-runtime", "watcher_pid": host.pid,
         "pinned_hashes": pinned, "preserved_operation_and_receipts": evidence,
@@ -141,6 +163,8 @@ def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted)
     require(host.poll() is None and watcher.is_file(), "gc removed a running bundled Watcher")
     fixture.telex(candidate, env, "rollback", "--version", args.tag, "--skip-drain")
     verify_installed(fixture, entrypoint, env, bundle)
+    fixture.cli.run(preflight, env, expected=1)
+    fixture.cli.run([fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", companion, "-Action", "verify"], env)
     require(fixture.evidence(watcher, env) == evidence, "rollback changed receipt evidence")
     report["proofs"].append({"scenario": "bundle-retention-and-rollback", "gc": gc})
     fixture.stop(host, watcher, env)
