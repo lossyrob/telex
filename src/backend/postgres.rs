@@ -19,6 +19,33 @@ use crate::model::*;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
+#[derive(Debug)]
+pub(crate) struct AckCommitUnconfirmed;
+
+impl std::fmt::Display for AckCommitUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PostgreSQL did not confirm the ack COMMIT")
+    }
+}
+
+async fn commit_ack(tx: Transaction<'_>) -> Result<()> {
+    tx.commit().await.map_err(|error| {
+        // A server rejection (e.g. a deferred constraint) is different from
+        // losing the connection before receiving the commit result.
+        let rejected = error.as_db_error().is_some_and(|db| {
+            db.parsed_severity() == Some(tokio_postgres::error::Severity::Error)
+                && !db.code().code().starts_with("08")
+                && db.code() != &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
+        });
+        let error = anyhow::Error::from(error);
+        if rejected {
+            error
+        } else {
+            error.context(AckCommitUnconfirmed)
+        }
+    })
+}
+
 pub struct PgBackend {
     connector: PgConnector,
     client: AsyncMutex<tokio_postgres::Client>,
@@ -2007,7 +2034,7 @@ impl Backend for PgBackend {
                 }
             }
         };
-        tx.commit().await?;
+        commit_ack(tx).await?;
         Ok(outcome)
     }
 
@@ -2086,7 +2113,7 @@ impl Backend for PgBackend {
                 }
             }
         };
-        tx.commit().await?;
+        commit_ack(tx).await?;
         Ok(outcome)
     }
 

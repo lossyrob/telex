@@ -7821,6 +7821,13 @@ async fn ack_message_inner(
                 drain_intents: None,
             }
         }
+        #[cfg(feature = "postgres")]
+        Err(e) if e.is::<crate::backend::postgres::AckCommitUnconfirmed>() => {
+            proto::error_response(
+                proto::ERROR_ACK_COMMIT_UNCONFIRMED,
+                format!("acking message {message_id}: {e:#}"),
+            )
+        }
         Err(e) => proto::unsupported(format!("acking message {message_id}: {e:#}")),
     }
 }
@@ -10508,6 +10515,99 @@ mod p3_tests {
         // The backstop is much longer than the fast failure backoff, so an accepted-but-unacked
         // message is not re-pushed on the fast churn cadence.
         assert!(ON_DELIVER_ACCEPTED_BACKSTOP > on_deliver_backoff(1));
+    }
+
+    #[tokio::test]
+    async fn accepted_push_sweep_redelivers_after_rollback_but_not_after_commit() {
+        let state = test_state("ack-backstop-sweep");
+        let store = store_key("ack-backstop-sweep");
+        let db_path = std::path::Path::new(store.strip_prefix("sqlite:").unwrap());
+        let descriptor = db_path.with_extension("push.json");
+        let backend = state.backend_for(&store).await.unwrap();
+        let id = backend
+            .insert_message(&NewMessage {
+                to_addr: "addr:a".into(),
+                from_addr: Some("addr:sender".into()),
+                body: "ack this".into(),
+                kind: "task".into(),
+                requires_disposition: true,
+                attention: Attention::Interrupt,
+                sent_at_ms: now_ms(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        let mut reg = register_req(&store, "s1", "addr:a");
+        if let Request::Register { on_deliver, .. } = &mut reg {
+            *on_deliver = Some(record_stdin_argv(&descriptor));
+        }
+        assert!(matches!(
+            request(state.clone(), reg).await,
+            Response::Registered { .. }
+        ));
+        let member = state.get_member(&store, "s1", "addr:a").unwrap();
+        let key = mk(&store, "s1", "addr:a");
+        let accepted = |n| {
+            state
+                .on_deliver
+                .pushed
+                .lock()
+                .unwrap()
+                .get(&key)
+                .and_then(|map| map.get(&id))
+                .is_some_and(|a| a.accepted && a.attempts == n)
+                && state.on_deliver.inflight.lock().unwrap().is_empty()
+        };
+        let take_descriptor = || {
+            let pushed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
+            assert_eq!(pushed["message_id"], id);
+            std::fs::remove_file(&descriptor).unwrap();
+        };
+        let expire_backstop = || {
+            let mut pushed = state.on_deliver.pushed.lock().unwrap();
+            let attempt = pushed.get_mut(&key).unwrap().get_mut(&id).unwrap();
+            attempt.last -= ON_DELIVER_ACCEPTED_BACKSTOP;
+        };
+        let ack = || Request::Ack {
+            store_key: store.clone(),
+            session_id: "s1".into(),
+            address: "addr:a".into(),
+            message_id: id,
+        };
+        assert!(wait_for(|| accepted(1)).await);
+        take_descriptor();
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_ack BEFORE UPDATE OF consumed_at_ms ON deliveries
+            BEGIN SELECT RAISE(ABORT, 'ack rejected'); END",
+        )
+        .unwrap();
+        assert!(
+            matches!(request(state.clone(), ack()).await, Response::Error { message, .. } if message.contains("ack rejected"))
+        );
+        expire_backstop();
+        on_deliver_sweep_member(state.clone(), &backend, &member).await;
+        assert!(wait_for(|| accepted(2)).await);
+        take_descriptor();
+
+        db.execute_batch("DROP TRIGGER reject_ack").unwrap();
+        assert!(matches!(
+            request(state.clone(), ack()).await,
+            Response::Ack {
+                delivery_outcome: Some(DeliveryOutcome::Marked),
+                ..
+            }
+        ));
+        expire_backstop();
+        on_deliver_sweep_member(state.clone(), &backend, &member).await;
+        // The inflight slot is taken synchronously, before spawning the handler.
+        assert!(wait_for(|| state.on_deliver.inflight.lock().unwrap().is_empty()).await);
+        assert!(
+            !descriptor.exists(),
+            "committed ack must not dispatch another push"
+        );
     }
 
     #[tokio::test]
