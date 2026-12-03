@@ -70,14 +70,39 @@ def successful_proof(proof, head, tag):
         "native proof lacks required upgrade/install/negative controls")
 
 
-def clean_proof(proof):
+def clean_proof(proof, *, killed_daemon_pid=None):
     require(not any(proof.get(key) for key in ("error", "cleanup_error", "owned_cleanup_errors")),
             "proof or cleanup failed")
     require(proof["cleanup"][-1].get("removed") is True, "fixture root cleanup unproven")
-    require(all(row.get("exit_code") == 0 for row in proof["cleanup"] if "exit_code" in row),
+    require(all(row["exit_code"] == (1 if killed_daemon_pid is not None
+                                     and row.get("pid") == killed_daemon_pid else 0)
+                for row in proof["cleanup"] if "exit_code" in row),
             "owned daemon did not exit successfully")
     require(all(row.get("joined") is True for row in proof["cleanup"] if "owned_pid" in row),
             "owned process join unproven")
+
+
+def verify_windows_bridge(proof):
+    scenarios = [row["scenario"] for row in proof["proofs"]]
+    required = {"inherited-profile-live-rc1-bundle", "binding-lock-owner-death",
+                "installer-unbound-refusal-preserved", "registry-oversized-refused",
+                "registry-directory-refused", "simulated-app-idle-unload"}
+    require(set(scenarios) == required and len(scenarios) == len(required),
+            "Windows bridge scenarios missing or duplicated")
+    unload = proof["proofs"][scenarios.index("simulated-app-idle-unload")]
+    pid = unload.get("killed_daemon_pid")
+    predecessor, successor = unload.get("predecessor_instance"), unload.get("successor_instance")
+    daemons = proof["daemons"]
+    require(type(pid) is int and pid > 0 and predecessor and successor and predecessor != successor
+            and daemons[-1]["pid"] == pid and daemons[-1]["instance_id"] == predecessor,
+            "forced exit does not identify the owned unload predecessor")
+    require(unload.get("queued_push") is True and unload.get("attended_after_session_start") is True
+            and unload.get("drain", {}).get("drain") is True, "Windows bridge recovery unproven")
+    require(sorted(row["pid"] for row in proof["cleanup"] if "exit_code" in row)
+            == sorted(row["pid"] for row in daemons)
+            and sum(row["pid"] == pid for row in daemons) == 1,
+            "Windows bridge daemon cleanup receipts missing or ambiguous")
+    clean_proof(proof, killed_daemon_pid=pid)
 
 
 def local_manifest(args, tree):
@@ -172,11 +197,7 @@ def local_manifest(args, tree):
             bridge = evidence(directory / "bridge-windows.json")
             require(bridge["status"] == "passed" and bridge["source_sha"] == args.source_sha
                     and bridge["binary_sha256"] == sha(binary), "Windows bridge/source proof mismatch")
-            clean_proof(bridge)
-            require({row["scenario"] for row in bridge["proofs"]} == {
-                "inherited-profile-live-rc1-bundle", "binding-lock-owner-death",
-                "installer-unbound-refusal-preserved", "registry-oversized-refused", "registry-directory-refused",
-            }, "Windows bridge scenarios missing")
+            verify_windows_bridge(bridge)
             for path, digest in bridge["source_files_sha256"].items():
                 local = ROOT / Path(path.replace("\\", "/"))
                 require(local.resolve().is_relative_to(ROOT.resolve()) and sha(local.read_bytes()) == digest,

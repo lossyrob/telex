@@ -14,6 +14,7 @@ from release_candidate import (
     Proof, clean_environment, create_fixture_root, finish_report, read_identity_text, require,
     unpack_binary,
 )
+from release_draft import verify_windows_bridge
 
 ROOT = Path(__file__).resolve().parent.parent
 RC1_MODULES = {
@@ -54,6 +55,8 @@ def finish_smoke_report(proof, root, report, output, processes, logs):
             errors.append(f"producer log: {error}")
     try:
         finish_report(proof, root, report, output, extra_processes=processes)
+        if not errors and primary is None:
+            verify_windows_bridge(report)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         errors.append(str(error))
     finally:
@@ -310,8 +313,10 @@ def main():
                     "--session", "fixture-sender", "--description", "recovery test")
         proof.telex(binary, env, "send", "--session", "fixture-sender", "--from", "fixture:sender",
                     "--to", "fixture:existing", "--body", queued)
+        require(current_daemon.poll() is None, "fixture daemon exited before simulated unload")
         current_daemon.kill()
-        current_daemon.wait(timeout=10)
+        # Windows Popen.kill() calls TerminateProcess(handle, 1), not graceful shutdown.
+        require(current_daemon.wait(timeout=10) == 1, "unexpected forced daemon exit status")
         recovery_env = dict(env, COPILOT_AGENT_SESSION_ID=session)
         try:
             proof.telex(binary, dict(env, COPILOT_AGENT_SESSION_ID=unbound), "copilot", "session-start")
@@ -367,7 +372,9 @@ def main():
             require(successor != predecessor and successor == restored["lease"]["owner_instance_id"],
                     "restored lease does not belong to the replacement daemon")
             report["proofs"].append({"scenario": "simulated-app-idle-unload", "queued_push": True,
-                                     "attended_after_session_start": True, "drain": drained})
+                                     "attended_after_session_start": True, "drain": drained,
+                                     "killed_daemon_pid": current_daemon.pid,
+                                     "predecessor_instance": predecessor, "successor_instance": successor})
         finally:
             # This singleton is unique to the disposable run root; don't use a PID lookup.
             if "instance_id" in json.loads(proof.telex(binary, env, "daemon", "status").stdout):
