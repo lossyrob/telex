@@ -1211,6 +1211,15 @@ mod postgres_fixture {
     }
 
     fn make_store(cfg: tokio_postgres::Config, schema: String) -> BoxFut<Store> {
+        make_store_as(cfg.clone(), cfg, schema)
+    }
+
+    /// Set up and empty the store as the owner (`cfg`); scenarios connect with `connect_cfg`.
+    fn make_store_as(
+        cfg: tokio_postgres::Config,
+        connect_cfg: tokio_postgres::Config,
+        schema: String,
+    ) -> BoxFut<Store> {
         Box::pin(async move {
             // Create the schema + tables, then truncate to guarantee an empty store.
             let b = PgBackend::connect_with(cfg.clone(), Some(&schema))
@@ -1227,7 +1236,7 @@ mod postgres_fixture {
             .await
             .expect("truncate schema");
 
-            let cfg2 = cfg.clone();
+            let cfg2 = connect_cfg;
             let schema2 = schema.clone();
             Store {
                 connect: Arc::new(move || {
@@ -1432,6 +1441,583 @@ mod postgres_fixture {
         admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
             .await
             .expect("post-test schema drop");
+    }
+
+    /// `TELEX_PG_URL`-derived config for the schema-setup tests below; `None` means skip.
+    fn pg_test_config(test: &str) -> Option<tokio_postgres::Config> {
+        let require = std::env::var("TELEX_PG_REQUIRE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let url = match std::env::var("TELEX_PG_URL") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => {
+                assert!(
+                    !require,
+                    "TELEX_PG_REQUIRE is set but TELEX_PG_URL is unset/empty; \
+                     refusing to skip the {test}."
+                );
+                eprintln!("[conformance] TELEX_PG_URL not set; skipping the {test}.");
+                return None;
+            }
+        };
+        let mut cfg: tokio_postgres::Config = url
+            .parse()
+            .expect("TELEX_PG_URL must be a libpq URI or key=value DSN");
+        if let Ok(pw) = std::env::var("TELEX_PG_PASSWORD") {
+            if !pw.is_empty() {
+                cfg.password(pw);
+            }
+        }
+        Some(cfg)
+    }
+
+    /// Create `schema` and bring it to the current schema as the connecting (owner) role.
+    async fn init_owned_schema(cfg: &tokio_postgres::Config, schema: &str) {
+        PgBackend::connect_with(cfg.clone(), Some(schema))
+            .await
+            .expect("connect as owner")
+            .init_schema()
+            .await
+            .expect("owner init schema");
+    }
+
+    fn unique_suffix() -> String {
+        format!("{}_{}", std::process::id(), now_ms())
+    }
+
+    /// One row from a short-lived admin connection.
+    async fn admin_row(
+        cfg: &tokio_postgres::Config,
+        sql: &str,
+    ) -> anyhow::Result<tokio_postgres::Row> {
+        let (client, connection) = cfg.connect(make_tls()?).await?;
+        let handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let row = client.query_one(sql, &[]).await;
+        drop(client);
+        let _ = handle.await;
+        Ok(row?)
+    }
+
+    /// A runtime role with exactly the grants the Postgres guide documents.
+    async fn create_runtime_role(cfg: &tokio_postgres::Config, schema: &str, role: &str) {
+        admin_exec(
+            cfg,
+            &format!(
+                "CREATE ROLE {role} NOLOGIN;
+                 GRANT USAGE ON SCHEMA {schema} TO {role};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role};
+                 REVOKE INSERT, UPDATE, DELETE ON {schema}.telex_schema_version,
+                     {schema}.telex_schema_meta, {schema}.application_store_identity
+                     FROM {role};
+                 GRANT USAGE ON ALL SEQUENCES IN SCHEMA {schema} TO {role};
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA {schema}
+                     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role};
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA {schema}
+                     GRANT USAGE ON SEQUENCES TO {role};"
+            ),
+        )
+        .await
+        .expect("create runtime role");
+    }
+
+    /// `cfg`, with every session running as `role`.
+    fn as_role(cfg: &tokio_postgres::Config, role: &str) -> tokio_postgres::Config {
+        let mut cfg = cfg.clone();
+        cfg.options(format!("-c role={role}"));
+        cfg
+    }
+
+    async fn drop_schema_and_role(cfg: &tokio_postgres::Config, schema: &str, role: &str) {
+        admin_exec(
+            cfg,
+            &format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role};"
+            ),
+        )
+        .await
+        .expect("post-test cleanup");
+    }
+
+    /// Issue #273: once an owner has set the store up, a runtime role with the documented
+    /// grants (no database CREATE, no table ownership) runs commands without DDL. Pending setup
+    /// names the owner remedy, and objects the owner's setup adds stay usable by the role.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_current_schema_needs_no_ddl_privileges() {
+        let Some(cfg) = pg_test_config("runtime-role schema test") else {
+            return;
+        };
+        let suffix = unique_suffix();
+        let schema = sanitize_ident(&format!("telex_runtime_{suffix}")).unwrap();
+        let role = sanitize_ident(&format!("telex_runtime_role_{suffix}")).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        create_runtime_role(&cfg, &schema, &role).await;
+
+        let outcome: anyhow::Result<_> = async {
+            let backend = PgBackend::connect_with(as_role(&cfg, &role), Some(&schema)).await?;
+            backend.init_schema().await?;
+            backend.ensure_address("rt:a", None, None, None).await?;
+            backend.insert_message(&new_msg("rt:a")).await?;
+            let inbox_len = backend.inbox("rt:a", true, 10).await?.len();
+            // Setup an upgrade adds is pending: the runtime role cannot apply it...
+            admin_exec(
+                &cfg,
+                &format!(
+                    "DROP TABLE {schema}.station_handoffs;
+                     DELETE FROM {schema}.telex_schema_meta
+                     WHERE key = 'postgres_schema_setup_revision';"
+                ),
+            )
+            .await?;
+            let pending = backend.init_schema().await;
+            // ...the owner applies it, and the role can use the table it recreated.
+            PgBackend::connect_with(cfg.clone(), Some(&schema))
+                .await?
+                .init_schema()
+                .await?;
+            backend.init_schema().await?;
+            let handoff = backend.last_handoff("rt:a").await?;
+            Ok((inbox_len, pending, handoff))
+        }
+        .await;
+
+        drop_schema_and_role(&cfg, &schema, &role).await;
+        let (inbox_len, pending, handoff) =
+            outcome.expect("runtime role must not need DDL privileges");
+        assert_eq!(inbox_len, 1);
+        let err = format!(
+            "{:#}",
+            pending.expect_err("runtime role cannot apply pending schema setup")
+        );
+        assert!(
+            err.contains("setup is pending") && err.contains("telex init --backend"),
+            "pending setup error should name the owner remedy: {err}"
+        );
+        assert!(handoff.is_none());
+    }
+
+    /// A role without USAGE on the configured schema must fail at connect instead of falling
+    /// through to `public`: PostgreSQL silently skips search-path entries a role cannot use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_role_without_schema_usage_fails_at_connect() {
+        let Some(cfg) = pg_test_config("schema USAGE test") else {
+            return;
+        };
+        let suffix = unique_suffix();
+        let schema = sanitize_ident(&format!("telex_nousage_{suffix}")).unwrap();
+        let role = sanitize_ident(&format!("telex_nousage_role_{suffix}")).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        admin_exec(
+            &cfg,
+            &format!(
+                "CREATE ROLE {role} NOLOGIN;
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role};
+                 GRANT USAGE ON ALL SEQUENCES IN SCHEMA {schema} TO {role};"
+            ),
+        )
+        .await
+        .expect("create role without schema USAGE");
+
+        let connected = PgBackend::connect_with(as_role(&cfg, &role), Some(&schema))
+            .await
+            .map(drop);
+        drop_schema_and_role(&cfg, &schema, &role).await;
+        let err = format!(
+            "{:#}",
+            connected.expect_err("a role without schema USAGE must not fall through to public")
+        );
+        assert!(
+            err.contains(&format!("GRANT USAGE ON SCHEMA {schema}")),
+            "error should name the missing grant: {err}"
+        );
+    }
+
+    /// A current store in `public` (a profile without `--schema`) must not certify a new
+    /// configured schema as set up: each schema gets its own store identity and data.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_public_store_does_not_certify_configured_schema() {
+        let Some(cfg) = pg_test_config("public-store schema test") else {
+            return;
+        };
+        // A scratch database, so the store in its `public` cannot affect concurrent tests.
+        let db = sanitize_ident(&format!("telex_publicstore_{}", unique_suffix())).unwrap();
+        admin_exec(&cfg, &format!("CREATE DATABASE {db}"))
+            .await
+            .expect("create scratch database");
+        let mut scratch = cfg.clone();
+        scratch.dbname(&db);
+
+        let outcome = async {
+            let public = PgBackend::connect_with(scratch.clone(), None).await?;
+            public.init_schema().await?;
+            let fresh = PgBackend::connect_with(scratch.clone(), Some("telex_fresh")).await?;
+            fresh.init_schema().await?;
+            public.ensure_address("public:a", None, None, None).await?;
+            public.insert_message(&new_msg("public:a")).await?;
+            fresh.ensure_address("fresh:a", None, None, None).await?;
+            fresh.insert_message(&new_msg("fresh:a")).await?;
+            let identities = (
+                public.logical_store_id().await?,
+                fresh.logical_store_id().await?,
+            );
+            drop((public, fresh));
+            let counts = admin_row(
+                &scratch,
+                "SELECT (SELECT count(*) FROM telex_fresh.messages WHERE to_addr = 'fresh:a'),
+                        (SELECT count(*) FROM public.messages WHERE to_addr = 'public:a'),
+                        (SELECT count(*) FROM telex_fresh.messages)
+                            + (SELECT count(*) FROM public.messages)",
+            )
+            .await?;
+            anyhow::Ok((identities, counts))
+        }
+        .await;
+
+        admin_exec(&cfg, &format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+            .await
+            .expect("drop scratch database");
+        let ((public_id, fresh_id), counts) =
+            outcome.expect("the configured schema must get its own store");
+        assert_ne!(public_id, fresh_id, "each schema holds a distinct store");
+        assert_eq!(counts.get::<_, i64>(0), 1);
+        assert_eq!(counts.get::<_, i64>(1), 1);
+        assert_eq!(counts.get::<_, i64>(2), 2, "each message is stored once");
+    }
+
+    /// Concurrent first use of a missing schema: `CREATE SCHEMA IF NOT EXISTS` does not
+    /// serialize creators, so a client that loses the race must use the schema the winner made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_concurrent_schema_creation_tolerates_losing_the_race() {
+        let Some(cfg) = pg_test_config("concurrent schema creation test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_createrace_{}", unique_suffix())).unwrap();
+        let (creator, connection) = cfg.connect(make_tls().unwrap()).await.expect("connect");
+        let creator_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let outcome: anyhow::Result<anyhow::Result<()>> = async {
+            creator
+                .batch_execute(&format!("BEGIN; CREATE SCHEMA {schema};"))
+                .await?;
+            let (cfg2, schema2) = (cfg.clone(), schema.clone());
+            let init = tokio::spawn(async move {
+                PgBackend::connect_with(cfg2, Some(&schema2))
+                    .await?
+                    .init_schema()
+                    .await
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting: i64 = admin_row(
+                    &cfg,
+                    &format!(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE wait_event_type = 'Lock'
+                           AND query LIKE 'CREATE SCHEMA IF NOT EXISTS {schema}%'"
+                    ),
+                )
+                .await?
+                .get(0);
+                if waiting > 0 {
+                    break;
+                }
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "the client never waited on the concurrent CREATE SCHEMA"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            creator.batch_execute("COMMIT").await?;
+            Ok(tokio::time::timeout(Duration::from_secs(10), init).await??)
+        }
+        .await;
+
+        drop(creator);
+        let _ = creator_handle.await;
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        outcome
+            .expect("concurrent creation scenario")
+            .expect("the client that lost the CREATE SCHEMA race must use the schema");
+    }
+
+    /// Issue #284: on a current store `init_schema` takes neither the migration lock nor any
+    /// lock on the queue tables, so it cannot queue behind or deadlock with other clients.
+    /// Every command used to re-run `ALTER TABLE leases ...` under the migration lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_current_schema_init_takes_no_migration_or_table_locks() {
+        let Some(cfg) = pg_test_config("schema-init lock test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_initlock_{}", unique_suffix())).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+
+        let (holder, connection) = cfg.connect(make_tls().unwrap()).await.expect("connect");
+        let holder_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        holder
+            .batch_execute(&format!(
+                "BEGIN;
+                 SELECT pg_advisory_xact_lock(hashtextextended('{schema}', 0));
+                 LOCK TABLE {schema}.leases, {schema}.deliveries, {schema}.dispositions
+                     IN ACCESS EXCLUSIVE MODE;"
+            ))
+            .await
+            .expect("hold the migration lock and queue-table locks");
+
+        let init = tokio::time::timeout(Duration::from_secs(10), async {
+            PgBackend::connect_with(cfg.clone(), Some(&schema))
+                .await?
+                .init_schema()
+                .await
+        })
+        .await;
+
+        holder.batch_execute("ROLLBACK").await.expect("release");
+        drop(holder);
+        let _ = holder_handle.await;
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        init.expect("init_schema waited on the migration lock or a queue-table lock")
+            .expect("init_schema");
+    }
+
+    /// A client that waited on the migration lock while the owner applied setup re-checks
+    /// before running DDL, so a runtime role queued behind the owner proceeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_setup_rechecks_under_migration_lock() {
+        let Some(cfg) = pg_test_config("migration-lock re-check test") else {
+            return;
+        };
+        let suffix = unique_suffix();
+        let schema = sanitize_ident(&format!("telex_recheck_{suffix}")).unwrap();
+        let role = sanitize_ident(&format!("telex_recheck_role_{suffix}")).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        create_runtime_role(&cfg, &schema, &role).await;
+
+        let (holder, connection) = cfg.connect(make_tls().unwrap()).await.expect("connect");
+        let holder_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let outcome: anyhow::Result<anyhow::Result<()>> = async {
+            holder
+                .batch_execute(&format!(
+                    "SELECT pg_advisory_lock(hashtextextended('{schema}', 0))"
+                ))
+                .await?;
+            admin_exec(
+                &cfg,
+                &format!(
+                    "DELETE FROM {schema}.telex_schema_meta
+                     WHERE key = 'postgres_schema_setup_revision'"
+                ),
+            )
+            .await?;
+            let runtime = PgBackend::connect_with(as_role(&cfg, &role), Some(&schema)).await?;
+            let init = tokio::spawn(async move { runtime.init_schema().await });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting: i64 = admin_row(
+                    &cfg,
+                    &format!(
+                        "SELECT count(*) FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted
+                           AND objid::bigint = hashtextextended('{schema}', 0) & 4294967295"
+                    ),
+                )
+                .await?
+                .get(0);
+                if waiting > 0 {
+                    break;
+                }
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "runtime init never waited on the migration lock"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            admin_exec(
+                &cfg,
+                &format!(
+                    "INSERT INTO {schema}.telex_schema_meta(key, value)
+                     VALUES ('postgres_schema_setup_revision', '1')"
+                ),
+            )
+            .await?;
+            holder
+                .batch_execute(&format!(
+                    "SELECT pg_advisory_unlock(hashtextextended('{schema}', 0))"
+                ))
+                .await?;
+            Ok(tokio::time::timeout(Duration::from_secs(10), init).await??)
+        }
+        .await;
+
+        drop(holder);
+        let _ = holder_handle.await;
+        drop_schema_and_role(&cfg, &schema, &role).await;
+        outcome
+            .expect("re-check scenario")
+            .expect("setup the owner applied while this client waited must not run again");
+    }
+
+    /// The setup revision only moves forward: a newer revision counts as current, re-applying
+    /// setup keeps it, and a value that is not a revision is replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_schema_setup_revision_is_forward_only() {
+        let Some(cfg) = pg_test_config("setup revision ordering test") else {
+            return;
+        };
+        let suffix = unique_suffix();
+        let schema = sanitize_ident(&format!("telex_revorder_{suffix}")).unwrap();
+        let role = sanitize_ident(&format!("telex_revorder_role_{suffix}")).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        create_runtime_role(&cfg, &schema, &role).await;
+        let set_revision = |value: &str| {
+            format!(
+                "UPDATE {schema}.telex_schema_meta SET value = '{value}'
+                 WHERE key = 'postgres_schema_setup_revision'"
+            )
+        };
+        let read_revision = format!(
+            "SELECT value FROM {schema}.telex_schema_meta
+             WHERE key = 'postgres_schema_setup_revision'"
+        );
+
+        let outcome: anyhow::Result<(String, String)> = async {
+            admin_exec(&cfg, &set_revision("99")).await?;
+            PgBackend::connect_with(as_role(&cfg, &role), Some(&schema))
+                .await?
+                .init_schema()
+                .await?;
+            let owner = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            owner.repair_schema().await?;
+            let kept: String = admin_row(&cfg, &read_revision).await?.get(0);
+            admin_exec(&cfg, &set_revision("not-a-revision")).await?;
+            owner.init_schema().await?;
+            let replaced: String = admin_row(&cfg, &read_revision).await?.get(0);
+            Ok((kept, replaced))
+        }
+        .await;
+
+        drop_schema_and_role(&cfg, &schema, &role).await;
+        let (kept, replaced) = outcome.expect("setup revision ordering");
+        assert_eq!(kept, "99");
+        assert_eq!(replaced, "1");
+    }
+
+    /// Stores marked v3 before the setup-revision marker existed can lack objects added since
+    /// (e.g. `station_handoffs`): the next init repairs them and records the revision. On a
+    /// marked store only `repair_schema` (explicit `telex init`) re-applies setup. Either way
+    /// the store keeps its data, identity and clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_schema_setup_repairs_populated_store() {
+        let Some(cfg) = pg_test_config("schema repair test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_setuprev_{}", unique_suffix())).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        let state = format!(
+            "SELECT (SELECT count(*) FROM {schema}.messages) AS messages,
+                    (SELECT count(*) FROM {schema}.deliveries) AS deliveries,
+                    (SELECT logical_store_id FROM {schema}.application_store_identity)
+                        AS store_id,
+                    (SELECT hwm_ms FROM {schema}.clock_hwm) AS hwm,
+                    (SELECT version FROM {schema}.telex_schema_version) AS version,
+                    (SELECT value FROM {schema}.telex_schema_meta
+                     WHERE key = 'postgres_schema_setup_revision') AS revision,
+                    to_regclass('{schema}.station_handoffs') IS NOT NULL AS handoffs"
+        );
+
+        let outcome: anyhow::Result<_> = async {
+            let backend = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            backend.ensure_address("repair:a", None, None, None).await?;
+            backend.insert_message(&new_msg("repair:a")).await?;
+            backend.insert_message(&new_msg("repair:a")).await?;
+            backend.inbox("repair:a", true, 10).await?;
+            let before = admin_row(&cfg, &state).await?;
+            admin_exec(
+                &cfg,
+                &format!(
+                    "DROP TABLE {schema}.station_handoffs;
+                     DELETE FROM {schema}.telex_schema_meta
+                     WHERE key = 'postgres_schema_setup_revision';"
+                ),
+            )
+            .await?;
+            backend.init_schema().await?;
+            let upgraded = admin_row(&cfg, &state).await?;
+            admin_exec(&cfg, &format!("DROP TABLE {schema}.station_handoffs")).await?;
+            backend.init_schema().await?;
+            let skipped = admin_row(&cfg, &state).await?;
+            backend.repair_schema().await?;
+            let repaired = admin_row(&cfg, &state).await?;
+            Ok((before, upgraded, skipped, repaired))
+        }
+        .await;
+
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        let (before, upgraded, skipped, repaired) = outcome.expect("repair scenario");
+        assert_eq!(before.get::<_, i64>("messages"), 2);
+        assert!(
+            !skipped.get::<_, bool>("handoffs"),
+            "routine init skips setup on a marked store"
+        );
+        for (stage, row) in [("upgraded", &upgraded), ("repaired", &repaired)] {
+            assert!(row.get::<_, bool>("handoffs"), "{stage}: station_handoffs");
+            assert_eq!(
+                row.get::<_, Option<String>>("revision").as_deref(),
+                Some("1"),
+                "{stage}: revision"
+            );
+            assert_eq!(row.get::<_, i64>("version"), 3, "{stage}: version");
+            for column in ["messages", "deliveries"] {
+                assert_eq!(
+                    row.get::<_, i64>(column),
+                    before.get::<_, i64>(column),
+                    "{stage}: {column}"
+                );
+            }
+            assert_eq!(
+                row.get::<_, String>("store_id"),
+                before.get::<_, String>("store_id"),
+                "{stage}: logical store id"
+            );
+            assert!(
+                row.get::<_, i64>("hwm") >= before.get::<_, i64>("hwm"),
+                "{stage}: clock_hwm"
+            );
+        }
+    }
+
+    /// The documented runtime-role grants cover every backend operation: the whole battery,
+    /// with the owner setting each store up and a runtime role running the scenarios.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_conformance_as_runtime_role() {
+        let Some(cfg) = pg_test_config("runtime-role conformance suite") else {
+            return;
+        };
+        let suffix = unique_suffix();
+        let schema = sanitize_ident(&format!("telex_rtconformance_{suffix}")).unwrap();
+        let role = sanitize_ident(&format!("telex_rtconformance_role_{suffix}")).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        create_runtime_role(&cfg, &schema, &role).await;
+
+        let runtime_cfg = as_role(&cfg, &role);
+        let (cfg_run, schema_run) = (cfg.clone(), schema.clone());
+        run_with_cleanup(
+            move || make_store_as(cfg_run.clone(), runtime_cfg.clone(), schema_run.clone()),
+            move || async move { drop_schema_and_role(&cfg, &schema, &role).await },
+        )
+        .await;
     }
 
     /// Issue #18, against real Postgres MVCC: a lower id committed AFTER a higher id (reverse commit

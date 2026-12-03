@@ -87,7 +87,9 @@ failure rather than treating it as successful delivery.
 ## Backend authentication failures (Postgres / Entra)
 
 Check the connection string and credentials. `telex init --backend <name>`
-validates connectivity and creates the schema, surfacing errors early. For Entra,
+validates connectivity and creates or repairs the schema, surfacing errors early;
+on Postgres, run it as the schema owner (see
+[Schema and privileges](postgres.md#schema-and-privileges)). For Entra,
 ensure `az login` has run, or use `--entra-cred managed` on a host with a managed
 identity.
 

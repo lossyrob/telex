@@ -214,12 +214,29 @@ pub fn implicit_sqlite(db_override: Option<&str>) -> BackendProfile {
 }
 
 /// Build a live backend from a profile (initializing its schema).
-#[allow(unused_variables)]
 pub async fn build(
     profile: &BackendProfile,
     db_override: Option<&str>,
 ) -> Result<Arc<dyn Backend>> {
-    match profile.kind.as_str() {
+    build_with_setup(profile, db_override, false).await
+}
+
+/// Build a live backend for an explicit `telex init`: re-apply schema setup even on a store
+/// that records it as current, so the owner can repair objects that drifted.
+pub async fn build_repairing_schema(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+) -> Result<Arc<dyn Backend>> {
+    build_with_setup(profile, db_override, true).await
+}
+
+#[allow(unused_variables)]
+async fn build_with_setup(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+    repair: bool,
+) -> Result<Arc<dyn Backend>> {
+    let backend: Arc<dyn Backend> = match profile.kind.as_str() {
         #[cfg(feature = "sqlite")]
         "sqlite" => {
             let path = db_override
@@ -227,21 +244,23 @@ pub async fn build(
                 .or_else(|| profile.path.clone())
                 .map(|p| expand_tilde(&p))
                 .unwrap_or_else(default_sqlite_path);
-            let b = crate::backend::sqlite::SqliteBackend::open(&path)?;
-            b.init_schema().await?;
-            Ok(Arc::new(b))
+            Arc::new(crate::backend::sqlite::SqliteBackend::open(&path)?)
         }
         #[cfg(feature = "postgres")]
         "postgres" => {
-            let b = crate::backend::postgres::PgBackend::connect_profile(profile.clone()).await?;
-            b.init_schema().await?;
-            Ok(Arc::new(b))
+            Arc::new(crate::backend::postgres::PgBackend::connect_profile(profile.clone()).await?)
         }
         other => bail!(
             "backend kind '{other}' is not available in this build of telex. \
              Reinstall with `cargo install telex --features {other}`."
         ),
+    };
+    if repair {
+        backend.repair_schema().await?;
+    } else {
+        backend.init_schema().await?;
     }
+    Ok(backend)
 }
 
 /// Build a backend for **read-only** consumers (e.g. the console): no schema creation and, for

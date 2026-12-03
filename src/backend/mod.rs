@@ -234,6 +234,11 @@ pub trait Backend: Send + Sync {
     }
 
     async fn init_schema(&self) -> Result<()>;
+    /// Re-apply schema setup even when the store records it as current, for an explicit
+    /// `telex init`. Backends whose `init_schema` always runs the full setup inherit it.
+    async fn repair_schema(&self) -> Result<()> {
+        self.init_schema().await
+    }
     async fn logical_store_id(&self) -> Result<String>;
 
     // ---- addresses / directory ----
