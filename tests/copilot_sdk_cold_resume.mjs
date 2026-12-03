@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -48,13 +48,21 @@ async function until(read, reason) {
 
 // Keep inference local. The assertion is against a real SDK user.message, not
 // this canned assistant response or a positive session.send return value.
+let requestedReload = false;
 const model = createServer(async (req, res) => {
   const parts = [];
   for await (const part of req) parts.push(part);
-  const answer = { role: "assistant", content: "Received." };
-  if (JSON.parse(Buffer.concat(parts)).stream) {
+  const request = JSON.parse(Buffer.concat(parts));
+  const recovery = !requestedReload && JSON.stringify(request.messages).includes("Telex next-turn recovery");
+  const tool = recovery && request.tools?.find(t => t.function?.name === "extensions_reload");
+  const answer = tool ? { role: "assistant", tool_calls: [{ id: "reload", type: "function",
+    function: { name: tool.function.name, arguments: "{}" } }] } : { role: "assistant", content: "Received." };
+  requestedReload ||= Boolean(tool);
+  const finish = tool ? "tool_calls" : "stop";
+  if (request.stream) {
     res.writeHead(200, { "content-type": "text/event-stream" });
-    for (const [delta, finish_reason] of [[answer, null], [{}, "stop"]]) {
+    if (tool) answer.tool_calls[0].index = 0;
+    for (const [delta, finish_reason] of [[answer, null], [{}, finish]]) {
       res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", model: "offline",
         choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
     }
@@ -62,7 +70,7 @@ const model = createServer(async (req, res) => {
   } else {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ id: "fixture", object: "chat.completion", model: "offline",
-      choices: [{ index: 0, message: answer, finish_reason: "stop" }],
+      choices: [{ index: 0, message: answer, finish_reason: finish }],
       usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } }));
   }
 });
@@ -90,7 +98,8 @@ try {
       inference: { providers: [{ name: "fixture", baseUrl: `http://127.0.0.1:${model.address().port}/v1` }],
         models: [{ provider: "fixture", id: "offline", modelId: "gpt-4o", maxContextWindowTokens: 128000 }],
         defaultProvider: "fixture" },
-      permissions: { onRequest: async () => ({ kind: "denied-interactively-by-user" }) },
+      permissions: { onRequest: async r => r.kind === "extension-management" && r.operation === "reload"
+        ? { kind: "approve-once" } : { kind: "denied-interactively-by-user" } },
       plugins: { directories: [resolve("copilot", "plugin")] },
       extensions: phase === "without-controller" ? { sdkPath: sdkDir } : { enabled: true, sdkPath: sdkDir },
     };
@@ -100,10 +109,12 @@ try {
         : await client.resumeSession(sessionId, config);
       if (phase === "setup") {
         await cp(resolve("copilot", "bridge"), extension, { recursive: true });
+        assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Provisioning alone must not request reload");
         await session.rpc.extensions.reload();
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
         telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Do not reload a live bridge");
         telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
       } else if (phase === "without-controller") {
         const catalog = await session.rpc.extensions.list();
@@ -112,7 +123,12 @@ try {
         assert.equal(await pid(), firstPid);
         assert(!(await session.getEvents()).some(e => e.type === "user.message"));
       } else {
-        assert.equal(launches.length, 1, "cold resume must initiate the launch");
+        assert.equal(launches.length, 0);
+        await rename(join(root, "parked-extension"), extension);
+        assert(cmd("copilot", "prompt-start").additionalContext?.includes("Telex next-turn recovery"));
+        await session.sendAndWait({ prompt: "Please continue." }, 30000);
+        assert(requestedReload, "Normal turn did not receive recovery context and request the host reload tool");
+        assert.equal(launches.length, 1, "The host must admit and launch exactly one replacement");
         const replacement = await until(async () => {
           const current = await pid();
           return current && current !== firstPid && current;
@@ -134,6 +150,11 @@ try {
       messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
         "--body", nonce, "--attention", "interrupt", "--subject", "disposable SDK restart").id;
       assert(Number.isSafeInteger(messageId));
+    }
+    if (phase === "without-controller") {
+      // Reproduce a live controller that did not discover the provisioned module
+      // during startup, without patching the runtime or launching Node ourselves.
+      await rename(extension, join(root, "parked-extension"));
     }
   }
 } finally {

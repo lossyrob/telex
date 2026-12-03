@@ -327,7 +327,9 @@ extension. Check for a **new** bridge-ready event and producer identity before
 troubleshooting delivery or credentials. Do not copy the registry, detach and
 reinstall, or fetch the queued message as proof of push.
 
-**What the recipient can do:** on its first available turn after reopening, check
+**What the recipient can do:** on Windows the plugin checks at prompt submission
+for a missing pipe for an existing, recoverable session binding. If it adds
+recovery context to the turn, follow it. On the first turn after reopening, check
 the original backend and address. If the session still owns and wants the binding
 and its provisioned bridge is stale, search the recipient's available **and
 deferred** tools for `extensions_reload`. Call it once with `{}` if offered;
@@ -359,8 +361,11 @@ Use the App's bundled JavaScript SDK directory, matching `copilot-runtime.exe`
 with its adjacent `preloads` directory, and the actual versioned Telex binary
 (not the launcher). This opt-in test uses fresh SDK processes, a disposable
 named SQLite backend and a loopback model. It compares a cold resume without
-an extension controller to an enabled cold resume and acknowledges only after a
-real pushed `user.message`. It does not restart or validate the desktop UI.
+an extension controller to a session that missed the module at startup but
+offers the native reload tool. The first ordinary user prompt must cause the
+fixture model to request that tool in response to the hook; the test acknowledges
+only after a separate pushed `user.message`. It does not restart the desktop UI
+or prove a model will obey the instruction when the tool is refused or absent.
 
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other

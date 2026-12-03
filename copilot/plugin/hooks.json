@@ -1,6 +1,14 @@
 {
   "version": 1,
   "hooks": {
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "powershell": "telex --json copilot prompt-start",
+        "bash": "printf '{}\\n'",
+        "timeoutSec": 5
+      }
+    ],
     "sessionStart": [
       {
         "type": "command",

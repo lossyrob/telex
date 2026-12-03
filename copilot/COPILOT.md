@@ -38,7 +38,10 @@ workflow disposition by message id.
 ## Recover your bridge on the first turn after an App restart
 
 If you previously attended a push station, check it on your **first available
-turn** after reopening, or when the Telex turn guard reports a stale bridge.
+turn** after reopening. On Windows, the plugin's `userPromptSubmitted` hook
+adds a recovery instruction to that turn if a provisioned bridge's pipe is
+absent and this session has recoverable push intent. Follow it before waiting
+for more messages. The turn-stop guard can also report a stale bridge.
 A queued Telex message cannot initiate this check while the bridge is down.
 
 1. Check `telex --backend <backend> --address <addr> --json status` using the

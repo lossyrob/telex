@@ -512,6 +512,9 @@ pub enum CopilotCmd {
     /// Recover previously armed push bindings for the local session-start hook.
     #[command(hide = true)]
     SessionStart,
+    /// Contribute recovery context on a Windows user turn if its expected bridge is absent.
+    #[command(hide = true)]
+    PromptStart,
     /// Handle Copilot sessionEnd by non-destructively ending this session in the daemon.
     #[command(hide = true)]
     SessionEnd(CopilotSessionEndArgs),

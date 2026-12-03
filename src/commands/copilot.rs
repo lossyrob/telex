@@ -117,6 +117,21 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
             print_json(&serde_json::json!({}));
             Ok(0)
         }
+        CopilotCmd::PromptStart => {
+            #[cfg(windows)]
+            if let Some(session) = resolve_copilot_session(None, read_stdin_payload().as_deref()) {
+                match needs_prompt_reload(&session) {
+                    Ok(true) => {
+                        print_json(&serde_json::json!({"additionalContext": PROMPT_RELOAD}));
+                        return Ok(0);
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("telex: cannot verify prompt-start recovery: {error}"),
+                }
+            }
+            print_json(&serde_json::json!({}));
+            Ok(0)
+        }
         CopilotCmd::SessionEnd(args) => session_end(ctx, args).await,
         CopilotCmd::TurnGuard(args) => turn_guard(ctx, args).await,
         CopilotCmd::Skill(args) => skill(args),
@@ -1719,10 +1734,12 @@ fn no_bridge_fast_path(registry_path: Result<PathBuf>) -> bool {
     }
 }
 
-// Never infer a binding from a bridge registry or .bindings.json. Only validated durable
-// intents authorize recovery. Let normal daemon reconciliation arbitrate lease ownership.
-async fn recover_session(session: &str) -> Result<()> {
-    use crate::daemon_ipc::IntentRecoveryState::Pending;
+type SessionIntents = (
+    crate::station_intent::IntentStore,
+    Vec<crate::station_intent::StationIntentV1>,
+);
+
+fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
     anyhow::ensure!(
         env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session),
         "hook session differs from the current Copilot session"
@@ -1731,7 +1748,7 @@ async fn recover_session(session: &str) -> Result<()> {
     let Some(store) =
         crate::station_intent::IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let deadline =
         crate::station_intent::PassDeadline::at(std::time::Instant::now() + Duration::from_secs(2));
@@ -1759,6 +1776,44 @@ async fn recover_session(session: &str) -> Result<()> {
             }
         }
     }
+    Ok(Some((store, mine)))
+}
+
+#[cfg(windows)]
+const PROMPT_RELOAD: &str = "Telex next-turn recovery: a provisioned bridge is missing for a previously armed push binding of this session. Unless the user stopped, detached or handed it off, search this session's available and deferred tools for extensions_reload and call it once if the bridge is still absent. This is a host tool, not a shell command. Verify a fresh producer for this session and attendance on the original backend and address. Acknowledge only from a distinct pushed turn. If reload is unavailable or refused, report the limitation; do not loop, reinstall, fetch the queue or change delivery modes. Then continue the user's request.";
+
+#[cfg(windows)]
+fn needs_prompt_reload(session: &str) -> Result<bool> {
+    crate::station_intent::validate_session_id(session)?;
+    if !bridge_extension_dir(session)?
+        .join("extension.mjs")
+        .try_exists()?
+    {
+        return Ok(false);
+    }
+    // A successful open or a busy pipe is *not* proof of ownership, but it does
+    // rule out absence. Never send data or a credential during this check.
+    match tokio::net::windows::named_pipe::ClientOptions::new().open(bridge_endpoint_path(session)?)
+    {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e)
+            if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
+        {
+            return Ok(false)
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(recoverable_intents(session)?.is_some_and(|(_, mine)| !mine.is_empty()))
+}
+
+// Never infer a binding from a bridge registry or .bindings.json. Only validated durable
+// intents authorize recovery. Let normal daemon reconciliation arbitrate lease ownership.
+async fn recover_session(session: &str) -> Result<()> {
+    use crate::daemon_ipc::IntentRecoveryState::Pending;
+    let Some((store, mine)) = recoverable_intents(session)? else {
+        return Ok(());
+    };
     let Some(first) = mine.first() else {
         return Ok(());
     };
