@@ -245,7 +245,9 @@ Run through this before pushing a tag:
       `verify-version` and `publish` jobs are tag-gated and run only on the real
       `git push origin vX.Y.Z`, so nothing is published by a dispatch run.
 - [ ] Prepare release notes (see below); skim `git log --oneline` for the range
-      since the last tag.
+      since the last tag. If `SCHEMA_SETUP_REVISION` (`src/backend/postgres.rs`)
+      changed, say that Postgres owners must run the new `telex init` before
+      upgrading hosts that use runtime-only roles.
 - [ ] One-time: confirm **Settings > Code security > Private vulnerability
       reporting** is enabled on the repository (referenced by `SECURITY.md`).
 - [ ] Review the **version axes** below and update

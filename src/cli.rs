@@ -915,6 +915,13 @@ impl Ctx {
         crate::profiles::build(&profile, self.cfg.db_override.as_deref()).await
     }
 
+    /// Like [`Ctx::backend`], but re-applies schema setup even on a store that records it as
+    /// current (explicit `telex init`).
+    pub async fn backend_repairing_schema(&self) -> Result<Arc<dyn Backend>> {
+        let (_name, profile) = self.resolved()?;
+        crate::profiles::build_repairing_schema(&profile, self.cfg.db_override.as_deref()).await
+    }
+
     /// Resolve which backend is selected, without connecting.
     pub fn resolved(&self) -> Result<(String, BackendProfile)> {
         crate::profiles::resolve(
