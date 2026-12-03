@@ -234,11 +234,15 @@ Run through this before pushing a tag:
 - [ ] Bump `Cargo.toml` `version` to the release version; run a build so `Cargo.lock`
       updates; commit.
 - [ ] Bump the plugin/marketplace version strings listed above to match.
-- [ ] Confirm the workspace tests (including `tests/release_contract.rs`) and
-      full [CI compatibility matrix](../../CONTRIBUTING.md#native-macos-ci-coverage)
-      passed at the exact candidate SHA. Reuse an existing full run or dispatch
+- [ ] `cargo test --workspace` is green (includes `tests/release_contract.rs`).
+      Record the successful final-commit CI runs on Windows and Linux; these
+      satisfy the workspace gate without a duplicate local suite. The same
+      jobs run the release-candidate and draft-verifier unit tests. Use local
+      tests for failures or missing coverage, not to repeat successful
+      same-SHA jobs. A PR head or earlier candidate is not the final commit.
+- [ ] Confirm the full [CI compatibility matrix](../../CONTRIBUTING.md#native-macos-ci-coverage)
+      passed at that same final commit. Reuse an existing full run or dispatch
       **CI** on the candidate ref; a routine green check is not full coverage.
-      No duplicate local suite is needed for evidence already supplied by CI.
 - [ ] Trigger a `workflow_dispatch` run of **Release** and confirm all matrix legs
       build/package/checksum/prove/upload artifacts — pay attention to the
       `aarch64-pc-windows-msvc` leg (`--features entra` on ARM Windows).

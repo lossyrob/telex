@@ -9,7 +9,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::sync::{Arc, Mutex};
 
 fn guard() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_watcher_process_guard"))
@@ -218,34 +217,54 @@ async fn detached_pipe_holder_is_bounded_and_never_claimed() {
 #[tokio::test]
 async fn guard_loss_after_release_is_unproven_until_a_matching_late_receipt() {
     let isolated = Isolated::new();
-    let (mut spec, root) = rooted(&isolated, "linger", "linger");
-    // Finite lifetime: nothing may kill the detector once ownership is lost.
-    spec.command.push("3".into());
+    let (mut spec, root) = rooted(&isolated, "wait-for-release", "linger");
     spec.timeout = Duration::from_secs(30);
-    let recorded = Arc::new(Mutex::new(None));
+    let (record, recorded) = oneshot::channel();
     let (_keepalive, cancel) = oneshot::channel();
-    let slot = recorded.clone();
     let attempt = execute(
         &spec,
         b"{}\n".to_vec(),
         cancel,
         move |identity| async move {
-            *slot.lock().unwrap() = Some(identity);
+            record.send(identity).unwrap();
             Ok(())
         },
     );
-    let kill_guard = async {
-        wait_file_async(&root.join("root.pid")).await;
-        let identity = recorded.lock().unwrap().clone().unwrap();
-        let (guard_pid, _, _) = macos(&identity);
-        // The guard is this test process's own direct child.
-        assert_eq!(unsafe { libc::kill(guard_pid as i32, libc::SIGKILL) }, 0);
-        identity
+    tokio::pin!(attempt);
+    let identity = tokio::select! {
+        biased;
+        result = &mut attempt => panic!("attempt ended before guard-loss injection: {result:?}"),
+        identity = async {
+            let identity = recorded.await.unwrap();
+            wait_file_async(&root.join("root.pid")).await;
+            identity
+        } => identity,
     };
-    let (result, identity) = tokio::join!(attempt, kill_guard);
-    let error = result.unwrap_err();
+    let (guard_pid, _, _) = macos(&identity);
+    // The pinned attempt is the only reaper and is not polled between this
+    // nonreaping child check and the signal. Never target a stale guard PID.
+    let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let wait = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            guard_pid,
+            &mut status,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(
+        wait,
+        0,
+        "guard is not our child: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(status.si_pid, 0, "guard already exited before injection");
+    assert_eq!(unsafe { libc::kill(guard_pid as i32, libc::SIGKILL) }, 0);
+    let error = attempt.await.unwrap_err();
     assert_eq!(error.kind, ProcessFailureKind::ContainmentUnproven);
     assert_eq!(error.containment.as_deref(), Some(&identity));
+    std::fs::write(root.join("release"), b"done").unwrap();
+    assert_ended(&root, &["root"]);
     assert_eq!(probe_previous(&identity).await, ContainmentStatus::Unproven);
 
     let (_, _, receipt) = macos(&identity);
@@ -272,7 +291,6 @@ async fn guard_loss_after_release_is_unproven_until_a_matching_late_receipt() {
     // arrives after the runtime already reported Unproven.
     std::fs::write(&receipt, &bytes).unwrap();
     assert_eq!(probe_previous(&identity).await, ContainmentStatus::Ended);
-    assert_ended(&root, &["root"]);
 }
 
 #[tokio::test]
