@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 const [sdkDir, runtimeExe, telexExe] = process.argv.slice(2).map(p => resolve(p));
 assert(process.platform === "win32" && telexExe, "Expected Windows and arguments: SDK_DIRECTORY RUNTIME_EXE TELEX_EXE");
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
+const denyReload = process.argv[5] === "--deny-reload";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
@@ -48,12 +49,15 @@ async function until(read, reason) {
 
 // Keep inference local. The assertion is against a real SDK user.message, not
 // this canned assistant response or a positive session.send return value.
-let requestedReload = false;
+let requestedReload = false, promptsWithRecovery = 0;
 const model = createServer(async (req, res) => {
   const parts = [];
   for await (const part of req) parts.push(part);
   const request = JSON.parse(Buffer.concat(parts));
-  const recovery = !requestedReload && JSON.stringify(request.messages).includes("Telex next-turn recovery");
+  const latestUser = request.messages?.findLast(m => m.role === "user");
+  const hasRecovery = JSON.stringify(latestUser ?? {}).includes("Telex next-turn recovery");
+  if (hasRecovery) promptsWithRecovery++;
+  const recovery = !requestedReload && hasRecovery;
   const tool = recovery && request.tools?.find(t => t.function?.name === "extensions_reload");
   const answer = tool ? { role: "assistant", tool_calls: [{ id: "reload", type: "function",
     function: { name: tool.function.name, arguments: "{}" } }] } : { role: "assistant", content: "Received." };
@@ -98,7 +102,7 @@ try {
       inference: { providers: [{ name: "fixture", baseUrl: `http://127.0.0.1:${model.address().port}/v1` }],
         models: [{ provider: "fixture", id: "offline", modelId: "gpt-4o", maxContextWindowTokens: 128000 }],
         defaultProvider: "fixture" },
-      permissions: { onRequest: async r => r.kind === "extension-management" && r.operation === "reload"
+      permissions: { onRequest: async r => !denyReload && r.kind === "extension-management" && r.operation === "reload"
         ? { kind: "approve-once" } : { kind: "denied-interactively-by-user" } },
       plugins: { directories: [resolve("copilot", "plugin")] },
       extensions: phase === "without-controller" ? { sdkPath: sdkDir } : { enabled: true, sdkPath: sdkDir },
@@ -125,9 +129,17 @@ try {
       } else {
         assert.equal(launches.length, 0);
         await rename(join(root, "parked-extension"), extension);
-        assert(cmd("copilot", "prompt-start").additionalContext?.includes("Telex next-turn recovery"));
         await session.sendAndWait({ prompt: "Please continue." }, 30000);
         assert(requestedReload, "Normal turn did not receive recovery context and request the host reload tool");
+        if (denyReload) {
+          const before = promptsWithRecovery;
+          await session.sendAndWait({ prompt: "Continue the original task." }, 30000);
+          assert.equal(promptsWithRecovery, before, "Refused reload must not be offered again");
+          assert.equal(launches.length, 0);
+          assert.deepEqual(cmd("copilot", "prompt-start"), {});
+          console.log("Refused reload: no second nudge, no launch and no acknowledgement");
+          continue;
+        }
         assert.equal(launches.length, 1, "The host must admit and launch exactly one replacement");
         const replacement = await until(async () => {
           const current = await pid();

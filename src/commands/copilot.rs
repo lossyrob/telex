@@ -1804,7 +1804,32 @@ fn needs_prompt_reload(session: &str) -> Result<bool> {
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(recoverable_intents(session)?.is_some_and(|(_, mine)| !mine.is_empty()))
+    let Some((_store, mine)) = recoverable_intents(session)? else {
+        return Ok(false);
+    };
+    // The generation counter changes on reconciliation. Deduplicate by the
+    // outgoing producer instance instead, including across command processes.
+    let Some(instance) = mine
+        .iter()
+        .map(|i| (i.producer.start_time, i.producer.pid))
+        .max()
+    else {
+        return Ok(false);
+    };
+    let marker = crate::daemon::DaemonPaths::current()?
+        .run_dir
+        .join("copilot")
+        .join("prompt-reload")
+        .join(format!("{}.json", path_token(session)));
+    let _lock = StateLock::acquire(&marker)?;
+    match std::fs::read(&marker) {
+        Ok(bytes) if serde_json::from_slice::<(u64, u32)>(&bytes)? == instance => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    write_private_json(&marker, &instance)?;
+    Ok(true)
 }
 
 // Never infer a binding from a bridge registry or .bindings.json. Only validated durable

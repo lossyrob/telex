@@ -66,6 +66,8 @@ A queued Telex message cannot initiate this check while the bridge is down.
 If the reload tool is absent, refused, or produces no live bridge, say which
 occurred. `install_extension` cannot reload an existing name. Do not detach to
 force installation, start the module with Node, or loop on resume/restart.
+The hook offers reload once for the missing producer, not on every prompt.
+If the loader becomes available later, explicitly request a retry in the recipient.
 If push must be preserved, report the blocker and leave the queue alone. When
 pull is acceptable, follow the [fallback instructions](#fallback-no-bridge-pull-mode) instead.
 

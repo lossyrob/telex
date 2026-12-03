@@ -4,7 +4,7 @@
     "userPromptSubmitted": [
       {
         "type": "command",
-        "powershell": "telex --json copilot prompt-start",
+        "powershell": "$result = & telex --json copilot prompt-start 2>&1; if ($LASTEXITCODE -eq 0) { foreach ($line in $result) { if ($line -is [Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($line) } else { $line } } } elseif (($result -join ' ') -match \"unrecognized subcommand 'prompt-start'\") { '{}'; exit 0 } else { [Console]::Error.WriteLine(($result -join ' ')); exit 1 }",
         "bash": "printf '{}\\n'",
         "timeoutSec": 5
       }
