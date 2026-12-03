@@ -1,0 +1,27 @@
+name: Nightly compatibility
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/mac_matrix.py nightly
+
+  full:
+    name: Full CI
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    uses: ./.github/workflows/ci.yml
