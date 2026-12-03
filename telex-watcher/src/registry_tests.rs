@@ -717,8 +717,18 @@ impl Fixture {
     fn path(&self) -> std::path::PathBuf {
         self.root.join("registry.sqlite")
     }
+    #[track_caller]
     fn open(&self) -> Registry {
-        Registry::open(&self.path(), 10_000, 10_000_000).unwrap()
+        let path = self.path();
+        match Registry::open(&path, 10_000, 10_000_000) {
+            Ok(registry) => registry,
+            Err(error) => panic!(
+                "open fixture registry {} (identity {:?}, pid {}): {error:#}",
+                path.display(),
+                crate::ownership::physical_identity(&path),
+                std::process::id()
+            ),
+        }
     }
     fn registration(&self, id: &str) -> Registration {
         parse_registration(
