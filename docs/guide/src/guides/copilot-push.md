@@ -319,6 +319,37 @@ check `--address <addr> --json status` for this session's `attended_push` member
 A loaded bridge alone is not attendance. Check `session_recovery` events in
 the Copilot hook log if it stays unattended.
 
+On Windows, distinguish an App restart from a **cold resume of the recipient
+session**. In the observed App 1.5.0 / native runtime 1.0.115-7 incident, the
+App resumed the session, but its bridge registry still named the exited process.
+Retrying Telex `copilot resume` can restore a lease; it cannot start an SDK
+extension. Check for a **new** bridge-ready event and producer identity before
+troubleshooting delivery or credentials. Do not copy the registry, detach and
+reinstall, or fetch the queued message as proof of push.
+
+Host integration: on a policy-admitted cold resume, register the supported
+extension launch provider on the new runtime connection and enable extensions
+on the resumed session. Passing the extension SDK path alone does not configure
+the native runtime's extension service. Discover the recipient's session-scoped
+extension, launch it inside normal host containment, and run recovery for
+previously armed bindings. An absent provider, denied policy, or failed launch
+must not be treated as attended push. If the recipient is never reopened, no
+session-scoped bridge is running; app-start wake of dormant sessions requires
+an explicit host lifecycle feature.
+
+To exercise the cold-resume boundary on Windows, run from the Telex checkout:
+
+```powershell
+node .\tests\copilot_sdk_cold_resume.mjs $sdkDirectory $nativeRuntimeExe $versionedTelexExe
+```
+
+Use the App's bundled JavaScript SDK directory, matching `copilot-runtime.exe`
+with its adjacent `preloads` directory, and the actual versioned Telex binary
+(not the launcher). This opt-in test uses fresh SDK processes, a disposable
+named SQLite backend and a loopback model. It compares a cold resume without
+an extension controller to an enabled cold resume and acknowledges only after a
+real pushed `user.message`. It does not restart or validate the desktop UI.
+
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other
 sessions using the same daemon can lose push too. Missing or null means unknown,

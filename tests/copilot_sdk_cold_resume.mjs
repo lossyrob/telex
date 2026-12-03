@@ -1,0 +1,143 @@
+// Opt-in Windows integration proof using the App's SDK and native stdio runtime,
+// not the desktop UI. Run from the repository root; see guides/copilot-push.md.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+const [sdkDir, runtimeExe, telexExe] = process.argv.slice(2).map(p => resolve(p));
+assert(process.platform === "win32" && telexExe, "Expected Windows and arguments: SDK_DIRECTORY RUNTIME_EXE TELEX_EXE");
+const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
+const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
+const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
+const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
+const registry = join(home, "telex-bridge", `${sessionId}.json`);
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  /^(systemroot|comspec|pathext|temp|tmp|os|processor_architecture|programfiles)$/i.test(key)));
+Object.assign(env, {
+  PATH: `${dirname(telexExe)};${process.env.PATH}`, HOME: root, USERPROFILE: root,
+  APPDATA: join(root, "roaming"), LOCALAPPDATA: join(root, "local"), COPILOT_HOME: home,
+  TELEX_HOME: join(root, ".telex"), TELEX_RUN_DIR: join(root, "run"),
+  TELEX_CONFIG: join(root, ".telex", "config.toml"), TELEX_LAUNCHER_ACTIVE: "1",
+  COPILOT_AGENT_SESSION_ID: sessionId,
+});
+const cmd = (...args) => JSON.parse(execFileSync(telexExe, ["--json", ...args], {
+  env, cwd: work, encoding: "utf8", timeout: 20000,
+}));
+const backend = "sdk-cold", address = "sdk:owner", sender = "sdk:sender", nonce = randomUUID();
+const telex = (...args) => cmd("--backend", backend, ...args);
+const database = join(root, "disposable.sqlite");
+const pid = async () => {
+  try { return JSON.parse(await readFile(registry, "utf8")).pid; }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+};
+async function until(read, reason) {
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    const result = await read();
+    if (result) return result;
+    await sleep(250);
+  }
+  throw Error(reason);
+}
+
+// Keep inference local. The assertion is against a real SDK user.message, not
+// this canned assistant response or a positive session.send return value.
+const model = createServer(async (req, res) => {
+  const parts = [];
+  for await (const part of req) parts.push(part);
+  const answer = { role: "assistant", content: "Received." };
+  if (JSON.parse(Buffer.concat(parts)).stream) {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [delta, finish_reason] of [[answer, null], [{}, "stop"]]) {
+      res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", model: "offline",
+        choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    }
+    res.end("data: [DONE]\n\n");
+  } else {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "fixture", object: "chat.completion", model: "offline",
+      choices: [{ index: 0, message: answer, finish_reason: "stop" }],
+      usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } }));
+  }
+});
+let bound = false;
+try {
+  for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
+  await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
+  cmd("backend", "add", backend, "--sqlite", "--path", database);
+  let firstPid, messageId;
+  for (const phase of ["setup", "without-controller", "restored"]) {
+    const launches = [];
+    const client = new CopilotClient({
+      mode: "coding-agent", github: { useLoggedInUser: false },
+      runtime: RuntimeConnection.forSpawnedStdio({ path: runtimeExe, baseDirectory: home, env, workingDirectory: work }),
+      extensions: { launchProvider: { async resolve({ modulePath, source }) {
+        if (source !== "session" || modulePath !== join(extension, "extension.mjs")) return {};
+        launches.push(modulePath);
+        return { launch: { executable: process.execPath,
+          args: [join(dirname(runtimeExe), "preloads", "extension_bootstrap.mjs")], env: { EXTENSION_PATH: modulePath } } };
+      } } },
+    });
+    const config = {
+      workingDirectory: work, enableConfigDiscovery: true, model: "fixture/offline",
+      github: { capi: { enabled: false }, telemetry: false },
+      inference: { providers: [{ name: "fixture", baseUrl: `http://127.0.0.1:${model.address().port}/v1` }],
+        models: [{ provider: "fixture", id: "offline", modelId: "gpt-4o", maxContextWindowTokens: 128000 }],
+        defaultProvider: "fixture" },
+      permissions: { onRequest: async () => ({ kind: "denied-interactively-by-user" }) },
+      plugins: { directories: [resolve("copilot", "plugin")] },
+      extensions: phase === "without-controller" ? { sdkPath: sdkDir } : { enabled: true, sdkPath: sdkDir },
+    };
+    try {
+      const session = phase === "setup"
+        ? await client.createSession({ ...config, name: "Disposable Telex lifecycle", sessionId })
+        : await client.resumeSession(sessionId, config);
+      if (phase === "setup") {
+        await cp(resolve("copilot", "bridge"), extension, { recursive: true });
+        await session.rpc.extensions.reload();
+        firstPid = await until(pid, "Initial bridge never registered");
+        bound = true;
+        telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+      } else if (phase === "without-controller") {
+        const catalog = await session.rpc.extensions.list();
+        assert.equal(catalog.configured, false);
+        assert.equal(launches.length, 0);
+        assert.equal(await pid(), firstPid);
+        assert(!(await session.getEvents()).some(e => e.type === "user.message"));
+      } else {
+        assert.equal(launches.length, 1, "cold resume must initiate the launch");
+        const replacement = await until(async () => {
+          const current = await pid();
+          return current && current !== firstPid && current;
+        }, "Cold resume did not replace the producer");
+        const turn = await until(async () => (await session.getEvents()).find(e =>
+          e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(nonce)),
+        "Queued message did not become a separate pushed user turn");
+        const ack = telex("--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
+        assert.equal(ack.message_id, messageId);
+        assert.equal(ack.state, "acknowledged");
+        assert.equal(ack.recipient, address);
+        console.log(JSON.stringify({ backend, messageId, turn: turn.id, firstPid, replacement, state: ack.state }));
+      }
+    } finally {
+      assert.deepEqual(await client.stop(), []);
+    }
+    if (phase === "setup") {
+      assert.throws(() => process.kill(firstPid, 0), { code: "ESRCH" });
+      messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
+        "--body", nonce, "--attention", "interrupt", "--subject", "disposable SDK restart").id;
+      assert(Number.isSafeInteger(messageId));
+    }
+  }
+} finally {
+  model.close();
+  if (bound) cmd("daemon", "stop", "--drain");
+  await rm(root, { recursive: true, force: true, maxRetries: 3 });
+}
