@@ -145,7 +145,11 @@ fn check_ready_history(env: &ProcessEnv, status: &Value) -> PathBuf {
     };
     assert_eq!(
         row.as_object().expect("diagnostic record").len(),
-        expected_fields
+        expected_fields + usize::from(row.get("daemon_host_contained").is_some())
+    );
+    assert_eq!(
+        row["daemon_host_contained"],
+        status["daemon_host_contained"]
     );
     assert_eq!(row["singleton_hash"], hash);
     assert_eq!(row["instance_id"], status["instance_id"]);
@@ -310,6 +314,118 @@ fn abrupt_loss_leaves_bridge_live_and_does_not_invent_an_exit_or_restart() {
          positive_no_endpoint=true successor=false bridge_live=true durable_lease_live=true \
          degraded_membership=unknown final_event=missing"
     );
+}
+
+fn writer_errors(env: &ProcessEnv, instance: &Value) -> Vec<daemon_ipc::RecentErrorStatus> {
+    // CLI status is store-scoped and omits the daemon-wide writer errors.
+    let cap = env.cap_json();
+    runtime().block_on(async {
+        let pipe = ClientOptions::new()
+            .open(endpoint(cap["singleton_hash"].as_str().unwrap()))
+            .unwrap();
+        let mut reader = BufReader::new(pipe);
+        daemon_ipc::write_json_line(
+            reader.get_mut(),
+            &daemon_ipc::client_hello(station_intent_store_key(env)),
+        )
+        .await
+        .unwrap();
+        let hello: HelloAck = daemon_ipc::read_json_line(&mut reader).await.unwrap();
+        assert!(hello.accepted);
+        daemon_ipc::write_json_line(
+            reader.get_mut(),
+            &Request::Status {
+                store_key: None,
+                detail: true,
+                proof: Some(cap["admin_cap"].as_str().unwrap().into()),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::StatusReport { status } =
+            daemon_ipc::read_json_line(&mut reader).await.unwrap()
+        else {
+            panic!("daemon-wide status unavailable");
+        };
+        assert_eq!(status.instance_id, instance.as_str().unwrap());
+        status.recent_errors
+    })
+}
+
+fn publication_or_refusal(
+    env: &ProcessEnv,
+    path: &Path,
+    instance: &Value,
+    residue: Option<&(Vec<u8>, Vec<u8>)>,
+) -> Option<Value> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let stage = path.with_extension("stage");
+    loop {
+        let rows = read_history(path);
+        if let Some((original_history, original_stage)) = residue {
+            let errors = writer_errors(env, instance);
+            if errors.iter().any(|e| {
+                e.kind == "LifecycleHistory"
+                    && e.message == "diagnostic stage already exists; left unchanged"
+            }) {
+                assert_eq!(&fs::read(path).unwrap(), original_history);
+                assert_eq!(&fs::read(&stage).unwrap(), original_stage);
+                eprintln!("instance={instance} preserved {} stage bytes and {} history bytes; writer={errors:?}", original_stage.len(), original_history.len());
+                return None;
+            }
+        } else if let Some(row) = rows.iter().find(|row| {
+            row["instance_id"] == *instance && row["observation"] == "endpoint_published"
+        }) {
+            return Some(row.clone());
+        }
+        if Instant::now() >= deadline {
+            let stage_len = fs::symlink_metadata(&stage).map(|m| m.len());
+            panic!("missing publication/refusal for {instance}; stage bytes={stage_len:?}; history={rows:?}; daemon errors={:?}", writer_errors(env, instance));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn successor_records_exact_predecessor_after_abrupt_loss() {
+    mixed_history(false);
+    if cfg!(debug_assertions) {
+        // Give A's asynchronous exit observation time to finish; this case must publish.
+        mixed_history(true);
+    }
+}
+
+fn mixed_history(delay_exit: bool) {
+    let env = ProcessEnv::new("lifecycle-successor");
+    let _scratch = Scratch(env.root.clone());
+    let (mut original, a) = start(&env, delay_exit);
+    let path = check_ready_history(&env, &a);
+    stop(&env, &mut original);
+    let stage = path.with_extension("stage");
+    let residue = match fs::read(&stage) {
+        Ok(bytes) if !delay_exit => Some((fs::read(&path).unwrap(), bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        other => panic!("unexpected post-drain stage: {:?}", other.map(|b| b.len())),
+    };
+
+    let (mut predecessor, b) = start(&env, false);
+    assert_ne!(a["instance_id"], b["instance_id"]);
+    let publication = publication_or_refusal(&env, &path, &b["instance_id"], residue.as_ref());
+    predecessor.0.kill().expect("kill owned predecessor");
+    predecessor.0.wait().expect("reap owned predecessor");
+
+    let (mut successor, c) = start(&env, false);
+    assert_ne!(b["instance_id"], c["instance_id"]);
+    let record = publication_or_refusal(&env, &path, &c["instance_id"], residue.as_ref());
+    if residue.is_none() {
+        let published_at = publication.unwrap()["at_ms"].as_i64().unwrap();
+        let record = record.unwrap();
+        let gap = &record["previous_without_recorded_exit"];
+        assert_eq!(gap["instance_id"], b["instance_id"]);
+        assert_eq!(gap["last_observation_ms"].as_i64(), Some(published_at));
+        assert!(0 < published_at && published_at <= record["at_ms"].as_i64().unwrap());
+    }
+    stop(&env, &mut successor);
 }
 
 struct HeldOplock {

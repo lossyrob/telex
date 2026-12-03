@@ -114,6 +114,9 @@ pub struct WatchPidSpec {
     pub pid: u32,
     #[serde(default)]
     pub role: WatchPidRole,
+    /// End this binding's attendance, not the durable session, when its runtime exits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_lifetime: bool,
 }
 
 impl WatchPidSpec {
@@ -121,6 +124,7 @@ impl WatchPidSpec {
         Self {
             pid,
             role: WatchPidRole::Anchor,
+            binding_lifetime: false,
         }
     }
 }
@@ -138,12 +142,22 @@ impl<'de> Deserialize<'de> for WatchPidSpec {
                 pid: u32,
                 #[serde(default)]
                 role: WatchPidRole,
+                #[serde(default)]
+                binding_lifetime: bool,
             },
         }
 
         match Wire::deserialize(deserializer)? {
             Wire::LegacyPid(pid) => Ok(WatchPidSpec::anchor(pid)),
-            Wire::Typed { pid, role } => Ok(WatchPidSpec { pid, role }),
+            Wire::Typed {
+                pid,
+                role,
+                binding_lifetime,
+            } => Ok(WatchPidSpec {
+                pid,
+                role,
+                binding_lifetime,
+            }),
         }
     }
 }
@@ -780,6 +794,9 @@ pub struct SentReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// Windows daemon's own kill-on-close observation. None means unknown/not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_host_contained: Option<bool>,
     /// Optional capabilities this daemon advertises, so a client can gate on the capability
     /// string as well as on the protocol minor (the minor is the axis most likely to be reused
     /// for an unrelated additive change later). Absent from an older daemon's status.
@@ -1063,6 +1080,8 @@ pub struct WatchPidStatus {
     pub pid: u32,
     pub role: WatchPidRole,
     pub alive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_lifetime: bool,
     #[serde(default)]
     pub start_time: Option<u64>,
 }
@@ -1185,8 +1204,11 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_DELIVERY_QUARANTINE_V1.to_string());
     caps.push(CAP_STATION_TAKEOVER.to_string());
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
+    caps.push(CAP_BINDING_LIFETIME.to_string());
     caps
 }
+
+pub const CAP_BINDING_LIFETIME: &str = "binding_lifetime_watch_v1";
 
 pub fn daemon_required_capabilities() -> Vec<String> {
     REQUIRED_CAPABILITIES

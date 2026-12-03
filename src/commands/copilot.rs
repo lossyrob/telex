@@ -104,6 +104,16 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
     match cmd {
         CopilotCmd::Attach(args) => attach(ctx, args).await,
         CopilotCmd::Resume(args) => resume(ctx, args).await,
+        CopilotCmd::SessionStart => {
+            if cfg!(windows) {
+                let payload = read_stdin_payload();
+                if let Some(session) = resolve_copilot_session(None, payload.as_deref()) {
+                    recover_at_boundary(&session, "sessionStart").await;
+                }
+            }
+            print_json(&serde_json::json!({}));
+            Ok(0)
+        }
         CopilotCmd::SessionEnd(args) => session_end(ctx, args).await,
         CopilotCmd::TurnGuard(args) => turn_guard(ctx, args).await,
         CopilotCmd::Skill(args) => skill(args),
@@ -948,14 +958,13 @@ fn write_pending_intent(
 /// then the same probe the daemon will run), the admission decision is re-made under the per-intent
 /// write lock against the record as it actually is, and a concurrent revocation always wins.
 async fn finalize_intent(
-    ctx: &Ctx,
+    store_key: &str,
     session: &str,
     address: &str,
     member: Option<&MemberStatus>,
 ) -> Result<()> {
-    let store_key = ctx.store_key()?;
     let store = intent_store()?;
-    let id = crate::station_intent::IntentId::derive(&store_key, session, address);
+    let id = crate::station_intent::IntentId::derive(store_key, session, address);
     // Confirm the record exists before doing the (comparatively expensive) capture + probe, so a
     // missing manifest still reports the same error it always did.
     let existing = store
@@ -975,7 +984,16 @@ async fn finalize_intent(
     // the bridge may have reloaded between provisioning and arming.
     let (identity, secret) = capture_producer_identity(session)?;
     probe_local_bridge(session, &identity, &secret).await?;
+    finalize_probed_intent(&store, &id, &identity, member)
+}
 
+fn finalize_probed_intent(
+    store: &crate::station_intent::IntentStore,
+    id: &crate::station_intent::IntentId,
+    identity: &ProducerIdentity,
+    member: Option<&MemberStatus>,
+) -> Result<()> {
+    let armed_now = member.is_some();
     // Under the per-intent write lock: a turn-boundary finalize and a daemon reconcile pass are
     // genuinely concurrent writers, and the loser of an unserialized read-modify-write would
     // silently discard the other's update.
@@ -984,7 +1002,7 @@ async fn finalize_intent(
     let member = member.cloned();
     let mut refused = None;
     let updated = store
-        .update_locked(&id, |intent| {
+        .update_locked(id, |intent| {
             // Re-decided here, not only above: between the check and the lock a detach, a session
             // end, or an operator reset can revoke this binding, and a finalize that overwrote a
             // revocation would auto-return a station the user explicitly gave up.
@@ -1004,7 +1022,7 @@ async fn finalize_intent(
             // process re-announces is recorded without forgiving a ladder it is still earning.
             // Lifetime counters and historical timestamps are kept either way: they are the
             // binding's audit trail, not a schedule.
-            intent.apply_producer_identity(&identity);
+            intent.apply_producer_identity(identity);
             // Address metadata the user may have changed on a later `copilot resume`: refreshed
             // here so a restore cannot revert a description/scope/tags/occupant edit to whatever
             // the *first* attach recorded. Only from a live member — a memberless identity refresh
@@ -1698,6 +1716,103 @@ fn no_bridge_fast_path(registry_path: Result<PathBuf>) -> bool {
     }
 }
 
+// Never infer a binding from a bridge registry or .bindings.json. Only validated durable
+// intents authorize recovery. Let normal daemon reconciliation arbitrate lease ownership.
+async fn recover_session(session: &str) -> Result<()> {
+    use crate::daemon_ipc::IntentRecoveryState::Pending;
+    anyhow::ensure!(
+        env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session),
+        "hook session differs from the current Copilot session"
+    );
+    let paths = crate::daemon::DaemonPaths::current()?;
+    let Some(store) =
+        crate::station_intent::IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
+    else {
+        return Ok(());
+    };
+    let deadline =
+        crate::station_intent::PassDeadline::at(std::time::Instant::now() + Duration::from_secs(2));
+    let (ids, truncated) = store.list_ids_bounded(deadline)?;
+    anyhow::ensure!(!truncated, "intent enumeration exceeded recovery budget");
+    let mut mine = Vec::new();
+    for id in ids {
+        anyhow::ensure!(!deadline.expired(), "intent scan exceeded recovery budget");
+        match store.load(&id) {
+            Ok(intent)
+                if intent.session_id == session
+                    && intent.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
+                    && crate::station_intent::finalize_admission(
+                        intent.state,
+                        intent.is_armed(),
+                        false,
+                    )
+                    .is_allowed() =>
+            {
+                mine.push(intent);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("telex copilot recovery: ignoring unverifiable intent: {error}")
+            }
+        }
+    }
+    let Some(first) = mine.first() else {
+        return Ok(());
+    };
+    let (identity, secret) = capture_producer_identity(session)?;
+    let needs_refresh = |intent: &crate::station_intent::StationIntentV1| {
+        intent.state == Pending || !intent.producer.names_same_process(&identity)
+    };
+    if !mine.iter().any(needs_refresh)
+        && crate::daemon::connect_existing(&first.store_key)
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    probe_local_bridge(session, &identity, &secret).await?;
+    // Nothing from the scan alone authorizes bootstrap: recheck admission under the
+    // binding lock. A lost race on one address doesn't invalidate a verified sibling.
+    let mut bootstrap_store = None;
+    let mut failures = Vec::new();
+    for intent in &mine {
+        match finalize_probed_intent(&store, &intent.id(), &identity, None) {
+            Ok(()) => {
+                bootstrap_store.get_or_insert(&intent.store_key);
+            }
+            Err(error) => failures.push(format!("{}: {error}", intent.address)),
+        }
+    }
+    if let Some(key) = bootstrap_store {
+        crate::daemon::connect_or_spawn(key).await?;
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "bindings deferred: {}",
+        failures.join("; ")
+    );
+    Ok(())
+}
+
+async fn recover_at_boundary(session: &str, hook: &'static str) {
+    let detail = match tokio::time::timeout(Duration::from_secs(8), recover_session(session)).await
+    {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "recovery deadline exceeded".into(),
+    };
+    write_hook_log_best_effort(&HookLogEvent {
+        ts_ms: now_ms(),
+        hook,
+        subhook: "session_recovery",
+        reason_code: "recovery_deferred",
+        session_id: Some(session),
+        detail: Some(&detail),
+        nudges: None,
+        cap: None,
+    });
+}
+
 /// `telex copilot drain`: the dedicated, ungated `agentStop` drain trigger (issue #65). On turn
 /// stop it asks the daemon to re-attempt messages this session deferred while the bridge was busy.
 /// Independent of `TELEX_TURN_GUARD`/nudge caps, but honors its own `TELEX_COPILOT_DRAIN`
@@ -1738,6 +1853,9 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         return Ok(0);
     }
 
+    if cfg!(windows) {
+        recover_at_boundary(&session, "agentStop").await;
+    }
     let store_key = match ctx.store_key() {
         Ok(store_key) => store_key,
         Err(e) => {
@@ -1754,7 +1872,7 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         }
     };
 
-    let (mut client, mut cap) = match connect_existing_with_cap(&store_key).await {
+    let (mut client, cap) = match connect_existing_with_cap(&store_key).await {
         Ok(connection) => connection,
         Err(e) => {
             write_hook_log_best_effort(&HookLogEvent::drain(
@@ -1775,15 +1893,14 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
     //   1. Any `pending` intent for this session is finalized to `live` now that the bridge is
     //      loaded and answering. This is what makes recovery armed after a *first* attach without
     //      requiring the agent to run an extra command after `extensions_reload`.
-    //   2. An explicit reconcile is requested on the already-connected daemon. It never spawns one;
-    //      spawning is `attach`'s job (ADR 0028) and, for a successor, upgrade/rollback's.
+    //   2. An explicit reconcile is requested on the already-connected daemon.
     //
     // The two share one budget rather than each taking a fresh one: this is a hook on the turn
     // boundary, and a slow finalize followed by a full-length reconcile wait is a stall the agent
     // sees, so what the finalize spends is taken out of what the reconcile may wait.
     let intent_maintenance_started = std::time::Instant::now();
     let intent_outcome =
-        finalize_pending_intents_for_session(ctx, &store_key, &session, &cap.admin_cap).await;
+        finalize_pending_intents_for_session(&store_key, &session, &cap.admin_cap).await;
     let reconcile_outcome = request_reconcile_best_effort(
         &mut client,
         &cap.admin_cap,
@@ -1791,33 +1908,26 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
             .saturating_sub(intent_maintenance_started.elapsed()),
     )
     .await;
-    if reconcile_outcome.connection_spent {
-        // The reconcile response is still in flight on this stream, so the drain below must not be
-        // written to it: it would read the reconcile's frame as its own answer and report a drain
-        // outcome that describes a different request. Take a fresh connection instead — the drain
-        // is the part of this hook that has to happen.
-        match connect_existing_with_cap(&store_key).await {
-            Ok((fresh_client, fresh_cap)) => {
-                client = fresh_client;
-                cap = fresh_cap;
-            }
-            Err(e) => {
-                write_hook_log_best_effort(&HookLogEvent::drain(
-                    "daemon_unavailable",
-                    Some(&session),
-                    Some(&e),
-                ));
-                print_json(&serde_json::json!({
-                    "drain": false,
-                    "session_id": session,
-                    "outcome": "daemon_unavailable",
-                    "station_intents": intent_outcome,
-                    "reconcile": reconcile_outcome.detail,
-                }));
-                return Ok(0);
-            }
+    // The daemon serves one application request per authenticated connection, even on success.
+    drop(client);
+    let (mut client, cap) = match connect_existing_with_cap(&store_key).await {
+        Ok(connection) => connection,
+        Err(e) => {
+            write_hook_log_best_effort(&HookLogEvent::drain(
+                "daemon_unavailable",
+                Some(&session),
+                Some(&e),
+            ));
+            print_json(&serde_json::json!({
+                "drain": false,
+                "session_id": session,
+                "outcome": "daemon_unavailable",
+                "station_intents": intent_outcome,
+                "reconcile": reconcile_outcome,
+            }));
+            return Ok(0);
         }
-    }
+    };
 
     let request = Request::DrainDeferred {
         store_key: store_key.clone(),
@@ -1874,7 +1984,7 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         );
         map.insert(
             "reconcile".to_string(),
-            serde_json::json!(reconcile_outcome.detail),
+            serde_json::json!(reconcile_outcome),
         );
     }
     print_json(&outcome);
@@ -1912,7 +2022,6 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
 /// armed. Returns a short outcome string for the hook's JSON output so the state is observable
 /// rather than silent.
 async fn finalize_pending_intents_for_session(
-    ctx: &Ctx,
     store_key: &str,
     session: &str,
     admin_cap: &str,
@@ -1985,7 +2094,7 @@ async fn finalize_pending_intents_for_session(
             unarmed += 1;
             continue;
         }
-        match finalize_intent(ctx, session, &intent.address, member).await {
+        match finalize_intent(store_key, session, &intent.address, member).await {
             Ok(()) if is_pending => finalized += 1,
             Ok(()) => refreshed += 1,
             Err(_) => failed += 1,
@@ -2019,56 +2128,10 @@ async fn inform_daemon_of_finalize(store_key: &str) -> Option<String> {
         crate::daemon_reconcile::RECONCILE_REQUEST_DEADLINE.saturating_sub(started.elapsed()),
     )
     .await;
-    if outcome.detail.starts_with("pass=") {
+    if outcome.starts_with("pass=") {
         return None;
     }
-    Some(outcome.detail)
-}
-
-/// The outcome of a best-effort reconcile request, plus whether the connection survived it.
-///
-/// The second half is the point. A request whose response never arrived leaves a *framed stream*
-/// with an answer still in flight: the next request written to it reads the previous request's
-/// response as its own. Reusing the stream after a timeout therefore does not merely risk a stale
-/// answer, it mis-attributes one — the drain that follows would read the reconcile's `Reconciled`
-/// frame and report an unexpected response, or worse, read an `Ack` meant for something else.
-struct ReconcileRequestOutcome {
-    detail: String,
-    /// The stream must not be reused: either the response never arrived, or framing broke.
-    connection_spent: bool,
-}
-
-impl ReconcileRequestOutcome {
-    /// A frame came back and was consumed, so the stream is still positioned on a boundary —
-    /// whatever the daemon said.
-    fn answered(response: &Response) -> Self {
-        let detail = match response {
-            Response::Reconciled { report } => format!(
-                "pass={} restored={} deferred_lease={} failed={}",
-                report.pass_seq, report.restored, report.deferred_lease, report.failed
-            ),
-            Response::Error { code, .. } => format!("error:{code}"),
-            _ => "unexpected_response".to_string(),
-        };
-        Self {
-            detail,
-            connection_spent: false,
-        }
-    }
-
-    fn transport_error() -> Self {
-        Self {
-            detail: "transport_error".to_string(),
-            connection_spent: true,
-        }
-    }
-
-    fn timed_out() -> Self {
-        Self {
-            detail: "timeout".to_string(),
-            connection_spent: true,
-        }
-    }
+    Some(outcome)
 }
 
 /// Ask an already-connected daemon to run a reconciliation pass. Never spawns a daemon.
@@ -2083,16 +2146,21 @@ async fn request_reconcile_best_effort(
     client: &mut crate::daemon::DaemonClient,
     admin_cap: &str,
     caller_budget: Duration,
-) -> ReconcileRequestOutcome {
+) -> String {
     let request = Request::ReconcileIntents {
         proof: Some(admin_cap.to_string()),
         scope: None,
     };
     let deadline = caller_budget.min(crate::daemon_reconcile::RECONCILE_REQUEST_DEADLINE);
     match tokio::time::timeout(deadline, client.request(&request)).await {
-        Ok(Ok(response)) => ReconcileRequestOutcome::answered(&response),
-        Ok(Err(_)) => ReconcileRequestOutcome::transport_error(),
-        Err(_) => ReconcileRequestOutcome::timed_out(),
+        Ok(Ok(Response::Reconciled { report })) => format!(
+            "pass={} restored={} deferred_lease={} failed={}",
+            report.pass_seq, report.restored, report.deferred_lease, report.failed
+        ),
+        Ok(Ok(Response::Error { code, .. })) => format!("error:{code}"),
+        Ok(Ok(_)) => "unexpected_response".into(),
+        Ok(Err(_)) => "transport_error".into(),
+        Err(_) => "timeout".into(),
     }
 }
 
@@ -2304,7 +2372,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                                 );
                                 result = Ok(1);
                             } else if let Err(e) =
-                                finalize_intent(ctx, &session, &address, Some(&member)).await
+                                finalize_intent(&store_key, &session, &address, Some(&member)).await
                             {
                                 eprintln!(
                                     "telex: push is registered, but station-intent recovery is not finalized yet ({e}). \
@@ -2719,8 +2787,8 @@ async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
     // Copilot App emits sessionEnd(reason=complete) whenever a turn finishes and the durable App
     // session becomes idle. One-shot CLI runs also use `complete`, so reason alone is insufficient.
     // A live bridge proves the session can still receive turns; refresh every member with that
-    // exact bridge process as an anchor. App attendance remains live, while a true CLI/App teardown
-    // kills the bridge and the daemon's ordinary watch-pid reaper ends the session.
+    // exact host process as an anchor. On Windows this host can unload and return, so losing
+    // the anchor releases attendance but does not end the durable session.
     if reason.as_deref() == Some("complete") {
         if let Some(lifecycle_pid) = live_bridge_lifecycle_pid(&session) {
             match bind_session_to_bridge_lifecycle(ctx, &session, lifecycle_pid).await {
@@ -2757,6 +2825,14 @@ async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
                     ));
                     bridge_watch_failure = Some(e);
                 }
+            }
+            if cfg!(windows) {
+                // A failed watch refresh is not evidence that the durable session ended.
+                print_json(
+                    &serde_json::json!({"session_end": false, "session_id": session,
+                    "outcome": "bridge_watch_failed", "detail": bridge_watch_failure}),
+                );
+                return Ok(0);
             }
         }
     }
@@ -3259,6 +3335,14 @@ async fn bind_session_to_bridge_lifecycle(
     let store_key = ctx.store_key().map_err(|e| e.to_string())?;
     let (mut client, cap) = connect_existing_with_cap(&store_key).await?;
     let status = daemon_status(&mut client, &store_key, &cap.admin_cap).await?;
+    if cfg!(windows)
+        && !status
+            .capabilities
+            .iter()
+            .any(|c| c == crate::daemon_ipc::CAP_BINDING_LIFETIME)
+    {
+        return Err("daemon does not support resumable binding lifetime; update it before binding the bridge host".into());
+    }
     let members = active_session_members(&status, &store_key, session);
     let mut bound = 0usize;
     for member in members {
@@ -3274,7 +3358,10 @@ async fn bind_session_to_bridge_lifecycle(
                 description: member.description,
                 scope: member.scope,
                 tags: member.tags,
-                watch_pids: vec![WatchPidSpec::anchor(lifecycle_pid)],
+                watch_pids: vec![WatchPidSpec {
+                    binding_lifetime: cfg!(windows),
+                    ..WatchPidSpec::anchor(lifecycle_pid)
+                }],
                 replace_watch_pids: true,
                 recovery: false,
                 on_deliver: None,
@@ -3300,10 +3387,9 @@ async fn bind_session_to_bridge_lifecycle(
     let verified = active_session_members(&verified_status, &store_key, session)
         .iter()
         .filter(|member| {
-            member
-                .watch_pids
-                .iter()
-                .any(|watch| watch.pid == lifecycle_pid)
+            member.watch_pids.iter().any(|watch| {
+                watch.pid == lifecycle_pid && (!cfg!(windows) || watch.binding_lifetime)
+            })
         })
         .count();
     if verified != bound {
@@ -3374,6 +3460,9 @@ async fn daemon_armed_push(
 ) -> std::result::Result<bool, String> {
     let (mut client, cap) = connect_existing_with_cap(store_key).await?;
     let status = daemon_status(&mut client, store_key, &cap.admin_cap).await?;
+    if status.daemon_host_contained == Some(true) {
+        eprintln!("{}", crate::daemon::HOST_CONTAINMENT_WARNING);
+    }
     let members = active_session_members(&status, store_key, session);
     Ok(members
         .iter()
@@ -4434,54 +4523,6 @@ mod tests {
         }
     }
 
-    /// A timed-out or broken reconcile request poisons the stream; an answered one does not.
-    ///
-    /// The regression this pins: the drain hook reused the same connection after the reconcile
-    /// request timed out. A timeout does not cancel the daemon's work, it abandons a response that
-    /// is still in flight on a framed stream — so the *next* request written to that stream reads
-    /// the reconcile's frame as its own answer. The failure is silent and mis-attributed, which is
-    /// worse than the missing reconcile it was papering over.
-    #[test]
-    fn a_reconcile_that_never_answered_spends_the_connection_and_an_answered_one_does_not() {
-        let answered = ReconcileRequestOutcome::answered(&Response::Reconciled {
-            report: crate::daemon_ipc::ReconcileReport {
-                pass_seq: 7,
-                restored: 2,
-                ..Default::default()
-            },
-        });
-        assert!(!answered.connection_spent);
-        assert_in_order(&answered.detail, &["pass=7", "restored=2"]);
-
-        // A refusal is still a consumed frame: the stream is on a boundary and stays usable.
-        let refused = ReconcileRequestOutcome::answered(&Response::Error {
-            code: "unauthorized".to_string(),
-            message: "no proof".to_string(),
-            needs_attach_reason: None,
-        });
-        assert!(!refused.connection_spent);
-        assert_eq!(refused.detail, "error:unauthorized");
-
-        // An unexpected variant was still read off the wire, so framing is intact.
-        let unexpected = ReconcileRequestOutcome::answered(&Response::Registered {
-            lease_epoch: 1,
-            owner_instance_id: "other".to_string(),
-        });
-        assert!(!unexpected.connection_spent);
-        assert_eq!(unexpected.detail, "unexpected_response");
-
-        for spent in [
-            ReconcileRequestOutcome::timed_out(),
-            ReconcileRequestOutcome::transport_error(),
-        ] {
-            assert!(
-                spent.connection_spent,
-                "{} must force a reconnect before any further request",
-                spent.detail
-            );
-        }
-    }
-
     /// The turn-stop drain skips the daemon only for a registry that is **provably** not there.
     ///
     /// `exists()` reported "no bridge" for a registry it merely could not stat, so a session with
@@ -5136,6 +5177,7 @@ mod tests {
 
     fn daemon_status_with_minor(minor: u16) -> DaemonStatus {
         DaemonStatus {
+            daemon_host_contained: None,
             capabilities: crate::daemon_ipc::daemon_capabilities(),
             protocol_version: ProtocolVersion { major: 1, minor },
             daemon_version: "test".to_string(),
@@ -6237,6 +6279,7 @@ mod tests {
         let other_store = member_in_store("sqlite:/other.db", "s1", "other-store", 0, 0);
         let active = member("active", 0, 0);
         let status = DaemonStatus {
+            daemon_host_contained: None,
             capabilities: crate::daemon_ipc::daemon_capabilities(),
             protocol_version: ProtocolVersion { major: 1, minor: 2 },
             daemon_version: "test".to_string(),

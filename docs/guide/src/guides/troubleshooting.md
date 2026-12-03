@@ -118,6 +118,13 @@ not a status API.
 - `authenticated_drain_requested`: the daemon accepted an authenticated drain request for processing, not necessarily successfully.
 - `exit_intent`: the serve loop took the intentional exit path. Only the exact-process observer used by a successful `daemon stop --drain` confirms termination.
 
+On Windows, `daemon_host_contained: true` means the daemon observed a
+kill-on-close job. A successor's `endpoint_published` row can include
+`previous_without_recorded_exit`: the predecessor's ID and last *recorded*
+observation time. Neither field proves a job kill. Older writers such as
+rc.4 refuse rows with unknown fields after a rollback; preserve the history
+offline before starting a fresh history if continued recording is needed.
+
 The writer retains up to 64 KiB of complete rows per singleton. The daemon
 does not wait for the writer on readiness or drain. Missing or
 incomplete history does not prove that an event did not occur or why a daemon
@@ -125,7 +132,9 @@ disappeared. An unsafe history directory, invalid history, or existing
 `.lifecycle.stage` file disables future recording rather than repairing or
 replacing suspect evidence. A daemon can exit before the writer publishes a
 row, leaving a stage file even after a normal stop. The stage is not published
-history. After independently confirming the daemon is stopped, preserve any
+history. The store-scoped `daemon status` response omits daemon-wide writer
+errors, so an empty `recent_errors` list does not rule out a blocked writer.
+After independently confirming the daemon is stopped, preserve any
 history and stage before deliberately moving a blocking stage or invalid
 history out of the active directory. Recording can then resume the next
 time the daemon starts normally. Do not stop or resume a binding based on

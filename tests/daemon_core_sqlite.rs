@@ -587,6 +587,7 @@ async fn section17_09_loader_pid_death() {
     let watch = WatchPidSpec {
         pid: std::process::id(),
         role: WatchPidRole::Anchor,
+        binding_lifetime: false,
     };
     assert_registered(
         daemon
@@ -605,6 +606,7 @@ async fn section17_09_loader_pid_death() {
                     vec![WatchPidSpec {
                         pid: u32::MAX,
                         role: WatchPidRole::Anchor,
+                        binding_lifetime: false,
                     }],
                 )
                 .await,
