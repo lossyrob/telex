@@ -265,6 +265,11 @@ mod unix_modes {
                 write_pid(&root, "root");
                 std::thread::sleep(Duration::from_secs(arguments[3].parse().unwrap()));
             }
+            "wait-for-release" => {
+                write_pid(&root, "root");
+                // Bounded even if the test that owns the release file dies.
+                wait_for(&root.join("release"));
+            }
             _ => return false,
         }
         true
