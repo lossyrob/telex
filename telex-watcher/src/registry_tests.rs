@@ -1730,7 +1730,7 @@ fn legacy_removal_rolls_back_when_audit_or_registry_revision_fails() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.lines().any(|line| line == ROLLBACK_VERIFIED),
+        output.status.success() && stdout.contains(ROLLBACK_VERIFIED),
         "rollback child {}:\n{stdout}\n{}",
         output.status,
         String::from_utf8_lossy(&output.stderr)

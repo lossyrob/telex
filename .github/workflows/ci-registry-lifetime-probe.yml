@@ -92,6 +92,8 @@ jobs:
             cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib \
               "registry_v2::tests::$condition" -- --exact --nocapture
           done
+          RUST_TEST_THREADS=1 cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib \
+            registry_v2::tests::legacy_removal_rolls_back_when_audit_or_registry_revision_fails -- --exact
           # A failed durable assertion in the isolated process must still fail
           # the public test; a mistyped selector (zero tests) must fail too.
           python3 - <<'PY'
