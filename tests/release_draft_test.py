@@ -174,8 +174,13 @@ class DraftTests(unittest.TestCase):
                     draft.sha((self.root / "copilot/bridge/extension.mjs").read_bytes())},
                 "proofs": [{"scenario": value} for value in (
                     "inherited-profile-live-rc1-bundle", "binding-lock-owner-death",
-                    "installer-unbound-refusal-preserved", "registry-oversized-refused", "registry-directory-refused")],
-                "cleanup": [{"owned_pid": 2, "joined": True}, {"fixture_root": "fixture", "removed": True}],
+                    "installer-unbound-refusal-preserved", "registry-oversized-refused", "registry-directory-refused")]
+                    + [{"scenario": "simulated-app-idle-unload", "queued_push": True,
+                        "attended_after_session_start": True, "drain": {"drain": True},
+                        "killed_daemon_pid": 3, "predecessor_instance": "before", "successor_instance": "after"}],
+                "daemons": [{"pid": 1, "instance_id": "first"}, {"pid": 3, "instance_id": "before"}],
+                "cleanup": [{"owned_pid": 2, "joined": True}, {"pid": 3, "exit_code": 1},
+                            {"pid": 1, "exit_code": 0}, {"fixture_root": "fixture", "removed": True}],
             })
         if "apple" in target:
             self.write(base + "process-exit-test.log",
@@ -316,6 +321,27 @@ class DraftTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "cleanup unproven"):
             draft.local_manifest(self.args, "b" * 40)
+
+    def test_only_the_proven_unload_predecessor_may_exit_one(self):
+        target = next(target for target in draft.TARGETS if "windows" in target)
+        receipt = draft.load(self.args.evidence / f"release-evidence-{target}" / "bridge-windows.json")
+        for label, corrupt in (
+            ("normal daemon also failed", lambda r: r["cleanup"][2].update(exit_code=1)),
+            ("forced exit not observed", lambda r: r["cleanup"][1].update(exit_code=0)),
+            ("missing cleanup", lambda r: r["cleanup"].pop(1)),
+            ("wrong predecessor", lambda r: r["proofs"][-1].update(predecessor_instance="first")),
+            ("wrong pid", lambda r: r["proofs"][-1].update(killed_daemon_pid=1)),
+            ("same successor", lambda r: r["proofs"][-1].update(successor_instance="before")),
+            ("drain failed", lambda r: r["proofs"][-1].update(drain={"drain": False})),
+            ("scenario absent", lambda r: r["proofs"].pop()),
+        ):
+            with self.subTest(label=label):
+                bad = copy.deepcopy(receipt)
+                corrupt(bad)
+                with self.assertRaises(RuntimeError):
+                    draft.verify_windows_bridge(bad)
+        with self.assertRaisesRegex(RuntimeError, "owned daemon"):
+            draft.clean_proof(receipt)
 
     def test_no_receipt_means_no_publication(self):
         self.args.report.write_text('{"status":"failed"}', encoding="utf-8")
