@@ -1634,7 +1634,7 @@ mod postgres_fixture {
     }
 
     /// A current store in `public` (a profile without `--schema`) must not certify a new
-    /// configured schema as set up: setup runs in that schema and its data stays there.
+    /// configured schema as set up: each schema gets its own store identity and data.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn postgres_public_store_does_not_certify_configured_schema() {
         let Some(cfg) = pg_test_config("public-store schema test") else {
@@ -1649,30 +1649,100 @@ mod postgres_fixture {
         scratch.dbname(&db);
 
         let outcome = async {
-            PgBackend::connect_with(scratch.clone(), None)
-                .await?
-                .init_schema()
-                .await?;
-            let backend = PgBackend::connect_with(scratch.clone(), Some("telex_fresh")).await?;
-            backend.init_schema().await?;
-            backend.ensure_address("fresh:a", None, None, None).await?;
-            backend.insert_message(&new_msg("fresh:a")).await?;
-            drop(backend);
-            admin_row(
+            let public = PgBackend::connect_with(scratch.clone(), None).await?;
+            public.init_schema().await?;
+            let fresh = PgBackend::connect_with(scratch.clone(), Some("telex_fresh")).await?;
+            fresh.init_schema().await?;
+            public.ensure_address("public:a", None, None, None).await?;
+            public.insert_message(&new_msg("public:a")).await?;
+            fresh.ensure_address("fresh:a", None, None, None).await?;
+            fresh.insert_message(&new_msg("fresh:a")).await?;
+            let identities = (
+                public.logical_store_id().await?,
+                fresh.logical_store_id().await?,
+            );
+            drop((public, fresh));
+            let counts = admin_row(
                 &scratch,
-                "SELECT (SELECT count(*) FROM telex_fresh.messages),
-                        (SELECT count(*) FROM public.messages)",
+                "SELECT (SELECT count(*) FROM telex_fresh.messages WHERE to_addr = 'fresh:a'),
+                        (SELECT count(*) FROM public.messages WHERE to_addr = 'public:a'),
+                        (SELECT count(*) FROM telex_fresh.messages)
+                            + (SELECT count(*) FROM public.messages)",
             )
-            .await
+            .await?;
+            anyhow::Ok((identities, counts))
         }
         .await;
 
         admin_exec(&cfg, &format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
             .await
             .expect("drop scratch database");
-        let row = outcome.expect("the configured schema must get its own store");
-        assert_eq!(row.get::<_, i64>(0), 1);
-        assert_eq!(row.get::<_, i64>(1), 0);
+        let ((public_id, fresh_id), counts) =
+            outcome.expect("the configured schema must get its own store");
+        assert_ne!(public_id, fresh_id, "each schema holds a distinct store");
+        assert_eq!(counts.get::<_, i64>(0), 1);
+        assert_eq!(counts.get::<_, i64>(1), 1);
+        assert_eq!(counts.get::<_, i64>(2), 2, "each message is stored once");
+    }
+
+    /// Concurrent first use of a missing schema: `CREATE SCHEMA IF NOT EXISTS` does not
+    /// serialize creators, so a client that loses the race must use the schema the winner made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_concurrent_schema_creation_tolerates_losing_the_race() {
+        let Some(cfg) = pg_test_config("concurrent schema creation test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_createrace_{}", unique_suffix())).unwrap();
+        let (creator, connection) = cfg.connect(make_tls().unwrap()).await.expect("connect");
+        let creator_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let outcome: anyhow::Result<anyhow::Result<()>> = async {
+            creator
+                .batch_execute(&format!("BEGIN; CREATE SCHEMA {schema};"))
+                .await?;
+            let (cfg2, schema2) = (cfg.clone(), schema.clone());
+            let init = tokio::spawn(async move {
+                PgBackend::connect_with(cfg2, Some(&schema2))
+                    .await?
+                    .init_schema()
+                    .await
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting: i64 = admin_row(
+                    &cfg,
+                    &format!(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE wait_event_type = 'Lock'
+                           AND query LIKE 'CREATE SCHEMA IF NOT EXISTS {schema}%'"
+                    ),
+                )
+                .await?
+                .get(0);
+                if waiting > 0 {
+                    break;
+                }
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "the client never waited on the concurrent CREATE SCHEMA"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            creator.batch_execute("COMMIT").await?;
+            Ok(tokio::time::timeout(Duration::from_secs(10), init).await??)
+        }
+        .await;
+
+        drop(creator);
+        let _ = creator_handle.await;
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        outcome
+            .expect("concurrent creation scenario")
+            .expect("the client that lost the CREATE SCHEMA race must use the schema");
     }
 
     /// Issue #284: on a current store `init_schema` takes neither the migration lock nor any

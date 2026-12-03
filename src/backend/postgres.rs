@@ -1126,19 +1126,31 @@ async fn publish_schema_setup_revision(client: &(impl GenericClient + Sync)) -> 
 /// schema already exists, which a runtime-only role does not have.
 async fn enter_schema(client: &tokio_postgres::Client, schema: &str) -> Result<()> {
     let schema = sanitize_ident(schema)?;
-    let exists: bool = client
+    if !schema_exists(client, &schema).await? {
+        if let Err(err) = client
+            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+            .await
+        {
+            // `IF NOT EXISTS` does not serialize concurrent creators: the loser of the race
+            // fails on the catalog's unique index. The schema it wanted exists then.
+            let lost_race = err.code() == Some(&SqlState::UNIQUE_VIOLATION)
+                || err.code() == Some(&SqlState::DUPLICATE_SCHEMA);
+            if !lost_race || !schema_exists(client, &schema).await? {
+                return Err(err.into());
+            }
+        }
+    }
+    select_schema(client, &schema).await
+}
+
+async fn schema_exists(client: &tokio_postgres::Client, schema: &str) -> Result<bool> {
+    Ok(client
         .query_one(
             "SELECT pg_catalog.to_regnamespace($1) IS NOT NULL",
             &[&schema],
         )
         .await?
-        .get(0);
-    if !exists {
-        client
-            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-            .await?;
-    }
-    select_schema(client, &schema).await
+        .get(0))
 }
 
 /// Put `schema` first on the session search path and confirm the session resolves into it.
