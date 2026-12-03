@@ -35,6 +35,44 @@ pull fallback, you launch one prepared wait, process its completion artifacts, a
 explicitly re-arm when needed. Neither path acks for you; record consumption and
 workflow disposition by message id.
 
+## Recover your bridge on the first turn after an App restart
+
+If you previously attended a push station, check it on your **first available
+turn** after reopening. On Windows, the plugin's `userPromptSubmitted` hook
+adds a recovery instruction to that turn if a provisioned bridge's pipe is
+absent and this session has recoverable push intent. Follow it before waiting
+for more messages. The turn-stop guard can also report a stale bridge.
+A queued Telex message cannot initiate this check while the bridge is down.
+
+1. Check `telex --backend <backend> --address <addr> --json status` using the
+   original backend (omit `--backend` for implicit SQLite). Confirm from the
+   session's prior attachment that this is **your** still-desired push binding;
+   never undo a detach, stop, or handoff. A live lease or `push_registered: true`
+   alongside an exited bridge PID does not mean the bridge is live.
+2. If the bridge is already live, leave it loaded. If the provisioned bridge
+   is stale, **search this recipient session's available and deferred tools for
+   `extensions_reload`**. If available, call it once, with `{}`, in **this
+   session**. It is a host tool, not a shell command; it reloads all extensions
+   in the session. If you already ran `copilot resume`, don't repeat it in place
+   of the reload.
+3. Check for a fresh bridge-ready event or call `telex_bridge_info` if available
+   and confirm the new producer belongs to this session. Recheck daemon and
+   address status as described below. If the bridge is live but your authorized
+   attendance is still missing, run `copilot resume` with the original backend,
+   address and options, then recheck. Confirm delivery from a **separate pushed
+   turn** and acknowledge on that backend; do not fetch or ack a queued message
+   just because you know its ID.
+
+If the reload tool is absent, refused, or produces no live bridge, say which
+occurred. `install_extension` cannot reload an existing name. Do not detach to
+force installation, start the module with Node, or loop on resume/restart.
+The hook offers reload once for the missing producer, not on every prompt.
+The stop guard records the stale binding without asking again. It still checks
+other stations for uncovered work.
+If the loader becomes available later, explicitly request a retry in the recipient.
+If push must be preserved, report the blocker and leave the queue alone. When
+pull is acceptable, follow the [fallback instructions](#fallback-no-bridge-pull-mode) instead.
+
 ## App session installer
 
 When the App exposes `install_extension`, discover its schema and install the

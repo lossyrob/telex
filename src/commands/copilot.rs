@@ -37,7 +37,10 @@ const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration 
     Do not resume a stopped, detached, unowned, or unverifiable binding. Keep the original backend, address, and options. \
     Use the original named profile for `--backend`, or omit `--backend` for implicit SQLite and preserve its original database selection. \
     If this host exposes a supported live bridge loader, re-provision with `telex --backend <backend> --address <station> copilot resume` \
-    and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
+    and use that loader (`extensions_reload` where available). If resume already provisioned the bridge but the producer is stale, \
+    search this recipient session's available and deferred tools for `extensions_reload`; call it once with {} if available, \
+    then verify a fresh producer for this session. Repeating resume is not a reload. \
+    On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
     In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: \
     if a restart is acceptable, provision with `telex --backend <backend> --address <station> copilot attach --copilot-bridge`, \
     restart the App session, then run `telex --backend <backend> --address <station> copilot resume`. \
@@ -109,6 +112,21 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
                 let payload = read_stdin_payload();
                 if let Some(session) = resolve_copilot_session(None, payload.as_deref()) {
                     recover_at_boundary(&session, "sessionStart").await;
+                }
+            }
+            print_json(&serde_json::json!({}));
+            Ok(0)
+        }
+        CopilotCmd::PromptStart => {
+            #[cfg(windows)]
+            if let Some(session) = resolve_copilot_session(None, read_stdin_payload().as_deref()) {
+                match needs_prompt_reload(&session) {
+                    Ok(true) => {
+                        print_json(&serde_json::json!({"additionalContext": PROMPT_RELOAD}));
+                        return Ok(0);
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("telex: cannot verify prompt-start recovery: {error}"),
                 }
             }
             print_json(&serde_json::json!({}));
@@ -1716,10 +1734,12 @@ fn no_bridge_fast_path(registry_path: Result<PathBuf>) -> bool {
     }
 }
 
-// Never infer a binding from a bridge registry or .bindings.json. Only validated durable
-// intents authorize recovery. Let normal daemon reconciliation arbitrate lease ownership.
-async fn recover_session(session: &str) -> Result<()> {
-    use crate::daemon_ipc::IntentRecoveryState::Pending;
+type SessionIntents = (
+    crate::station_intent::IntentStore,
+    Vec<crate::station_intent::StationIntentV1>,
+);
+
+fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
     anyhow::ensure!(
         env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session),
         "hook session differs from the current Copilot session"
@@ -1728,7 +1748,7 @@ async fn recover_session(session: &str) -> Result<()> {
     let Some(store) =
         crate::station_intent::IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let deadline =
         crate::station_intent::PassDeadline::at(std::time::Instant::now() + Duration::from_secs(2));
@@ -1756,6 +1776,93 @@ async fn recover_session(session: &str) -> Result<()> {
             }
         }
     }
+    Ok(Some((store, mine)))
+}
+
+#[cfg(windows)]
+const PROMPT_RELOAD: &str = "Telex next-turn recovery: a provisioned bridge is missing for a previously armed push binding of this session. Unless the user stopped, detached or handed it off, search this session's available and deferred tools for extensions_reload and call it once if the bridge is still absent. This is a host tool, not a shell command. Verify a fresh producer for this session and attendance on the original backend and address. Acknowledge only from a distinct pushed turn. If reload is unavailable or refused, report the limitation; do not loop, reinstall, fetch the queue or change delivery modes. Then continue the user's request.";
+
+#[cfg(windows)]
+fn needs_prompt_reload(session: &str) -> Result<bool> {
+    crate::station_intent::validate_session_id(session)?;
+    if !bridge_extension_dir(session)?
+        .join("extension.mjs")
+        .try_exists()?
+    {
+        return Ok(false);
+    }
+    // A successful open or a busy pipe is *not* proof of ownership, but it does
+    // rule out absence. Never send data or a credential during this check.
+    match tokio::net::windows::named_pipe::ClientOptions::new().open(bridge_endpoint_path(session)?)
+    {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e)
+            if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
+        {
+            return Ok(false)
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let Some((_store, mine)) = recoverable_intents(session)? else {
+        return Ok(false);
+    };
+    // The generation counter changes on reconciliation. Deduplicate by the
+    // outgoing producer instance instead, including across command processes.
+    let Some(instance) = mine
+        .iter()
+        .map(|i| (i.producer.start_time, i.producer.pid))
+        .max()
+    else {
+        return Ok(false);
+    };
+    let marker = prompt_reload_marker(session)?;
+    let _lock = StateLock::acquire(&marker)?;
+    if read_prompt_offer(&marker)? == Some(instance) {
+        return Ok(false);
+    }
+    write_private_json(&marker, &instance)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn prompt_reload_marker(session: &str) -> Result<PathBuf> {
+    Ok(crate::daemon::DaemonPaths::current()?
+        .run_dir
+        .join("copilot")
+        .join("prompt-reload")
+        .join(format!("{}.json", path_token(session))))
+}
+
+#[cfg(windows)]
+fn read_prompt_offer(marker: &Path) -> Result<Option<(u64, u32)>> {
+    match std::fs::read(marker) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn offered_bindings(session: &str, store_key: &str) -> Result<Vec<String>> {
+    let Some(instance) = read_prompt_offer(&prompt_reload_marker(session)?)? else {
+        return Ok(Vec::new());
+    };
+    Ok(recoverable_intents(session)?
+        .into_iter()
+        .flat_map(|(_, mine)| mine)
+        .filter(|i| i.store_key == store_key && (i.producer.start_time, i.producer.pid) == instance)
+        .map(|i| i.address)
+        .collect())
+}
+
+// Never infer a binding from a bridge registry or .bindings.json. Only validated durable
+// intents authorize recovery. Let normal daemon reconciliation arbitrate lease ownership.
+async fn recover_session(session: &str) -> Result<()> {
+    use crate::daemon_ipc::IntentRecoveryState::Pending;
+    let Some((store, mine)) = recoverable_intents(session)? else {
+        return Ok(());
+    };
     let Some(first) = mine.first() else {
         return Ok(());
     };
@@ -2974,7 +3081,46 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
     // is an intent this daemon cannot reconcile, and `member_missing_live_producer` is the existing
     // stale-bridge-heartbeat signal below. Only the first two need a new input.
     let unrestored_push_intents = unrestored_push_intents(&status, &store_key, &session);
-    let decision = evaluate_guard(
+    #[cfg(windows)]
+    let offered = if !unrestored_push_intents.is_empty()
+        || (!bridge_live
+            && active_members
+                .iter()
+                .any(|m| m.push_registered && m.live_waiters_count == 0))
+    {
+        offered_bindings(&session, &store_key).unwrap_or_else(|e| {
+            eprintln!("telex: cannot verify prior prompt reload offer: {e}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(windows))]
+    let offered: Vec<String> = Vec::new();
+    let mut stale_offered = std::collections::BTreeSet::new();
+    let mut active_members = active_members;
+    active_members.retain(|m| {
+        if !bridge_live
+            && m.push_registered
+            && m.live_waiters_count == 0
+            && offered.contains(&m.address)
+        {
+            stale_offered.insert(m.address.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let mut unrestored_push_intents = unrestored_push_intents;
+    unrestored_push_intents.retain(|i| {
+        if offered.contains(&i.address) {
+            stale_offered.insert(i.address.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let mut decision = evaluate_guard(
         &session,
         &active_members,
         settings,
@@ -2983,6 +3129,18 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
         enforce_delivery_exclusivity,
         &unrestored_push_intents,
     );
+    if !stale_offered.is_empty() {
+        let detail = format!("Push remains unavailable for {}; recovery was already offered for this producer. Queued messages remain durable.", stale_offered.into_iter().collect::<Vec<_>>().join(", "));
+        if decision.reason_code == "no_attended_stations" || decision.reason_code == "covered" {
+            decision.reason_code = "push_recovery_already_offered";
+            decision.summary = detail;
+        } else {
+            decision.summary.push_str(&format!(" {detail}"));
+            if let HookDecision::Block { reason } = &mut decision.decision {
+                reason.push_str(&format!(" {detail}"));
+            }
+        }
+    }
     if let Some(next_state) = &decision.next_state {
         if let Err(e) = write_guard_state(&state_path, next_state) {
             return allow_with_log(
@@ -4698,6 +4856,11 @@ mod tests {
                 "verify liveness",
                 "**Restart is unacceptable or liveness does not verify:**",
                 "copilot fallback prepare",
+                "first available turn",
+                "never undo a detach, stop, or handoff",
+                "available and deferred tools for `extensions_reload`",
+                "call it once, with `{}`",
+                "separate pushed turn",
             ],
         );
         assert!(
@@ -5969,6 +6132,8 @@ mod tests {
                             "If this host exposes a supported live bridge loader",
                             "copilot resume",
                             "extensions_reload` where available",
+                            "available and deferred tools for `extensions_reload`",
+                            "call it once with {} if available",
                             "On Copilot CLI only",
                             "In App without a usable installer or live loader",
                             "startup extension discovery",

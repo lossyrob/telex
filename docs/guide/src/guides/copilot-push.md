@@ -319,6 +319,54 @@ check `--address <addr> --json status` for this session's `attended_push` member
 A loaded bridge alone is not attendance. Check `session_recovery` events in
 the Copilot hook log if it stays unattended.
 
+On Windows, distinguish an App restart from a **cold resume of the recipient
+session**. In the observed App 1.5.0 / native runtime 1.0.115-7 incident, the
+App resumed the session, but its bridge registry still named the exited process.
+Retrying Telex `copilot resume` can restore a lease; it cannot start an SDK
+extension. Check for a **new** bridge-ready event and producer identity before
+troubleshooting delivery or credentials. Do not copy the registry, detach and
+reinstall, or fetch the queued message as proof of push.
+
+**What the recipient can do:** on Windows the plugin checks at prompt submission
+for a missing pipe for an existing, recoverable session binding. If it adds
+recovery context to the turn, follow it. On the first turn after reopening, check
+the original backend and address. If the session still owns and wants the binding
+and its provisioned bridge is stale, search the recipient's available **and
+deferred** tools for `extensions_reload`. Call it once with `{}` if offered;
+this is a host tool, not a Telex command. It reloads all extensions in that
+session. Check for a fresh producer for the same session, then check attendance.
+If the bridge is now live but attendance is missing, resume with the original
+backend, address and options. Verify a separate pushed turn before acknowledging
+on that backend. A dormant session cannot perform these steps on its own. If
+reload is unavailable or fails, preserve the binding and report the blocker, or
+use [pull fallback](#fallback) if a change of delivery mode is acceptable.
+
+Host integration: on a policy-admitted cold resume, register the supported
+extension launch provider on the new runtime connection and enable extensions
+on the resumed session. Passing the extension SDK path alone does not configure
+the native runtime's extension service. Discover the recipient's session-scoped
+extension, launch it inside normal host containment, and run recovery for
+previously armed bindings. An absent provider, denied policy, or failed launch
+must not be treated as attended push. If the recipient is never reopened, no
+session-scoped bridge is running; app-start wake of dormant sessions requires
+an explicit host lifecycle feature.
+
+To exercise the cold-resume boundary on Windows, run from the Telex checkout:
+
+```powershell
+node .\tests\copilot_sdk_cold_resume.mjs $sdkDirectory $nativeRuntimeExe $versionedTelexExe
+```
+
+Use the App's bundled JavaScript SDK directory, matching `copilot-runtime.exe`
+with its adjacent `preloads` directory, and the actual versioned Telex binary
+(not the launcher). This opt-in test uses fresh SDK processes, a disposable
+named SQLite backend and a loopback model. It compares a cold resume without
+an extension controller to a session that missed the module at startup but
+offers the native reload tool. The first ordinary user prompt must cause the
+fixture model to request that tool in response to the hook; the test acknowledges
+only after a separate pushed `user.message`. It does not restart the desktop UI
+or prove a model will obey the instruction when the tool is refused or absent.
+
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other
 sessions using the same daemon can lose push too. Missing or null means unknown,
