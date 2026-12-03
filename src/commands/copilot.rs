@@ -1816,20 +1816,44 @@ fn needs_prompt_reload(session: &str) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let marker = crate::daemon::DaemonPaths::current()?
-        .run_dir
-        .join("copilot")
-        .join("prompt-reload")
-        .join(format!("{}.json", path_token(session)));
+    let marker = prompt_reload_marker(session)?;
     let _lock = StateLock::acquire(&marker)?;
-    match std::fs::read(&marker) {
-        Ok(bytes) if serde_json::from_slice::<(u64, u32)>(&bytes)? == instance => return Ok(false),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    if read_prompt_offer(&marker)? == Some(instance) {
+        return Ok(false);
     }
     write_private_json(&marker, &instance)?;
     Ok(true)
+}
+
+#[cfg(windows)]
+fn prompt_reload_marker(session: &str) -> Result<PathBuf> {
+    Ok(crate::daemon::DaemonPaths::current()?
+        .run_dir
+        .join("copilot")
+        .join("prompt-reload")
+        .join(format!("{}.json", path_token(session))))
+}
+
+#[cfg(windows)]
+fn read_prompt_offer(marker: &Path) -> Result<Option<(u64, u32)>> {
+    match std::fs::read(marker) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn offered_bindings(session: &str, store_key: &str) -> Result<Vec<String>> {
+    let Some(instance) = read_prompt_offer(&prompt_reload_marker(session)?)? else {
+        return Ok(Vec::new());
+    };
+    Ok(recoverable_intents(session)?
+        .into_iter()
+        .flat_map(|(_, mine)| mine)
+        .filter(|i| i.store_key == store_key && (i.producer.start_time, i.producer.pid) == instance)
+        .map(|i| i.address)
+        .collect())
 }
 
 // Never infer a binding from a bridge registry or .bindings.json. Only validated durable
@@ -3057,7 +3081,46 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
     // is an intent this daemon cannot reconcile, and `member_missing_live_producer` is the existing
     // stale-bridge-heartbeat signal below. Only the first two need a new input.
     let unrestored_push_intents = unrestored_push_intents(&status, &store_key, &session);
-    let decision = evaluate_guard(
+    #[cfg(windows)]
+    let offered = if !unrestored_push_intents.is_empty()
+        || (!bridge_live
+            && active_members
+                .iter()
+                .any(|m| m.push_registered && m.live_waiters_count == 0))
+    {
+        offered_bindings(&session, &store_key).unwrap_or_else(|e| {
+            eprintln!("telex: cannot verify prior prompt reload offer: {e}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(windows))]
+    let offered: Vec<String> = Vec::new();
+    let mut stale_offered = std::collections::BTreeSet::new();
+    let mut active_members = active_members;
+    active_members.retain(|m| {
+        if !bridge_live
+            && m.push_registered
+            && m.live_waiters_count == 0
+            && offered.contains(&m.address)
+        {
+            stale_offered.insert(m.address.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let mut unrestored_push_intents = unrestored_push_intents;
+    unrestored_push_intents.retain(|i| {
+        if offered.contains(&i.address) {
+            stale_offered.insert(i.address.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let mut decision = evaluate_guard(
         &session,
         &active_members,
         settings,
@@ -3066,6 +3129,18 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
         enforce_delivery_exclusivity,
         &unrestored_push_intents,
     );
+    if !stale_offered.is_empty() {
+        let detail = format!("Push remains unavailable for {}; recovery was already offered for this producer. Queued messages remain durable.", stale_offered.into_iter().collect::<Vec<_>>().join(", "));
+        if decision.reason_code == "no_attended_stations" || decision.reason_code == "covered" {
+            decision.reason_code = "push_recovery_already_offered";
+            decision.summary = detail;
+        } else {
+            decision.summary.push_str(&format!(" {detail}"));
+            if let HookDecision::Block { reason } = &mut decision.decision {
+                reason.push_str(&format!(" {detail}"));
+            }
+        }
+    }
     if let Some(next_state) = &decision.next_state {
         if let Err(e) = write_guard_state(&state_path, next_state) {
             return allow_with_log(

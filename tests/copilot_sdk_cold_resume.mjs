@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -49,19 +49,17 @@ async function until(read, reason) {
 
 // Keep inference local. The assertion is against a real SDK user.message, not
 // this canned assistant response or a positive session.send return value.
-let requestedReload = false, promptsWithRecovery = 0;
+let reloadRequests = 0;
 const model = createServer(async (req, res) => {
   const parts = [];
   for await (const part of req) parts.push(part);
   const request = JSON.parse(Buffer.concat(parts));
-  const latestUser = request.messages?.findLast(m => m.role === "user");
-  const hasRecovery = JSON.stringify(latestUser ?? {}).includes("Telex next-turn recovery");
-  if (hasRecovery) promptsWithRecovery++;
-  const recovery = !requestedReload && hasRecovery;
+  const latest = request.messages?.at(-1);
+  const recovery = latest?.role === "user" && JSON.stringify(latest).includes("extensions_reload");
   const tool = recovery && request.tools?.find(t => t.function?.name === "extensions_reload");
   const answer = tool ? { role: "assistant", tool_calls: [{ id: "reload", type: "function",
     function: { name: tool.function.name, arguments: "{}" } }] } : { role: "assistant", content: "Received." };
-  requestedReload ||= Boolean(tool);
+  if (tool) reloadRequests++;
   const finish = tool ? "tool_calls" : "stop";
   if (request.stream) {
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -83,6 +81,7 @@ try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
   cmd("backend", "add", backend, "--sqlite", "--path", database);
+  env.TELEX_BACKEND = backend;
   let firstPid, messageId;
   for (const phase of ["setup", "without-controller", "restored"]) {
     const launches = [];
@@ -129,14 +128,30 @@ try {
       } else {
         assert.equal(launches.length, 0);
         await rename(join(root, "parked-extension"), extension);
-        await session.sendAndWait({ prompt: "Please continue." }, 30000);
-        assert(requestedReload, "Normal turn did not receive recovery context and request the host reload tool");
         if (denyReload) {
-          const before = promptsWithRecovery;
+          await utimes(registry, 1, 1);
+          const before = cmd("copilot", "turn-guard");
+          assert.equal(before.decision, "block", JSON.stringify(before));
+          assert(before.reason.includes("push bridge is not live") && before.reason.includes("extensions_reload"));
+        }
+        await session.sendAndWait({ prompt: "Please continue." }, 30000);
+        assert.equal(reloadRequests, 1, "Normal turn must request exactly one host reload");
+        if (denyReload) {
+          const log = await readFile(join(env.TELEX_RUN_DIR, "copilot", "hook-events.ndjson"), "utf8");
+          assert(log.trim().split("\n").map(line => JSON.parse(line)).some(row =>
+            row.hook === "agentStop" && row.session_id === sessionId &&
+            row.reason_code === "push_recovery_already_offered" && row.detail.includes(address)),
+          "The actual stop hook must diagnose stale coverage without blocking");
+          assert.deepEqual(cmd("copilot", "turn-guard"), { decision: "allow" });
           await session.sendAndWait({ prompt: "Continue the original task." }, 30000);
-          assert.equal(promptsWithRecovery, before, "Refused reload must not be offered again");
+          assert.equal(reloadRequests, 1, "Neither prompt nor stop should repeat the refused reload");
           assert.equal(launches.length, 0);
           assert.deepEqual(cmd("copilot", "prompt-start"), {});
+          telex("--address", "sdk:uncovered", "attach", "--session", sessionId, "--description", "Unrelated pull binding");
+          const mixed = cmd("copilot", "turn-guard");
+          assert.equal(mixed.decision, "block");
+          assert(mixed.reason.includes("sdk:uncovered has no live waiter") && mixed.reason.includes("recovery was already offered"));
+          assert(!mixed.reason.includes("extensions_reload"), mixed.reason);
           console.log("Refused reload: no second nudge, no launch and no acknowledgement");
           continue;
         }
