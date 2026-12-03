@@ -1,0 +1,94 @@
+name: Branch-only Watcher registry lifetime controls
+on:
+  push:
+    branches: [lossyrob-telex-ci-reliability-and-speed]
+    paths: [.github/workflows/ci-registry-lifetime-probe.yml]
+permissions:
+  contents: read
+jobs:
+  registry-lifetime:
+    runs-on: macos-26
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Compare ownership controls and exercise actual sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers; uname -m
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("telex-watcher/src/registry_tests.rs")
+          s = p.read_text()
+          key = "            Err(error) => panic!("
+          start = s.index("    #[track_caller]\n    fn open(&self) -> Registry")
+          loc = s.index(key, start)
+          end = s.index("            ),", loc) + len("            ),")
+          s = s[:loc] + s[loc:end].replace(key, '''            Err(error) => {
+                          registry_lifetime_snapshot(&path);
+                          panic!(''').replace("            ),", "            )},") + s[end:]
+          p.write_text(s)
+          PY
+          cat >> telex-watcher/src/registry_tests.rs <<'RUST'
+          fn registry_lifetime_snapshot(path: &std::path::Path) {
+              use std::os::fd::AsRawFd;
+              let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+              let mut query = libc::flock { l_start: i64::MAX - 1, l_len: 1, l_pid: 0,
+                  l_type: libc::F_WRLCK, l_whence: libc::SEEK_SET as _ };
+              let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETLK, &mut query) };
+              eprintln!("F_GETLK snapshot rc={rc} type={} start={} len={} pid={}", query.l_type, query.l_start, query.l_len, query.l_pid);
+          }
+          #[test]
+          fn registry_lifetime_fork_control() {
+              use std::os::fd::AsRawFd;
+              use std::os::unix::net::UnixStream;
+              use std::io::Write;
+              let fixture = Fixture::new();
+              let registry = fixture.open();
+              let (mut parent, child) = UnixStream::pair().unwrap();
+              let fd = child.as_raw_fd();
+              let parent_fd = parent.as_raw_fd();
+              let pid = unsafe { libc::fork() };
+              assert!(pid >= 0);
+              if pid == 0 {
+                  // Only async-signal-safe syscalls; the parent explicitly releases this child.
+                  unsafe { libc::close(parent_fd); }
+                  let mut byte = 0u8;
+                  let ok = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+                  unsafe { libc::_exit(if ok == 1 {0} else {1}) }
+              }
+              drop(child);
+              drop(registry);
+              let refused = Registry::open(&fixture.path(), 10_000, 10_000_000).err().unwrap();
+              assert_eq!(refused.to_string(), "registry-already-owned");
+              registry_lifetime_snapshot(&fixture.path());
+              eprintln!("inherited descriptor: {refused:#}");
+              parent.write_all(b"X").unwrap();
+              let mut status = 0;
+              assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+              assert_eq!(status, 0);
+              drop(fixture.open());
+          }
+          #[test]
+          fn registry_lifetime_serial_control() {
+              for _ in 0..100 { legacy_removal_rolls_back_when_audit_or_registry_revision_fails(); }
+          }
+          #[test]
+          fn registry_lifetime_actual_parallel_sibling() {
+              std::thread::scope(|s| {
+                  s.spawn(|| for _ in 0..150 { macos_physical_registry_owner_excludes_other_processes_and_releases_on_kill(); });
+                  for _ in 0..300 { legacy_removal_rolls_back_when_audit_or_registry_revision_fails(); }
+              });
+          }
+          RUST
+          root=$(mktemp -d)
+          export TELEX_HOME="$root/home" TELEX_DB="$root/telex.sqlite" TELEX_INSTALL_ROOT="$root/install" LOCALAPPDATA="$root/local"
+          for condition in registry_lifetime_fork_control registry_lifetime_serial_control registry_lifetime_actual_parallel_sibling; do
+            cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib \
+              "registry_v2::tests::$condition" -- --exact --nocapture
+          done
