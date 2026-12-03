@@ -37,7 +37,10 @@ const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration 
     Do not resume a stopped, detached, unowned, or unverifiable binding. Keep the original backend, address, and options. \
     Use the original named profile for `--backend`, or omit `--backend` for implicit SQLite and preserve its original database selection. \
     If this host exposes a supported live bridge loader, re-provision with `telex --backend <backend> --address <station> copilot resume` \
-    and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
+    and use that loader (`extensions_reload` where available). If resume already provisioned the bridge but the producer is stale, \
+    search this recipient session's available and deferred tools for `extensions_reload`; call it once with {} if available, \
+    then verify a fresh producer for this session. Repeating resume is not a reload. \
+    On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
     In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: \
     if a restart is acceptable, provision with `telex --backend <backend> --address <station> copilot attach --copilot-bridge`, \
     restart the App session, then run `telex --backend <backend> --address <station> copilot resume`. \
@@ -4698,6 +4701,11 @@ mod tests {
                 "verify liveness",
                 "**Restart is unacceptable or liveness does not verify:**",
                 "copilot fallback prepare",
+                "first available turn",
+                "never undo a detach, stop, or handoff",
+                "available and deferred tools for `extensions_reload`",
+                "call it once, with `{}`",
+                "separate pushed turn",
             ],
         );
         assert!(
@@ -5969,6 +5977,8 @@ mod tests {
                             "If this host exposes a supported live bridge loader",
                             "copilot resume",
                             "extensions_reload` where available",
+                            "available and deferred tools for `extensions_reload`",
+                            "call it once with {} if available",
                             "On Copilot CLI only",
                             "In App without a usable installer or live loader",
                             "startup extension discovery",

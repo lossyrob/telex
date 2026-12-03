@@ -327,6 +327,18 @@ extension. Check for a **new** bridge-ready event and producer identity before
 troubleshooting delivery or credentials. Do not copy the registry, detach and
 reinstall, or fetch the queued message as proof of push.
 
+**What the recipient can do:** on its first available turn after reopening, check
+the original backend and address. If the session still owns and wants the binding
+and its provisioned bridge is stale, search the recipient's available **and
+deferred** tools for `extensions_reload`. Call it once with `{}` if offered;
+this is a host tool, not a Telex command. It reloads all extensions in that
+session. Check for a fresh producer for the same session, then check attendance.
+If the bridge is now live but attendance is missing, resume with the original
+backend, address and options. Verify a separate pushed turn before acknowledging
+on that backend. A dormant session cannot perform these steps on its own. If
+reload is unavailable or fails, preserve the binding and report the blocker, or
+use [pull fallback](#fallback) if a change of delivery mode is acceptable.
+
 Host integration: on a policy-admitted cold resume, register the supported
 extension launch provider on the new runtime connection and enable extensions
 on the resumed session. Passing the extension SDK path alone does not configure
