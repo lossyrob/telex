@@ -1,12 +1,28 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  workflow_call:
   pull_request:
   push:
     branches:
       - main
 
 jobs:
+  macos-coverage:
+    name: Select native macOS coverage
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.plan.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        run: |
+          python3 .github/scripts/test_mac_matrix.py
+          python3 .github/scripts/mac_matrix.py
+
   build-test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -419,7 +435,7 @@ jobs:
 
   macos-short-proofs:
     name: Native macOS short proofs
-    runs-on: macos-latest
+    runs-on: macos-26
     # Step deadlines total 112 minutes. Leave room for teardown and cache saves
     # even if independent groups exhaust their budgets on the same runner.
     timeout-minutes: 150
@@ -429,6 +445,20 @@ jobs:
       diagnostics: ${{ steps.diagnostics.outcome }}
       station: ${{ steps.management.outcome }}
     steps:
+      # Verify using the workflow revision, even when the direct PR head
+      # predates the verifier. Then replace this checkout with the test source.
+      - &checkout-mac-verifier
+        name: Checkout host verifier from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/actions/check-mac
+          persist-credentials: false
+      - id: host
+        uses: ./.github/actions/check-mac
+        with:
+          label: macos-26
+
       - name: Checkout exact source head
         id: head
         timeout-minutes: 5
@@ -447,7 +477,7 @@ jobs:
       - name: Install Rust stable
         id: rust
         timeout-minutes: 15
-        if: ${{ !cancelled() && (steps.head.outcome == 'success' || steps.provider.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
@@ -510,7 +540,7 @@ jobs:
           EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
-          root="$RUNNER_TEMP/intent-lock-${{ github.run_id }}-${{ github.run_attempt }}-macos-latest"
+          root="$RUNNER_TEMP/intent-lock-${{ github.run_id }}-${{ github.run_attempt }}-macos-26"
           {
             echo "TELEX_HOME=$root/home"
             echo "TELEX_DB=$root/store.db"
@@ -573,18 +603,21 @@ jobs:
     # ran on only; the set of images here is coverage, never a runtime
     # allowlist. Admission has no OS-version gate.
     name: Watcher containment conformance (${{ matrix.os }})
+    needs: macos-coverage
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - macos-15
-          - macos-26
-          - macos-15-intel
+        os: ${{ fromJSON(needs.macos-coverage.outputs.labels) }}
     env:
       RUSTFLAGS: -D warnings
     steps:
+      - *checkout-mac-verifier
+      - uses: ./.github/actions/check-mac
+        with:
+          label: ${{ matrix.os }}
+
       - name: Checkout exact source head
         uses: actions/checkout@v4
         with:
@@ -678,13 +711,18 @@ jobs:
 
   daemon-bootstrap-identity-macos:
     name: Daemon bootstrap image identity (macOS)
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       TELEX_BUILD_ID: ${{ github.event.pull_request.head.sha || github.sha }}
       TELEX_V021_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
       TELEX_V021_ARTIFACT_NAME: macos-bootstrap-${{ github.event.pull_request.head.sha || github.sha }}
     steps:
+      - *checkout-mac-verifier
+      - uses: ./.github/actions/check-mac
+        with:
+          label: macos-26
+
       - name: Checkout exact source head
         uses: actions/checkout@v4
         with:

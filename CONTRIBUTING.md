@@ -210,6 +210,27 @@ cleanup for process-identity safety. This automated target does not replace the
 real App root confirm/ring and background-shell cases; see the
 [Windows gate evidence](docs/copilot-stall-gate-report.md).
 
+## Native macOS CI coverage
+
+Routine PRs and pushes to `main` keep Windows/Linux CI and run the native
+Mac proofs on `macos-26` (Apple Silicon). The two `macos-latest` check names
+are historical names for individual proofs on that pinned host. Changes to
+native process, filesystem, installation, toolchain or CI paths selected in
+[the routing script](.github/scripts/mac_matrix.py) also run containment on
+`macos-15` (ARM64) and `macos-15-intel` (x86_64). Dispatch **CI** on the
+pushed ref to force the full matrix, including for unanticipated native risk.
+Each native job verifies its OS major and process architecture. These images
+describe test coverage, not the set of supported hosts.
+
+At 06:17 UTC **Nightly compatibility** checks the scheduled `main` SHA, not
+the previous day's commit timestamp. It calls the full CI workflow unless a
+successful `main` push, CI dispatch or nightly already ran all three native
+legs successfully at that SHA. A missed night, failure, cancellation, routine
+green run or skipped job is not full-matrix evidence. See the planning job's
+summary for the prior run link when no suite was scheduled; the skipped suite
+is not new evidence. Require routine checks, not the two conditional matrix
+names, in any future branch protection.
+
 ## Windows CI bounds and execution evidence
 
 The Windows `build-test` job has independent hosted ceilings around whole steps:

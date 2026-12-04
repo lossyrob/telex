@@ -240,6 +240,9 @@ Run through this before pushing a tag:
       jobs run the release-candidate and draft-verifier unit tests. Use local
       tests for failures or missing coverage, not to repeat successful
       same-SHA jobs. A PR head or earlier candidate is not the final commit.
+- [ ] Confirm the full [CI compatibility matrix](../../CONTRIBUTING.md#native-macos-ci-coverage)
+      passed at that same final commit. Reuse an existing full run or dispatch
+      **CI** on the candidate ref; a routine green check is not full coverage.
 - [ ] Trigger a `workflow_dispatch` run of **Release** and confirm all matrix legs
       build/package/checksum/prove/upload artifacts — pay attention to the
       `aarch64-pc-windows-msvc` leg (`--features entra` on ARM Windows).

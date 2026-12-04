@@ -69,7 +69,7 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-26
             archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-15-intel
@@ -78,6 +78,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - uses: ./.github/actions/check-mac
+        if: runner.os == 'macOS'
+        with:
+          label: ${{ matrix.os }}
 
       - name: Compute asset version
         id: ver
