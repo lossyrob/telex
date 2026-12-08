@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -114,24 +114,42 @@ try {
       if (phase === "setup") {
         await cp(resolve("copilot", "bridge"), extension, { recursive: true });
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Provisioning alone must not request reload");
+        if (watchOnly) {
+          bound = true;
+          telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        }
         await session.rpc.extensions.reload();
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
-        telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        if (!watchOnly) telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
         if (watchOnly) {
           const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge", "--for-secs"];
           assert.equal(cmd(...args, "1").outcome, "window_ended");
-          let diagnostics = "";
-          const stopped = new Promise((ok, fail) => {
-            const child = execFile(telexExe, ["--json", ...args, "30"], { env, cwd: work, timeout: 35000 },
-              (error, stdout) => error ? fail(error) : ok(stdout));
-            child.stderr.on("data", chunk => { diagnostics += chunk; });
-          });
-          await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
-            stopped.then(() => { throw Error("Watch ended before detach"); })]);
+          async function startWatch() {
+            let diagnostics = "";
+            const stopped = new Promise((ok, fail) => {
+              const child = execFile(telexExe, ["--json", ...args, "30"], { env, cwd: work, timeout: 35000 },
+                (error, stdout) => error ? fail(error) : ok(stdout));
+              child.stderr.on("data", chunk => { diagnostics += chunk; });
+            });
+            await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
+              stopped.then(() => { throw Error("Watch ended before teardown"); })]);
+            return { stopped };
+          }
+          const intents = join(env.TELEX_RUN_DIR, "intents");
+          const manifests = (await readdir(intents, { recursive: true })).filter(name => name.endsWith(".intent.json"));
+          assert.equal(manifests.length, 1);
+          const manifest = join(intents, manifests[0]);
+          assert.equal(JSON.parse(await readFile(manifest)).state, "pending");
+          const interrupted = await startWatch();
+          await rename(manifest, `${manifest}.parked`);
+          try { await assert.rejects(interrupted.stopped, /without a durable withdrawal/); }
+          finally { await rename(`${manifest}.parked`, manifest); }
+          const { stopped } = await startWatch();
           assert.throws(() => cmd(...args, "1"), /exclusive bridge watch/);
           telex("--address", address, "copilot", "detach", "--session", sessionId);
           assert.equal(JSON.parse(await stopped).outcome, "binding_changed");
+          await assert.rejects(readFile(manifest), { code: "ENOENT" });
           assert.throws(() => cmd(...args, "1"), /not armed/);
           console.log("Verified bounded watch, duplicate rejection and explicit detach");
           continue;

@@ -1755,12 +1755,16 @@ async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
         .address
         .as_deref()
         .context("watch-bridge requires --address")?;
-    let key = ctx.store_key()?;
+    let (_, profile) = ctx.resolved()?;
+    let db_override = ctx.cfg.db_override.as_deref();
+    let key = crate::profiles::store_key(&profile, db_override);
     let paths = crate::daemon::DaemonPaths::current()?;
     let store = IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
         .context("no existing station intents; attach push before watching")?;
     let id = IntentId::derive(&key, &session, address);
-    let initial = store.load(&id)?;
+    let initial = store
+        .load_if_present(&id)?
+        .context("binding is not armed for push")?;
     let authorized = |i: &crate::station_intent::StationIntentV1| {
         i.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
             && i.is_armed()
@@ -1795,7 +1799,19 @@ async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
-        let current = store.load(&id)?;
+        let Some(current) = store.load_if_present(&id)? else {
+            // Explicit detach deletes a pending record rather than tombstoning it locally.
+            // A missing file by itself is not evidence that the binding was withdrawn.
+            let backend = crate::profiles::build(&profile, db_override).await?;
+            anyhow::ensure!(
+                backend
+                    .detach_tombstone(&session, address)
+                    .await?
+                    .is_some_and(|t| t.at_ms >= initial.created_at_ms),
+                "bridge-watch intent disappeared without a durable withdrawal for {address}"
+            );
+            break "binding_changed";
+        };
         if !authorized(&current)
             || current.generation != initial.generation
             || (current.producer.pid != 0 && !current.producer.names_same_process(&producer))

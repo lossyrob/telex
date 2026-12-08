@@ -1610,7 +1610,26 @@ impl IntentStore {
     pub fn load(&self, id: &IntentId) -> Result<StationIntentV1> {
         let path = self.path_for(id);
         let bytes = platform_fs::read_owner_only_file(&path, STATION_INTENT_MAX_BYTES)?;
-        let intent: StationIntentV1 = serde_json::from_slice(&bytes)
+        self.decode_intent(id, &path, &bytes)
+    }
+
+    /// Like `load`, but distinguish an absent file from an insecure or unreadable one.
+    #[cfg(windows)]
+    pub fn load_if_present(&self, id: &IntentId) -> Result<Option<StationIntentV1>> {
+        let path = self.path_for(id);
+        match platform_fs::read_owner_only_file(&path, STATION_INTENT_MAX_BYTES) {
+            Ok(bytes) => self.decode_intent(id, &path, &bytes).map(Some),
+            Err(platform_fs::FsError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn decode_intent(&self, id: &IntentId, path: &Path, bytes: &[u8]) -> Result<StationIntentV1> {
+        let intent: StationIntentV1 = serde_json::from_slice(bytes)
             .map_err(|e| IntentError::Json(format!("parsing {}: {e}", path.display())))?;
         intent.validate()?;
         if intent.id() != *id {

@@ -100,22 +100,27 @@ reload-only API.
 
 The desktop can retire an idle session while the Telex daemon and its queue
 remain healthy. For a session expected to receive unattended push, first verify
-`attended_push`, then start **one attached asynchronous PowerShell task in the
-recipient session** (`mode: "async"`, `detach: false`):
+`attended_push`, then start **one asynchronous task using the recipient session's
+own PowerShell tool** (`mode: "async"`, `detach: true`, subject to host approval):
 
 ```powershell
 telex --backend <profile> --address <station> copilot watch-bridge --for-secs 3600
 ```
 
 Use the same profile/configuration as attach. Choose the attendance window
-explicitly (1 to 86400 seconds). This is a monitor for the existing producer,
-not a second receiver: the App sees real ongoing work and Telex continues
-delivering ordinary native turns. The monitor verifies the session, binding and
+explicitly (1 to 86400 seconds). Wait for `Watching authenticated push bridge
+PID ...`. This is a monitor for the existing producer, not a second receiver:
+the App tracks the detached task while showing the conversation as idle. An
+attached task (`detach: false`) also retains the session, but can show it as
+busy. Both modes use the same command. The monitor verifies the session, binding and
 authenticated pipe, pins the producer's process identity, and exits on producer
 loss, a changed binding or timeout. Explicit detach is authoritative. Never
-automatically reattach or restart it after a stop. A detached service or a shell
-in a different session does not provide the same attendance; this cannot wake
-a session that has already been unloaded or survive the App quitting.
+automatically reattach or restart it after a stop. A daemon started elsewhere,
+or a service started outside the recipient's host tool, does not provide this
+attendance. Do not use a hidden shell launcher to bypass host approval. This
+does not wake an already unloaded session. After an App restart, manually
+resume the original conversation, verify its binding and live push, and re-arm
+only if you still want it attended.
 
 ### Windows inherited permissions and RC1 upgrades
 

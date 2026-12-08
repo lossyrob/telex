@@ -238,8 +238,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
 
    **Unattended Windows App stations:** if this session is expected to receive
    native pushes while idle, start one bounded bridge-health watch *after* verifying
-   the active push member and before leaving the station. In the recipient's
-   PowerShell tool, launch the following as `mode: "async"`, **`detach: false`**.
+   the active push member and before leaving the station. Use the **recipient's
+   own PowerShell tool**, with `mode: "async"` and `detach: true` when permitted.
+   This lets the App show the session as idle while tracking the watch. An
+   attached watch (`detach: false`) also works but the App may show it as busy.
    Keep the same backend/config as the attachment. Choose the authorized attendance
    duration in seconds (1 through 86400); this example covers one hour.
 
@@ -247,15 +249,17 @@ recovery; reinstalling is not a drop-in replacement for reload.
    telex --backend <backend> --address <addr> copilot watch-bridge --for-secs 3600
    ```
 
-   The host tracks this shell as ongoing work. It watches the verified producer;
-   it does not read the inbox, inject turns or consume messages. Keep its shell ID
-   and continue the original task. Do not start a copy on each turn, detach the
-   shell, run it from another session, or loop on completion. When the producer
+   Check for `Watching authenticated push bridge PID ...` before claiming the
+   watch is armed. It does not read the inbox, inject turns or consume messages.
+   Keep its shell ID and continue the original task. Do not start a copy on
+   each turn, run it from another session, or loop on completion. When the producer
    exits, report the loss; a changed binding or expired window ends the watch.
    Stop the shell if coverage is no longer wanted, and use `copilot detach` when
-   leaving the station. If the host denies attached tasks, report that unattended
-   push coverage has not been established. A watch cannot wake an already
-   unloaded session or keep an exited App running.
+   leaving the station. Respect denied shell permissions; do not start a detached
+   process through a different tool. The watch cannot wake an already unloaded
+   session or keep an exited App running. After an App restart, manually resume
+   the **same** session, reverify ownership and live push on the original backend,
+   and start a fresh watch only if continued attendance is still wanted.
 
 3. **Receive messages as turns.** A delivered telex message arrives as a new turn
    labelled `[telex] from <addr> (<attention>)`. An `interrupt` message is delivered as
