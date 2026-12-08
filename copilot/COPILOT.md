@@ -236,6 +236,27 @@ recovery; reinstalling is not a drop-in replacement for reload.
    Do not start `telex wait --wake-on-cc` alongside push; the bridge registration
    above enables live CC turns. In pull fallback, use `prepare --wake-on-cc` instead.
 
+   **Unattended Windows App stations:** if this session is expected to receive
+   native pushes while idle, start one bounded bridge-health watch *after* verifying
+   the active push member and before leaving the station. In the recipient's
+   PowerShell tool, launch the following as `mode: "async"`, **`detach: false`**.
+   Keep the same backend/config as the attachment. Choose the authorized attendance
+   duration in seconds (1 through 86400); this example covers one hour.
+
+   ```powershell
+   telex --backend <backend> --address <addr> copilot watch-bridge --for-secs 3600
+   ```
+
+   The host tracks this shell as ongoing work. It watches the verified producer;
+   it does not read the inbox, inject turns or consume messages. Keep its shell ID
+   and continue the original task. Do not start a copy on each turn, detach the
+   shell, run it from another session, or loop on completion. When the producer
+   exits, report the loss; a changed binding or expired window ends the watch.
+   Stop the shell if coverage is no longer wanted, and use `copilot detach` when
+   leaving the station. If the host denies attached tasks, report that unattended
+   push coverage has not been established. A watch cannot wake an already
+   unloaded session or keep an exited App running.
+
 3. **Receive messages as turns.** A delivered telex message arrives as a new turn
    labelled `[telex] from <addr> (<attention>)`. An `interrupt` message is delivered as
    soon as possible (Copilot `immediate`, ahead of enqueued messages). Every other

@@ -1,7 +1,7 @@
 // Opt-in Windows integration proof using the App's SDK and native stdio runtime,
 // not the desktop UI. Run from the repository root; see guides/copilot-push.md.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -14,6 +14,7 @@ const [sdkDir, runtimeExe, telexExe] = process.argv.slice(2).map(p => resolve(p)
 assert(process.platform === "win32" && telexExe, "Expected Windows and arguments: SDK_DIRECTORY RUNTIME_EXE TELEX_EXE");
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
 const denyReload = process.argv[5] === "--deny-reload";
+const watchOnly = process.argv[5] === "--watch-bridge";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
@@ -83,7 +84,7 @@ try {
   cmd("backend", "add", backend, "--sqlite", "--path", database);
   env.TELEX_BACKEND = backend;
   let firstPid, messageId;
-  for (const phase of ["setup", "without-controller", "restored"]) {
+  for (const phase of watchOnly ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
     const client = new CopilotClient({
       mode: "coding-agent", github: { useLoggedInUser: false },
@@ -117,6 +118,24 @@ try {
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
         telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        if (watchOnly) {
+          const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge", "--for-secs"];
+          assert.equal(cmd(...args, "1").outcome, "window_ended");
+          let diagnostics = "";
+          const stopped = new Promise((ok, fail) => {
+            const child = execFile(telexExe, ["--json", ...args, "30"], { env, cwd: work, timeout: 35000 },
+              (error, stdout) => error ? fail(error) : ok(stdout));
+            child.stderr.on("data", chunk => { diagnostics += chunk; });
+          });
+          await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
+            stopped.then(() => { throw Error("Watch ended before detach"); })]);
+          assert.throws(() => cmd(...args, "1"), /exclusive bridge watch/);
+          telex("--address", address, "copilot", "detach", "--session", sessionId);
+          assert.equal(JSON.parse(await stopped).outcome, "binding_changed");
+          assert.throws(() => cmd(...args, "1"), /not armed/);
+          console.log("Verified bounded watch, duplicate rejection and explicit detach");
+          continue;
+        }
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Do not reload a live bridge");
         telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
       } else if (phase === "without-controller") {

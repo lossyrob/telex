@@ -96,6 +96,27 @@ Do not delete shared files or disrupt another binding to force installation.
 These restrictions also apply to upgrades and recovery; this is not a
 reload-only API.
 
+### Keeping a Windows desktop push station attended
+
+The desktop can retire an idle session while the Telex daemon and its queue
+remain healthy. For a session expected to receive unattended push, first verify
+`attended_push`, then start **one attached asynchronous PowerShell task in the
+recipient session** (`mode: "async"`, `detach: false`):
+
+```powershell
+telex --backend <profile> --address <station> copilot watch-bridge --for-secs 3600
+```
+
+Use the same profile/configuration as attach. Choose the attendance window
+explicitly (1 to 86400 seconds). This is a monitor for the existing producer,
+not a second receiver: the App sees real ongoing work and Telex continues
+delivering ordinary native turns. The monitor verifies the session, binding and
+authenticated pipe, pins the producer's process identity, and exits on producer
+loss, a changed binding or timeout. Explicit detach is authoritative. Never
+automatically reattach or restart it after a stop. A detached service or a shell
+in a different session does not provide the same attendance; this cannot wake
+a session that has already been unloaded or survive the App quitting.
+
 ### Windows inherited permissions and RC1 upgrades
 
 RC2 uses the existing three-module Node bridge without a persistent helper.
@@ -366,6 +387,11 @@ offers the native reload tool. The first ordinary user prompt must cause the
 fixture model to request that tool in response to the hook; the test acknowledges
 only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
+
+Pass `--watch-bridge` as the final argument to exercise the Windows attendance
+command instead: it must time out on its original producer, reject a concurrent
+watch, and stop on explicit detach without rearming. This short SDK check does
+not exercise desktop idle retirement.
 
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other

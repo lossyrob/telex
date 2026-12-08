@@ -107,6 +107,10 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
     match cmd {
         CopilotCmd::Attach(args) => attach(ctx, args).await,
         CopilotCmd::Resume(args) => resume(ctx, args).await,
+        #[cfg(windows)]
+        CopilotCmd::WatchBridge { for_secs } => {
+            watch_bridge(ctx, Duration::from_secs(for_secs)).await
+        }
         CopilotCmd::SessionStart => {
             if cfg!(windows) {
                 let payload = read_stdin_payload();
@@ -1738,6 +1742,92 @@ type SessionIntents = (
     crate::station_intent::IntentStore,
     Vec<crate::station_intent::StationIntentV1>,
 );
+
+#[cfg(windows)]
+async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
+    use crate::station_intent::{IntentId, IntentStore};
+    use std::time::Instant;
+
+    let session = env_nonempty("COPILOT_AGENT_SESSION_ID")
+        .context("watch-bridge must run in the receiving Copilot session")?;
+    crate::station_intent::validate_session_id(&session)?;
+    let address = ctx
+        .address
+        .as_deref()
+        .context("watch-bridge requires --address")?;
+    let key = ctx.store_key()?;
+    let paths = crate::daemon::DaemonPaths::current()?;
+    let store = IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
+        .context("no existing station intents; attach push before watching")?;
+    let id = IntentId::derive(&key, &session, address);
+    let initial = store.load(&id)?;
+    let authorized = |i: &crate::station_intent::StationIntentV1| {
+        i.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
+            && i.is_armed()
+            && matches!(
+                i.state,
+                crate::daemon_ipc::IntentRecoveryState::Live
+                    | crate::daemon_ipc::IntentRecoveryState::Pending
+            )
+    };
+    anyhow::ensure!(authorized(&initial), "binding is not armed for push");
+    let _lock = crate::platform_fs::try_acquire_owner_private_advisory_lock(
+        &store.root().join(format!("{id}.bridge-watch.lock")),
+    )
+    .context("cannot acquire exclusive bridge watch for this binding")?;
+    let member = daemon_member_status(&key, &session, address)
+        .await
+        .map_err(anyhow::Error::msg)?
+        .context("daemon does not have this session's active member")?;
+    anyhow::ensure!(
+        member.push_registered
+            && member.station_health == crate::daemon_ipc::StationHealth::AttendedPush,
+        "this station does not have attended push coverage"
+    );
+    let (producer, secret) = capture_producer_identity(&session)?;
+    probe_local_bridge(&session, &producer, &secret).await?;
+    drop(secret);
+    let watch = crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
+        .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))?;
+
+    let deadline = Instant::now() + window;
+    let mut announced = false;
+    let outcome = loop {
+        // Check the binding, not the mailbox. Detach or handoff must end this
+        // watch even if another station keeps the same bridge process alive.
+        let current = store.load(&id)?;
+        if !authorized(&current)
+            || current.generation != initial.generation
+            || (current.producer.pid != 0 && !current.producer.names_same_process(&producer))
+        {
+            break "binding_changed";
+        }
+        if !announced {
+            eprintln!(
+                "Watching authenticated push bridge PID {} for {address} ({} seconds)",
+                producer.pid,
+                window.as_secs()
+            );
+            announced = true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break "window_ended";
+        }
+        if watch
+            .wait_until(deadline.min(now + Duration::from_secs(2)))
+            .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))?
+        {
+            break "producer_exited";
+        }
+    };
+    emit(
+        ctx.fmt,
+        &serde_json::json!({"outcome":outcome,"session_id":session,"address":address,"pid":producer.pid}),
+        || println!("{outcome}: push bridge {} for {address}", producer.pid),
+    );
+    Ok(0)
+}
 
 fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
     anyhow::ensure!(
