@@ -1,6 +1,6 @@
 {
   "_comment": "Frozen version-axis contract as of the release BEFORE the one being prepared. tests/release_contract.rs compares the current constants against this file, so an axis that must not move is asserted against a recorded previous value rather than against a second copy of the current constant (which would assert nothing). `expected_movement` is what makes the fixture rollable forward: the test asserts the *relationship* between the recorded and the current value, so performing the runbook step (record this release's values, reset every axis to `unchanged`) leaves the test green instead of red.",
-  "recorded_for_release": "0.3.0-rc.6",
+  "recorded_for_release": "0.3.0-rc.7",
   "axes": {
     "station_intent_schema_version": 1,
     "copilot_bridge_protocol": 2,
@@ -10,13 +10,13 @@
   "expected_movement": {
     "station_intent_schema_version": "unchanged",
     "copilot_bridge_protocol": "unchanged",
-    "protocol_minor": "unchanged",
+    "protocol_minor": "changed",
     "min_compatible_plugin_version": "unchanged"
   },
   "notes": {
-    "station_intent_schema_version": "Published RC6 shipped station-intent schema 1.",
-    "copilot_bridge_protocol": "Published RC6 shipped bridge protocol 2.",
-    "protocol_minor": "Published RC6 shipped daemon IPC 1.5.",
-    "min_compatible_plugin_version": "Published RC6 required minimum plugin 0.1.0."
+    "station_intent_schema_version": "Published RC7 shipped station-intent schema 1.",
+    "copilot_bridge_protocol": "Published RC7 shipped bridge protocol 2.",
+    "protocol_minor": "Published RC7 shipped daemon IPC 1.5. CheckPushMember adds the optional 1.6 capability.",
+    "min_compatible_plugin_version": "Published RC7 required minimum plugin 0.1.0."
   }
 }

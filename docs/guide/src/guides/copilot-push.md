@@ -121,7 +121,12 @@ authenticated pipe, pins the producer's process identity, and exits on producer
 loss, a changed binding or timeout. Every five seconds it checks the original
 member and lease epoch in daemon memory. If the daemon demotes the receiver or
 cannot confirm ownership, the watch ends; it does not poll the remote mailbox
-or reclaim the lease. Explicit detach is authoritative. Never
+or reclaim the lease. This watch requires daemon IPC 1.6 or later with
+`check_push_member_v1`; older daemons can still serve existing operations.
+Initial attendance and withdrawal checks each have a three-second timeout. If
+the pending intent disappears, the watch checks the existing backend read-only
+for the matching detach record. Missing or timed-out proof ends the task with
+an error, not a successful detach. Explicit detach is authoritative. Never
 automatically reattach or restart it after a stop. A daemon started elsewhere,
 or a service started outside the recipient's host tool, does not provide this
 attendance. Do not use a hidden shell launcher to bypass host approval. This
@@ -403,8 +408,9 @@ or prove a model will obey the instruction when the tool is refused or absent.
 Pass `--watch-bridge` as the final argument to exercise the Windows attendance
 command instead: an explicitly timed watch expires; the ordinary watch
 continues past that interval and across finalization of the same binding.
-It must reject a concurrent watch and stop on explicit detach without
-rearming. This short SDK check does not exercise desktop idle retirement.
+It must reject a concurrent watch, release its lock on a stalled withdrawal
+read, and stop on explicit detach or lease loss without rearming. This short
+SDK check does not exercise desktop idle retirement.
 
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other

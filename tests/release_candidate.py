@@ -44,6 +44,7 @@ if os.name == "nt":
 
 
 BASELINE_TAG = "v0.1.2"
+CANDIDATE_PROTOCOL_MINOR = 6
 BASELINE_SHA = "636ecce360de80bbcbc0d18a61d6d6cdbbcf23f3"
 BASELINE_RELEASE_ID = 359082164
 REPO = "lossyrob/telex"
@@ -533,8 +534,8 @@ class Proof:
         require((manifest["schema_min"], manifest["schema_max"]) == (2, 3),
                 "genuine old upgrader did not preserve candidate schema manifest")
         require(manifest["build_id"] == self.args.source_sha, "installed manifest source mismatch")
-        self.metadata(current, env, self.args.tag[1:], self.args.source_sha, 5, 3)
-        successor = self.start_daemon(current, env, 5)
+        self.metadata(current, env, self.args.tag[1:], self.args.source_sha, CANDIDATE_PROTOCOL_MINOR, 3)
+        successor = self.start_daemon(current, env, CANDIDATE_PROTOCOL_MINOR)
         self.telex(current, env, "--address", "proof:inbox", "attach", "--session", "release-proof")
         self.schema_version(env, schema, 3)
         row = json.loads(self.telex(current, env, "read", "--id", message_id).stdout)
@@ -569,7 +570,7 @@ class Proof:
         env, schema = self.environment(backend + "-preexisting", postgres)
         self.telex(candidate, env, "init")
         self.schema_version(env, schema, 3)
-        seed_daemon = self.start_daemon(candidate, env, 5)
+        seed_daemon = self.start_daemon(candidate, env, CANDIDATE_PROTOCOL_MINOR)
         self.telex(candidate, env, "--address", "proof:seed", "attach",
                    "--session", "release-proof")
         sent = json.loads(self.telex(candidate, env, "send", "--to", "proof:preexisting",
@@ -584,10 +585,10 @@ class Proof:
         server.verify_requests(request_start, self.args.tag)
         require(result["release"]["verified"] is True, "baseline upgrade did not verify archive")
         current = Path(env["TELEX_INSTALL_ROOT"]) / "versions" / self.args.tag / candidate.name
-        self.metadata(current, env, self.args.tag[1:], self.args.source_sha, 5, 3)
+        self.metadata(current, env, self.args.tag[1:], self.args.source_sha, CANDIDATE_PROTOCOL_MINOR, 3)
         self.telex(current, env, "init")
         self.schema_version(env, schema, 3)
-        daemon = self.start_daemon(current, env, 5)
+        daemon = self.start_daemon(current, env, CANDIDATE_PROTOCOL_MINOR)
         self.telex(current, env, "--address", "proof:preexisting", "attach",
                    "--session", "release-proof")
         require("existing-schema3-message" in
@@ -629,11 +630,11 @@ class Proof:
         require("Checksum OK." in result.stdout, "fresh installer did not check the sidecar")
         server.verify_requests(before_requests, self.args.tag, discovery=not server.prerelease)
         installed = Path(env["TELEX_INSTALL_ROOT"]) / "versions" / self.args.tag / candidate.name
-        self.metadata(installed, env, self.args.tag[1:], self.args.source_sha, 5, 3)
+        self.metadata(installed, env, self.args.tag[1:], self.args.source_sha, CANDIDATE_PROTOCOL_MINOR, 3)
         launcher_env = dict(env)
         del launcher_env["TELEX_LAUNCHER_ACTIVE"]
         self.metadata(Path(env["TELEX_INSTALL_ROOT"]) / "bin" / candidate.name,
-                      launcher_env, self.args.tag[1:], self.args.source_sha, 5, 3)
+                      launcher_env, self.args.tag[1:], self.args.source_sha, CANDIDATE_PROTOCOL_MINOR, 3)
         self.report["proofs"].append({
             "scenario": "fresh-install.ps1" if self.windows else "fresh-install.sh",
             "checksum_verified": True, "persistent_user_path_modified": False,
@@ -769,7 +770,7 @@ def main():
         }
         candidate = unpack_binary(args.archive, root / "candidate", proof.windows)
         env = clean_environment(root / "probe")
-        proof.metadata(candidate, env, args.tag[1:], args.source_sha, 5, 3)
+        proof.metadata(candidate, env, args.tag[1:], args.source_sha, CANDIDATE_PROTOCOL_MINOR, 3)
         report["candidate"]["binary_sha256"] = digest(candidate.read_bytes())
         release_url = f"https://api.github.com/repos/{REPO}/releases/tags/{BASELINE_TAG}"
         release = json.loads(download(release_url, github_metadata=True))

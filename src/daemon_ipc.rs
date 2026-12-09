@@ -9,7 +9,7 @@ use std::fmt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 5;
+pub const PROTOCOL_MINOR: u16 = 6;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTH_POLICY_VERSION: u16 = 1;
 pub const MAX_JSONL_FRAME_BYTES: usize = 1024 * 1024;
@@ -1224,6 +1224,15 @@ pub fn daemon_capabilities() -> Vec<String> {
 
 pub const CAP_BINDING_LIFETIME: &str = "binding_lifetime_watch_v1";
 pub const CAP_CHECK_PUSH_MEMBER: &str = "check_push_member_v1";
+pub const CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR: u16 = 6;
+
+impl HelloAck {
+    pub fn supports_check_push_member(&self) -> bool {
+        self.protocol_version.major == PROTOCOL_MAJOR
+            && self.protocol_version.minor >= CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR
+            && self.capabilities.iter().any(|c| c == CAP_CHECK_PUSH_MEMBER)
+    }
+}
 
 pub fn daemon_required_capabilities() -> Vec<String> {
     REQUIRED_CAPABILITIES
@@ -1609,6 +1618,21 @@ mod tests {
         assert_eq!(ack.protocol_version, current_protocol_version());
         assert_eq!(ack.required_capabilities, daemon_required_capabilities());
         assert_eq!(ack.build_id, crate::install::BUILD_ID);
+    }
+
+    #[test]
+    fn check_push_member_is_optional_and_requires_minor_six_and_an_offer() {
+        let mut legacy = client_hello("store");
+        legacy.protocol_version.minor = 5;
+        legacy.capabilities.retain(|c| c != CAP_CHECK_PUSH_MEMBER);
+        let mut ack = evaluate_hello(&legacy);
+        assert!(ack.accepted);
+        assert!(ack.supports_check_push_member());
+        ack.protocol_version.minor = 5;
+        assert!(!ack.supports_check_push_member());
+        ack.protocol_version.minor = 6;
+        ack.capabilities.retain(|c| c != CAP_CHECK_PUSH_MEMBER);
+        assert!(!ack.supports_check_push_member());
     }
 
     #[test]

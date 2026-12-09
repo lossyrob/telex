@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import uuid
 
 from release_candidate import (
-    Proof, clean_environment, create_fixture_root, finish_report, read_identity_text, require,
+    CANDIDATE_PROTOCOL_MINOR, Proof, clean_environment, create_fixture_root, finish_report, read_identity_text, require,
     unpack_binary,
 )
 from release_draft import verify_windows_bridge
@@ -186,7 +186,7 @@ def main():
             require("non-owner SID" in rejected.stderr, "RC1 did not reproduce its ACE refusal")
             proof.stop_daemon(old_daemon, old, env)
         modules_before = snapshot(extension)
-        current_daemon = proof.start_daemon(binary, env, 5)
+        current_daemon = proof.start_daemon(binary, env, CANDIDATE_PROTOCOL_MINOR)
         finalized("fixture:existing")
         require(snapshot(extension) == modules_before, "matching RC1 modules/markers were rewritten")
         require(json.loads(read_identity_text(registry))["pid"] == node.pid, "producer was replaced")
@@ -210,7 +210,7 @@ def main():
         require(push.returncode == 0 and nonce in log_path.read_text(errors="replace"),
                 "authenticated push did not reach actual source bridge")
         proof.stop_daemon(current_daemon, binary, env)
-        current_daemon = proof.start_daemon(binary, env, 5)
+        current_daemon = proof.start_daemon(binary, env, CANDIDATE_PROTOCOL_MINOR)
         reconciled = json.loads(proof.telex(binary, env, "daemon", "reconcile").stdout)
         report["reconcile"] = reconciled
         status = json.loads(proof.telex(binary, env, "--address", "fixture:existing", "status").stdout)

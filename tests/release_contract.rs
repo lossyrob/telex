@@ -1286,9 +1286,10 @@ fn station_intent_version_axes_match_the_frozen_previous_release_contract() {
     );
     assert_eq!(
         telex::daemon_reconcile::RECONCILE_MIN_DAEMON_MINOR,
-        telex::daemon_ipc::PROTOCOL_MINOR,
+        5,
         "the client capability gate must name the minor that actually introduced reconciliation"
     );
+    assert_eq!(telex::daemon_ipc::CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR, 6);
     assert_eq!(
         telex::station_intent::STATION_INTENT_SCHEMA_MIN_SUPPORTED,
         1

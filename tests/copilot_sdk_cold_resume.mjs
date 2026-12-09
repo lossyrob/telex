@@ -145,6 +145,33 @@ try {
           await rename(manifest, `${manifest}.parked`);
           try { await assert.rejects(interrupted.stopped, /without a durable withdrawal/); }
           finally { await rename(`${manifest}.parked`, manifest); }
+          // Delay the read itself, not the daemon or the watch process. The
+          // private fixture view returns no proof until its aggregate finishes.
+          const { DatabaseSync } = await import("node:sqlite");
+          const stalled = await startWatch();
+          const slowDb = new DatabaseSync(database);
+          try {
+            slowDb.exec(`PRAGMA busy_timeout = 3000;
+              BEGIN IMMEDIATE;
+              ALTER TABLE detach_tombstones RENAME TO saved_tombstones;
+              CREATE VIEW detach_tombstones(session_id, address, reason, at_ms) AS
+                WITH RECURSIVE delay(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM delay WHERE n<100000000)
+                SELECT NULL, NULL, NULL, max(n) FROM delay;
+              COMMIT;`);
+            await rename(manifest, `${manifest}.parked`);
+            try {
+              await assert.rejects(stalled.stopped, error => {
+                assert.equal(error.code, 1);
+                assert.equal(error.killed, false);
+                assert.match(error.message, /timed out verifying durable bridge-watch withdrawal/);
+                return true;
+              });
+            }
+            finally { await rename(`${manifest}.parked`, manifest); }
+            slowDb.exec(`BEGIN IMMEDIATE; DROP VIEW detach_tombstones;
+              ALTER TABLE saved_tombstones RENAME TO detach_tombstones; COMMIT;`);
+          } finally { slowDb.close(); }
+          // Starting this watch on the same binding proves timeout released its lock.
           const { stopped } = await startWatch();
           await sleep(2100);
           assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
@@ -177,7 +204,6 @@ try {
           const owner = telex("--address", address, "status").lease;
           // SQLite is single-daemon. Model only the successor's fenced CAS;
           // heartbeat demotion, IPC checks and the producer watch are real.
-          const { DatabaseSync } = await import("node:sqlite");
           const db = new DatabaseSync(database);
           try {
             db.exec("PRAGMA busy_timeout = 3000");
@@ -193,7 +219,7 @@ try {
           assert.equal(await pid(), originalPid);
           process.kill(originalPid, 0);
           assert(!telex("daemon", "status").members.some(m => m.session_id === sessionId && m.address === address));
-          console.log("Verified timeout, finalization, explicit detach and heartbeat demotion after takeover with unchanged manifest and producer");
+          console.log("Verified stalled withdrawal fails closed and releases the lock, window expiry, finalization, explicit detach and heartbeat demotion with unchanged manifest and producer");
           continue;
         }
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Do not reload a live bridge");

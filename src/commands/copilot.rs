@@ -1744,6 +1744,9 @@ type SessionIntents = (
 );
 
 #[cfg(windows)]
+const WATCH_PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
 async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     use crate::station_intent::{IntentId, IntentStore};
     use std::time::Instant;
@@ -1779,10 +1782,14 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         &store.root().join(format!("{id}.bridge-watch.lock")),
     )
     .context("cannot acquire exclusive bridge watch for this binding")?;
-    let member = daemon_member_status(&key, &session, address)
-        .await
-        .map_err(anyhow::Error::msg)?
-        .context("daemon does not have this session's active member")?;
+    let member = tokio::time::timeout(
+        WATCH_PROOF_TIMEOUT,
+        daemon_member_status(&key, &session, address),
+    )
+    .await
+    .context("timed out verifying initial push attendance")?
+    .map_err(anyhow::Error::msg)?
+    .context("daemon does not have this session's active member")?;
     anyhow::ensure!(
         member.push_registered
             && member.station_health == crate::daemon_ipc::StationHealth::AttendedPush,
@@ -1804,12 +1811,14 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         let Some(current) = store.load_if_present(&id)? else {
             // Explicit detach deletes a pending record rather than tombstoning it locally.
             // A missing file by itself is not evidence that the binding was withdrawn.
-            let backend = crate::profiles::build(&profile, db_override).await?;
+            let tombstone = tokio::time::timeout(WATCH_PROOF_TIMEOUT, async {
+                let backend = crate::profiles::build_readonly(&profile, db_override).await?;
+                backend.detach_tombstone(&session, address).await
+            })
+            .await
+            .context("timed out verifying durable bridge-watch withdrawal")??;
             anyhow::ensure!(
-                backend
-                    .detach_tombstone(&session, address)
-                    .await?
-                    .is_some_and(|t| t.at_ms >= initial.created_at_ms),
+                tombstone.is_some_and(|t| t.at_ms >= initial.created_at_ms),
                 "bridge-watch intent disappeared without a durable withdrawal for {address}"
             );
             break "binding_changed";
@@ -1837,7 +1846,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            let current = tokio::time::timeout(Duration::from_secs(3), check_push_member(&member))
+            let current = tokio::time::timeout(WATCH_PROOF_TIMEOUT, check_push_member(&member))
                 .await
                 .context("timed out verifying the original push member")??;
             if !current {
@@ -1882,12 +1891,8 @@ async fn check_push_member(member: &MemberStatus) -> Result<bool> {
         .await
         .map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
-        client
-            .ack
-            .capabilities
-            .iter()
-            .any(|c| c == crate::daemon_ipc::CAP_CHECK_PUSH_MEMBER),
-        "daemon does not support checking a pinned push member"
+        client.ack.supports_check_push_member(),
+        "watch-bridge requires daemon IPC 1.6 or later with check_push_member_v1"
     );
     match client
         .request(&Request::CheckPushMember {

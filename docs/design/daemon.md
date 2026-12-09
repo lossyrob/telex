@@ -731,8 +731,8 @@ reconnect/re-attach, Drain, Detach, and Status.
 
 Recovery-aware clients advertise the exact optional token
 `wait-backend-recovery` in `Hello`; recovery-aware daemons advertise it in
-`HelloAck`. Neither required-capability set changes. Protocol remains 1.5, auth
-policy remains unchanged, and store schema remains 3.
+`HelloAck`. This capability was introduced in 1.5 without changing either
+required-capability set, the auth policy, or store schema 3.
 
 Handshake success or protocol-minor equality alone does not select this
 capability. The daemon uses the current requester's `Hello` to protect the closed
@@ -752,6 +752,14 @@ neither authorization nor a retry-policy switch: new daemons recover legacy and
 new waiters identically. This matrix describes wire-compatible peers; existing
 OS peer/executable authentication must also succeed and is not relaxed for
 cross-build testing.
+
+#### Optional pinned push member check (IPC 1.6)
+
+`CheckPushMember` requires IPC 1.6 and the daemon's `check_push_member_v1`
+offer. With admin proof it checks the exact store, session, address, owner
+instance and epoch against local push membership. It does not open the
+backend or renew ownership. It is not a handshake requirement for legacy
+clients or other operations.
 
 ### 6.2 Request / response frames
 

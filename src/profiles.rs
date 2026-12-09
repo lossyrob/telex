@@ -280,7 +280,10 @@ pub async fn build_readonly(
                 .or_else(|| profile.path.clone())
                 .map(|p| expand_tilde(&p))
                 .unwrap_or_else(default_sqlite_path);
-            let b = crate::backend::sqlite::SqliteBackend::open_readonly(&path)?;
+            let b = tokio::task::spawn_blocking(move || {
+                crate::backend::sqlite::SqliteBackend::open_readonly(&path)
+            })
+            .await??;
             Ok(Arc::new(b))
         }
         #[cfg(feature = "postgres")]

@@ -177,7 +177,7 @@ upgrading those clients, and keep them on releases that support runtime roles
 
 Use the old daemon's owning binary for drain and let that process finish before
 starting the selected new image. A `draining` acknowledgement alone does not
-prove exit. Protocol 1.4 and 1.5 share a singleton major; avoid mixed explicit
+prove exit. Protocol 1.4 through 1.6 share a singleton major; avoid mixed explicit
 binary paths and do not treat `--skip-drain` as ordinary upgrade coordination.
 Reattach addresses still wanted after replacement; durable messages survive,
 but this does not promise automatic push-intent restoration.
