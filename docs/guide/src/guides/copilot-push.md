@@ -104,11 +104,15 @@ remain healthy. For a session expected to receive unattended push, first verify
 own PowerShell tool** (`mode: "async"`, `detach: true`, subject to host approval):
 
 ```powershell
-telex --backend <profile> --address <station> copilot watch-bridge --for-secs 3600
+telex --backend <profile> --address <station> copilot watch-bridge
 ```
 
-Use the same profile/configuration as attach. Choose the attendance window
-explicitly (1 to 86400 seconds). Wait for `Watching authenticated push bridge
+The installed Copilot skill makes this part of ordinary Windows Desktop push
+setup; users do not need to request it separately. Use the same binary and
+profile/configuration as attach. The default has no time limit or renewal:
+the original process watches the same authorized binding until it changes,
+the producer exits, or the watch is stopped. Only an explicitly limited window
+uses `--for-secs` (1 to 86400 seconds). Wait for `Watching authenticated push bridge
 PID ...`. This is a monitor for the existing producer, not a second receiver:
 the App tracks the detached task while showing the conversation as idle. An
 attached task (`detach: false`) also retains the session, but can show it as
@@ -394,9 +398,10 @@ only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
 
 Pass `--watch-bridge` as the final argument to exercise the Windows attendance
-command instead: it must time out on its original producer, reject a concurrent
-watch, and stop on explicit detach without rearming. This short SDK check does
-not exercise desktop idle retirement.
+command instead: an explicitly timed watch expires; the ordinary watch
+continues past that interval and across finalization of the same binding.
+It must reject a concurrent watch and stop on explicit detach without
+rearming. This short SDK check does not exercise desktop idle retirement.
 
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other

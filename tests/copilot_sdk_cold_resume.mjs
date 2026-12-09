@@ -123,12 +123,12 @@ try {
         bound = true;
         if (!watchOnly) telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
         if (watchOnly) {
-          const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge", "--for-secs"];
-          assert.equal(cmd(...args, "1").outcome, "window_ended");
+          const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge"];
+          assert.equal(cmd(...args, "--for-secs", "1").outcome, "window_ended");
           async function startWatch() {
             let diagnostics = "";
             const stopped = new Promise((ok, fail) => {
-              const child = execFile(telexExe, ["--json", ...args, "30"], { env, cwd: work, timeout: 35000 },
+              const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout: 35000 },
                 (error, stdout) => error ? fail(error) : ok(stdout));
               child.stderr.on("data", chunk => { diagnostics += chunk; });
             });
@@ -146,12 +146,26 @@ try {
           try { await assert.rejects(interrupted.stopped, /without a durable withdrawal/); }
           finally { await rename(`${manifest}.parked`, manifest); }
           const { stopped } = await startWatch();
-          assert.throws(() => cmd(...args, "1"), /exclusive bridge watch/);
+          await sleep(2100);
+          assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
           telex("--address", address, "copilot", "detach", "--session", sessionId);
           assert.equal(JSON.parse(await stopped).outcome, "binding_changed");
           await assert.rejects(readFile(manifest), { code: "ENOENT" });
-          assert.throws(() => cmd(...args, "1"), /not armed/);
-          console.log("Verified bounded watch, duplicate rejection and explicit detach");
+          assert.throws(() => cmd(...args), /not armed/);
+          // Provision before reload to exercise a normal turn finalizing the
+          // same pending binding while the default watch is already running.
+          await session.rpc.extensions.reload();
+          telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+          await session.rpc.extensions.reload();
+          await until(pid, "Reprovisioned bridge never registered");
+          const promoted = await startWatch();
+          cmd("copilot", "session-start");
+          assert.equal(JSON.parse(await readFile(manifest)).state, "live");
+          await sleep(2400);
+          assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
+          telex("--address", address, "copilot", "detach", "--session", sessionId);
+          assert.equal(JSON.parse(await promoted.stopped).outcome, "binding_changed");
+          console.log("Verified optional timeout and binding-lifetime watch across finalization until explicit detach");
           continue;
         }
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Do not reload a live bridge");

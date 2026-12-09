@@ -512,9 +512,9 @@ pub enum CopilotCmd {
     /// Watch an already attached Windows push bridge from a host-managed task.
     #[cfg(windows)]
     WatchBridge {
-        /// Attendance window in seconds (1 through 86400); never automatically extended.
+        /// Optional time limit in seconds (1 through 86400); normally watch until the binding ends.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
-        for_secs: u64,
+        for_secs: Option<u64>,
     },
     /// Recover previously armed push bindings for the local session-start hook.
     #[command(hide = true)]

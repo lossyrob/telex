@@ -35,6 +35,10 @@ pull fallback, you launch one prepared wait, process its completion artifacts, a
 explicitly re-arm when needed. Neither path acks for you; record consumption and
 workflow disposition by message id.
 
+**Windows Desktop:** setting up a push station includes starting its `watch-bridge`
+task. Complete the watch step below before reporting the station ready; the
+operator does not need to request a background task separately.
+
 ## Recover your bridge on the first turn after an App restart
 
 If you previously attended a push station, check it on your **first available
@@ -236,24 +240,26 @@ recovery; reinstalling is not a drop-in replacement for reload.
    Do not start `telex wait --wake-on-cc` alongside push; the bridge registration
    above enables live CC turns. In pull fallback, use `prepare --wake-on-cc` instead.
 
-   **Unattended Windows App stations:** if this session is expected to receive
-   native pushes while idle, start one bounded bridge-health watch *after* verifying
-   the active push member and before leaving the station. Use the **recipient's
-   own PowerShell tool**, with `mode: "async"` and `detach: true` when permitted.
-   This lets the App show the session as idle while tracking the watch. An
-   attached watch (`detach: false`) also works but the App may show it as busy.
-   Keep the same backend/config as the attachment. Choose the authorized attendance
-   duration in seconds (1 through 86400); this example covers one hour.
+   **Complete Windows Desktop push setup:** once you have verified the live
+   binding, launch exactly one bridge watch using **this recipient's PowerShell
+   tool**, `mode: "async"`, `detach: true`, subject to normal host approval.
+   Use the same binary, backend and config as attach (omit `--backend` for
+   implicit SQLite). If this binding already has a running watch, keep its
+   shell handle; do not repeat attach or launch another.
 
    ```powershell
-   telex --backend <backend> --address <addr> copilot watch-bridge --for-secs 3600
+   telex --backend <backend> --address <addr> copilot watch-bridge
    ```
 
    Check for `Watching authenticated push bridge PID ...` before claiming the
    watch is armed. It does not read the inbox, inject turns or consume messages.
    Keep its shell ID and continue the original task. Do not start a copy on
-   each turn, run it from another session, or loop on completion. When the producer
-   exits, report the loss; a changed binding or expired window ends the watch.
+   each turn, run it from another session, or loop on completion. The default
+   watch follows the binding with **no 24-hour expiry or renewal turn**. Use
+   `--for-secs` only if a limited window was explicitly requested.
+   If the producer exits, the binding changes, or the task is denied, stopped,
+   or fails to arm, report that attendance ended or was not established.
+   Do not relaunch on task completion or override a refusal, detach or handoff.
    Stop the shell if coverage is no longer wanted, and use `copilot detach` when
    leaving the station. Respect denied shell permissions; do not start a detached
    process through a different tool. The watch cannot wake an already unloaded

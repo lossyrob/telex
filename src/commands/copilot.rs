@@ -109,7 +109,7 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
         CopilotCmd::Resume(args) => resume(ctx, args).await,
         #[cfg(windows)]
         CopilotCmd::WatchBridge { for_secs } => {
-            watch_bridge(ctx, Duration::from_secs(for_secs)).await
+            watch_bridge(ctx, for_secs.map(Duration::from_secs)).await
         }
         CopilotCmd::SessionStart => {
             if cfg!(windows) {
@@ -1744,7 +1744,7 @@ type SessionIntents = (
 );
 
 #[cfg(windows)]
-async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
+async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     use crate::station_intent::{IntentId, IntentStore};
     use std::time::Instant;
 
@@ -1794,8 +1794,9 @@ async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
     let watch = crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
         .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))?;
 
-    let deadline = Instant::now() + window;
+    let deadline = window.map(|duration| Instant::now() + duration);
     let mut announced = false;
+    let mut generation = initial.generation;
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
@@ -1813,25 +1814,51 @@ async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
             break "binding_changed";
         };
         if !authorized(&current)
-            || current.generation != initial.generation
+            || current.created_at_ms != initial.created_at_ms
+            || current.armed != initial.armed
             || (current.producer.pid != 0 && !current.producer.names_same_process(&producer))
         {
             break "binding_changed";
         }
+        if current.generation != generation {
+            // A normal turn can finalize the armed pending intent. Stay only for
+            // the same proven producer, arming proof and active daemon lease.
+            if current.generation < generation
+                || current.armed.is_none()
+                || current.state != crate::daemon_ipc::IntentRecoveryState::Live
+                || !current.producer.names_same_process(&producer)
+                || !daemon_member_status(&key, &session, address)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                    .is_some_and(|m| {
+                        m.push_registered
+                            && m.station_health == crate::daemon_ipc::StationHealth::AttendedPush
+                            && m.owner_instance_id == member.owner_instance_id
+                            && m.lease_epoch == member.lease_epoch
+                    })
+            {
+                break "binding_changed";
+            }
+            generation = current.generation;
+        }
         if !announced {
             eprintln!(
-                "Watching authenticated push bridge PID {} for {address} ({} seconds)",
+                "Watching authenticated push bridge PID {} for {address} ({})",
                 producer.pid,
-                window.as_secs()
+                window.map_or_else(
+                    || "binding lifetime".to_string(),
+                    |d| format!("{} seconds", d.as_secs())
+                )
             );
             announced = true;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|end| now >= end) {
             break "window_ended";
         }
+        let next_check = now + Duration::from_secs(2);
         if watch
-            .wait_until(deadline.min(now + Duration::from_secs(2)))
+            .wait_until(deadline.map_or(next_check, |end| end.min(next_check)))
             .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))?
         {
             break "producer_exited";
@@ -1842,7 +1869,7 @@ async fn watch_bridge(ctx: &Ctx, window: Duration) -> Result<i32> {
         &serde_json::json!({"outcome":outcome,"session_id":session,"address":address,"pid":producer.pid}),
         || println!("{outcome}: push bridge {} for {address}", producer.pid),
     );
-    Ok(0)
+    Ok(i32::from(outcome == "producer_exited"))
 }
 
 fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
@@ -2648,6 +2675,10 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                 rollback_bridge_binding(&session, &address, &binding_write, lock);
             }
         }
+    }
+    #[cfg(windows)]
+    if bridge_provisioned && matches!(result, Ok(0)) {
+        eprintln!("Windows Desktop push setup: after verifying the live binding, follow the watch-bridge step in `telex copilot skill` before ending setup. Keep an existing watch; do not restart stopped or denied attendance.");
     }
     result
 }
@@ -4894,6 +4925,11 @@ mod tests {
         assert!(doc.contains(MIN_COMPATIBLE_PLUGIN_VERSION));
         // The workflow and --help source of truth are shipped with the binary.
         assert!(doc.contains("copilot attach --copilot-bridge"));
+        assert!(doc
+            .lines()
+            .any(|line| line.trim()
+                == "telex --backend <backend> --address <addr> copilot watch-bridge"));
+        assert!(doc.contains("`mode: \"async\"`, `detach: true`"));
         assert!(doc.contains("extensions_reload"));
         assert!(doc.contains("install_extension"));
         assert!(doc.contains(&render_bridge_installer(crate::install::BUILD_ID)));
