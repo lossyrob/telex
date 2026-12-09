@@ -118,7 +118,11 @@ the App tracks the detached task while showing the conversation as idle. An
 attached task (`detach: false`) also retains the session, but can show it as
 busy. Both modes use the same command. The monitor verifies the session, binding and
 authenticated pipe, pins the producer's process identity, and exits on producer
-loss, a changed binding or timeout. Every five seconds it checks the original
+loss, a changed binding or timeout. If setup reloaded an already-running bridge
+after attach, the watch can start on the authenticated replacement before the
+turn hook updates the intent. The old process must be provably gone and the same
+daemon must still own the binding. The watch does not rewrite the intent or
+switch producers once armed. Every five seconds it checks the original
 member and lease epoch in daemon memory. If the daemon demotes the receiver or
 cannot confirm ownership, the watch ends; it does not poll the remote mailbox
 or reclaim the lease. This watch requires daemon IPC 1.6 or later with
@@ -413,6 +417,11 @@ continues past that interval and across finalization of the same binding.
 It must reject a concurrent watch, release its lock on a stalled withdrawal
 read, and stop on explicit detach or lease loss without rearming. This short
 SDK check does not exercise desktop idle retirement.
+
+`--watch-after-reload` exercises a warm attach followed by a host reload on a
+`telex://` address. With `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable
+PostgreSQL database, it also transfers the lease to a second isolated daemon
+and checks that the original watch stops without reclaiming it.
 
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other

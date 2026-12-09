@@ -15,6 +15,7 @@ assert(process.platform === "win32" && telexExe, "Expected Windows and arguments
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
 const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
+const reloadWatch = process.argv[5] === "--watch-after-reload";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
@@ -31,7 +32,7 @@ Object.assign(env, {
 const cmd = (...args) => JSON.parse(execFileSync(telexExe, ["--json", ...args], {
   env, cwd: work, encoding: "utf8", timeout: 20000,
 }));
-const backend = "sdk-cold", address = "sdk:owner", sender = "sdk:sender", nonce = randomUUID();
+const backend = "sdk-cold", address = reloadWatch ? "telex://example.test/sdk/receiver" : "sdk:owner", sender = "sdk:sender", nonce = randomUUID();
 const telex = (...args) => cmd("--backend", backend, ...args);
 const database = join(root, "disposable.sqlite");
 const pid = async () => {
@@ -46,6 +47,18 @@ async function until(read, reason) {
     await sleep(250);
   }
   throw Error(reason);
+}
+
+async function startWatch(args) {
+  let diagnostics = "";
+  const stopped = new Promise((ok, fail) => {
+    const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout: 35000 },
+      (error, stdout) => error ? fail(Object.assign(error, {stdout})) : ok(stdout));
+    child.stderr.on("data", chunk => { diagnostics += chunk; });
+  });
+  await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
+    stopped.then(() => { throw Error("Watch ended before teardown"); })]);
+  return { stopped };
 }
 
 // Keep inference local. The assertion is against a real SDK user.message, not
@@ -81,10 +94,15 @@ let bound = false;
 try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
-  cmd("backend", "add", backend, "--sqlite", "--path", database);
+  if (reloadWatch && process.env.TELEX_PG_URL) {
+    assert(process.env.TELEX_PG_PASSWORD, "Set TELEX_PG_PASSWORD for the disposable PostgreSQL fixture");
+    env.TELEX_PG_PASSWORD = process.env.TELEX_PG_PASSWORD;
+    cmd("backend", "add", backend, "--postgres", process.env.TELEX_PG_URL,
+      "--schema", `sdk_${sessionId.replaceAll("-", "")}`, "--password-env", "TELEX_PG_PASSWORD");
+  } else cmd("backend", "add", backend, "--sqlite", "--path", database);
   env.TELEX_BACKEND = backend;
   let firstPid, messageId;
-  for (const phase of watchOnly ? ["setup"] : ["setup", "without-controller", "restored"]) {
+  for (const phase of watchOnly || reloadWatch ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
     const client = new CopilotClient({
       mode: "coding-agent", github: { useLoggedInUser: false },
@@ -122,33 +140,73 @@ try {
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
         if (!watchOnly) telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        if (reloadWatch) {
+          const intentRoot = join(env.TELEX_RUN_DIR, "intents");
+          const files = (await readdir(intentRoot, {recursive:true})).filter(f => f.endsWith(".intent.json"));
+          assert.equal(files.length, 1);
+          const intent = async () => JSON.parse(await readFile(join(intentRoot, files[0])));
+          const before = await intent();
+          assert.equal(before.producer.pid, firstPid);
+          assert.equal(before.state, "live");
+          const status = () => telex("--address", address, "status");
+          const epoch = status().lease.lease_epoch;
+          await session.rpc.extensions.reload();
+          const secondPid = await until(async () => { const p = await pid(); return p && p !== firstPid && p; }, "Reload did not replace producer");
+          assert.equal((await intent()).producer.pid, firstPid);
+          assert.equal(status().station_health, "attended_push");
+          const result = telex("--address", address, "copilot", "watch-bridge", "--for-secs", "1");
+          console.log(JSON.stringify({address, firstPid, secondPid, epoch, result}));
+          assert.equal(result.outcome, "window_ended");
+          assert.equal(result.pid, secondPid);
+          assert.equal(status().lease.lease_epoch, epoch);
+          assert.deepEqual(await intent(), before, "attendance must not rewrite the old producer or reauthorize the station");
+          const watch = await startWatch(["--backend", backend, "--address", address, "copilot", "watch-bridge"]);
+          if (process.env.TELEX_PG_URL) {
+            const owner = status().lease.owner_instance_id;
+            const dest = (...argv) => JSON.parse(execFileSync(telexExe, ["--json", "--backend", backend, ...argv], {
+              env: { ...env, TELEX_HOME: join(root, "destination-home"), TELEX_RUN_DIR: join(root, "destination-run") },
+              cwd: work, encoding: "utf8", timeout: 20000,
+            }));
+            try {
+              dest("--address", address, "station", "takeover", "--from-instance", owner, "--from-epoch", String(epoch),
+                "--session", "fixture-successor");
+              assert.equal(JSON.parse(await watch.stopped).outcome, "binding_changed");
+              const lease = dest("--address", address, "status").lease;
+              assert.equal(lease.lease_epoch, epoch + 1);
+              assert.notEqual(lease.owner_instance_id, owner);
+              assert.equal(await pid(), secondPid);
+            } finally { dest("daemon", "stop", "--drain"); }
+          } else {
+            cmd("copilot", "session-start");
+            assert.equal((await intent()).producer.pid, secondPid);
+            await sleep(2200);
+            assert.throws(() => telex("--address", address, "copilot", "watch-bridge", "--for-secs", "1"), /exclusive bridge watch/);
+            const exited = assert.rejects(watch.stopped, error => {
+              assert.equal(error.code, 1);
+              assert.equal(JSON.parse(error.stdout).outcome, "producer_exited");
+              return true;
+            });
+            await session.rpc.extensions.reload();
+            await exited;
+          }
+          continue;
+        }
         if (watchOnly) {
           const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge"];
           assert.equal(cmd(...args, "--for-secs", "1").outcome, "window_ended");
-          async function startWatch() {
-            let diagnostics = "";
-            const stopped = new Promise((ok, fail) => {
-              const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout: 35000 },
-                (error, stdout) => error ? fail(error) : ok(stdout));
-              child.stderr.on("data", chunk => { diagnostics += chunk; });
-            });
-            await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
-              stopped.then(() => { throw Error("Watch ended before teardown"); })]);
-            return { stopped };
-          }
           const intents = join(env.TELEX_RUN_DIR, "intents");
           const manifests = (await readdir(intents, { recursive: true })).filter(name => name.endsWith(".intent.json"));
           assert.equal(manifests.length, 1);
           const manifest = join(intents, manifests[0]);
           assert.equal(JSON.parse(await readFile(manifest)).state, "pending");
-          const interrupted = await startWatch();
+          const interrupted = await startWatch(args);
           await rename(manifest, `${manifest}.parked`);
           try { await assert.rejects(interrupted.stopped, /without a durable withdrawal/); }
           finally { await rename(`${manifest}.parked`, manifest); }
           // Delay the read itself, not the daemon or the watch process. The
           // private fixture view returns no proof until its aggregate finishes.
           const { DatabaseSync } = await import("node:sqlite");
-          const stalled = await startWatch();
+          const stalled = await startWatch(args);
           const slowDb = new DatabaseSync(database);
           try {
             slowDb.exec(`PRAGMA busy_timeout = 3000;
@@ -172,7 +230,7 @@ try {
               ALTER TABLE saved_tombstones RENAME TO detach_tombstones; COMMIT;`);
           } finally { slowDb.close(); }
           // Starting this watch on the same binding proves timeout released its lock.
-          const { stopped } = await startWatch();
+          const { stopped } = await startWatch(args);
           await sleep(2100);
           assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
           telex("--address", address, "copilot", "detach", "--session", sessionId);
@@ -185,7 +243,7 @@ try {
           telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
           await session.rpc.extensions.reload();
           await until(pid, "Reprovisioned bridge never registered");
-          const promoted = await startWatch();
+          const promoted = await startWatch(args);
           cmd("copilot", "session-start");
           assert.equal(JSON.parse(await readFile(manifest)).state, "live");
           await sleep(2400);
@@ -200,7 +258,7 @@ try {
           const originalPid = await until(pid, "Handoff fixture bridge never registered");
           const beforeHandoff = await readFile(manifest, "utf8");
           assert.equal(JSON.parse(beforeHandoff).state, "pending");
-          const original = await startWatch();
+          const original = await startWatch(args);
           const owner = telex("--address", address, "status").lease;
           // SQLite is single-daemon. Model only the successor's fenced CAS;
           // heartbeat demotion, IPC checks and the producer watch are real.

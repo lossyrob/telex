@@ -1801,6 +1801,9 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     let watch = crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
         .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))?;
 
+    // Reload can replace a warm bridge between attach and the first watch, before
+    // the turn hook records its identity. Never follow replacements after arming.
+    let awaiting_refresh = watch_started_after_reload(&initial, &member, &producer)?;
     let deadline = window.map(|duration| Instant::now() + duration);
     let mut announced = false;
     let mut generation = initial.generation;
@@ -1826,7 +1829,9 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         if !authorized(&current)
             || current.created_at_ms != initial.created_at_ms
             || current.armed != initial.armed
-            || (current.producer.pid != 0 && !current.producer.names_same_process(&producer))
+            || (current.producer.pid != 0
+                && !current.producer.names_same_process(&producer)
+                && !(awaiting_refresh && current == initial))
         {
             break "binding_changed";
         }
@@ -1883,6 +1888,40 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         || println!("{outcome}: push bridge {} for {address}", producer.pid),
     );
     Ok(i32::from(outcome == "producer_exited"))
+}
+
+#[cfg(windows)]
+fn watch_started_after_reload(
+    intent: &crate::station_intent::StationIntentV1,
+    member: &MemberStatus,
+    successor: &ProducerIdentity,
+) -> Result<bool> {
+    use crate::session_watch::{ExitWatchError, ProcessExitWatch};
+    let old = &intent.producer;
+    if old.pid == 0
+        || old.start_time == 0
+        || old.start_time >= successor.start_time
+        || old.host_id != successor.host_id
+        || old.boot_id != successor.boot_id
+        || old.exe_path != successor.exe_path
+        || old.endpoint_path != bridge_endpoint_path(&member.session_id)?
+        || old.credential.path != bridge_registry_path(&member.session_id)?
+        || !intent
+            .armed
+            .as_ref()
+            .is_some_and(|proof| proof.daemon_instance_id == member.owner_instance_id)
+    {
+        return Ok(false);
+    }
+    // A PID lookup denied by the OS is not proof of exit. This checks the
+    // exact previous kernel process; `watch` pins the authenticated successor.
+    match ProcessExitWatch::open(old.pid, old.start_time) {
+        Ok(handle) => handle
+            .wait_until(std::time::Instant::now())
+            .map_err(anyhow::Error::msg),
+        Err(ExitWatchError::Gone | ExitWatchError::IdentityMismatch) => Ok(true),
+        Err(error) => Err(anyhow!("cannot verify the previous bridge exited: {error}")),
+    }
 }
 
 #[cfg(windows)]
