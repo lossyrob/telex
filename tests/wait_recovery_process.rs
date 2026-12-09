@@ -23,6 +23,10 @@ mod historical_wait {
 mod historical_protocol {
     use serde::{Deserialize, Serialize};
     use telex::daemon_ipc::*;
+    // The extracted Hello calls this helper; use its pinned revision's wire version.
+    const fn current_protocol_version() -> ProtocolVersion {
+        ProtocolVersion { major: 1, minor: 5 }
+    }
     include!("fixtures/wait-recovery/historical_hello.rs");
     include!("fixtures/wait-recovery/historical_outcome.rs");
 }
