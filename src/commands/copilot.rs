@@ -1811,10 +1811,10 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         let Some(current) = store.load_if_present(&id)? else {
             // Explicit detach deletes a pending record rather than tombstoning it locally.
             // A missing file by itself is not evidence that the binding was withdrawn.
-            let tombstone = tokio::time::timeout(WATCH_PROOF_TIMEOUT, async {
-                let backend = crate::profiles::build_readonly(&profile, db_override).await?;
-                backend.detach_tombstone(&session, address).await
-            })
+            let tombstone = tokio::time::timeout(
+                WATCH_PROOF_TIMEOUT,
+                crate::profiles::read_withdrawal_proof(&profile, db_override, &session, address),
+            )
             .await
             .context("timed out verifying durable bridge-watch withdrawal")??;
             anyhow::ensure!(

@@ -125,7 +125,9 @@ or reclaim the lease. This watch requires daemon IPC 1.6 or later with
 `check_push_member_v1`; older daemons can still serve existing operations.
 Initial attendance and withdrawal checks each have a three-second timeout. If
 the pending intent disappears, the watch checks the existing backend read-only
-for the matching detach record. Missing or timed-out proof ends the task with
+for the matching detach record. On PostgreSQL it uses one read-only transaction
+against the selected schema; it never creates the schema or retries against
+`public`. Missing or timed-out proof ends the task with
 an error, not a successful detach. Explicit detach is authoritative. Never
 automatically reattach or restart it after a stop. A daemon started elsewhere,
 or a service started outside the recipient's host tool, does not provide this

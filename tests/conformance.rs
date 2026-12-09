@@ -1685,6 +1685,63 @@ mod postgres_fixture {
         assert_eq!(counts.get::<_, i64>(2), 2, "each message is stored once");
     }
 
+    #[tokio::test]
+    async fn postgres_withdrawal_proof_never_creates_or_falls_back_to_public() {
+        let Some(cfg) = pg_test_config("read-only withdrawal proof") else {
+            return;
+        };
+        let db = format!("telex_withdrawal_{}", unique_suffix());
+        let url = std::env::var("TELEX_PG_URL").unwrap();
+        let separator = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            if url.contains('?') {
+                "&"
+            } else {
+                "?"
+            }
+        } else {
+            " "
+        };
+        let mut profile: telex::profiles::BackendProfile = serde_json::from_value(serde_json::json!({
+            "kind": "postgres", "url": format!("{url}{separator}dbname={db}"),
+            "password_env": std::env::var("TELEX_PG_PASSWORD").ok().filter(|s| !s.is_empty()).map(|_| "TELEX_PG_PASSWORD"),
+            "schema": "requested"
+        })).unwrap();
+        admin_exec(&cfg, &format!("CREATE DATABASE {db}"))
+            .await
+            .unwrap();
+        let mut scratch = cfg.clone();
+        scratch.dbname(&db);
+        let outcome = async {
+            use telex::profiles::read_withdrawal_proof;
+            admin_exec(&scratch, "CREATE TABLE public.detach_tombstones(session_id text, address text, reason text, at_ms bigint);
+                INSERT INTO public.detach_tombstones VALUES ('s','a','other store',123);").await?;
+            let missing = read_withdrawal_proof(&profile, None, "s", "a").await;
+            let absent = admin_row(&scratch, "SELECT to_regnamespace('requested') IS NULL").await?.get::<_,bool>(0);
+            admin_exec(&scratch, "CREATE SCHEMA requested").await?;
+            let empty = read_withdrawal_proof(&profile, None, "s", "a").await;
+            admin_exec(&scratch, "CREATE TABLE requested.detach_tombstones (LIKE public.detach_tombstones);
+                INSERT INTO requested.detach_tombstones VALUES ('s','a','intended store',456);").await?;
+            let intended = read_withdrawal_proof(&profile, None, "s", "a").await?;
+            profile.schema = Some("public".into());
+            let decoy = read_withdrawal_proof(&profile, None, "s", "a").await?;
+            anyhow::Ok((missing, absent, empty, intended, decoy))
+        }.await;
+        admin_exec(&cfg, &format!("DROP DATABASE {db} WITH (FORCE)"))
+            .await
+            .unwrap();
+        let (missing, absent, empty, intended, decoy) = outcome.unwrap();
+        assert!(
+            missing.is_err() && absent,
+            "proof must not create the requested schema"
+        );
+        assert!(
+            empty.is_err(),
+            "missing table must not resolve through public"
+        );
+        assert_eq!(intended.unwrap().at_ms, 456);
+        assert_eq!(decoy.unwrap().at_ms, 123);
+    }
+
     /// Concurrent first use of a missing schema: `CREATE SCHEMA IF NOT EXISTS` does not
     /// serialize creators, so a client that loses the race must use the schema the winner made.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

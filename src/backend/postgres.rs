@@ -1181,7 +1181,51 @@ async fn select_schema(client: &tokio_postgres::Client, schema: &str) -> Result<
     Ok(())
 }
 
+fn tombstone_from_row(row: Row) -> DetachTombstone {
+    DetachTombstone {
+        session_id: row.get("session_id"),
+        address: row.get("address"),
+        reason: row.get("reason"),
+        at_ms: row.get("at_ms"),
+    }
+}
+
 impl PgBackend {
+    /// One read-only connection, without the writer's schema setup or reconnection paths.
+    pub(crate) async fn read_withdrawal_proof(
+        profile: &crate::profiles::BackendProfile,
+        session_id: &str,
+        address: &str,
+    ) -> Result<Option<DetachTombstone>> {
+        let (config, schema) = crate::profiles::pg_connect_config(profile).await?;
+        let (mut client, connection) = config.connect(make_tls()?).await?;
+        let _driver = ConnectionTaskGuard(Some(tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("[telex] postgres withdrawal proof connection ended: {error}");
+            }
+        })));
+        let tx = client.build_transaction().read_only(true).start().await?;
+        // Qualify the relation, not just the search path: even an existing named
+        // schema may lack the table, and a public tombstone proves nothing there.
+        let schema = match schema {
+            Some(schema) => sanitize_ident(&schema)?,
+            None => tx
+                .query_one(
+                    "SELECT pg_catalog.quote_ident(pg_catalog.current_schema())",
+                    &[],
+                )
+                .await?
+                .get::<_, Option<String>>(0)
+                .context("no current PostgreSQL schema for withdrawal proof")?,
+        };
+        let row = tx.query_opt(
+            &format!("SELECT session_id, address, reason, at_ms FROM {schema}.detach_tombstones WHERE session_id=$1 AND address=$2"),
+            &[&session_id, &address],
+        ).await?;
+        tx.commit().await?;
+        Ok(row.map(tombstone_from_row))
+    }
+
     /// Connect using a fully-built config (host/user/db/password) and an optional schema
     /// to isolate telex tables in. The password is resolved by the caller (profile).
     pub async fn connect_with(
@@ -2429,12 +2473,7 @@ impl Backend for PgBackend {
                 &[&session_id, &address],
             )
             .await?;
-        Ok(row.map(|r| DetachTombstone {
-            session_id: r.get("session_id"),
-            address: r.get("address"),
-            reason: r.get("reason"),
-            at_ms: r.get("at_ms"),
-        }))
+        Ok(row.map(tombstone_from_row))
     }
 
     async fn release_epoch_lease_for_application_detach(

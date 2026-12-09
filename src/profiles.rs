@@ -263,10 +263,9 @@ async fn build_with_setup(
     Ok(backend)
 }
 
-/// Build a backend for **read-only** consumers (e.g. the console): no schema creation and, for
-/// SQLite, a read-only connection with no journal/synchronous pragmas — so pointing an inspector
-/// at a store never mutates it. Postgres skips `init_schema` (no DDL); enforce a `SELECT`-only
-/// role at the connection string for a hard guarantee there.
+/// Build a backend for inspection. SQLite uses a read-only connection with no
+/// journal/synchronous pragmas. Postgres skips `init_schema` but ordinary
+/// profile connection may create a missing schema; use a restricted inspection role.
 #[allow(unused_variables)]
 pub async fn build_readonly(
     profile: &BackendProfile,
@@ -297,6 +296,27 @@ pub async fn build_readonly(
         ),
     }
 }
+
+/// Observe only the exact store's detach record; never provision a missing schema or table.
+pub async fn read_withdrawal_proof(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+    session_id: &str,
+    address: &str,
+) -> Result<Option<crate::model::DetachTombstone>> {
+    #[cfg(feature = "postgres")]
+    if profile.kind == "postgres" {
+        return crate::backend::postgres::PgBackend::read_withdrawal_proof(
+            profile, session_id, address,
+        )
+        .await;
+    }
+    build_readonly(profile, db_override)
+        .await?
+        .detach_tombstone(session_id, address)
+        .await
+}
+
 #[cfg(feature = "postgres")]
 pub async fn pg_connect_config(
     profile: &BackendProfile,
