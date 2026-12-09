@@ -1826,12 +1826,19 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
             );
             break "binding_changed";
         };
+        // Reconciliation rewrites evidence and the CC watermark without changing
+        // the generation. Neither withdraws the original producer authorization.
+        let still_awaiting_refresh = awaiting_refresh
+            && current.generation == initial.generation
+            && current.state == initial.state
+            && current.handler == initial.handler
+            && current.producer == initial.producer;
         if !authorized(&current)
             || current.created_at_ms != initial.created_at_ms
             || current.armed != initial.armed
             || (current.producer.pid != 0
                 && !current.producer.names_same_process(&producer)
-                && !(awaiting_refresh && current == initial))
+                && !still_awaiting_refresh)
         {
             break "binding_changed";
         }

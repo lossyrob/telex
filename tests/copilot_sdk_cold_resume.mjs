@@ -39,8 +39,8 @@ const pid = async () => {
   try { return JSON.parse(await readFile(registry, "utf8")).pid; }
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
 };
-async function until(read, reason) {
-  const deadline = Date.now() + 60000;
+async function until(read, reason, timeout = 60000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const result = await read();
     if (result) return result;
@@ -49,10 +49,10 @@ async function until(read, reason) {
   throw Error(reason);
 }
 
-async function startWatch(args) {
+async function startWatch(args, timeout = 35000) {
   let diagnostics = "";
   const stopped = new Promise((ok, fail) => {
-    const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout: 35000 },
+    const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout },
       (error, stdout) => error ? fail(Object.assign(error, {stdout})) : ok(stdout));
     child.stderr.on("data", chunk => { diagnostics += chunk; });
   });
@@ -160,9 +160,22 @@ try {
           assert.equal(result.pid, secondPid);
           assert.equal(status().lease.lease_epoch, epoch);
           assert.deepEqual(await intent(), before, "attendance must not rewrite the old producer or reauthorize the station");
-          const watch = await startWatch(["--backend", backend, "--address", address, "copilot", "watch-bridge"]);
+          const watch = await startWatch(["--backend", backend, "--address", address, "copilot", "watch-bridge"], 110000);
           if (process.env.TELEX_PG_URL) {
             const owner = status().lease.owner_instance_id;
+            // Keep the old descriptor on disk through a real periodic evidence
+            // write, then through the watch's next membership check.
+            const evidenceRefresh = until(async () => {
+              const current = await intent();
+              return current.evidence.last_success_ms > before.evidence.last_success_ms && current;
+            }, "Daemon never refreshed live intent evidence", 80000);
+            await Promise.race([watch.stopped.then(out => { throw Error(`Watch ended across evidence refresh: ${out}`); }),
+              (async () => {
+                const refreshed = await evidenceRefresh;
+                assert.equal(refreshed.generation, before.generation);
+                assert.deepEqual(refreshed.producer, before.producer);
+                await sleep(6000);
+              })()]);
             const dest = (...argv) => JSON.parse(execFileSync(telexExe, ["--json", "--backend", backend, ...argv], {
               env: { ...env, TELEX_HOME: join(root, "destination-home"), TELEX_RUN_DIR: join(root, "destination-run") },
               cwd: work, encoding: "utf8", timeout: 20000,
