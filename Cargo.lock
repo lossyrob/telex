@@ -2449,7 +2449,7 @@ dependencies = [
 
 [[package]]
 name = "telex"
-version = "0.3.0-rc.7"
+version = "0.3.0-rc.8"
 dependencies = [
  "anyhow",
  "async-trait",
