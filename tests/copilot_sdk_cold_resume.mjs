@@ -165,7 +165,35 @@ try {
           assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
           telex("--address", address, "copilot", "detach", "--session", sessionId);
           assert.equal(JSON.parse(await promoted.stopped).outcome, "binding_changed");
-          console.log("Verified optional timeout and binding-lifetime watch across finalization until explicit detach");
+          // Keep the original producer and its pending manifest live while another
+          // owner takes the durable epoch. Only the daemon heartbeat sees the loss.
+          await session.rpc.extensions.reload();
+          telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+          await session.rpc.extensions.reload();
+          const originalPid = await until(pid, "Handoff fixture bridge never registered");
+          const beforeHandoff = await readFile(manifest, "utf8");
+          assert.equal(JSON.parse(beforeHandoff).state, "pending");
+          const original = await startWatch();
+          const owner = telex("--address", address, "status").lease;
+          // SQLite is single-daemon. Model only the successor's fenced CAS;
+          // heartbeat demotion, IPC checks and the producer watch are real.
+          const { DatabaseSync } = await import("node:sqlite");
+          const db = new DatabaseSync(database);
+          try {
+            db.exec("PRAGMA busy_timeout = 3000");
+            assert.equal(db.prepare(`UPDATE leases SET owner_instance_id = ?, lease_epoch = lease_epoch + 1,
+              daemon_fence_token = daemon_fence_token + 1 WHERE address = ? AND owner_instance_id = ? AND lease_epoch = ?`)
+              .run("fixture-successor", address, owner.owner_instance_id, owner.lease_epoch).changes, 1);
+            assert.equal(JSON.parse(await original.stopped).outcome, "binding_changed");
+            const lease = db.prepare("SELECT owner_instance_id, lease_epoch FROM leases WHERE address = ?").get(address);
+            assert.equal(lease.owner_instance_id, "fixture-successor");
+            assert.equal(lease.lease_epoch, owner.lease_epoch + 1);
+          } finally { db.close(); }
+          assert.equal(await readFile(manifest, "utf8"), beforeHandoff);
+          assert.equal(await pid(), originalPid);
+          process.kill(originalPid, 0);
+          assert(!telex("daemon", "status").members.some(m => m.session_id === sessionId && m.address === address));
+          console.log("Verified timeout, finalization, explicit detach and heartbeat demotion after takeover with unchanged manifest and producer");
           continue;
         }
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Do not reload a live bridge");

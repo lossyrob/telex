@@ -118,7 +118,10 @@ the App tracks the detached task while showing the conversation as idle. An
 attached task (`detach: false`) also retains the session, but can show it as
 busy. Both modes use the same command. The monitor verifies the session, binding and
 authenticated pipe, pins the producer's process identity, and exits on producer
-loss, a changed binding or timeout. Explicit detach is authoritative. Never
+loss, a changed binding or timeout. Every five seconds it checks the original
+member and lease epoch in daemon memory. If the daemon demotes the receiver or
+cannot confirm ownership, the watch ends; it does not poll the remote mailbox
+or reclaim the lease. Explicit detach is authoritative. Never
 automatically reattach or restart it after a stop. A daemon started elsewhere,
 or a service started outside the recipient's host tool, does not provide this
 attendance. Do not use a hidden shell launcher to bypass host approval. This

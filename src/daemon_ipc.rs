@@ -396,6 +396,15 @@ pub enum Request {
         operation_id: String,
         payload_fingerprint: String,
     },
+    /// Check a pinned push member against daemon memory only, without renewing its lease.
+    CheckPushMember {
+        store_key: String,
+        session_id: String,
+        address: String,
+        owner_instance_id: String,
+        lease_epoch: i64,
+        proof: String,
+    },
     Status {
         #[serde(default)]
         store_key: Option<String>,
@@ -671,6 +680,9 @@ pub struct DrainIntentReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    PushMemberChecked {
+        current: bool,
+    },
     Registered {
         lease_epoch: i64,
         owner_instance_id: String,
@@ -1206,10 +1218,12 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_STATION_TAKEOVER.to_string());
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
     caps.push(CAP_BINDING_LIFETIME.to_string());
+    caps.push(CAP_CHECK_PUSH_MEMBER.to_string());
     caps
 }
 
 pub const CAP_BINDING_LIFETIME: &str = "binding_lifetime_watch_v1";
+pub const CAP_CHECK_PUSH_MEMBER: &str = "check_push_member_v1";
 
 pub fn daemon_required_capabilities() -> Vec<String> {
     REQUIRED_CAPABILITIES

@@ -4915,6 +4915,30 @@ async fn handle_request_with_capabilities(
             instance_id: state.instance_id.clone(),
             capabilities: proto::daemon_capabilities(),
         },
+        Request::CheckPushMember {
+            store_key,
+            session_id,
+            address,
+            owner_instance_id,
+            lease_epoch,
+            proof,
+        } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            Response::PushMemberChecked {
+                current: state
+                    .get_member(&store_key, &session_id, &address)
+                    .is_some_and(|m| {
+                        !m.idle
+                            && m.on_deliver.is_some()
+                            && m.waiters == 0
+                            && m.owner_instance_id == owner_instance_id
+                            && m.lease_epoch == lease_epoch
+                            && state.instance_id == owner_instance_id
+                    }),
+            }
+        }
         Request::Status {
             store_key,
             detail,

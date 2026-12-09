@@ -1797,6 +1797,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     let deadline = window.map(|duration| Instant::now() + duration);
     let mut announced = false;
     let mut generation = initial.generation;
+    let mut check_member_at = Instant::now();
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
@@ -1820,26 +1821,29 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         {
             break "binding_changed";
         }
-        if current.generation != generation {
+        let generation_changed = current.generation != generation;
+        if generation_changed {
             // A normal turn can finalize the armed pending intent. Stay only for
             // the same proven producer, arming proof and active daemon lease.
             if current.generation < generation
                 || current.armed.is_none()
                 || current.state != crate::daemon_ipc::IntentRecoveryState::Live
                 || !current.producer.names_same_process(&producer)
-                || !daemon_member_status(&key, &session, address)
-                    .await
-                    .map_err(anyhow::Error::msg)?
-                    .is_some_and(|m| {
-                        m.push_registered
-                            && m.station_health == crate::daemon_ipc::StationHealth::AttendedPush
-                            && m.owner_instance_id == member.owner_instance_id
-                            && m.lease_epoch == member.lease_epoch
-                    })
             {
                 break "binding_changed";
             }
             generation = current.generation;
+        }
+        // Heartbeat demotion removes the member without rewriting the intent.
+        // Do not poll detailed status here: it queries the backend for mailbox counts.
+        if generation_changed || Instant::now() >= check_member_at {
+            let current = tokio::time::timeout(Duration::from_secs(3), check_push_member(&member))
+                .await
+                .context("timed out verifying the original push member")??;
+            if !current {
+                break "binding_changed";
+            }
+            check_member_at = Instant::now() + Duration::from_secs(5);
         }
         if !announced {
             eprintln!(
@@ -1856,7 +1860,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         if deadline.is_some_and(|end| now >= end) {
             break "window_ended";
         }
-        let next_check = now + Duration::from_secs(2);
+        let next_check = check_member_at.min(now + Duration::from_secs(2));
         if watch
             .wait_until(deadline.map_or(next_check, |end| end.min(next_check)))
             .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))?
@@ -1870,6 +1874,38 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         || println!("{outcome}: push bridge {} for {address}", producer.pid),
     );
     Ok(i32::from(outcome == "producer_exited"))
+}
+
+#[cfg(windows)]
+async fn check_push_member(member: &MemberStatus) -> Result<bool> {
+    let (mut client, cap) = connect_existing_with_cap(&member.store_key)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        client
+            .ack
+            .capabilities
+            .iter()
+            .any(|c| c == crate::daemon_ipc::CAP_CHECK_PUSH_MEMBER),
+        "daemon does not support checking a pinned push member"
+    );
+    match client
+        .request(&Request::CheckPushMember {
+            store_key: member.store_key.clone(),
+            session_id: member.session_id.clone(),
+            address: member.address.clone(),
+            owner_instance_id: member.owner_instance_id.clone(),
+            lease_epoch: member.lease_epoch,
+            proof: cap.admin_cap,
+        })
+        .await?
+    {
+        Response::PushMemberChecked { current } => Ok(current),
+        Response::Error { code, message, .. } => Err(anyhow!("{code}: {message}")),
+        _ => Err(anyhow!(
+            "unexpected response while checking the original push member"
+        )),
+    }
 }
 
 fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
