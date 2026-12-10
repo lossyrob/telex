@@ -346,7 +346,7 @@ pub struct ReplyArgs {
     /// non-ASCII content, or write a UTF-8 file and use `--body-file <path>` instead.
     #[arg(long)]
     pub body_stdin: bool,
-    /// Subject (defaults to "Re: <parent subject>").
+    /// Subject (defaults to the parent subject with one leading "Re: ").
     #[arg(long)]
     pub subject: Option<String>,
     /// CC addresses (visible observers). May be repeated and/or comma-separated.

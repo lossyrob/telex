@@ -19,8 +19,8 @@ use crate::daemon_ipc::{
 };
 use crate::model::{
     cc_recipients, delivery_role, now_ms, requires_disposition_for_recipient,
-    ApplicationMessageOperation, Attention, DeliveryOutcome, Disposition, EpochClaimResult,
-    MessageRow, NewMessage, STATUS_RETIRED,
+    subject_without_reply_prefixes, ApplicationMessageOperation, Attention, DeliveryOutcome,
+    Disposition, EpochClaimResult, MessageRow, NewMessage, STATUS_RETIRED,
 };
 #[cfg(all(test, feature = "sqlite"))]
 use crate::model::{ApplicationOperationBegin, NewApplicationOperation};
@@ -8147,7 +8147,12 @@ async fn reply_message(
         Ok(recipients) => recipients,
         Err(response) => return response,
     };
-    let subject = subject.or_else(|| parent.subject.as_ref().map(|s| format!("Re: {s}")));
+    let subject = subject.or_else(|| {
+        parent
+            .subject
+            .as_deref()
+            .map(|s| format!("Re: {}", subject_without_reply_prefixes(s)))
+    });
     let new = NewMessage {
         parent_id: Some(parent.id),
         from_addr: Some(from.clone()),

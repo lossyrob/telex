@@ -19,7 +19,7 @@
 // DACL grants Everyone READ, so the OS ACL alone does not restrict the pipe to the owner.
 //
 // Wire protocol: one JSON request per connection, newline-terminated:
-//   {"prompt": "...", "displayPrompt": "[telex] FROM: <addr> SUBJECT: <subject>", "mode": "enqueue"}
+//   {"prompt": "...", "displayPrompt": "[telex] SUBJECT: <subject> FROM: <addr>", "mode": "enqueue"}
 // Response, newline-terminated:
 //   {"ok": true, "sessionId": "...", "mode": "enqueue", "accepted": "queued"|"pending"}
 // or, when a non-`interrupt` push arrives while a root turn is running (issue #65):
