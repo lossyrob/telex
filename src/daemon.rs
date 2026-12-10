@@ -1201,6 +1201,19 @@ impl DaemonState {
     ) {
         let addresses = affected.iter().map(|m| m.address.clone()).collect();
         let occupant = affected.first().map(|m| m.occupant.clone());
+        self.record_definite_session_end_addresses(
+            store_key, session_id, reason, addresses, occupant,
+        );
+    }
+
+    fn record_definite_session_end_addresses(
+        &self,
+        store_key: &str,
+        session_id: &str,
+        reason: &str,
+        addresses: BTreeSet<String>,
+        occupant: Option<String>,
+    ) {
         self.ended_sessions.lock().unwrap().insert(
             Self::session_key(store_key, session_id),
             EndedSessionRecord {
@@ -1258,13 +1271,7 @@ impl DaemonState {
             .unwrap()
             .iter()
             .flat_map(|(session, ended)| {
-                let reason = match ended.reason.as_str() {
-                    "WatchPidDeath" => NeedsAttachReason::PredicateDeath,
-                    "SessionEnd" | "Detach" | "ApplicationDetach" => {
-                        NeedsAttachReason::DeliberatelyDetached
-                    }
-                    raw => NeedsAttachReason::Unknown(raw.to_string()),
-                };
+                let reason = needs_attach_reason_for_lifecycle_end(&ended.reason);
                 ended
                     .addresses
                     .iter()
@@ -4665,12 +4672,12 @@ async fn needs_attach_for_missing_member(
 ) -> Response {
     match backend.detach_tombstone(session_id, address).await {
         Ok(Some(tombstone)) => {
-            return proto::needs_attach_with_reason(
-                format!(
-                    "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                    tombstone.reason, tombstone.at_ms
-                ),
-                NeedsAttachReason::DeliberatelyDetached,
+            return lifecycle_end_needs_attach(
+                store_key,
+                session_id,
+                address,
+                &tombstone.reason,
+                tombstone.at_ms,
             )
         }
         Ok(None) => {}
@@ -4681,12 +4688,12 @@ async fn needs_attach_for_missing_member(
         }
     }
     if let Some(ended) = state.session_definite_end(store_key, session_id) {
-        return proto::needs_attach_with_reason(
-            format!(
-                "session {session_id} was definitely ended by {} at {}; deliberate re-attach required for {address} in {store_key}",
-                ended.reason, ended.at_ms
-            ),
-            NeedsAttachReason::DeliberatelyDetached,
+        return lifecycle_end_needs_attach(
+            store_key,
+            session_id,
+            address,
+            &ended.reason,
+            ended.at_ms,
         );
     }
     // A `pending` station intent means a push attach for this binding is mid-flight, or crashed
@@ -4710,6 +4717,47 @@ async fn needs_attach_for_missing_member(
         format!("session {session_id} is not attached to {address} in {store_key}"),
         NeedsAttachReason::RestartLost,
     )
+}
+
+fn needs_attach_reason_for_lifecycle_end(reason: &str) -> NeedsAttachReason {
+    match reason {
+        "SessionEnd" => NeedsAttachReason::SessionEnded,
+        "Detach" | "ApplicationDetach" => NeedsAttachReason::DeliberatelyDetached,
+        "WatchPidDeath" => NeedsAttachReason::PredicateDeath,
+        raw => NeedsAttachReason::Unknown(raw.to_string()),
+    }
+}
+
+fn lifecycle_end_needs_attach(
+    store_key: &str,
+    session_id: &str,
+    address: &str,
+    end_reason: &str,
+    at_ms: i64,
+) -> Response {
+    let reason = needs_attach_reason_for_lifecycle_end(end_reason);
+    let message = match &reason {
+        NeedsAttachReason::SessionEnded => format!(
+            "session {session_id} ended normally for {address} in {store_key} at {at_ms}; \
+             this was not an explicit detach. Explicit attach/resume is allowed only after \
+             verifying that the same owned session still desires this binding"
+        ),
+        NeedsAttachReason::DeliberatelyDetached => format!(
+            "session {session_id} deliberately detached from {address} in {store_key} by \
+             {end_reason} at {at_ms}; explicit attach required"
+        ),
+        NeedsAttachReason::PredicateDeath => format!(
+            "session {session_id} lost attendance for {address} in {store_key} because its \
+             watch predicate ended at {at_ms}; verify the replacement session and explicitly \
+             resume if attendance is still desired"
+        ),
+        NeedsAttachReason::Unknown(raw) => format!(
+            "session {session_id} ended for {address} in {store_key} by {raw} at {at_ms}; \
+             inspect lifecycle state before explicit recovery"
+        ),
+        _ => unreachable!("lifecycle end classifier returned a non-lifecycle reason"),
+    };
+    proto::needs_attach_with_reason(message, reason)
 }
 
 fn annotate_wait_ownership_loss(
@@ -5795,19 +5843,19 @@ async fn register_member(
         }
         match backend.detach_tombstone(&session_id, &address).await {
             Ok(Some(tombstone)) => {
-                return proto::needs_attach_with_reason(
-                    format!(
-                        "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                        tombstone.reason, tombstone.at_ms
-                    ),
-                    NeedsAttachReason::DeliberatelyDetached,
+                return lifecycle_end_needs_attach(
+                    &store_key,
+                    &session_id,
+                    &address,
+                    &tombstone.reason,
+                    tombstone.at_ms,
                 )
             }
             Ok(None) => {}
             Err(e) => {
                 return proto::internal(format!(
                     "checking detach tombstone before recovery register {session_id}/{address}: {e:#}"
-                ))
+                ));
             }
         }
     }
@@ -5914,12 +5962,12 @@ async fn register_member(
                 let _ = backend
                     .release_epoch_lease(&address, &claimed.owner_instance_id, claimed.lease_epoch)
                     .await;
-                return proto::needs_attach_with_reason(
-                    format!(
-                        "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                        tombstone.reason, tombstone.at_ms
-                    ),
-                    NeedsAttachReason::DeliberatelyDetached,
+                return lifecycle_end_needs_attach(
+                    &store_key,
+                    &session_id,
+                    &address,
+                    &tombstone.reason,
+                    tombstone.at_ms,
                 );
             }
             Ok(None) => {}
@@ -6251,8 +6299,8 @@ async fn drain_deferred(
     }
 }
 
-/// End a session's membership: release each binding's durable lease, mark it idle, and withdraw its
-/// durable desired state — **each binding under its own admission guard, held across all three**.
+/// End a session's membership: release each binding's durable lease, mark it idle, durably fence
+/// lifecycle recovery, and withdraw its desired push state — each binding under one admission guard.
 ///
 /// Holding the guard across the whole per-binding transition is the correctness property, not an
 /// optimization. Before it, the member snapshot, the lease releases and the idle marking all ran
@@ -6296,7 +6344,8 @@ async fn end_session_members(
         .collect();
     addresses.extend(durable.into_iter().map(|binding| binding.address));
 
-    let mut affected = Vec::new();
+    let ended_addresses = addresses.clone();
+    let mut occupant = None;
     for address in addresses {
         let admission_budget = match teardown_budget(deadline) {
             Ok(budget) => budget,
@@ -6323,23 +6372,40 @@ async fn end_session_members(
         // *now*, including one a reconcile pass published while this loop was waiting for
         // admission. Acting on the pre-admission snapshot is what let a freshly restored member
         // outlive the desired state that authorized it.
+        let mut durable_marker_written = false;
         if let Some(member) = state.get_member(&store_key, &session_id, &address) {
             if !member.idle {
-                if let Some(response) =
-                    release_definite_end_members(&state, std::slice::from_ref(&member), kind).await
-                {
-                    return response;
+                match release_definite_end_member(&state, &member, kind).await {
+                    Ok(written) => durable_marker_written = written,
+                    Err(response) => return response,
                 }
             }
             if let Some(prior) =
                 state.mark_member_idle(&store_key, &session_id, &address, kind, reason)
             {
-                affected.push(prior);
+                occupant.get_or_insert_with(|| prior.occupant.clone());
+            }
+        }
+        // A lifecycle end is durable like detach, but its reason is not collapsed into an explicit
+        // detach. The marker survives daemon replacement and makes generic recovery retry refuse
+        // resurrection; an explicit attach/resume clears it and seeds the desired state again.
+        if !durable_marker_written {
+            let backend = match state.backend_for(&store_key).await {
+                Ok(backend) => backend,
+                Err(response) => return response,
+            };
+            if let Err(e) = backend
+                .record_detach_tombstone(&session_id, &address, kind)
+                .await
+            {
+                state.push_recent_error(kind, e.to_string());
+                return proto::internal(format!(
+                    "{kind} could not record lifecycle recovery fence for {session_id}/{address}: {e:#}"
+                ));
             }
         }
         // An ended session must never be re-attended by a stale intent. This is daemon-owned and
-        // harness-neutral: it covers `sessionEnd`, watch-pid death, and idle-TTL reaping alike,
-        // because intents are generic records the daemon owns rather than Copilot state.
+        // harness-neutral: it covers `sessionEnd`, watch-pid death, and other definite ends alike.
         //
         // Fallible, and it fails the request. A swallowed error here left desired state saying
         // "restore push" for a session that had ended, and the next reconcile pass — or the next
@@ -6354,18 +6420,24 @@ async fn end_session_members(
         // is a member the withdrawn record no longer authorizes.
         if let Some(stray) = state.mark_member_idle(&store_key, &session_id, &address, kind, reason)
         {
-            affected.push(stray);
+            occupant.get_or_insert(stray.occupant);
         }
         drop(admit);
     }
 
-    if affected.is_empty() {
+    if ended_addresses.is_empty() {
         state.push_recent_error(
             kind,
             format!("{kind} no-op store={store_key} session={session_id}: no active members"),
         );
     } else {
-        state.record_definite_session_end(&store_key, &session_id, kind, &affected);
+        state.record_definite_session_end_addresses(
+            &store_key,
+            &session_id,
+            kind,
+            ended_addresses,
+            occupant,
+        );
     }
     Response::Ack {
         message: Some(presence_ended_detail(kind)),
@@ -6395,28 +6467,27 @@ fn teardown_budget(
     }
 }
 
-async fn release_definite_end_members(
+async fn release_definite_end_member(
     state: &DaemonState,
-    members: &[MemberRecord],
+    member: &MemberRecord,
     reason: &str,
-) -> Option<Response> {
-    for member in members {
-        let backend = match state.backend_for(&member.store_key).await {
-            Ok(backend) => backend,
-            Err(response) => return Some(response),
-        };
-        match backend
-            .release_epoch_lease_for_detach(
-                &member.address,
-                &member.owner_instance_id,
-                member.lease_epoch,
-                &member.session_id,
-                reason,
-            )
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
+) -> std::result::Result<bool, Response> {
+    let backend = match state.backend_for(&member.store_key).await {
+        Ok(backend) => backend,
+        Err(response) => return Err(response),
+    };
+    match backend
+        .release_epoch_lease_for_detach(
+            &member.address,
+            &member.owner_instance_id,
+            member.lease_epoch,
+            &member.session_id,
+            reason,
+        )
+        .await
+    {
+        Ok(released) => {
+            if !released {
                 state.push_recent_error(
                     "NotOwner",
                     format!(
@@ -6428,22 +6499,22 @@ async fn release_definite_end_members(
                     ),
                 );
             }
-            Err(e) => {
-                state.push_recent_error(
-                    "BackendDisconnect",
-                    format!(
-                        "{reason} durable release failed for {} {} epoch {}: {e:#}",
-                        member.store_key, member.address, member.lease_epoch
-                    ),
-                );
-                return Some(proto::internal(format!(
-                    "{reason} durable release failed for {} at epoch {}: {e:#}",
-                    member.address, member.lease_epoch
-                )));
-            }
+            Ok(released)
+        }
+        Err(e) => {
+            state.push_recent_error(
+                "BackendDisconnect",
+                format!(
+                    "{reason} durable release failed for {} {} epoch {}: {e:#}",
+                    member.store_key, member.address, member.lease_epoch
+                ),
+            );
+            Err(proto::internal(format!(
+                "{reason} durable release failed for {} at epoch {}: {e:#}",
+                member.address, member.lease_epoch
+            )))
         }
     }
-    None
 }
 
 /// `Reset`: withdraw an address's attendance, in every session that holds it.
@@ -7751,12 +7822,12 @@ async fn ack_message_inner(
         None => {
             match backend.detach_tombstone(&session_id, &address).await {
                 Ok(Some(tombstone)) => {
-                    return proto::needs_attach_with_reason(
-                        format!(
-                            "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                            tombstone.reason, tombstone.at_ms
-                        ),
-                        NeedsAttachReason::DeliberatelyDetached,
+                    return lifecycle_end_needs_attach(
+                        &store_key,
+                        &session_id,
+                        &address,
+                        &tombstone.reason,
+                        tombstone.at_ms,
                     );
                 }
                 Ok(None) => {}
@@ -7767,12 +7838,12 @@ async fn ack_message_inner(
                 }
             }
             if let Some(ended) = state.session_definite_end(&store_key, &session_id) {
-                return proto::needs_attach_with_reason(
-                    format!(
-                        "session {session_id} was definitely ended by {} at {}; deliberate re-attach required for {address} in {store_key}",
-                        ended.reason, ended.at_ms
-                    ),
-                    NeedsAttachReason::DeliberatelyDetached,
+                return lifecycle_end_needs_attach(
+                    &store_key,
+                    &session_id,
+                    &address,
+                    &ended.reason,
+                    ended.at_ms,
                 );
             }
             state.push_recent_error(
@@ -8242,6 +8313,20 @@ async fn resolve_sender(
                 "NeedsAttach",
                 format!("Send/Reply NeedsAttach store={store_key} session={session_id}"),
             );
+            if let Some(ended) = state.session_definite_end(store_key, session_id) {
+                let address = ended
+                    .addresses
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("<unknown>");
+                return Err(lifecycle_end_needs_attach(
+                    store_key,
+                    session_id,
+                    address,
+                    &ended.reason,
+                    ended.at_ms,
+                ));
+            }
             Err(proto::needs_attach_with_reason(
                 format!("session {session_id} has no attached address in {store_key}"),
                 NeedsAttachReason::RestartLost,
@@ -12368,6 +12453,95 @@ mod p3_tests {
                 needs_attach_reason: Some(NeedsAttachReason::DeliberatelyDetached),
                 ..
             } if code == proto::ERROR_NEEDS_ATTACH
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_end_is_recoverable_but_not_implicitly_reattachable_by_send_or_reply() {
+        let store = store_key("session-end-recovery");
+        let parent_id;
+        {
+            let state = test_state("session-end-recovery-before");
+            registered_epoch(state.clone(), &store, "s1", "addr:a").await;
+            let backend = state.backend_for(&store).await.unwrap();
+            parent_id = insert_test_message(&backend, "addr:a", None).await;
+
+            assert!(matches!(
+                request(state.clone(), session_end_req(&state, &store, "s1")).await,
+                Response::Ack { .. }
+            ));
+
+            let ended_tombstone = backend
+                .detach_tombstone("s1", "addr:a")
+                .await
+                .unwrap()
+                .expect("session end recovery fence");
+            assert_eq!(ended_tombstone.reason, "SessionEnd");
+            assert!(state.status().await.membership_losses.iter().any(|loss| {
+                loss.session_id == "s1"
+                    && loss.address == "addr:a"
+                    && loss.reason == NeedsAttachReason::SessionEnded
+            }));
+        }
+
+        let state = test_state("session-end-recovery-after");
+        let backend = state.backend_for(&store).await.unwrap();
+
+        for response in [
+            request(state.clone(), send_req(&store, "s1", Some("addr:a"))).await,
+            request(
+                state.clone(),
+                Request::Reply {
+                    store_key: store.clone(),
+                    session_id: "s1".to_string(),
+                    from_addr: Some("addr:a".to_string()),
+                    message_id: parent_id,
+                    kind: "note".to_string(),
+                    attention: "background".to_string(),
+                    requires_disposition: false,
+                    subject: None,
+                    cc: None,
+                    body: "reply".to_string(),
+                },
+            )
+            .await,
+        ] {
+            match response {
+                Response::Error {
+                    code,
+                    message,
+                    needs_attach_reason: Some(NeedsAttachReason::SessionEnded),
+                } => {
+                    assert_eq!(code, proto::ERROR_NEEDS_ATTACH);
+                    assert!(message.contains("not an explicit detach"));
+                    assert!(message.contains("Explicit attach/resume"));
+                }
+                other => panic!("session end should be recoverable, not deliberate: {other:?}"),
+            }
+        }
+
+        let mut implicit = register_req(&store, "s1", "addr:a");
+        if let Request::Register { recovery, .. } = &mut implicit {
+            *recovery = true;
+        }
+        assert!(matches!(
+            request(state.clone(), implicit).await,
+            Response::Error {
+                ref code,
+                needs_attach_reason: Some(NeedsAttachReason::SessionEnded),
+                ..
+            } if code == proto::ERROR_NEEDS_ATTACH
+        ));
+
+        registered_epoch(state.clone(), &store, "s1", "addr:a").await;
+        assert!(backend
+            .detach_tombstone("s1", "addr:a")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            request(state, send_req(&store, "s1", Some("addr:a"))).await,
+            Response::Sent { .. }
         ));
     }
 
@@ -17732,6 +17906,7 @@ mod tests {
     #[test]
     fn wait_ownership_detail_preserves_durable_membership_classification() {
         for reason in [
+            NeedsAttachReason::SessionEnded,
             NeedsAttachReason::DeliberatelyDetached,
             NeedsAttachReason::PushIntentPending,
         ] {

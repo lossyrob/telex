@@ -1079,6 +1079,15 @@ async fn station_intent_session_end_revokes_so_an_ended_session_cannot_return() 
 
     let report = scenario.daemon.reconcile_once().await;
     assert_eq!(report.restored, 0);
+    let tombstone = scenario
+        .daemon
+        .open_backend(&scenario.store_key)
+        .await
+        .detach_tombstone(&scenario.intent.session_id, &scenario.intent.address)
+        .await
+        .expect("session-end tombstone query")
+        .expect("session end must durably fence implicit recovery");
+    assert_eq!(tombstone.reason, "SessionEnd");
 }
 
 #[tokio::test]
@@ -2491,10 +2500,9 @@ async fn station_intent_session_end_deletes_an_unfinalized_pending_record() {
 
 /// **Withdrawal beats a restoration already in flight.**
 ///
-/// The restore chain is a long sequence of awaits, and only a *detach* leaves a durable tombstone
-/// the chain re-checks. A reset or a session end leaves none, so a pass that had already loaded the
-/// manifest went on to publish an armed push member the desired state no longer authorized — and
-/// only a later pass could notice.
+/// The restore chain is a long sequence of awaits. A reset has no durable tombstone, and even a
+/// session-end fence is defense in depth: a pass that crosses the teardown must also be serialized
+/// by the admission guard so it cannot publish a member from desired state that is being withdrawn.
 ///
 /// This drives the guard-free inner routine with a manifest captured *before* the withdrawal, which
 /// is exactly the stale snapshot an in-flight pass holds.

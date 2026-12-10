@@ -37,6 +37,13 @@ pub async fn run(ctx: &Ctx, args: ReplyArgs) -> Result<i32> {
                 if needs_attach_reason == Some(NeedsAttachReason::DeliberatelyDetached) {
                     return Err(anyhow!("{code}: {message}"));
                 }
+                if needs_attach_reason == Some(NeedsAttachReason::SessionEnded) {
+                    return Err(anyhow!(
+                        "{code}: {message}. A normal session end is not an explicit detach, but \
+                         this command will not resurrect it implicitly; verify ownership and \
+                         continued desire, then run `telex copilot resume` for this binding"
+                    ));
+                }
                 if retried_after_attach {
                     return Err(anyhow!("{code}: {message}"));
                 }

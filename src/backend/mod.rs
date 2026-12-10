@@ -306,9 +306,10 @@ pub trait Backend: Send + Sync {
         bail!("release_epoch_lease: not supported by this backend")
     }
 
-    /// Detach-specific release path. Durable backends should atomically release the epoch lease
-    /// and record a terminal session/address tombstone so ack recovery can distinguish an
-    /// intentional detach from membership lost during daemon restart.
+    /// Definite-end release path, retained under its legacy detach-oriented name. Durable backends
+    /// atomically release the epoch lease and record a terminal session/address marker. Consumers
+    /// must classify its `reason`, because `SessionEnd` is recoverable through explicit resume while
+    /// `Detach` and `ApplicationDetach` remain deliberate.
     async fn release_epoch_lease_for_detach(
         &self,
         address: &str,

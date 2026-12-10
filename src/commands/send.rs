@@ -52,6 +52,13 @@ pub async fn run(ctx: &Ctx, args: SendArgs) -> Result<i32> {
                 if needs_attach_reason == Some(NeedsAttachReason::DeliberatelyDetached) {
                     return Err(anyhow!("{code}: {message}"));
                 }
+                if needs_attach_reason == Some(NeedsAttachReason::SessionEnded) {
+                    return Err(anyhow!(
+                        "{code}: {message}. A normal session end is not an explicit detach, but \
+                         this command will not resurrect it implicitly; verify ownership and \
+                         continued desire, then run `telex copilot resume` for this binding"
+                    ));
+                }
                 // A pending station intent means an attach is still finalizing; re-registering
                 // would race it, so this is terminal with an actionable message.
                 if needs_attach_reason == Some(NeedsAttachReason::PushIntentPending) {

@@ -680,6 +680,7 @@ async fn unknown_membership_reason_projects_without_collapse(ctx: &Ctx<'_>) {
         MembershipLossReason::DaemonRestart,
         MembershipLossReason::PredicateDeath,
         MembershipLossReason::Collision,
+        MembershipLossReason::SessionEnded,
         MembershipLossReason::DeliberateDetach,
         MembershipLossReason::NeedsAttach,
         MembershipLossReason::OwnerDemoted,
