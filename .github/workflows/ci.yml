@@ -711,7 +711,7 @@ jobs:
             trap - EXIT
             pg_bin="$pg_dist/Postgres.app/Contents/Versions/17/bin"
             for tool in initdb pg_ctl postgres; do
-              lipo -verify_arch "$(uname -m)" "$pg_bin/$tool"
+              lipo "$pg_bin/$tool" -verify_arch "$(uname -m)"
               "$pg_bin/$tool" --version
             done
           fi
