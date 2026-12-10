@@ -679,7 +679,9 @@ jobs:
 
       - name: Start isolated PostgreSQL for native sender parity
         run: |
-          brew list postgresql@17 >/dev/null 2>&1 || brew install postgresql@17
+          if ! brew list postgresql@17 >/dev/null 2>&1; then
+            HOMEBREW_NO_INSTALL_FROM_SOURCE=1 brew install --force-bottle postgresql@17
+          fi
           pg_bin="$(brew --prefix postgresql@17)/bin"
           pg_data="$RUNNER_TEMP/watcher-postgres"
           "$pg_bin/initdb" -D "$pg_data" -U postgres --auth=trust --no-locale
