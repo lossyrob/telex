@@ -77,7 +77,7 @@ jobs:
         run: >-
           cargo build --release --locked
           --manifest-path watcher-baseline-source/Cargo.toml
-          --target-dir watcher-baseline-target --target x86_64-pc-windows-msvc
+          --target-dir target --target x86_64-pc-windows-msvc
           -p telex -p telex-watcher --features telex/entra,telex-watcher/entra
           --bin telex --bin telex-watcher
       - name: Prove archive installation and receipt-preserving forward upgrade
@@ -86,7 +86,7 @@ jobs:
           --archive dist/telex-ci-x86_64-pc-windows-msvc.zip
           --source-sha "${{ github.sha }}"
           --baseline-root watcher-baseline-source
-          --baseline-bin-dir watcher-baseline-target/x86_64-pc-windows-msvc/release
+          --baseline-bin-dir target/x86_64-pc-windows-msvc/release
           --report evidence/watcher-archive-proof.json
       - name: Upload archive and evidence (never publish a release)
         if: always()
