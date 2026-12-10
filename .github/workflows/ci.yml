@@ -679,10 +679,24 @@ jobs:
 
       - name: Start isolated PostgreSQL for native sender parity
         run: |
-          if ! brew list postgresql@17 >/dev/null 2>&1; then
-            HOMEBREW_NO_INSTALL_FROM_SOURCE=1 brew install --force-bottle postgresql@17
+          # Runner images may have a different server major preinstalled.
+          # Do not install a formula: Intel macOS may not have a bottle.
+          brew_prefix="$(brew --prefix)"
+          pg_bin=
+          for candidate in "$brew_prefix"/opt/postgresql*/bin; do
+            if [[ -x "$candidate/initdb" && -x "$candidate/pg_ctl" && -x "$candidate/postgres" ]] &&
+               "$candidate/initdb" --version &&
+               "$candidate/pg_ctl" --version &&
+               "$candidate/postgres" --version; then
+              pg_bin="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$pg_bin" ]]; then
+            echo "::error::No usable preinstalled PostgreSQL server under $brew_prefix/opt (initdb, pg_ctl and postgres required)."
+            exit 1
           fi
-          pg_bin="$(brew --prefix postgresql@17)/bin"
+          echo "Using preinstalled PostgreSQL: $pg_bin"
           pg_data="$RUNNER_TEMP/watcher-postgres"
           "$pg_bin/initdb" -D "$pg_data" -U postgres --auth=trust --no-locale
           "$pg_bin/pg_ctl" -D "$pg_data" -l "$RUNNER_TEMP/watcher-postgres.log" \
