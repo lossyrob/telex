@@ -669,6 +669,15 @@ a session/address was *deliberately* detached, so a recovery re-register is refu
 with `DeliberatelyDetached`) and the `telex copilot push` helper stops delivering, until an explicit
 re-attach clears it. See [§13.2](#132-on-deliver-push-opt-in-harness-neutral).
 
+**Published inbound attendance** (`station_attendance`) is a receipt hint, not membership. The
+daemon that owns an address's epoch lease records whether it currently has a non-idle,
+inbound-capable (bidirectional) member for that `owner_instance_id`/`lease_epoch`. It writes on
+register, on an idle-TTL reap, and when a heartbeat pass observes a change, and the write succeeds
+only while that owner still holds that epoch. A sender's `send`/`reply` receipt is `delivered` only
+if a live lease's current owner/epoch has such a member: one visible in the sender's own daemon, or
+a matching published row. A row for another owner or epoch, or no row (an owner on an older build),
+is unverified and yields `queued-unoccupied`. The row never resurrects membership or gates delivery.
+
 Greenfield: the new lease columns and the per-message consumed state are created **together
 in one schema-version migration** via `CREATE TABLE IF NOT EXISTS` / additive column add,
 gated by the store schema-version under the per-store exclusive lock

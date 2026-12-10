@@ -142,6 +142,32 @@ async fn list(ctx: &Ctx, args: AddressListArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// Keep the legacy `address show --json` shape: without a current local owner, health is unknown,
+/// so the fields stay present with their no-member defaults instead of disappearing.
+fn fill_legacy_member_defaults(out: &mut serde_json::Value) {
+    for key in [
+        "station_health",
+        "health_detail",
+        "pending_unconsumed_count",
+        "live_waiters_count",
+        "unattended_since_ms",
+        "unattended_for_ms",
+        "deaf_since_ms",
+        "deaf_for_ms",
+        "last_waiter_outcome",
+        "last_waiter_exit_code",
+        "last_waiter_detail",
+        "last_waiter_pid",
+    ] {
+        if out.get(key).is_none() {
+            out[key] = serde_json::Value::Null;
+        }
+    }
+    if out.get("deaf_warn").is_none() {
+        out["deaf_warn"] = json!(false);
+    }
+}
+
 async fn show(ctx: &Ctx) -> Result<i32> {
     let address = ctx.cfg.require_address(&ctx.address)?;
     let backend = ctx.backend().await?;
@@ -193,6 +219,7 @@ async fn show(ctx: &Ctx) -> Result<i32> {
         "daemon_members": daemon_members,
     });
     super::status::project_attendance(&mut out, occ.occupied, lease.as_ref(), &daemon_members);
+    fill_legacy_member_defaults(&mut out);
     emit(ctx.fmt, &out, || {
         println!("address      {}", addr.address);
         println!("status       {}", addr.status);
@@ -329,4 +356,20 @@ pub async fn resolve(ctx: &Ctx, args: ResolveArgs) -> Result<i32> {
         }
     });
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn no_member_show_json_keeps_legacy_health_keys() {
+        let mut out = json!({});
+        super::super::status::project_attendance(&mut out, true, None, &[]);
+        super::fill_legacy_member_defaults(&mut out);
+        assert_eq!(out["deaf_warn"], json!(false));
+        for key in ["station_health", "last_waiter_outcome", "last_waiter_pid"] {
+            assert!(out.get(key).is_some_and(|v| v.is_null()), "{key}");
+        }
+    }
 }

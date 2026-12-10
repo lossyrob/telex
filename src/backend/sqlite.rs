@@ -1095,6 +1095,10 @@ fn ensure_v3_invariants(c: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS station_handoffs (
         address TEXT PRIMARY KEY, old_instance TEXT NOT NULL, new_instance TEXT NOT NULL,
         lease_epoch INTEGER NOT NULL, at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS station_attendance (
+        address TEXT PRIMARY KEY, owner_instance_id TEXT NOT NULL,
+        lease_epoch INTEGER NOT NULL, inbound INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
     );",
     )?;
     if table_exists(c, "dispositions")? && !has_column(c, "dispositions", "origin")? {
@@ -2652,6 +2656,56 @@ impl Backend for SqliteBackend {
                 params![session, addr],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn record_station_attendance(
+        &self,
+        address: &str,
+        owner_instance_id: &str,
+        lease_epoch: i64,
+        inbound: bool,
+    ) -> Result<bool> {
+        let (addr, owner) = (address.to_owned(), owner_instance_id.to_owned());
+        self.run(move |c| {
+            let written = c.execute(
+                "INSERT INTO station_attendance(
+                    address, owner_instance_id, lease_epoch, inbound, updated_at_ms
+                 )
+                 SELECT address, owner_instance_id, lease_epoch, ?4, ?5
+                 FROM leases
+                 WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3
+                 ON CONFLICT(address) DO UPDATE SET
+                    owner_instance_id=excluded.owner_instance_id,
+                    lease_epoch=excluded.lease_epoch,
+                    inbound=excluded.inbound,
+                    updated_at_ms=excluded.updated_at_ms",
+                params![addr, owner, lease_epoch, inbound, now_ms()],
+            )?;
+            Ok(written > 0)
+        })
+        .await
+    }
+
+    async fn station_attendance(&self, address: &str) -> Result<Option<StationAttendance>> {
+        let addr = address.to_owned();
+        self.run(move |c| {
+            Ok(c.query_row(
+                "SELECT address, owner_instance_id, lease_epoch, inbound, updated_at_ms
+                 FROM station_attendance WHERE address=?1",
+                params![addr],
+                |r| {
+                    Ok(StationAttendance {
+                        address: r.get(0)?,
+                        owner_instance_id: r.get(1)?,
+                        lease_epoch: r.get(2)?,
+                        inbound: r.get(3)?,
+                        updated_at_ms: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
         })
         .await
     }

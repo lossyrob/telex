@@ -206,6 +206,18 @@ pub struct LeaseRow {
     pub owner_instance_id: Option<String>,
 }
 
+/// Inbound attendance published by the daemon that owns an address's epoch lease. It is only
+/// meaningful while `owner_instance_id`/`lease_epoch` still match the live lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StationAttendance {
+    pub address: String,
+    pub owner_instance_id: String,
+    pub lease_epoch: i64,
+    /// Whether the owner has a non-idle member able to receive inbound messages.
+    pub inbound: bool,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DetachTombstone {
     pub session_id: String,

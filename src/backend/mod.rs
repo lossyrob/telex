@@ -408,6 +408,23 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Publish whether the current epoch-lease owner can receive inbound messages. Durable
+    /// backends write only while `owner_instance_id` still owns `address` at `lease_epoch`, and
+    /// return whether the row was written.
+    async fn record_station_attendance(
+        &self,
+        _address: &str,
+        _owner_instance_id: &str,
+        _lease_epoch: i64,
+        _inbound: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn station_attendance(&self, _address: &str) -> Result<Option<StationAttendance>> {
+        Ok(None)
+    }
+
     async fn clear_detach_tombstone(&self, _session_id: &str, _address: &str) -> Result<()> {
         Ok(())
     }
