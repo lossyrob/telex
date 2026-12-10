@@ -1001,6 +1001,24 @@ fn safe_projection_omits_all_opaque_policy_state_attempt_and_operation_fields() 
 }
 
 #[test]
+fn session_end_membership_loss_remains_distinct_from_deliberate_detach() {
+    let value = assert_safe(Response::ReceiptEvidence(vec![ReceiptEvidence {
+        schema_version: 2,
+        operation_id: "operation".into(),
+        observed_at: "2026-01-01T00:00:00.000Z".into(),
+        evidence: SendEvidence::Reconciliation(Err(ApplicationClientError::MembershipLost {
+            address: "service:fixture".into(),
+            reason: MembershipLossReason::SessionEnded,
+            detail: SECRET.into(),
+        })),
+    }]));
+    assert_eq!(
+        value["result"]["value"][0]["evidence"]["error"]["reason"],
+        "session-ended"
+    );
+}
+
+#[test]
 fn every_client_error_is_projected_without_credential_bearing_text() {
     let errors = vec![
         ApplicationClientError::MembershipLost {
