@@ -37,6 +37,21 @@ id. A `queued-unoccupied` receipt is durable: the message is persisted and
 delivered when a station next attends the address. Sending to a retired address
 is an error (`address <addr> is retired`), not a receipt.
 
+For both `send` and `reply`, `occupied` comes from the shared backend lease
+sampled before commit, including attendance through another daemon or a different
+PostgreSQL connection profile for the same database/schema. `delivered` means
+accepted while that lease was live, not proof of push delivery, reading, or ack.
+`queued-unoccupied` means no live lease was observed or the current local members
+were send-only; the recipient may
+re-attend before a later status check. Neither receipt alone warrants a nudge.
+Known local send-only applications remain excluded from inbound attendance;
+the shared lease does not establish a remote application's inbound capability.
+
+Address status separates shared `durable_lease_live` from daemon-local membership
+and push-health observations (`daemon_observation_scope: local-daemon-selected-store`).
+An empty local member list does not establish that a remote session cannot receive
+push. A live lease alone also cannot prove remote push health; check at its owner.
+
 ## Threads and replies
 
 Reply under a parent message; the reply threads under it and routes to the

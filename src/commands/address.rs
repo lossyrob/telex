@@ -90,6 +90,7 @@ async fn list(ctx: &Ctx, args: AddressListArgs) -> Result<i32> {
             "age_secs": occ.age_secs,
             "durable_lease_live": occ.occupied,
             "daemon_member_present": daemon_member.is_some(),
+            "daemon_observation_scope": "local-daemon-selected-store",
             "station_health": daemon_member.map(|m| serde_json::json!(m.station_health)),
             "health_detail": daemon_member.and_then(|m| m.health_detail.clone()),
             "pending_unconsumed_count": daemon_member.map(|m| m.pending_unconsumed_count),
@@ -177,9 +178,8 @@ async fn show(ctx: &Ctx) -> Result<i32> {
         })
         .cloned()
         .collect();
-    let deaf_warn = daemon_members.iter().any(|m| m.deaf_warn);
     let daemon_member_present = !daemon_members.is_empty();
-    let out = json!({
+    let mut out = json!({
         "address": addr,
         "lease": lease,
         "occupancy": {
@@ -189,22 +189,10 @@ async fn show(ctx: &Ctx) -> Result<i32> {
         },
         "durable_lease_live": occ.occupied,
         "daemon_member_present": daemon_member_present,
-        "station_health": daemon_members.first().map(|m| m.station_health),
-        "health_detail": daemon_members.first().and_then(|m| m.health_detail.clone()),
-        "pending_unconsumed_count": daemon_members.first().map(|m| m.pending_unconsumed_count),
-        "live_waiters_count": daemon_members.first().map(|m| m.live_waiters_count),
-        "unattended_since_ms": daemon_members.first().and_then(|m| m.unattended_since_ms),
-        "unattended_for_ms": daemon_members.first().and_then(|m| m.unattended_for_ms),
-        "deaf_since_ms": daemon_members.first().and_then(|m| m.deaf_since_ms),
-        "deaf_for_ms": daemon_members.first().and_then(|m| m.deaf_for_ms),
-        "deaf_warn": deaf_warn,
-        "last_waiter_outcome": daemon_members.first().and_then(|m| m.last_waiter_outcome),
-        "last_waiter_exit_code": daemon_members.first().and_then(|m| m.last_waiter_exit_code),
-        "last_waiter_detail": daemon_members.first().and_then(|m| m.last_waiter_detail.clone()),
-        "last_waiter_pid": daemon_members.first().and_then(|m| m.last_waiter_pid),
         "foreign_members": foreign_members,
         "daemon_members": daemon_members,
     });
+    super::status::project_attendance(&mut out, occ.occupied, lease.as_ref(), &daemon_members);
     emit(ctx.fmt, &out, || {
         println!("address      {}", addr.address);
         println!("status       {}", addr.status);
@@ -213,6 +201,9 @@ async fn show(ctx: &Ctx) -> Result<i32> {
             addr.description.as_deref().unwrap_or("(none)")
         );
         println!("occupied     {} (age {:.1}s)", occ.occupied, occ.age_secs);
+        if let Some(note) = out["attendance_note"].as_str() {
+            println!("attendance   {note}");
+        }
         if daemon_member_present && !occ.occupied {
             println!("daemon       member present, durable lease not live");
         }

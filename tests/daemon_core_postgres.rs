@@ -28,6 +28,71 @@ mod credential_helpers;
 #[path = "fixtures/pg_latency_proxy.rs"]
 mod pg_latency_proxy;
 
+#[path = "fixtures/attendance_receipts.rs"]
+mod attendance_receipts;
+
+#[tokio::test]
+async fn cross_daemon_receipts_follow_shared_postgres_lease() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(url) = pg_url_or_skip("cross_daemon_receipts_follow_shared_postgres_lease") else {
+        return;
+    };
+    let cfg = pg_config(&url);
+    let schema = sanitize_ident(&format!(
+        "telex_receipts_{}_{}",
+        std::process::id(),
+        now_ms()
+    ))
+    .unwrap();
+    let profile = BackendProfile {
+        kind: "postgres".into(),
+        path: None,
+        url: Some(url.clone()),
+        auth: Some("password".into()),
+        password_env: std::env::var("TELEX_PG_PASSWORD")
+            .ok()
+            .filter(|pw| !pw.is_empty())
+            .map(|_| "TELEX_PG_PASSWORD".into()),
+        password_command: None,
+        schema: Some(schema.clone()),
+        entra_cred: None,
+        entra_scope: None,
+    };
+    let mut alias = profile.clone();
+    alias.url = Some(pg_url_with_application_name(&url, "receipt-recipient"));
+    let sender_store = profiles::store_key(&profile, None);
+    let recipient_store = profiles::store_key(&alias, None);
+    assert_ne!(sender_store, recipient_store);
+    let config = ConfigFile {
+        default: None,
+        backends: BTreeMap::from([("sender".into(), profile), ("recipient".into(), alias)]),
+    };
+    let config_path = write_temp_config("receipts", &config);
+    let previous_config = std::env::var_os("TELEX_CONFIG");
+    std::env::set_var("TELEX_CONFIG", &config_path);
+    let result = tokio::spawn(async move {
+        let sender = TestDaemon::new("receipt-sender");
+        let recipient = TestDaemon::new("receipt-recipient");
+        attendance_receipts::attendance_receipts(
+            &sender,
+            &recipient,
+            &sender_store,
+            &recipient_store,
+        )
+        .await;
+        let single = TestDaemon::new("receipt-profile-aliases");
+        attendance_receipts::attendance_receipts(&single, &single, &sender_store, &recipient_store)
+            .await;
+    })
+    .await;
+    restore_env("TELEX_CONFIG", previous_config);
+    admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    std::fs::remove_file(config_path).unwrap();
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn application_client_schema_v3_operation_smoke() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());

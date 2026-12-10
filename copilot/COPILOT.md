@@ -212,6 +212,24 @@ recovery; reinstalling is not a drop-in replacement for reload.
    distinguish unavailable status from a verified empty snapshot. Neither
    outcome establishes whether a binding was intentionally stopped.
 
+   Membership and push-health observations are local to the queried daemon and
+   selected store (`daemon_observation_scope: local-daemon-selected-store`).
+   Another daemon, machine, or connection profile can attend the same PostgreSQL
+   address. A live durable lease without a matching local member means remote
+   attendance and push health are unknown, not that no session can receive push.
+   Ask the recipient owner to verify its own status if needed; do not infer a
+   need to nudge or reattach it from this sender-side view.
+
+   Send/reply `occupied` uses the shared backend lease sampled before commit.
+   The compatible `delivered` receipt means accepted while that lease was live,
+   not proof of push delivery, reading, or acknowledgment. `queued-unoccupied`
+   means no live lease was observed, or the current local members were send-only;
+   the recipient may already
+   have re-attended by the time you inspect status. Neither receipt alone
+   justifies nudging or recovering another session.
+   Known local send-only applications remain excluded from inbound attendance;
+   the shared lease does not establish a remote application's inbound capability.
+
    If push attendance needs restoring, first confirm that the original push
    binding is still desired and authorized for this session. Only then run
    `telex --backend <backend> --address <addr> copilot resume` with the same

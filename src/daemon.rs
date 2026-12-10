@@ -1121,15 +1121,6 @@ impl DaemonState {
             .collect()
     }
 
-    fn has_address_member(&self, store_key: &str, address: &str) -> bool {
-        self.members.lock().unwrap().values().any(|m| {
-            m.store_key == store_key
-                && m.address == address
-                && !m.idle
-                && m.capability == StationCapability::Bidirectional
-        })
-    }
-
     fn note_backlog_for_unattended_address(&self, store_key: &str, address: &str) {
         let now = now_ms();
         let mut members = self.members.lock().unwrap();
@@ -8046,6 +8037,14 @@ async fn send_message(
         }
         Err(e) => return proto::internal(format!("checking destination {to_addr}: {e:#}")),
     }
+    // Sample shared occupancy before committing: a failed lookup must not turn an
+    // accepted send into a retryable error. The recipient may attend through another daemon.
+    let occupied = match receipt_occupied(&state, &backend, &store_key, &to_addr).await {
+        Ok(occupied) => occupied,
+        Err(e) => {
+            return proto::internal(format!("checking destination occupancy {to_addr}: {e:#}"))
+        }
+    };
     let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
@@ -8062,7 +8061,6 @@ async fn send_message(
     }
     state.note_backlog_for_unattended_address(&store_key, &to_addr);
     state.fire_on_deliver_on_commit(&store_key, &row);
-    let occupied = state.has_address_member(&store_key, &to_addr);
     Response::Sent {
         receipt: SentReceipt {
             receipt: if occupied {
@@ -8169,6 +8167,12 @@ async fn reply_message(
     if let Err(e) = backend.ensure_address(&to, None, None, None).await {
         return proto::internal(format!("ensuring reply destination {to}: {e:#}"));
     }
+    let occupied = match receipt_occupied(&state, &backend, &store_key, &to).await {
+        Ok(occupied) => occupied,
+        Err(e) => {
+            return proto::internal(format!("checking reply destination occupancy {to}: {e:#}"))
+        }
+    };
     let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
@@ -8185,7 +8189,6 @@ async fn reply_message(
     }
     state.note_backlog_for_unattended_address(&store_key, &to);
     state.fire_on_deliver_on_commit(&store_key, &row);
-    let occupied = state.has_address_member(&store_key, &to);
     Response::Sent {
         receipt: SentReceipt {
             receipt: if occupied {
@@ -8203,6 +8206,45 @@ async fn reply_message(
             occupied: Some(occupied),
         },
     }
+}
+
+async fn receipt_occupied(
+    state: &DaemonState,
+    backend: &Arc<dyn Backend>,
+    store_key: &str,
+    address: &str,
+) -> anyhow::Result<bool> {
+    if !backend
+        .occupancy(address, liveness_window_secs())
+        .await?
+        .occupied
+    {
+        return Ok(false);
+    }
+    let members = state.address_members(store_key, address);
+    // Send-only applications own leases too. Preserve their known local exclusion,
+    // but do not let a fenced member override the current durable owner's attendance.
+    if members
+        .iter()
+        .any(|m| m.capability == StationCapability::SendOnly)
+    {
+        let lease = backend.get_lease(address).await?;
+        let current: Vec<_> = members
+            .iter()
+            .filter(|m| {
+                lease.as_ref().is_some_and(|lease| {
+                    lease.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
+                        && lease.lease_epoch == Some(m.lease_epoch)
+                })
+            })
+            .collect();
+        if !current.is_empty() {
+            return Ok(current
+                .iter()
+                .any(|m| m.capability == StationCapability::Bidirectional));
+        }
+    }
+    Ok(true)
 }
 
 async fn resolve_sender(
