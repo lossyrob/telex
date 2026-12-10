@@ -14,6 +14,24 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Strip only leading reply markers, preserving subjects without one verbatim.
+pub(crate) fn subject_without_reply_prefixes(subject: &str) -> &str {
+    let mut rest = subject;
+    loop {
+        let candidate = rest.trim_start();
+        let Some(marker) = candidate.get(..2) else {
+            return rest;
+        };
+        if !marker.eq_ignore_ascii_case("re") {
+            return rest;
+        }
+        let Some(remainder) = candidate[2..].trim_start().strip_prefix(':') else {
+            return rest;
+        };
+        rest = remainder.trim_start();
+    }
+}
+
 pub fn new_logical_store_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -606,6 +624,24 @@ pub struct InboxItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_subject_prefixes_are_case_insensitive_and_whitespace_tolerant() {
+        for (subject, expected) in [
+            ("Re: Re: Status update", "Status update"),
+            (" \tRE :\n re:\tRe : Status update", "Status update"),
+            ("Re:Re:Status update", "Status update"),
+            ("Re: Re:", ""),
+            ("Re: Review: Re: details", "Review: Re: details"),
+            ("Review: details", "Review: details"),
+            ("  Status update  ", "  Status update  "),
+            ("", ""),
+            ("\u{00e9}topic", "\u{00e9}topic"),
+            ("Re: \u{1f600} topic", "\u{1f600} topic"),
+        ] {
+            assert_eq!(subject_without_reply_prefixes(subject), expected);
+        }
+    }
 
     #[test]
     fn attention_roundtrip() {

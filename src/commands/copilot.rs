@@ -20,7 +20,7 @@ use crate::cli::{
 use crate::daemon_ipc::{
     DaemonStatus, MemberStatus, Request, Response, WaiterOutcome, WatchPidSpec, DAEMON_VERSION,
 };
-use crate::model::{now_ms, Attention};
+use crate::model::{now_ms, subject_without_reply_prefixes, Attention};
 use crate::output::emit;
 use crate::station_intent::ProducerIdentity;
 
@@ -1447,10 +1447,18 @@ fn push_display_prompt(d: &OnDeliverDescriptor) -> String {
     let subject = d
         .subject
         .as_deref()
-        .map(|s| compact_one_line(s, 96))
+        .map(|s| {
+            let bare = subject_without_reply_prefixes(s);
+            let normalized = if bare != s {
+                format!("Re: {bare}")
+            } else {
+                s.to_string()
+            };
+            compact_one_line(&normalized, 96)
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(no subject)".to_string());
-    format!("[telex] FROM: {from} SUBJECT: {subject}")
+    format!("[telex] SUBJECT: {subject} FROM: {from}")
 }
 
 /// Map a bridge push response to the handler exit code: 0 on success, `PUSH_EXIT_PERMANENT`
@@ -5457,7 +5465,7 @@ mod tests {
 
     #[test]
     fn push_display_prompt_uses_from_and_subject() {
-        let descriptor = OnDeliverDescriptor {
+        let mut descriptor = OnDeliverDescriptor {
             message_id: 42,
             address: "addr:rcv".to_string(),
             delivered_to: Some("addr:rcv".to_string()),
@@ -5474,8 +5482,37 @@ mod tests {
         };
         assert_eq!(
             push_display_prompt(&descriptor),
-            "[telex] FROM: addr:sender SUBJECT: Status update"
+            "[telex] SUBJECT: Status update FROM: addr:sender"
         );
+
+        descriptor.from = Some("telex://lossyrob/waldemort/dbagent-saturn".to_string());
+        descriptor.subject = Some(format!(
+            "{}Actual status\n update",
+            " \tRE :\n re:".repeat(40)
+        ));
+        assert_eq!(
+            push_display_prompt(&descriptor),
+            "[telex] SUBJECT: Re: Actual status update FROM: telex://lossyrob/waldemort/dbagent-saturn"
+        );
+        assert!(descriptor.subject.as_ref().unwrap().starts_with(" \tRE :"));
+
+        descriptor.subject = Some(format!("{}{}", "Re: ".repeat(40), "\u{1f600}".repeat(100)));
+        assert_eq!(
+            push_display_prompt(&descriptor),
+            format!(
+                "[telex] SUBJECT: Re: {}... FROM: telex://lossyrob/waldemort/dbagent-saturn",
+                "\u{1f600}".repeat(89)
+            )
+        );
+
+        descriptor.from = None;
+        for subject in [None, Some(" \n\t".to_string())] {
+            descriptor.subject = subject;
+            assert_eq!(
+                push_display_prompt(&descriptor),
+                "[telex] SUBJECT: (no subject) FROM: unknown"
+            );
+        }
     }
 
     fn member(address: &str, live_waiters_count: usize, pending: i64) -> MemberStatus {

@@ -2036,6 +2036,135 @@ fn real_process_reply_accepts_cc_and_preserves_thread() {
 }
 
 #[test]
+fn real_process_reply_normalizes_inherited_subjects_only() {
+    let env = ProcessEnv::new("real-reply-subject");
+    let origin = "real-reply-subject-origin";
+    let replier = "real-reply-subject-replier";
+    let origin_addr = "addr:reply-subject-origin";
+    let replier_addr = "addr:reply-subject-replier";
+    env.attach(origin, origin_addr);
+    env.attach(replier, replier_addr);
+
+    for (parent_subject, expected) in [
+        (Some("Status update"), Some("Re: Status update")),
+        (
+            Some(" \tRE :\n re:\tRe : Status update"),
+            Some("Re: Status update"),
+        ),
+        (None, None),
+    ] {
+        let mut args = vec![
+            "--json",
+            "--address",
+            origin_addr,
+            "send",
+            "--to",
+            replier_addr,
+            "--body",
+            "root",
+        ];
+        if let Some(subject) = parent_subject {
+            args.extend(["--subject", subject]);
+        }
+        let sent = env.run_with_session(origin, args, Duration::from_secs(5));
+        sent.assert_success("send root for reply subject");
+        let root_id = message_id(&sent.json("send root for reply subject"));
+        let mut parent_id = root_id;
+        for (session, address) in [(replier, replier_addr), (origin, origin_addr)] {
+            let reply = env.run_with_session(
+                session,
+                [
+                    "--json",
+                    "--address",
+                    address,
+                    "reply",
+                    "--to-message",
+                    &parent_id.to_string(),
+                    "--body",
+                    "reply",
+                ],
+                Duration::from_secs(5),
+            );
+            reply.assert_success("reply with inherited subject");
+            parent_id = message_id(&reply.json("reply with inherited subject"));
+            let read = env.run_with_session(
+                session,
+                [
+                    "--json",
+                    "--address",
+                    address,
+                    "read",
+                    "--id",
+                    &parent_id.to_string(),
+                ],
+                Duration::from_secs(5),
+            );
+            read.assert_success("read inherited reply");
+            assert_eq!(
+                read.json("read inherited reply")["message"]["subject"].as_str(),
+                expected
+            );
+        }
+
+        for explicit in [" \tRE: Re: Authored subject  ", ""] {
+            let reply = env.run_with_session(
+                replier,
+                [
+                    "--json",
+                    "--address",
+                    replier_addr,
+                    "reply",
+                    "--to-message",
+                    &root_id.to_string(),
+                    "--subject",
+                    explicit,
+                    "--body",
+                    "explicit reply",
+                ],
+                Duration::from_secs(5),
+            );
+            reply.assert_success("reply with explicit subject");
+            let id = message_id(&reply.json("reply with explicit subject"));
+            let read = env.run_with_session(
+                replier,
+                [
+                    "--json",
+                    "--address",
+                    replier_addr,
+                    "read",
+                    "--id",
+                    &id.to_string(),
+                ],
+                Duration::from_secs(5),
+            );
+            read.assert_success("read explicit reply");
+            assert_eq!(
+                read.json("read explicit reply")["message"]["subject"].as_str(),
+                Some(explicit)
+            );
+        }
+
+        let read = env.run_with_session(
+            replier,
+            [
+                "--json",
+                "--address",
+                replier_addr,
+                "read",
+                "--id",
+                &root_id.to_string(),
+            ],
+            Duration::from_secs(5),
+        );
+        read.assert_success("read unchanged parent");
+        assert_eq!(
+            read.json("read unchanged parent")["message"]["subject"].as_str(),
+            parent_subject
+        );
+    }
+}
+
+#[test]
 fn real_process_disposition_defaults_to_current_recipient_not_primary() {
     let env = ProcessEnv::new("real-disposition-recipient");
     let sender = "real-disposition-recipient-sender";
