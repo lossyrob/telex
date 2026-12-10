@@ -418,6 +418,11 @@ fn verify_cap_bootstrap_evidence(
     Ok(())
 }
 
+/// (store key, address).
+type AttendanceKey = (String, String);
+/// (owner instance id, lease epoch, inbound).
+type PublishedAttendance = (String, i64, bool);
+
 pub struct DaemonState {
     paths: DaemonPaths,
     instance_id: String,
@@ -439,7 +444,7 @@ pub struct DaemonState {
     lifecycle_history: std::sync::OnceLock<lifecycle::History>,
     ended_sessions: Mutex<BTreeMap<SessionKey, EndedSessionRecord>>,
     /// Last inbound attendance this daemon published per (store, address): (owner, epoch, inbound).
-    attendance_published: Mutex<HashMap<(String, String), (String, i64, bool)>>,
+    attendance_published: Mutex<HashMap<AttendanceKey, PublishedAttendance>>,
     draining: AtomicBool,
     on_deliver: OnDeliverState,
     /// Station-intent reconciliation state: the cached index, the per-scope single-flight guard,
@@ -8316,7 +8321,7 @@ fn member_inbound(member: &MemberRecord) -> bool {
 /// Writes happen when the observed (owner, epoch, inbound) changes and are fenced by the backend
 /// to the current lease owner/epoch.
 async fn publish_station_attendance(state: &Arc<DaemonState>, only: Option<(&str, &str)>) {
-    let mut observed: BTreeMap<(String, String), (String, i64, bool)> = BTreeMap::new();
+    let mut observed: BTreeMap<AttendanceKey, PublishedAttendance> = BTreeMap::new();
     for m in state.members.lock().unwrap().values() {
         if only.is_some_and(|(store_key, address)| m.store_key != store_key || m.address != address)
         {
