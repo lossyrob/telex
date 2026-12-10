@@ -678,6 +678,7 @@ jobs:
           macos_conformance::reused_pid_and_pgid_are_never_signalled_after_ended
 
       - name: Start isolated PostgreSQL for native sender parity
+        timeout-minutes: 5
         run: |
           # Runner images may have a different server major preinstalled.
           # Do not install a formula: Intel macOS may not have a bottle.
@@ -693,10 +694,28 @@ jobs:
             fi
           done
           if [[ -z "$pg_bin" ]]; then
-            echo "::error::No usable preinstalled PostgreSQL server under $brew_prefix/opt (initdb, pg_ctl and postgres required)."
-            exit 1
+            # Postgres.app 2.9.7 ships universal PostgreSQL 17.12 binaries.
+            # Pin the official release asset and its published SHA-256.
+            echo "No usable preinstalled server; provisioning universal PostgreSQL 17.12."
+            pg_dist="$(mktemp -d "$RUNNER_TEMP/watcher-postgres-dist.XXXXXX")"
+            curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 \
+              https://github.com/PostgresApp/PostgresApp/releases/download/v2.9.7/Postgres-2.9.7-17.dmg \
+              --output "$pg_dist/postgres.dmg"
+            echo "e1f45cf63f2dfc4120e9ef3caae7ffe70dade56d54b9f0e00235dce347f847c9  $pg_dist/postgres.dmg" \
+              | shasum -a 256 --check
+            mkdir "$pg_dist/mount"
+            hdiutil attach -nobrowse -readonly -mountpoint "$pg_dist/mount" "$pg_dist/postgres.dmg"
+            trap 'hdiutil detach "$pg_dist/mount"' EXIT
+            ditto "$pg_dist/mount/Postgres.app" "$pg_dist/Postgres.app"
+            hdiutil detach "$pg_dist/mount"
+            trap - EXIT
+            pg_bin="$pg_dist/Postgres.app/Contents/Versions/17/bin"
+            for tool in initdb pg_ctl postgres; do
+              lipo -verify_arch "$(uname -m)" "$pg_bin/$tool"
+              "$pg_bin/$tool" --version
+            done
           fi
-          echo "Using preinstalled PostgreSQL: $pg_bin"
+          echo "Using PostgreSQL: $pg_bin"
           pg_data="$RUNNER_TEMP/watcher-postgres"
           "$pg_bin/initdb" -D "$pg_data" -U postgres --auth=trust --no-locale
           "$pg_bin/pg_ctl" -D "$pg_data" -l "$RUNNER_TEMP/watcher-postgres.log" \
