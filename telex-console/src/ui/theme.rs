@@ -82,6 +82,58 @@ pub fn delivered_color(consumed: bool) -> Color {
     }
 }
 
+/// Marker for a watch: its health, or its terminal/removed lifecycle.
+pub fn watch_symbol(lifecycle: &str, health: &str) -> char {
+    match (lifecycle, health) {
+        ("removed", _) => '✕',
+        ("terminal", _) => '■',
+        ("paused", _) => '‖',
+        (_, "ready") => '●',
+        (_, "degraded") => '◐',
+        (_, "blocked") => '✖',
+        (_, "inactive") => '○',
+        _ => '?',
+    }
+}
+
+pub fn watch_color(lifecycle: &str, health: &str) -> Color {
+    match (lifecycle, health) {
+        (_, "blocked") => Color::Red,
+        ("removed", _) | ("terminal", _) => Color::DarkGray,
+        ("paused", _) => Color::Yellow,
+        (_, "ready") => Color::Green,
+        (_, "degraded") => Color::Yellow,
+        _ => Color::Gray,
+    }
+}
+
+/// Human age of `ms` relative to `now_ms`: `12s ago`, `in 5m`, `3h ago`, `4d ago`.
+pub fn age(ms: i64, now_ms: i64) -> String {
+    let delta = now_ms - ms;
+    let secs = delta.unsigned_abs() / 1000;
+    let span = match secs {
+        0 => return "now".into(),
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    };
+    if delta >= 0 {
+        format!("{span} ago")
+    } else {
+        format!("in {span}")
+    }
+}
+
+/// A compact duration: `850ms`, `3.2s`, `4m10s`.
+pub fn duration(ms: u64) -> String {
+    match ms {
+        m if m < 1000 => format!("{m}ms"),
+        m if m < 60_000 => format!("{:.1}s", m as f64 / 1000.0),
+        m => format!("{}m{:02}s", m / 60_000, (m / 1000) % 60),
+    }
+}
+
 /// The timezone used to render timestamps. Resolved once at startup from `--utc` and the
 /// system local offset, so every rendered time is consistent and cheap to format.
 enum DisplayTz {
@@ -145,6 +197,17 @@ mod tests {
         // 1_000 ms = 00:00:01; 3_661_000 ms = 01:01:01.
         assert_eq!(hms_utc(1_000), "00:00:01");
         assert_eq!(hms_utc(3_661_000), "01:01:01");
+    }
+
+    #[test]
+    fn age_and_duration_are_compact() {
+        assert_eq!(age(10_000, 10_400), "now");
+        assert_eq!(age(0, 12_000), "12s ago");
+        assert_eq!(age(0, 3 * 3_600_000), "3h ago");
+        assert_eq!(age(300_000, 0), "in 5m");
+        assert_eq!(duration(850), "850ms");
+        assert_eq!(duration(3_175), "3.2s");
+        assert_eq!(duration(250_000), "4m10s");
     }
 
     #[test]

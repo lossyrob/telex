@@ -24,6 +24,19 @@ pub fn address_matches(filter: &str, address: &str) -> bool {
     needle.is_empty() || address.to_lowercase().contains(&needle)
 }
 
+/// A watch matches when its id, notified target, or sender contains the filter.
+pub fn watch_matches(filter: &str, watch: &crate::watches::WatchInfo) -> bool {
+    address_matches(filter, &watch.id)
+        || watch
+            .target
+            .as_deref()
+            .is_some_and(|t| address_matches(filter, t))
+        || watch
+            .sender
+            .as_deref()
+            .is_some_and(|s| address_matches(filter, s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

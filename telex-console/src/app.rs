@@ -6,28 +6,59 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 
 use crate::data::{AddressEntry, Store};
-use crate::{filter, terminal, ui};
+use crate::watches::{AttemptInfo, Discovery, RuntimeState, WatchInfo, WatcherSnapshot};
+use crate::{filter, terminal, ui, watches};
 use telex::model::{DeliveryRow, DispositionRow, InboxItem, MessageRow};
 
 /// Maximum messages retained in the in-memory feed ring.
 const FEED_CAP: usize = 2000;
 /// How often the address directory / occupancy is refreshed (slower than the feed).
 const DIRECTORY_TICK_SECS: u64 = 4;
+/// How often local Watcher runtimes are re-discovered and re-queried while the Watches
+/// view is open.
+const WATCHES_TICK_SECS: u64 = 5;
 
 /// Which top-level view is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Feed,
     Addresses,
+    /// Local Telex Watcher installations and their watches.
+    Watches,
     Thread,
     /// Full-screen, scrollable reader for a single message.
     Reader,
+}
+
+/// One row of the flattened Watches list: an installation header or one of its watches,
+/// as indices into [`AppState::watches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchRow {
+    Source(usize),
+    Watch(usize, usize),
+}
+
+/// Stable identity of a Watches row, so selection survives refreshes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchRowKey {
+    pub source: String,
+    pub watch: Option<String>,
+}
+
+/// Which recent attempts to load: keyed by the watch's latest attempt so a new attempt
+/// triggers a reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptsKey {
+    pub registry: PathBuf,
+    pub id: String,
+    pub last_attempt: Option<String>,
 }
 
 /// Within the Addresses view, which column has focus.
@@ -83,6 +114,8 @@ impl Backfill {
 pub enum Cmd {
     LoadThread(i64),
     LoadAddressMessages(String),
+    /// Re-discover Watcher installations and query their runtimes (spawned, never inline).
+    RefreshWatches,
 }
 
 /// All application state.
@@ -139,6 +172,21 @@ pub struct AppState {
     /// Reader viewport height (page size), computed during render.
     pub reader_page: Cell<u16>,
 
+    // Watches (local Watcher runtimes, read through their management transport)
+    pub watches: Vec<WatcherSnapshot>,
+    /// False until the first Watcher refresh completes.
+    pub watches_loaded: bool,
+    /// Wall-clock time (epoch ms) of the latest Watcher refresh; ages are relative to it.
+    pub watches_at_ms: i64,
+    pub watch_sel: usize,
+    pub watch_sel_key: Option<WatchRowKey>,
+    /// Show removed watches (unresolved tombstones are always shown).
+    pub watch_show_removed: bool,
+    /// Detail pane takes the whole body.
+    pub watch_zoom: bool,
+    /// Recent attempts for the selected watch.
+    pub watch_attempts: Option<(AttemptsKey, Result<Vec<AttemptInfo>, String>)>,
+
     pub filter: Option<String>,
 }
 
@@ -180,6 +228,14 @@ impl AppState {
             reader_scroll: 0,
             reader_max_scroll: Cell::new(0),
             reader_page: Cell::new(0),
+            watches: Vec::new(),
+            watches_loaded: false,
+            watches_at_ms: 0,
+            watch_sel: 0,
+            watch_sel_key: None,
+            watch_show_removed: false,
+            watch_zoom: false,
+            watch_attempts: None,
             filter: None,
         };
         if let Some(a) = focus_address {
@@ -221,9 +277,118 @@ impl AppState {
         match self.view {
             View::Feed => self.visible_feed().get(self.feed_sel).map(|m| m.id),
             View::Addresses => self.addr_msgs.get(self.addr_msg_sel).map(|i| i.message.id),
+            View::Watches => None,
             View::Thread => self.thread.get(self.thread_sel).map(|m| m.id),
             View::Reader => self.reader_msg.as_ref().map(|m| m.id),
         }
+    }
+
+    /// Whether a watch is listed under the removed-watch toggle and active filter.
+    fn watch_visible(&self, source_matches: bool, watch: &WatchInfo) -> bool {
+        if !self.watch_show_removed && watch.hidden_when_removed_filtered() {
+            return false;
+        }
+        match &self.filter {
+            Some(f) => source_matches || filter::watch_matches(f, watch),
+            None => true,
+        }
+    }
+
+    /// The flattened Watches list: each installation header followed by its visible
+    /// watches. With a filter, an installation is listed when its label/sender matches
+    /// (all its watches) or when any of its watches match (only those).
+    pub fn visible_watch_rows(&self) -> Vec<WatchRow> {
+        let mut rows = Vec::new();
+        for (si, snap) in self.watches.iter().enumerate() {
+            let source_matches = match &self.filter {
+                Some(f) => {
+                    filter::address_matches(f, &snap.source.label())
+                        || snap
+                            .source
+                            .sender
+                            .as_deref()
+                            .is_some_and(|s| filter::address_matches(f, s))
+                }
+                None => true,
+            };
+            let watches: Vec<usize> = snap
+                .watches
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| self.watch_visible(source_matches, w))
+                .map(|(wi, _)| wi)
+                .collect();
+            if source_matches || !watches.is_empty() {
+                rows.push(WatchRow::Source(si));
+                rows.extend(watches.into_iter().map(|wi| WatchRow::Watch(si, wi)));
+            }
+        }
+        rows
+    }
+
+    pub fn selected_watch_row(&self) -> Option<WatchRow> {
+        self.visible_watch_rows().get(self.watch_sel).copied()
+    }
+
+    /// The selected watch and its source snapshot, when a watch row is selected.
+    pub fn selected_watch(&self) -> Option<(&WatcherSnapshot, &WatchInfo)> {
+        match self.selected_watch_row()? {
+            WatchRow::Watch(si, wi) => {
+                let snap = self.watches.get(si)?;
+                Some((snap, snap.watches.get(wi)?))
+            }
+            WatchRow::Source(_) => None,
+        }
+    }
+
+    fn row_key(&self, row: WatchRow) -> Option<WatchRowKey> {
+        match row {
+            WatchRow::Source(si) => Some(WatchRowKey {
+                source: self.watches.get(si)?.source.key(),
+                watch: None,
+            }),
+            WatchRow::Watch(si, wi) => {
+                let snap = self.watches.get(si)?;
+                Some(WatchRowKey {
+                    source: snap.source.key(),
+                    watch: Some(snap.watches.get(wi)?.id.clone()),
+                })
+            }
+        }
+    }
+
+    fn remember_watch_sel(&mut self) {
+        self.watch_sel_key = self.selected_watch_row().and_then(|r| self.row_key(r));
+    }
+
+    /// Recent attempts the detail pane wants for the selected watch, when they are not
+    /// already loaded. Only a running owner can answer.
+    pub fn wanted_attempts(&self) -> Option<AttemptsKey> {
+        if self.view != View::Watches {
+            return None;
+        }
+        let (snap, watch) = self.selected_watch()?;
+        if !matches!(snap.runtime, RuntimeState::Running(_)) {
+            return None;
+        }
+        let key = AttemptsKey {
+            registry: snap.source.registry.clone()?,
+            id: watch.id.clone(),
+            last_attempt: watch.last_attempt_id.clone(),
+        };
+        match &self.watch_attempts {
+            Some((loaded, _)) if *loaded == key => None,
+            _ => Some(key),
+        }
+    }
+
+    /// Total watches listed under the removed-watch toggle (for the header).
+    pub fn watch_count(&self) -> usize {
+        self.watches
+            .iter()
+            .flat_map(|s| s.watches.iter())
+            .filter(|w| self.watch_show_removed || !w.hidden_when_removed_filtered())
+            .count()
     }
 
     fn selected_feed_thread(&self) -> Option<i64> {
@@ -280,6 +445,17 @@ impl AppState {
                 }
             }
             KeyCode::Enter => return self.on_enter(),
+            KeyCode::Char('r') if self.view == View::Watches => {
+                self.watch_attempts = None;
+                return vec![Cmd::RefreshWatches];
+            }
+            KeyCode::Char('a') if self.view == View::Watches => {
+                self.watch_show_removed = !self.watch_show_removed;
+                self.relocate_watch_sel();
+            }
+            KeyCode::Esc if self.view == View::Watches && self.watch_zoom => {
+                self.watch_zoom = false;
+            }
             KeyCode::Esc => {
                 if self.view == View::Thread {
                     self.view = self.prev_view;
@@ -330,11 +506,16 @@ impl AppState {
     fn cycle_view(&mut self) -> Vec<Cmd> {
         self.view = match self.view {
             View::Feed => View::Addresses,
-            View::Addresses => View::Feed,
+            View::Addresses => View::Watches,
+            View::Watches => View::Feed,
             // From Thread, Tab returns to where you came from.
             View::Thread => self.prev_view,
             View::Reader => self.reader_from,
         };
+        if self.view == View::Watches {
+            // Entering the view asks for a fresh look rather than waiting a tick.
+            return vec![Cmd::RefreshWatches];
+        }
         self.enter_addresses_reload()
     }
 
@@ -384,6 +565,12 @@ impl AppState {
                     self.thread_sel += 1;
                 }
             }
+            View::Watches => {
+                if self.watch_sel + 1 < self.visible_watch_rows().len() {
+                    self.watch_sel += 1;
+                    self.remember_watch_sel();
+                }
+            }
             View::Reader => {}
         }
         Vec::new()
@@ -413,6 +600,10 @@ impl AppState {
             View::Thread => {
                 self.thread_sel = self.thread_sel.saturating_sub(1);
             }
+            View::Watches => {
+                self.watch_sel = self.watch_sel.saturating_sub(1);
+                self.remember_watch_sel();
+            }
             View::Reader => {}
         }
         Vec::new()
@@ -429,6 +620,10 @@ impl AppState {
                 AddrFocus::Messages => self.addr_msg_sel = 0,
             },
             View::Thread => self.thread_sel = 0,
+            View::Watches => {
+                self.watch_sel = 0;
+                self.remember_watch_sel();
+            }
             View::Reader => {}
         }
     }
@@ -444,6 +639,10 @@ impl AppState {
                 AddrFocus::Messages => self.addr_msg_sel = self.addr_msgs.len().saturating_sub(1),
             },
             View::Thread => self.thread_sel = self.thread.len().saturating_sub(1),
+            View::Watches => {
+                self.watch_sel = self.visible_watch_rows().len().saturating_sub(1);
+                self.remember_watch_sel();
+            }
             View::Reader => {}
         }
     }
@@ -467,6 +666,8 @@ impl AppState {
             }
             // In a thread, Enter opens the selected message in the full-screen reader.
             View::Thread => self.open_reader(),
+            // In Watches, Enter toggles a full-width detail pane.
+            View::Watches => self.watch_zoom = !self.watch_zoom,
             View::Reader => {}
         }
         Vec::new()
@@ -481,6 +682,7 @@ impl AppState {
                 .get(self.addr_msg_sel)
                 .map(|i| i.message.clone()),
             View::Thread => self.thread.get(self.thread_sel).cloned(),
+            View::Watches => None,
             View::Reader => self.reader_msg.clone(),
         };
         if let Some(m) = msg {
@@ -530,6 +732,40 @@ impl AppState {
         if self.addr_msg_sel >= self.addr_msgs.len() {
             self.addr_msg_sel = self.addr_msgs.len().saturating_sub(1);
         }
+        self.relocate_watch_sel();
+    }
+
+    /// Re-find the remembered Watches row after data, filter or toggle changes; fall back
+    /// to clamping the index when it is gone.
+    fn relocate_watch_sel(&mut self) {
+        let rows = self.visible_watch_rows();
+        if let Some(key) = self.watch_sel_key.clone() {
+            if let Some(pos) = rows
+                .iter()
+                .position(|r| self.row_key(*r).as_ref() == Some(&key))
+            {
+                self.watch_sel = pos;
+                return;
+            }
+        }
+        if self.watch_sel >= rows.len() {
+            self.watch_sel = rows.len().saturating_sub(1);
+        }
+        self.remember_watch_sel();
+    }
+
+    /// Apply a fresh Watcher snapshot (computed off the main loop).
+    pub fn apply_watches(&mut self, snapshots: Vec<WatcherSnapshot>, at_ms: i64) {
+        self.watches = snapshots;
+        self.watches_loaded = true;
+        self.watches_at_ms = at_ms;
+        self.relocate_watch_sel();
+    }
+
+    /// Store recent attempts for a watch (the detail pane shows them only while the key
+    /// still matches the selected watch).
+    pub fn apply_attempts(&mut self, key: AttemptsKey, result: Result<Vec<AttemptInfo>, String>) {
+        self.watch_attempts = Some((key, result));
     }
 
     // ---- data application (pure given inputs) ----
@@ -585,6 +821,8 @@ impl AppState {
                 }
                 Err(e) => self.status = Some(format!("inbox load failed: {e}")),
             },
+            // Spawned by the run loop (see `WatchTasks`); never awaited inline.
+            Cmd::RefreshWatches => {}
         }
     }
 
@@ -681,15 +919,67 @@ impl AppState {
 }
 
 type DirResult = Result<Vec<AddressEntry>, String>;
+type AttemptsResult = (AttemptsKey, Result<Vec<AttemptInfo>, String>);
+
+/// Background Watcher queries. Each local management round-trip can take up to the
+/// transport's response timeout, so they run in spawned tasks and report over channels;
+/// `*_inflight` coalesces requests made while one is still running.
+struct WatchTasks {
+    discovery: Discovery,
+    snap_tx: tokio::sync::mpsc::UnboundedSender<Vec<WatcherSnapshot>>,
+    snap_inflight: bool,
+    attempts_tx: tokio::sync::mpsc::UnboundedSender<AttemptsResult>,
+    attempts_inflight: Option<AttemptsKey>,
+}
+
+impl WatchTasks {
+    fn refresh(&mut self) {
+        if self.snap_inflight {
+            return;
+        }
+        self.snap_inflight = true;
+        let discovery = self.discovery.clone();
+        let tx = self.snap_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(watches::refresh(discovery).await);
+        });
+    }
+
+    fn load_attempts(&mut self, key: AttemptsKey) {
+        if self.attempts_inflight.is_some() {
+            // Re-checked when the in-flight load lands.
+            return;
+        }
+        self.attempts_inflight = Some(key.clone());
+        let tx = self.attempts_tx.clone();
+        tokio::spawn(async move {
+            let result = watches::recent_attempts(key.registry.clone(), key.id.clone()).await;
+            let _ = tx.send((key, result));
+        });
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// Run the interactive console until the user quits.
-pub async fn run(mut state: AppState, store: Store, poll_secs: u64) -> Result<()> {
+pub async fn run(
+    mut state: AppState,
+    store: Store,
+    poll_secs: u64,
+    discovery: Discovery,
+) -> Result<()> {
     let mut term = terminal::init()?;
     let _guard = terminal::Guard;
 
     let mut input = crate::event::input_events();
     let mut feed_tick = tokio::time::interval(Duration::from_secs(poll_secs.max(1)));
     let mut dir_tick = tokio::time::interval(Duration::from_secs(DIRECTORY_TICK_SECS));
+    let mut watch_tick = tokio::time::interval(Duration::from_secs(WATCHES_TICK_SECS));
 
     // The address-directory refresh (an occupancy fan-out across all addresses) runs in a
     // spawned task so it never stalls input or rendering. `dir_inflight` coalesces ticks
@@ -697,8 +987,21 @@ pub async fn run(mut state: AppState, store: Store, poll_secs: u64) -> Result<()
     let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<DirResult>();
     let mut dir_inflight = false;
 
+    let (snap_tx, mut snap_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (attempts_tx, mut attempts_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut watch_tasks = WatchTasks {
+        discovery,
+        snap_tx,
+        snap_inflight: false,
+        attempts_tx,
+        attempts_inflight: None,
+    };
+
     state.init_feed(&store).await;
     spawn_directory_refresh(&store, &dir_tx, &mut dir_inflight);
+    // One initial look so the header count is populated; later refreshes run only while
+    // the Watches view is open.
+    watch_tasks.refresh();
     state.ensure_detail(&store).await;
 
     loop {
@@ -711,7 +1014,10 @@ pub async fn run(mut state: AppState, store: Store, poll_secs: u64) -> Result<()
             maybe = input.recv() => match maybe {
                 Some(Event::Key(k)) if k.kind == KeyEventKind::Press => {
                     for cmd in state.on_key(k) {
-                        state.exec(cmd, &store).await;
+                        match cmd {
+                            Cmd::RefreshWatches => watch_tasks.refresh(),
+                            other => state.exec(other, &store).await,
+                        }
                     }
                 }
                 Some(_) => {}
@@ -721,6 +1027,11 @@ pub async fn run(mut state: AppState, store: Store, poll_secs: u64) -> Result<()
             _ = dir_tick.tick() => {
                 if !dir_inflight {
                     spawn_directory_refresh(&store, &dir_tx, &mut dir_inflight);
+                }
+            }
+            _ = watch_tick.tick() => {
+                if state.view == View::Watches {
+                    watch_tasks.refresh();
                 }
             }
             Some(result) = dir_rx.recv() => {
@@ -734,9 +1045,20 @@ pub async fn run(mut state: AppState, store: Store, poll_secs: u64) -> Result<()
                     Err(e) => state.status = Some(format!("directory refresh failed: {e}")),
                 }
             }
+            Some(snapshots) = snap_rx.recv() => {
+                watch_tasks.snap_inflight = false;
+                state.apply_watches(snapshots, now_ms());
+            }
+            Some((key, result)) = attempts_rx.recv() => {
+                watch_tasks.attempts_inflight = None;
+                state.apply_attempts(key, result);
+            }
         }
 
         state.ensure_detail(&store).await;
+        if let Some(key) = state.wanted_attempts() {
+            watch_tasks.load_attempts(key);
+        }
         if state.should_quit {
             break;
         }
@@ -952,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_feed_and_addresses() {
+    fn tab_cycles_feed_addresses_and_watches() {
         let mut s = state();
         assert_eq!(s.view, View::Feed);
         s.on_key(KeyEvent::new(
@@ -960,11 +1282,151 @@ mod tests {
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(s.view, View::Addresses);
+        let cmds = s.on_key(KeyEvent::new(
+            KeyCode::Tab,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(s.view, View::Watches);
+        assert_eq!(cmds, vec![Cmd::RefreshWatches]);
         s.on_key(KeyEvent::new(
             KeyCode::Tab,
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(s.view, View::Feed);
+    }
+
+    fn watch(id: &str, target: &str, lifecycle: &str) -> WatchInfo {
+        WatchInfo {
+            id: id.into(),
+            lifecycle: lifecycle.into(),
+            health: "ready".into(),
+            target: Some(target.into()),
+            last_attempt_id: Some(format!("{id}-attempt")),
+            ..WatchInfo::default()
+        }
+    }
+
+    fn snapshot(label: &str, running: bool, watches: Vec<WatchInfo>) -> WatcherSnapshot {
+        WatcherSnapshot {
+            source: watches::WatcherSource {
+                labels: vec![label.into()],
+                registry: Some(PathBuf::from(format!("/reg/{label}.sqlite"))),
+                records: Vec::new(),
+                backend_profile: None,
+                sender: Some(format!("watcher:{label}")),
+                record_error: None,
+            },
+            runtime: if running {
+                RuntimeState::Running(watches::RuntimeInfo::default())
+            } else {
+                RuntimeState::NotRunning
+            },
+            watches,
+            list_error: None,
+        }
+    }
+
+    fn watches_state() -> AppState {
+        let mut s = state();
+        s.view = View::Watches;
+        s.apply_watches(
+            vec![
+                snapshot(
+                    "alpha",
+                    true,
+                    vec![
+                        watch("pr-1", "agent:impl", "active"),
+                        watch("old", "agent:impl", "removed"),
+                        WatchInfo {
+                            pending_operation_id: Some("op".into()),
+                            ..watch("tomb", "agent:other", "removed")
+                        },
+                    ],
+                ),
+                snapshot("beta", false, Vec::new()),
+            ],
+            1_000,
+        );
+        s
+    }
+
+    #[test]
+    fn watch_rows_hide_resolved_removed_watches_until_toggled() {
+        let mut s = watches_state();
+        assert_eq!(
+            s.visible_watch_rows(),
+            vec![
+                WatchRow::Source(0),
+                WatchRow::Watch(0, 0),
+                WatchRow::Watch(0, 2),
+                WatchRow::Source(1)
+            ]
+        );
+        assert_eq!(s.watch_count(), 2);
+        s.on_key(key('a'));
+        assert_eq!(s.visible_watch_rows().len(), 5);
+        assert_eq!(s.watch_count(), 3);
+    }
+
+    #[test]
+    fn watch_filter_matches_target_or_installation() {
+        let mut s = watches_state();
+        s.filter = Some("OTHER".into());
+        assert_eq!(
+            s.visible_watch_rows(),
+            vec![WatchRow::Source(0), WatchRow::Watch(0, 2)]
+        );
+        s.filter = Some("beta".into());
+        assert_eq!(s.visible_watch_rows(), vec![WatchRow::Source(1)]);
+    }
+
+    #[test]
+    fn watch_selection_survives_refresh_and_requests_attempts() {
+        let mut s = watches_state();
+        s.on_key(key('j'));
+        s.on_key(key('j'));
+        assert_eq!(s.selected_watch().map(|(_, w)| w.id.as_str()), Some("tomb"));
+        let key_wanted = s
+            .wanted_attempts()
+            .expect("running owner can list attempts");
+        assert_eq!(key_wanted.id, "tomb");
+        s.apply_attempts(key_wanted, Ok(Vec::new()));
+        assert_eq!(s.wanted_attempts(), None);
+
+        // A refresh that inserts a new watch ahead keeps the same watch selected; a new
+        // attempt makes the loaded attempts stale.
+        let mut alpha = vec![watch("new", "agent:x", "active")];
+        alpha.extend(s.watches[0].watches.clone());
+        alpha[3].last_attempt_id = Some("tomb-attempt-2".into());
+        let beta = s.watches[1].clone();
+        s.apply_watches(vec![snapshot("alpha", true, alpha), beta], 2_000);
+        assert_eq!(s.selected_watch().map(|(_, w)| w.id.as_str()), Some("tomb"));
+        assert_eq!(
+            s.wanted_attempts().map(|k| k.last_attempt),
+            Some(Some("tomb-attempt-2".into()))
+        );
+
+        // Not-running installations never request attempts.
+        s.on_key(key('G'));
+        assert_eq!(s.selected_watch_row(), Some(WatchRow::Source(1)));
+        assert_eq!(s.wanted_attempts(), None);
+    }
+
+    #[test]
+    fn watches_keys_refresh_and_zoom() {
+        let mut s = watches_state();
+        assert_eq!(s.on_key(key('r')), vec![Cmd::RefreshWatches]);
+        s.on_key(KeyEvent::new(
+            KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(s.watch_zoom);
+        s.on_key(KeyEvent::new(
+            KeyCode::Esc,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!s.watch_zoom);
+        assert_eq!(s.view, View::Watches);
     }
 
     #[test]
