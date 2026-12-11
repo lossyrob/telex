@@ -123,10 +123,12 @@ after attach, the watch can start on the authenticated replacement before the
 turn hook updates the intent. The old process must be provably gone and the same
 daemon must still own the binding. The watch does not rewrite the intent or
 switch producers once armed. Every five seconds it checks the original
-member and lease epoch in daemon memory. If the daemon demotes the receiver or
-answers that the member is no longer current, the watch ends immediately; if the
-daemon cannot answer at all (each check has a three-second limit), the watch keeps
-retrying and ends only after 30 seconds without confirmation. It does not poll the remote mailbox
+member and lease epoch in daemon memory. If the daemon demotes the receiver,
+answers that the member is no longer current, has stopped (its pipe or capability
+file is gone), or returns an unexpected response, the watch ends immediately. If
+the daemon cannot confirm the member (a check times out after three seconds, the
+pipe is busy or broken, or the daemon returns an error response), the watch keeps
+retrying and ends with an error after 30 seconds without confirmation. It does not poll the remote mailbox
 or reclaim the lease. This watch requires daemon IPC 1.6 or later with
 `check_push_member_v1`; older daemons can still serve existing operations.
 The initial attendance check and the withdrawal check both reach the backend, so
@@ -135,7 +137,8 @@ each has a 30-second timeout to accommodate a remote PostgreSQL store. Set
 answer is waited out, but a missing member or anything other than registered,
 `attended_push` coverage still refuses to arm. If
 the pending intent disappears, the watch checks the existing backend read-only
-for the matching detach record. On PostgreSQL it uses one read-only transaction
+for the matching detach record, still ending on producer exit or the `--window`
+deadline while it waits. On PostgreSQL it uses one read-only transaction
 against the selected schema; it never creates the schema or retries against
 `public`. Missing or timed-out proof ends the task with
 an error, not a successful detach. Explicit detach is authoritative. Never

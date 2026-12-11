@@ -1847,6 +1847,80 @@ fn member_check_verdict(
     }
 }
 
+/// Classify one `check_push_member_v1` round trip (connect included). An outer `Err` ends the
+/// watch at once: the daemon is gone (the member is pinned to its instance, so it can never be
+/// confirmed again), cannot speak this verb, or broke the protocol. A daemon error response or a
+/// transport failure is `Unconfirmed`, which the grace period bounds.
+#[cfg(any(windows, test))]
+fn classify_member_check(
+    result: std::result::Result<Response, crate::daemon::DaemonError>,
+) -> Result<MemberCheck> {
+    use crate::daemon::DaemonError;
+    match result {
+        Ok(Response::PushMemberChecked { current }) => Ok(MemberCheck::Answered(current)),
+        Ok(Response::Error { code, message, .. }) => {
+            Ok(MemberCheck::Unconfirmed(anyhow!("{code}: {message}")))
+        }
+        Ok(other) => Err(anyhow!(
+            "unexpected response while checking the original push member: {other:?}"
+        )),
+        Err(
+            error @ (DaemonError::NotRunning(_)
+            | DaemonError::Incompatible(_)
+            | DaemonError::Unsupported { .. }),
+        ) => Err(anyhow!(error).context("daemon can no longer confirm the original push member")),
+        Err(error) => Ok(MemberCheck::Unconfirmed(anyhow!(error))),
+    }
+}
+
+/// How often a pending withdrawal proof also checks producer exit and the `--window` deadline.
+#[cfg(any(windows, test))]
+const WATCH_WITHDRAWAL_POLL: Duration = Duration::from_secs(1);
+
+/// After the local intent vanished, wait for the durable withdrawal record without going blind:
+/// producer exit and the `--window` deadline still end the watch while a slow backend answers.
+/// Only a tombstone at or after the arming intent proves withdrawal; anything else is an error.
+#[cfg(any(windows, test))]
+async fn await_withdrawal_proof<F>(
+    proof: F,
+    timeout: Duration,
+    window_end: Option<tokio::time::Instant>,
+    armed_at_ms: i64,
+    address: &str,
+    mut producer_exited: impl FnMut() -> Result<bool>,
+) -> Result<&'static str>
+where
+    F: std::future::Future<Output = Result<Option<crate::model::DetachTombstone>>>,
+{
+    let proof_deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(proof);
+    loop {
+        let poll_at = (tokio::time::Instant::now() + WATCH_WITHDRAWAL_POLL).min(proof_deadline);
+        tokio::select! {
+            tombstone = &mut proof => {
+                anyhow::ensure!(
+                    tombstone?.is_some_and(|t| t.at_ms >= armed_at_ms),
+                    "bridge-watch intent disappeared without a durable withdrawal for {address}"
+                );
+                return Ok("binding_changed");
+            }
+            () = tokio::time::sleep_until(poll_at) => {}
+        }
+        if producer_exited()? {
+            return Ok("producer_exited");
+        }
+        let now = tokio::time::Instant::now();
+        if window_end.is_some_and(|end| now >= end) {
+            return Ok("window_ended");
+        }
+        anyhow::ensure!(
+            now < proof_deadline,
+            "timed out after {}s verifying durable bridge-watch withdrawal",
+            timeout.as_secs()
+        );
+    }
+}
+
 #[cfg(windows)]
 async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     use crate::station_intent::{IntentId, IntentStore};
@@ -1911,22 +1985,19 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         let Some(current) = store.load_if_present(&id)? else {
             // Explicit detach deletes a pending record rather than tombstoning it locally.
             // A missing file by itself is not evidence that the binding was withdrawn.
-            let tombstone = tokio::time::timeout(
-                backend_proof_timeout,
+            break await_withdrawal_proof(
                 crate::profiles::read_withdrawal_proof(&profile, db_override, &session, address),
+                backend_proof_timeout,
+                deadline.map(tokio::time::Instant::from_std),
+                initial.created_at_ms,
+                address,
+                || {
+                    watch
+                        .wait_until(Instant::now())
+                        .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))
+                },
             )
-            .await
-            .with_context(|| {
-                format!(
-                    "timed out after {}s verifying durable bridge-watch withdrawal",
-                    backend_proof_timeout.as_secs()
-                )
-            })??;
-            anyhow::ensure!(
-                tombstone.is_some_and(|t| t.at_ms >= initial.created_at_ms),
-                "bridge-watch intent disappeared without a durable withdrawal for {address}"
-            );
-            break "binding_changed";
+            .await?;
         };
         // Reconciliation rewrites evidence and the CC watermark without changing
         // the generation. Neither withdraws the original producer authorization.
@@ -2045,13 +2116,19 @@ fn watch_started_after_reload(
     }
 }
 
-/// Outer `Err` is fatal (the daemon cannot answer this verb at all); every other failure to obtain
-/// an answer is `MemberCheck::Unconfirmed` so the caller can bound it by a grace period.
+/// Outer `Err` is fatal; see [`classify_member_check`] for which failures are only `Unconfirmed`.
 #[cfg(windows)]
 async fn check_push_member(member: &MemberStatus) -> Result<MemberCheck> {
-    let (mut client, cap) = match connect_existing_with_cap(&member.store_key).await {
+    let connected = async {
+        let paths = crate::daemon::DaemonPaths::current()?;
+        let cap = crate::daemon::read_cap_file(&paths.cap_path)?;
+        let client = crate::daemon::connect_existing(&member.store_key).await?;
+        Ok::<_, crate::daemon::DaemonError>((client, cap))
+    }
+    .await;
+    let (mut client, cap) = match connected {
         Ok(connected) => connected,
-        Err(error) => return Ok(MemberCheck::Unconfirmed(anyhow!(error))),
+        Err(error) => return classify_member_check(Err(error)),
     };
     anyhow::ensure!(
         client.ack.supports_check_push_member(),
@@ -2067,16 +2144,7 @@ async fn check_push_member(member: &MemberStatus) -> Result<MemberCheck> {
             proof: cap.admin_cap,
         })
         .await;
-    Ok(match response {
-        Ok(Response::PushMemberChecked { current }) => MemberCheck::Answered(current),
-        Ok(Response::Error { code, message, .. }) => {
-            MemberCheck::Unconfirmed(anyhow!("{code}: {message}"))
-        }
-        Ok(_) => MemberCheck::Unconfirmed(anyhow!(
-            "unexpected response while checking the original push member"
-        )),
-        Err(error) => MemberCheck::Unconfirmed(anyhow!(error)),
-    })
+    classify_member_check(response)
 }
 
 fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
@@ -5749,6 +5817,150 @@ mod tests {
         let mut confirmed = at;
         assert!(
             !member_check_verdict(MemberCheck::Answered(false), at, &mut confirmed, grace).unwrap()
+        );
+    }
+
+    #[test]
+    fn watch_member_check_classifies_definitive_failures_as_fatal() {
+        use crate::daemon::DaemonError;
+        assert!(matches!(
+            classify_member_check(Ok(Response::PushMemberChecked { current: true })).unwrap(),
+            MemberCheck::Answered(true)
+        ));
+        assert!(matches!(
+            classify_member_check(Ok(Response::PushMemberChecked { current: false })).unwrap(),
+            MemberCheck::Answered(false)
+        ));
+
+        // Transient: a daemon error response or a busy/broken transport stays inside the grace.
+        for transient in [
+            Ok(Response::Error {
+                code: "busy".to_string(),
+                message: "try again".to_string(),
+                needs_attach_reason: None,
+            }),
+            Err(DaemonError::Timeout("pipe stayed busy".to_string())),
+            Err(DaemonError::Io {
+                action: "reading daemon response",
+                source: std::io::Error::other("broken pipe"),
+            }),
+        ] {
+            assert!(matches!(
+                classify_member_check(transient).unwrap(),
+                MemberCheck::Unconfirmed(_)
+            ));
+        }
+
+        // Definitive: a gone daemon can never confirm its pinned member again, and an unexpected
+        // response or missing verb is a protocol failure, not silence.
+        for (fatal, expected) in [
+            (
+                Err(DaemonError::NotRunning(
+                    "endpoint does not exist".to_string(),
+                )),
+                "endpoint does not exist",
+            ),
+            (
+                Err(DaemonError::Unsupported {
+                    capability: "check_push_member_v1",
+                    message: "too old".to_string(),
+                }),
+                "too old",
+            ),
+            (Ok(Response::Timeout), "unexpected response"),
+        ] {
+            let error = classify_member_check(fatal).expect_err("must end the watch");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_withdrawal_proof_keeps_watching_producer_and_window() {
+        let timeout = Duration::from_secs(600);
+        let armed_at_ms = 1_000;
+        let tombstone = |at_ms| crate::model::DetachTombstone {
+            session_id: "s".to_string(),
+            address: "agent:a".to_string(),
+            reason: "detach".to_string(),
+            at_ms,
+        };
+
+        // A slow but valid proof is waited out.
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(Some(tombstone(armed_at_ms)))
+        };
+        let outcome =
+            await_withdrawal_proof(slow, timeout, None, armed_at_ms, "agent:a", || Ok(false))
+                .await
+                .unwrap();
+        assert_eq!(outcome, "binding_changed");
+
+        // A stale or missing tombstone is not withdrawal.
+        for answer in [Some(tombstone(armed_at_ms - 1)), None] {
+            let proof = async { Ok(answer) };
+            let error =
+                await_withdrawal_proof(proof, timeout, None, armed_at_ms, "agent:a", || Ok(false))
+                    .await
+                    .expect_err("no durable withdrawal");
+            assert!(format!("{error:#}").contains("without a durable withdrawal"));
+        }
+
+        // A hung proof does not blind the watch to producer exit or the window.
+        let start = tokio::time::Instant::now();
+        let mut polls = 0;
+        let outcome = await_withdrawal_proof(
+            std::future::pending(),
+            timeout,
+            None,
+            armed_at_ms,
+            "agent:a",
+            || {
+                polls += 1;
+                Ok(polls == 3)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, "producer_exited");
+        assert!(
+            start.elapsed() <= Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let start = tokio::time::Instant::now();
+        let outcome = await_withdrawal_proof(
+            std::future::pending(),
+            timeout,
+            Some(start + Duration::from_secs(10)),
+            armed_at_ms,
+            "agent:a",
+            || Ok(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, "window_ended");
+        assert!(
+            start.elapsed() <= Duration::from_secs(11),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // With nothing else ending the watch, the proof deadline still fails closed.
+        let error = await_withdrawal_proof(
+            std::future::pending(),
+            Duration::from_secs(30),
+            None,
+            armed_at_ms,
+            "agent:a",
+            || Ok(false),
+        )
+        .await
+        .expect_err("an unanswered withdrawal proof is an error");
+        assert!(
+            format!("{error:#}").contains("timed out after 30s"),
+            "{error:#}"
         );
     }
 
