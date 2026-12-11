@@ -1761,7 +1761,7 @@ const WATCH_BACKEND_PROOF_TIMEOUT_ENV: &str = "TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_
 #[cfg(any(windows, test))]
 const MAX_WATCH_BACKEND_PROOF_TIMEOUT_SECS: u64 = 600;
 /// Deadline for one daemon-memory `check_push_member_v1` round trip.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const WATCH_MEMBER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the periodic member check may stay unanswered (timeout or IPC failure) before the
 /// watch ends. A definitive "not current" answer ends the watch immediately regardless.
