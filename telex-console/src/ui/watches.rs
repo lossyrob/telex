@@ -49,9 +49,18 @@ fn render_list(f: &mut Frame, area: Rect, st: &AppState) {
     } else {
         ""
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title(&format!(" watcher installations{removed} "), true));
+    // Ages in the detail pane are relative to this snapshot time, so show it.
+    let mut freshness = String::new();
+    if st.watches_loaded {
+        freshness.push_str(&format!(" · as of {}", theme::hms(st.watches_at_ms)));
+    }
+    if st.watches_refreshing {
+        freshness.push_str(" · refreshing…");
+    }
+    let block = Block::default().borders(Borders::ALL).title(title(
+        &format!(" watcher installations{removed}{freshness} "),
+        true,
+    ));
     let rows = st.visible_watch_rows();
     if rows.is_empty() {
         let text = if !st.watches_loaded {
@@ -279,7 +288,7 @@ fn source_lines(snap: &WatcherSnapshot, now_ms: i64) -> Vec<Line<'static>> {
         RuntimeState::NotRunning => {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "No owning runtime answered on this registry's local management endpoint, so its watches cannot be listed. The console never opens the registry itself.",
+                "No owning runtime answered on this registry's local management endpoint, so its watches cannot be listed. The console never opens the registry database itself.",
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -441,7 +450,7 @@ fn watch_lines(st: &AppState, snap: &WatcherSnapshot, w: &WatchInfo) -> Vec<Line
             ),
             Style::default().fg(Color::Red),
         ));
-        push_excerpt(&mut lines, failure.stderr_excerpt.as_deref());
+        push_excerpt(&mut lines, failure.stderr_excerpt.as_deref(), st.watch_zoom);
     }
 
     lines.push(Line::raw(""));
@@ -462,7 +471,7 @@ fn watch_lines(st: &AppState, snap: &WatcherSnapshot, w: &WatchInfo) -> Vec<Line
                             (Some(s), Some(e)) if e >= s => theme::duration((e - s) as u64),
                             _ => "…".into(),
                         };
-                        let outcome = a.outcome.clone().unwrap_or_else(|| "?".into());
+                        let outcome = sanitize(a.outcome.as_deref().unwrap_or("?"));
                         let color = match outcome.as_str() {
                             "failed" | "interrupted" => Color::Red,
                             "accepted" | "idle" => Color::Green,
@@ -472,7 +481,7 @@ fn watch_lines(st: &AppState, snap: &WatcherSnapshot, w: &WatchInfo) -> Vec<Line
                         let category = a
                             .diagnostic_category
                             .as_deref()
-                            .map(|c| format!("  {c}"))
+                            .map(|c| format!("  {}", sanitize(c)))
                             .unwrap_or_default();
                         lines.push(Line::from(vec![
                             Span::styled(format!("{at} "), Style::default().fg(Color::DarkGray)),
@@ -506,21 +515,28 @@ fn dim(text: &str) -> Line<'static> {
     ))
 }
 
-fn push_excerpt(lines: &mut Vec<Line<'static>>, excerpt: Option<&str>) {
+/// The Watcher keeps the *tail* of stderr (where the real error usually is), so show the
+/// last lines; zoom shows the whole (already size-capped) excerpt.
+fn push_excerpt(lines: &mut Vec<Line<'static>>, excerpt: Option<&str>, full: bool) {
     let Some(text) = excerpt.filter(|t| !t.trim().is_empty()) else {
         return;
     };
     let all: Vec<&str> = text.lines().collect();
-    for line in all.iter().take(STDERR_LINES) {
+    let skip = if full {
+        0
+    } else {
+        all.len().saturating_sub(STDERR_LINES)
+    };
+    if skip > 0 {
+        lines.push(dim(&format!(
+            "  │ … {skip} earlier line{} (Enter to zoom)",
+            if skip == 1 { "" } else { "s" }
+        )));
+    }
+    for line in &all[skip..] {
         lines.push(Line::from(Span::styled(
             format!("  │ {}", sanitize(line)),
             Style::default().fg(Color::Gray),
-        )));
-    }
-    if all.len() > STDERR_LINES {
-        lines.push(dim(&format!(
-            "  │ … {} more lines",
-            all.len() - STDERR_LINES
         )));
     }
 }

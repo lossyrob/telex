@@ -80,13 +80,21 @@ fn render_header(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState) {
             st.backend_name, st.backend_kind
         )),
         Span::styled(live_txt, Style::default().fg(live_color)),
-        Span::raw(format!(
-            "{filter_txt} │ msgs:{} addrs:{} watches:{} │ {}",
-            st.feed.len(),
-            st.addresses.len(),
-            st.watch_count(),
-            theme::tz_label()
-        )),
+        Span::raw(if st.view == View::Watches {
+            // Only shown here: the watch list is refreshed only while this view is open.
+            format!(
+                "{filter_txt} │ watches:{} │ {}",
+                st.watch_count(),
+                theme::tz_label()
+            )
+        } else {
+            format!(
+                "{filter_txt} │ msgs:{} addrs:{} │ {}",
+                st.feed.len(),
+                st.addresses.len(),
+                theme::tz_label()
+            )
+        }),
     ];
     if let Some(err) = &st.status {
         spans.push(Span::styled(
@@ -287,6 +295,30 @@ mod tests {
         assert!(out.contains("detector-degraded"));
         assert!(out.contains("gh: API rate limit[31m exceeded"));
         assert!(out.contains("(loading…)"));
+    }
+
+    #[test]
+    fn watch_detail_shows_stderr_tail_and_zoom_shows_all_of_it() {
+        let mut snaps = watcher_snapshots();
+        let failure = snaps[0].watches[0].latest_failure.as_mut().unwrap();
+        let excerpt: Vec<String> = (1..=12).map(|n| format!("stderr line {n:02}")).collect();
+        failure.stderr_excerpt = Some(excerpt.join("\n"));
+        let mut st = state();
+        st.view = View::Watches;
+        st.apply_watches(snaps, 0);
+        st.watch_sel = 1;
+
+        let out = render_to_string(140, 40, &st);
+        assert!(out.contains("… 4 earlier lines"), "{out}");
+        assert!(!out.contains("stderr line 04"));
+        assert!(out.contains("stderr line 05"));
+        assert!(out.contains("stderr line 12"));
+
+        st.watch_zoom = true;
+        let out = render_to_string(140, 40, &st);
+        assert!(!out.contains("earlier line"));
+        assert!(out.contains("stderr line 01"));
+        assert!(out.contains("stderr line 12"));
     }
 
     #[test]

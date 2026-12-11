@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 use telex_watcher::management::Command;
@@ -98,12 +99,29 @@ pub fn parse_record(bytes: &[u8]) -> Result<InstallationRecord, String> {
     if !registry.is_absolute() {
         return Err("installation record watcherRegistry is not absolute".into());
     }
+    if is_remote_or_device(&registry) {
+        return Err("installation record watcherRegistry is not a local file path".into());
+    }
     let text = |name: &str| value.get(name).and_then(Value::as_str).map(str::to_owned);
     Ok(InstallationRecord {
         registry,
         backend_profile: text("backendProfile"),
         sender: text("sender"),
     })
+}
+
+/// UNC shares and device namespaces are never local Watcher registries; refusing them
+/// keeps a record from steering endpoint resolution onto the network.
+fn is_remote_or_device(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            )
+    )
 }
 
 /// Normalized registry identity for de-duplicating records that share one registry.
@@ -136,7 +154,8 @@ fn scan_records(root: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        // `Path::is_dir` follows symlinks, so linked installation directories count too.
+        .filter(|entry| entry.path().is_dir())
         .map(|entry| entry.path().join(RECORD_FILE))
         .filter(|path| *path != default && path.is_file())
         .collect();
@@ -499,9 +518,47 @@ fn envelope_value(
     })
 }
 
+/// Client-side bound on each management round-trip. The transport's own response
+/// timeout is generous (it serves mutations too); a healthy owner answers these
+/// read-only queries in milliseconds, so a slow answer is reported rather than allowed
+/// to hold up the whole refresh.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Execute one read-only management query, bounded by [`CALL_TIMEOUT`].
+async fn query(registry: PathBuf, command: Command) -> Result<Value, (String, String)> {
+    bounded(CALL_TIMEOUT, async move {
+        envelope_value(transport::execute(&registry, command, None).await)
+    })
+    .await
+}
+
+async fn bounded(
+    limit: Duration,
+    call: impl std::future::Future<Output = Result<Value, (String, String)>>,
+) -> Result<Value, (String, String)> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => result,
+        Err(_) => Err((
+            "timeout".into(),
+            format!(
+                "the owning runtime did not answer within {}s",
+                limit.as_secs_f32()
+            ),
+        )),
+    }
+}
+
 /// Ask one source's running owner for its health and watch list. Never fails: an
 /// unreachable owner becomes [`RuntimeState::NotRunning`].
 pub async fn probe(source: WatcherSource) -> WatcherSnapshot {
+    probe_with(source, query).await
+}
+
+async fn probe_with<F, Fut>(source: WatcherSource, query: F) -> WatcherSnapshot
+where
+    F: Fn(PathBuf, Command) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, (String, String)>>,
+{
     let mut snapshot = WatcherSnapshot {
         runtime: RuntimeState::NotRunning,
         watches: Vec::new(),
@@ -519,7 +576,7 @@ pub async fn probe(source: WatcherSource) -> WatcherSnapshot {
         };
         return snapshot;
     };
-    match envelope_value(transport::execute(&registry, Command::Health, None).await) {
+    match query(registry.clone(), Command::Health).await {
         Ok(value) => snapshot.runtime = RuntimeState::Running(parse_health(&value)),
         Err((code, _)) if code == TransportErrorCode::RuntimeNotRunning.as_str() => {
             return snapshot;
@@ -533,7 +590,7 @@ pub async fn probe(source: WatcherSource) -> WatcherSnapshot {
         include_removed: true,
         include_unsupported: true,
     };
-    match envelope_value(transport::execute(&registry, list, None).await) {
+    match query(registry, list).await {
         Ok(Value::Array(items)) => snapshot.watches = items.iter().map(parse_watch).collect(),
         Ok(_) => snapshot.list_error = Some("unexpected list result".into()),
         Err((code, message)) => snapshot.list_error = Some(format!("{code}: {message}")),
@@ -565,7 +622,7 @@ pub async fn recent_attempts(registry: PathBuf, id: String) -> Result<Vec<Attemp
         id,
         limit: ATTEMPT_LIMIT,
     };
-    match envelope_value(transport::execute(&registry, command, None).await) {
+    match query(registry, command).await {
         Ok(Value::Array(items)) => Ok(items.iter().map(parse_attempt).collect()),
         Ok(_) => Err("unexpected attempts result".into()),
         Err((code, message)) => Err(format!("{code}: {message}")),
@@ -624,6 +681,22 @@ mod tests {
         assert!(parse_record(br#"{"schemaVersion":1}"#)
             .unwrap_err()
             .contains("watcherRegistry"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_record_refuses_network_and_device_registries() {
+        for registry in [
+            r"\\server\share\registry.sqlite",
+            r"\\?\UNC\server\share\registry.sqlite",
+            r"\\.\pipe\registry.sqlite",
+        ] {
+            let body = json!({"schemaVersion": 1, "watcherRegistry": registry}).to_string();
+            let err = parse_record(body.as_bytes()).unwrap_err();
+            assert!(err.contains("not a local file path"), "{registry}: {err}");
+        }
+        let local = json!({"schemaVersion": 1, "watcherRegistry": r"\\?\C:\w\registry.sqlite"});
+        assert!(parse_record(local.to_string().as_bytes()).is_ok());
     }
 
     #[test]
@@ -807,6 +880,211 @@ mod tests {
                 assert!(message.contains("schemaVersion 9"));
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_owner_is_reported_as_timeout_not_waited_on() {
+        let started = std::time::Instant::now();
+        let result = bounded(Duration::from_millis(50), std::future::pending()).await;
+        let (code, message) = result.unwrap_err();
+        assert_eq!(code, "timeout");
+        assert!(message.contains("did not answer"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    // Contract with the Watcher: real evidence types projected by
+    // `presentation::Envelope::from_response` (exactly what `--json` and the management
+    // transport return) must parse into the fields the console renders.
+    mod contract {
+        use super::super::*;
+        use serde_json::json;
+        use telex_watcher::evidence::*;
+        use telex_watcher::management::Response;
+        use telex_watcher::presentation::Envelope;
+        use telex_watcher::protocol_v2::Registration;
+
+        const NOW_MS: i64 = 1_767_225_660_000; // 2026-01-01T00:01:00Z
+
+        fn project(command: &str, response: Response) -> Result<Value, (String, String)> {
+            envelope_value(Ok(Envelope::from_response(
+                command, &response, None, NOW_MS,
+            )))
+        }
+
+        fn runtime_health() -> RuntimeHealth {
+            let corpus: Value = serde_json::from_str(include_str!(
+                "../../telex-watcher/tests/fixtures/evidence-v2.json"
+            ))
+            .unwrap();
+            let mut health: RuntimeHealth =
+                serde_json::from_value(corpus["runtime"].clone()).unwrap();
+            health.pid = 4242;
+            health.heartbeat_at = "2026-01-01T00:00:59.000Z".into();
+            health
+        }
+
+        fn watch() -> Watch {
+            Watch {
+                schema_version: 2,
+                id: "pr-296".into(),
+                registration: Some(Registration {
+                    schema_version: 2,
+                    id: "pr-296".into(),
+                    command: vec!["pwsh".into(), "-File".into(), "secret-arg".into()],
+                    interval_seconds: 60,
+                    timeout_seconds: 90,
+                    backend_profile: "local".into(),
+                    sender: "watcher:fixture".into(),
+                    target: "agent:impl".into(),
+                    attention: "next-checkpoint".into(),
+                    requires_disposition: true,
+                    working_directory: std::env::current_dir().unwrap(),
+                    environment_allowlist: vec!["GH_TOKEN".into()],
+                    parameters: json!({"token": "secret-parameter"}),
+                    initial_state: json!({}),
+                }),
+                registration_revision: 3,
+                lifecycle: Lifecycle::Active,
+                eligibility: Eligibility::Eligible,
+                health: Health::Degraded,
+                blocked_reason: None,
+                activated_at: "2026-01-01T00:00:00.000Z".into(),
+                last_success_at: Some("2026-01-01T00:00:30.000Z".into()),
+                last_event_at: None,
+                last_attempt_id: Some("attempt-2".into()),
+                running_attempt_id: None,
+                running_cancelled: false,
+                state: json!({"cursor": "secret-state"}),
+                logical_store_id: Some("store".into()),
+                observed_logical_store_id: Some("store".into()),
+                last_allocated_event_sequence: 4,
+                last_committed_event_sequence: 4,
+                pending_operation_id: None,
+                next_due_ms: NOW_MS + 30_000,
+                next_attempt_ms: NOW_MS + 30_000,
+                suppressed_due_count: 0,
+                coalesced_due: false,
+                consecutive_failures: 2,
+                latest_attempt_duration_ms: Some(1_250),
+                diagnostic_category: Some(DiagnosticCategory::DetectorDegraded),
+                latest_failure: Some(AttemptFailure {
+                    attempt_id: "attempt-2".into(),
+                    diagnostic_category: DiagnosticCategory::DetectorDegraded,
+                    stderr_excerpt: Some("gh: rate limited".into()),
+                }),
+                restore_review_required: false,
+                recurrence: Recurrence::default(),
+            }
+        }
+
+        #[tokio::test]
+        async fn running_owner_health_and_watches_parse_from_the_projection() {
+            let source = WatcherSource {
+                labels: vec!["fixture".into()],
+                registry: Some(PathBuf::from("/reg/fixture.sqlite")),
+                records: Vec::new(),
+                backend_profile: None,
+                sender: None,
+                record_error: None,
+            };
+            let snapshot = probe_with(source, |registry, command| async move {
+                assert_eq!(registry, PathBuf::from("/reg/fixture.sqlite"));
+                match command {
+                    Command::Health => project("health", Response::Health(runtime_health())),
+                    Command::List {
+                        include_removed: true,
+                        include_unsupported: true,
+                    } => project("list", Response::Watches(vec![watch()])),
+                    other => panic!("unexpected command {}", other.name()),
+                }
+            })
+            .await;
+
+            let RuntimeState::Running(runtime) = &snapshot.runtime else {
+                panic!("expected running, got {:?}", snapshot.runtime);
+            };
+            assert_eq!(runtime.pid, Some(4242));
+            assert_eq!(runtime.heartbeat_age_ms, Some(1_000));
+            assert!(!runtime.heartbeat_stale);
+            assert!(runtime.status.is_some());
+            assert!(runtime.registry_revision.is_some());
+            assert_eq!(snapshot.list_error, None);
+
+            let [w] = snapshot.watches.as_slice() else {
+                panic!("expected one watch, got {:?}", snapshot.watches);
+            };
+            assert_eq!(w.id, "pr-296");
+            assert_eq!(w.lifecycle, "active");
+            assert_eq!(w.health, "degraded");
+            assert_eq!(w.eligibility.as_deref(), Some("eligible"));
+            assert_eq!(w.target.as_deref(), Some("agent:impl"));
+            assert_eq!(w.sender.as_deref(), Some("watcher:fixture"));
+            assert_eq!(w.backend_profile.as_deref(), Some("local"));
+            assert_eq!(w.executable.as_deref(), Some("pwsh"));
+            assert_eq!(w.argv_length, Some(3));
+            assert_eq!(w.interval_seconds, Some(60));
+            assert_eq!(w.timeout_seconds, Some(90));
+            assert_eq!(w.attention.as_deref(), Some("next-checkpoint"));
+            assert_eq!(w.requires_disposition, Some(true));
+            assert_eq!(w.consecutive_failures, 2);
+            assert_eq!(w.diagnostic_category.as_deref(), Some("detector-degraded"));
+            assert_eq!(
+                w.last_success_at.as_deref(),
+                Some("2026-01-01T00:00:30.000Z")
+            );
+            assert_eq!(w.last_attempt_id.as_deref(), Some("attempt-2"));
+            assert_eq!(w.latest_attempt_duration_ms, Some(1_250));
+            assert_eq!(w.next_due_ms, Some(NOW_MS + 30_000));
+            assert_eq!(w.last_committed_event_sequence, Some(4));
+            let failure = w.latest_failure.as_ref().unwrap();
+            assert_eq!(failure.attempt_id.as_deref(), Some("attempt-2"));
+            assert_eq!(failure.stderr_excerpt.as_deref(), Some("gh: rate limited"));
+            // The projection never carries detector secrets, so neither can the console.
+            let debug = format!("{snapshot:?}");
+            for secret in ["secret-arg", "secret-parameter", "secret-state", "GH_TOKEN"] {
+                assert!(!debug.contains(secret), "{secret} leaked");
+            }
+        }
+
+        #[test]
+        fn attempts_parse_from_the_projection() {
+            let attempt = Attempt {
+                schema_version: 2,
+                id: "attempt-2".into(),
+                watch_id: "pr-296".into(),
+                runtime_id: "runtime".into(),
+                registration_revision: 3,
+                started_at: "2026-01-01T00:00:58.000Z".into(),
+                started_at_ms: NOW_MS - 2_000,
+                finished_at_ms: Some(NOW_MS - 750),
+                command: vec!["pwsh".into()],
+                working_directory: std::env::current_dir().unwrap(),
+                prior_state_hash: "hash".into(),
+                outcome: AttemptOutcome::Failed,
+                diagnostic_category: Some(DiagnosticCategory::Timeout),
+                diagnostic: Some("raw diagnostic".into()),
+                stderr_excerpt: Some("tail".into()),
+                containment: None,
+                state_committed: false,
+            };
+            let Value::Array(items) =
+                project("attempts", Response::Attempts(vec![attempt])).unwrap()
+            else {
+                panic!("attempts must project to an array");
+            };
+            assert_eq!(
+                parse_attempt(&items[0]),
+                AttemptInfo {
+                    id: "attempt-2".into(),
+                    outcome: Some("failed".into()),
+                    started_at_ms: Some(NOW_MS - 2_000),
+                    finished_at_ms: Some(NOW_MS - 750),
+                    diagnostic_category: Some("timeout".into()),
+                    stderr_excerpt: Some("tail".into()),
+                    state_committed: Some(false),
+                }
+            );
         }
     }
 }

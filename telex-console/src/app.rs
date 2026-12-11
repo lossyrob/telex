@@ -178,6 +178,8 @@ pub struct AppState {
     pub watches_loaded: bool,
     /// Wall-clock time (epoch ms) of the latest Watcher refresh; ages are relative to it.
     pub watches_at_ms: i64,
+    /// A Watcher refresh is in flight (the shown snapshot may be about to change).
+    pub watches_refreshing: bool,
     pub watch_sel: usize,
     pub watch_sel_key: Option<WatchRowKey>,
     /// Show removed watches (unresolved tombstones are always shown).
@@ -231,6 +233,7 @@ impl AppState {
             watches: Vec::new(),
             watches_loaded: false,
             watches_at_ms: 0,
+            watches_refreshing: false,
             watch_sel: 0,
             watch_sel_key: None,
             watch_show_removed: false,
@@ -1005,6 +1008,7 @@ pub async fn run(
     state.ensure_detail(&store).await;
 
     loop {
+        state.watches_refreshing = watch_tasks.snap_inflight;
         term.draw(|f| ui::render(f, &state))?;
         // Render computed the reader's content height; clamp the scroll offset so a
         // shrunk message (or a resize) can't leave us parked past the end.

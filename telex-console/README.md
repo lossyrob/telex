@@ -144,7 +144,10 @@ for [installation records](../docs/guide/src/guides/watcher-installation.md): th
 paths). Records that point at the same registry are shown once, labelled with every
 installation name. Add records or registries elsewhere with `--watcher-record` /
 `--watcher-registry`; `--no-watcher-discovery` turns the scan off. A record with an
-unsupported schema, a relative registry path or invalid JSON is listed with its error.
+unsupported schema, a relative or network/device registry path, or invalid JSON is
+listed with its error. A runtime started directly with `telex-watcher run --registry <path>`
+on an ad-hoc registry has no installation record, so it is **not discovered** — pass that
+registry with `--watcher-registry` to see it.
 
 **Layout.** The left pane lists each installation as a header row — `●` running (with
 PID and watch count), `◌` running with a stale heartbeat, `○` not running, `!` error —
@@ -171,8 +174,12 @@ right pane shows the selection:
 | `a` | show / hide removed watches (unresolved tombstones are always shown) |
 | `f` | filter by watch id, notified address, sender or installation name |
 
-The view refreshes every 5 seconds while it is open (and once at startup, for the header's
-`watches:` count). Ages such as `3h ago` are relative to the latest refresh.
+The view refreshes every 5 seconds while it is open (and once at startup); the header's
+`watches:` count is shown only in this view. The list title shows when the snapshot was
+taken (`as of HH:MM:SS`, plus `refreshing…` while a refresh is in flight), and ages such
+as `3h ago` are relative to it. Each management query is bounded to 4 seconds, so one
+wedged runtime is shown with a `timeout` error instead of holding up the others. A
+stderr excerpt shows its last 8 lines (the Watcher keeps the tail); `Enter` shows all of it.
 
 **Read-only contract.** The console uses the Watcher's same-user local management
 transport — the client behind `telex-watcher --registry <path> status|list|attempts` — and
