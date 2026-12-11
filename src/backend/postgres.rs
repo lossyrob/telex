@@ -27,7 +27,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 /// The `schema_setup_changes_bump_the_setup_revision` test fingerprints the code between
 /// `schema-setup` markers to catch a setup change that forgot the bump. The recorded value is a
 /// decimal integer; changing that format needs a `CURRENT_SCHEMA_VERSION` bump.
-const SCHEMA_SETUP_REVISION: i64 = 1;
+const SCHEMA_SETUP_REVISION: i64 = 2;
 const SCHEMA_SETUP_REVISION_KEY: &str = "postgres_schema_setup_revision";
 
 #[derive(Debug)]
@@ -414,7 +414,14 @@ const SCHEMA_UPGRADES: &str = "ALTER TABLE leases ADD COLUMN IF NOT EXISTS lease
         PRIMARY KEY(session_id, address)
      );
      CREATE INDEX IF NOT EXISTS detach_tombstones_session_idx
-        ON detach_tombstones(session_id);";
+        ON detach_tombstones(session_id);
+     CREATE TABLE IF NOT EXISTS station_attendance (
+        address           text PRIMARY KEY,
+        owner_instance_id text NOT NULL,
+        lease_epoch       bigint NOT NULL,
+        inbound           boolean NOT NULL,
+        updated_at_ms     bigint NOT NULL
+     );";
 // schema-setup:end
 
 const MSG_COLS: &str = "id, thread_id, parent_id, from_addr, to_addr, cc, kind, attention, \
@@ -2459,6 +2466,52 @@ impl Backend for PgBackend {
         Ok(())
     }
 
+    async fn record_station_attendance(
+        &self,
+        address: &str,
+        owner_instance_id: &str,
+        lease_epoch: i64,
+        inbound: bool,
+    ) -> Result<bool> {
+        let client = self.client().await?;
+        let now = pg_now_ms(&*client).await?;
+        let written = client
+            .execute(
+                "INSERT INTO station_attendance(
+                    address, owner_instance_id, lease_epoch, inbound, updated_at_ms
+                 )
+                 SELECT l.address, l.owner_instance_id, l.lease_epoch, $4, $5
+                 FROM leases l
+                 WHERE l.address=$1 AND l.owner_instance_id=$2 AND l.lease_epoch=$3
+                 ON CONFLICT(address) DO UPDATE SET
+                    owner_instance_id=excluded.owner_instance_id,
+                    lease_epoch=excluded.lease_epoch,
+                    inbound=excluded.inbound,
+                    updated_at_ms=excluded.updated_at_ms",
+                &[&address, &owner_instance_id, &lease_epoch, &inbound, &now],
+            )
+            .await?;
+        Ok(written > 0)
+    }
+
+    async fn station_attendance(&self, address: &str) -> Result<Option<StationAttendance>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT address, owner_instance_id, lease_epoch, inbound, updated_at_ms
+                 FROM station_attendance WHERE address=$1",
+                &[&address],
+            )
+            .await?;
+        Ok(row.map(|row| StationAttendance {
+            address: row.get(0),
+            owner_instance_id: row.get(1),
+            lease_epoch: row.get(2),
+            inbound: row.get(3),
+            updated_at_ms: row.get(4),
+        }))
+    }
+
     async fn detach_tombstone(
         &self,
         session_id: &str,
@@ -4126,7 +4179,7 @@ mod tests {
                 SCHEMA_SETUP_REVISION,
                 format!("{:016x}", fnv1a64(setup.as_bytes()))
             ),
-            (1, "792823437012cd6c".to_string()),
+            (2, "27c2011c635dd5c5".to_string()),
             "Postgres schema setup changed. If existing stores need the change, bump \
              SCHEMA_SETUP_REVISION; then record the new revision and fingerprint here."
         );

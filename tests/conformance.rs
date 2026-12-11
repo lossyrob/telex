@@ -1903,7 +1903,7 @@ mod postgres_fixture {
                 &cfg,
                 &format!(
                     "INSERT INTO {schema}.telex_schema_meta(key, value)
-                     VALUES ('postgres_schema_setup_revision', '1')"
+                     VALUES ('postgres_schema_setup_revision', '2')"
                 ),
             )
             .await?;
@@ -1966,7 +1966,7 @@ mod postgres_fixture {
         drop_schema_and_role(&cfg, &schema, &role).await;
         let (kept, replaced) = outcome.expect("setup revision ordering");
         assert_eq!(kept, "99");
-        assert_eq!(replaced, "1");
+        assert_eq!(replaced, "2");
     }
 
     /// Stores marked v3 before the setup-revision marker existed can lack objects added since
@@ -2032,7 +2032,7 @@ mod postgres_fixture {
             assert!(row.get::<_, bool>("handoffs"), "{stage}: station_handoffs");
             assert_eq!(
                 row.get::<_, Option<String>>("revision").as_deref(),
-                Some("1"),
+                Some("2"),
                 "{stage}: revision"
             );
             assert_eq!(row.get::<_, i64>("version"), 3, "{stage}: version");

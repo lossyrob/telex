@@ -17,6 +17,16 @@ use telex::model::{now_ms, Attention, DeliveryOutcome, EpochClaimResult, NewMess
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::sync::Barrier;
 
+#[path = "fixtures/attendance_receipts.rs"]
+mod attendance_receipts;
+
+#[tokio::test]
+async fn attendance_receipts_follow_sqlite_lease() {
+    let fixture = TestDaemon::new("receipt-sqlite");
+    let store = fixture.store_key("shared");
+    attendance_receipts::attendance_receipts(&fixture, &fixture, &store, &store).await;
+}
+
 fn assert_needs_attach(response: Response) {
     assert!(
         matches!(response, Response::Error { ref code, .. } if code == proto::ERROR_NEEDS_ATTACH),

@@ -418,6 +418,11 @@ fn verify_cap_bootstrap_evidence(
     Ok(())
 }
 
+/// (store key, address).
+type AttendanceKey = (String, String);
+/// (owner instance id, lease epoch, inbound).
+type PublishedAttendance = (String, i64, bool);
+
 pub struct DaemonState {
     paths: DaemonPaths,
     instance_id: String,
@@ -438,6 +443,8 @@ pub struct DaemonState {
     #[cfg(windows)]
     lifecycle_history: std::sync::OnceLock<lifecycle::History>,
     ended_sessions: Mutex<BTreeMap<SessionKey, EndedSessionRecord>>,
+    /// Last inbound attendance this daemon published per (store, address): (owner, epoch, inbound).
+    attendance_published: Mutex<HashMap<AttendanceKey, PublishedAttendance>>,
     draining: AtomicBool,
     on_deliver: OnDeliverState,
     /// Station-intent reconciliation state: the cached index, the per-scope single-flight guard,
@@ -1119,15 +1126,6 @@ impl DaemonState {
             .filter(|m| m.session_id == session_id && !m.idle)
             .cloned()
             .collect()
-    }
-
-    fn has_address_member(&self, store_key: &str, address: &str) -> bool {
-        self.members.lock().unwrap().values().any(|m| {
-            m.store_key == store_key
-                && m.address == address
-                && !m.idle
-                && m.capability == StationCapability::Bidirectional
-        })
     }
 
     fn note_backlog_for_unattended_address(&self, store_key: &str, address: &str) {
@@ -3267,6 +3265,7 @@ fn new_state(paths: DaemonPaths, instance_id: String, admin_cap: String) -> Daem
         #[cfg(windows)]
         lifecycle_history: std::sync::OnceLock::new(),
         ended_sessions: Mutex::new(BTreeMap::new()),
+        attendance_published: Mutex::new(HashMap::new()),
         draining: AtomicBool::new(false),
         on_deliver: OnDeliverState::default(),
         intents: reconcile::IntentRuntime::default(),
@@ -4546,6 +4545,7 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             }
         }
     }
+    publish_station_attendance(&state, None).await;
 }
 
 fn presence_ended_detail(kind: &str) -> String {
@@ -5395,6 +5395,54 @@ async fn handle_request_with_capabilities(
 /// is aborted rather than reported as a success — see [`commit_armed_proof`].
 #[allow(clippy::too_many_arguments)]
 async fn register_member(
+    state: Arc<DaemonState>,
+    store_key: String,
+    address: String,
+    session_id: String,
+    occupant: String,
+    description: Option<String>,
+    scope: Option<String>,
+    tags: Option<String>,
+    watch_pids: Vec<WatchPidSpec>,
+    replace_watch_pids: bool,
+    recovery: bool,
+    on_deliver: Option<Vec<String>>,
+    replace_on_deliver: bool,
+    on_deliver_wake_on_cc: bool,
+    application_responsibility: Option<String>,
+    capability: Option<StationCapability>,
+    takeover: Option<(String, i64)>,
+) -> Response {
+    let response = register_member_inner(
+        state.clone(),
+        store_key.clone(),
+        address.clone(),
+        session_id,
+        occupant,
+        description,
+        scope,
+        tags,
+        watch_pids,
+        replace_watch_pids,
+        recovery,
+        on_deliver,
+        replace_on_deliver,
+        on_deliver_wake_on_cc,
+        application_responsibility,
+        capability,
+        takeover,
+    )
+    .await;
+    if !matches!(response, Response::Error { .. }) {
+        // Publish promptly so senders attached through other daemons see this attach
+        // without waiting for the next heartbeat pass.
+        publish_station_attendance(&state, Some((&store_key, &address))).await;
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_member_inner(
     state: Arc<DaemonState>,
     store_key: String,
     address: String,
@@ -7622,6 +7670,7 @@ async fn wait_for_message_with_idle_ttl(
                     Some("idle-ttl-reap".to_string()),
                     waiter_pid_for_status,
                 );
+                publish_station_attendance(&state, Some((&store_key, &address))).await;
                 return Response::PresenceEnded;
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -7652,6 +7701,7 @@ async fn wait_for_message_with_idle_ttl(
                     Some("idle-ttl-reap".to_string()),
                     waiter_pid_for_status,
                 );
+                publish_station_attendance(&state, Some((&store_key, &address))).await;
                 return Response::PresenceEnded;
             }
             let duration = match poll_mode.sleep_duration(
@@ -8046,6 +8096,14 @@ async fn send_message(
         }
         Err(e) => return proto::internal(format!("checking destination {to_addr}: {e:#}")),
     }
+    // Sample shared occupancy before committing: a failed lookup must not turn an
+    // accepted send into a retryable error. The recipient may attend through another daemon.
+    let occupied = match receipt_occupied(&state, &backend, &store_key, &to_addr).await {
+        Ok(occupied) => occupied,
+        Err(e) => {
+            return proto::internal(format!("checking destination occupancy {to_addr}: {e:#}"))
+        }
+    };
     let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
@@ -8062,7 +8120,6 @@ async fn send_message(
     }
     state.note_backlog_for_unattended_address(&store_key, &to_addr);
     state.fire_on_deliver_on_commit(&store_key, &row);
-    let occupied = state.has_address_member(&store_key, &to_addr);
     Response::Sent {
         receipt: SentReceipt {
             receipt: if occupied {
@@ -8174,6 +8231,12 @@ async fn reply_message(
     if let Err(e) = backend.ensure_address(&to, None, None, None).await {
         return proto::internal(format!("ensuring reply destination {to}: {e:#}"));
     }
+    let occupied = match receipt_occupied(&state, &backend, &store_key, &to).await {
+        Ok(occupied) => occupied,
+        Err(e) => {
+            return proto::internal(format!("checking reply destination occupancy {to}: {e:#}"))
+        }
+    };
     let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
@@ -8190,7 +8253,6 @@ async fn reply_message(
     }
     state.note_backlog_for_unattended_address(&store_key, &to);
     state.fire_on_deliver_on_commit(&store_key, &row);
-    let occupied = state.has_address_member(&store_key, &to);
     Response::Sent {
         receipt: SentReceipt {
             receipt: if occupied {
@@ -8207,6 +8269,105 @@ async fn reply_message(
             requires_disposition: None,
             occupied: Some(occupied),
         },
+    }
+}
+
+async fn receipt_occupied(
+    state: &DaemonState,
+    backend: &Arc<dyn Backend>,
+    store_key: &str,
+    address: &str,
+) -> anyhow::Result<bool> {
+    if !backend
+        .occupancy(address, liveness_window_secs())
+        .await?
+        .occupied
+    {
+        return Ok(false);
+    }
+    let Some((owner, epoch)) = backend
+        .get_lease(address)
+        .await?
+        .and_then(|lease| Some((lease.owner_instance_id?, lease.lease_epoch?)))
+    else {
+        return Ok(false);
+    };
+    // A local member of the current owner/epoch decides directly, including an idle member
+    // whose lease has not aged out yet and a send-only member.
+    let local: Vec<_> = state
+        .members
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|m| {
+            m.store_key == store_key
+                && m.address == address
+                && m.owner_instance_id == owner
+                && m.lease_epoch == epoch
+        })
+        .map(member_inbound)
+        .collect();
+    if !local.is_empty() {
+        return Ok(local.into_iter().any(|inbound| inbound));
+    }
+    // Otherwise only the owner's published attendance for this exact owner/epoch counts. An
+    // owner that publishes nothing (an older build) stays unverified, not attended.
+    Ok(backend
+        .station_attendance(address)
+        .await?
+        .is_some_and(|a| a.owner_instance_id == owner && a.lease_epoch == epoch && a.inbound))
+}
+
+fn member_inbound(member: &MemberRecord) -> bool {
+    !member.idle && member.capability == StationCapability::Bidirectional
+}
+
+/// Publish this daemon's inbound attendance for each address it attends, or only `only`.
+/// Writes happen when the observed (owner, epoch, inbound) changes and are fenced by the backend
+/// to the current lease owner/epoch.
+async fn publish_station_attendance(state: &Arc<DaemonState>, only: Option<(&str, &str)>) {
+    let mut observed: BTreeMap<AttendanceKey, PublishedAttendance> = BTreeMap::new();
+    for m in state.members.lock().unwrap().values() {
+        if only.is_some_and(|(store_key, address)| m.store_key != store_key || m.address != address)
+        {
+            continue;
+        }
+        let entry = observed
+            .entry((m.store_key.clone(), m.address.clone()))
+            .or_insert_with(|| (m.owner_instance_id.clone(), m.lease_epoch, false));
+        if m.lease_epoch > entry.1 {
+            *entry = (m.owner_instance_id.clone(), m.lease_epoch, false);
+        }
+        if m.lease_epoch == entry.1 && m.owner_instance_id == entry.0 {
+            entry.2 |= member_inbound(m);
+        }
+    }
+    for (key, value) in observed {
+        if state.attendance_published.lock().unwrap().get(&key) == Some(&value) {
+            continue;
+        }
+        let Ok(backend) = state.backend_for(&key.0).await else {
+            continue;
+        };
+        match backend
+            .record_station_attendance(&key.1, &value.0, value.1, value.2)
+            .await
+        {
+            Ok(_) => {
+                state
+                    .attendance_published
+                    .lock()
+                    .unwrap()
+                    .insert(key, value);
+            }
+            Err(e) => state.push_recent_error(
+                "AttendancePublish",
+                format!(
+                    "publishing attendance for {} {} epoch {}: {e:#}",
+                    key.0, key.1, value.1
+                ),
+            ),
+        }
     }
 }
 
@@ -8387,6 +8548,7 @@ mod p3_tests {
             #[cfg(windows)]
             lifecycle_history: std::sync::OnceLock::new(),
             ended_sessions: Mutex::new(BTreeMap::new()),
+            attendance_published: Mutex::new(HashMap::new()),
             draining: AtomicBool::new(false),
             on_deliver: OnDeliverState::default(),
             intents: reconcile::IntentRuntime::default(),
@@ -9482,8 +9644,8 @@ mod p3_tests {
     fn register_member_commits_durable_state_before_it_publishes_the_member() {
         let source = include_str!("daemon.rs");
         let start = source
-            .find("async fn register_member(")
-            .expect("register_member must exist");
+            .find("async fn register_member_inner(")
+            .expect("register_member_inner must exist");
         let body = &source[start..];
         let end = body
             .find("\nasync fn commit_armed_proof")
@@ -15370,6 +15532,7 @@ pub mod test_support {
                 #[cfg(windows)]
                 lifecycle_history: std::sync::OnceLock::new(),
                 ended_sessions: Mutex::new(BTreeMap::new()),
+                attendance_published: Mutex::new(HashMap::new()),
                 draining: AtomicBool::new(false),
                 on_deliver: OnDeliverState::default(),
                 intents: reconcile::IntentRuntime::default(),

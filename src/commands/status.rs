@@ -157,6 +157,9 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         if let Some(binding) = info["session_binding"].as_str() {
             println!("session_binding {binding}");
         }
+        if let Some(note) = info["attendance_note"].as_str() {
+            println!("attendance {note}");
+        }
         if let Some(handoff) = info["last_handoff"].as_object() {
             println!(
                 "last_handoff {} -> {} epoch={} at_ms={}",
@@ -273,12 +276,13 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
     Ok(0)
 }
 
-fn project_attendance(
+pub(super) fn project_attendance(
     info: &mut serde_json::Value,
     occupied: bool,
     lease: Option<&crate::model::LeaseRow>,
     members: &[MemberStatus],
 ) {
+    info["daemon_observation_scope"] = serde_json::json!("local-daemon-selected-store");
     let current = members.iter().find(|m| {
         lease.is_some_and(|l| {
             l.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
@@ -290,6 +294,11 @@ fn project_attendance(
     } else {
         current.map_or("unknown", MemberStatus::session_binding)
     });
+    if occupied && current.is_none() {
+        info["attendance_note"] = serde_json::json!(
+            "durable lease is live; its owner is not visible in this local daemon/store snapshot; remote membership and push health are unknown, not absent"
+        );
+    }
     info["member_missing_live_producer"] = serde_json::json!(current
         .is_some_and(|m| m.push_registered
             && m.push_delivery == crate::daemon_ipc::PushDeliveryHealth::StaleAccepted));
@@ -432,6 +441,28 @@ async fn daemon_detail(ctx: &Ctx) -> Result<Option<DaemonStatus>> {
 mod tests {
     use super::{daemon_members_line, push_intent_notes};
     use serde_json::json;
+
+    #[test]
+    fn remote_lease_does_not_imply_absent_push_attendance() {
+        let mut info = json!({});
+        super::project_attendance(&mut info, true, None, &[]);
+        assert_eq!(
+            info["daemon_observation_scope"],
+            "local-daemon-selected-store"
+        );
+        assert_eq!(info["session_binding"], "unknown");
+        assert!(info["attendance_note"]
+            .as_str()
+            .unwrap()
+            .contains("unknown, not absent"));
+        assert!(info.get("push_registered").is_none());
+        assert!(info.get("station_health").is_none());
+
+        let mut inactive = json!({});
+        super::project_attendance(&mut inactive, false, None, &[]);
+        assert_eq!(inactive["session_binding"], "inactive");
+        assert!(inactive.get("attendance_note").is_none());
+    }
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
