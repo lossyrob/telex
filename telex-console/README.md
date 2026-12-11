@@ -144,8 +144,10 @@ for [installation records](../docs/guide/src/guides/watcher-installation.md): th
 paths). Records that point at the same registry are shown once, labelled with every
 installation name. Add records or registries elsewhere with `--watcher-record` /
 `--watcher-registry`; `--no-watcher-discovery` turns the scan off. A record with an
-unsupported schema, a relative or network/device registry path, or invalid JSON is
-listed with its error. A runtime started directly with `telex-watcher run --registry <path>`
+unsupported schema, a relative registry path, a registry path that is not a drive-letter
+or volume path (UNC shares, `\\?\GLOBALROOT\...`, pipes and other device paths are
+refused; the check is lexical, so a mapped drive or a link to a share is not detected),
+or invalid JSON is listed with its error. A runtime started directly with `telex-watcher run --registry <path>`
 on an ad-hoc registry has no installation record, so it is **not discovered** — pass that
 registry with `--watcher-registry` to see it.
 
@@ -178,7 +180,10 @@ The view refreshes every 5 seconds while it is open (and once at startup); the h
 `watches:` count is shown only in this view. The list title shows when the snapshot was
 taken (`as of HH:MM:SS`, plus `refreshing…` while a refresh is in flight), and ages such
 as `3h ago` are relative to it. Each management query is bounded to 4 seconds, so one
-wedged runtime is shown with a `timeout` error instead of holding up the others. A
+wedged runtime is shown with a `client-timeout` error instead of holding up the others.
+The owner may still be running a query the console gave up on (holding one of its
+limited client slots), so the console sends nothing more to that registry until the
+abandoned query resolves. A
 stderr excerpt shows its last 8 lines (the Watcher keeps the tail); `Enter` shows all of it.
 
 **Read-only contract.** The console uses the Watcher's same-user local management

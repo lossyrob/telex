@@ -110,18 +110,40 @@ pub fn parse_record(bytes: &[u8]) -> Result<InstallationRecord, String> {
     })
 }
 
-/// UNC shares and device namespaces are never local Watcher registries; refusing them
-/// keeps a record from steering endpoint resolution onto the network.
+/// Installation records are small; a larger file is not one.
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+fn read_record(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read installation record: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read installation record: {e}"))?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(format!(
+            "installation record is larger than {} KiB",
+            MAX_RECORD_BYTES / 1024
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Only drive-letter and volume-GUID paths are local Watcher registries. Everything else
+/// a Windows prefix can name (UNC shares, `\\?\GLOBALROOT\...`, pipes, other device
+/// namespaces) is refused, so a record cannot steer endpoint resolution onto the network.
+/// The check is lexical: a mapped drive or a link to a share is not detected.
 fn is_remote_or_device(path: &Path) -> bool {
     use std::path::{Component, Prefix};
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(
-                prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
-            )
-    )
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+            Prefix::Verbatim(volume) => !volume.to_string_lossy().starts_with("Volume{"),
+            _ => true,
+        },
+        _ => false,
+    }
 }
 
 /// Normalized registry identity for de-duplicating records that share one registry.
@@ -203,10 +225,7 @@ pub fn discover(cfg: &Discovery) -> Vec<WatcherSource> {
             continue;
         }
         let label = dir_label(&path);
-        let source = match std::fs::read(&path)
-            .map_err(|e| format!("cannot read installation record: {e}"))
-            .and_then(|bytes| parse_record(&bytes))
-        {
+        let source = match read_record(&path).and_then(|bytes| parse_record(&bytes)) {
             Ok(record) => WatcherSource {
                 labels: vec![label],
                 registry: Some(record.registry),
@@ -524,27 +543,92 @@ fn envelope_value(
 /// to hold up the whole refresh.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(4);
 
+type QueryResult = Result<Value, (String, String)>;
+
+/// Registries with a timed-out query still outstanding at the owner.
+///
+/// Giving up on the client side does not free the owner: it keeps running an admitted
+/// command (and holding one of its bounded client slots) until its own execute and write
+/// deadlines pass. So a timed-out call keeps running in the background, and no new query
+/// is sent to that registry until it resolves; this console holds at most one abandoned
+/// slot per registry.
+#[derive(Clone, Default)]
+struct Abandoned(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl Abandoned {
+    fn contains(&self, key: &str) -> bool {
+        self.0.lock().is_ok_and(|set| set.contains(key))
+    }
+
+    fn set(&self, key: &str, outstanding: bool) {
+        if let Ok(mut set) = self.0.lock() {
+            if outstanding {
+                set.insert(key.to_owned());
+            } else {
+                set.remove(key);
+            }
+        }
+    }
+}
+
+fn abandoned() -> &'static Abandoned {
+    static ABANDONED: std::sync::OnceLock<Abandoned> = std::sync::OnceLock::new();
+    ABANDONED.get_or_init(Abandoned::default)
+}
+
 /// Execute one read-only management query, bounded by [`CALL_TIMEOUT`].
-async fn query(registry: PathBuf, command: Command) -> Result<Value, (String, String)> {
-    bounded(CALL_TIMEOUT, async move {
+async fn query(registry: PathBuf, command: Command) -> QueryResult {
+    let key = registry_key(&registry);
+    guarded(abandoned(), key, CALL_TIMEOUT, move || async move {
         envelope_value(transport::execute(&registry, command, None).await)
     })
     .await
 }
 
-async fn bounded(
+/// Run `call` (only if no earlier call to `key` is still outstanding) and wait up to
+/// `limit` for it. On timeout the call keeps running in a task that clears `key` once
+/// it resolves.
+async fn guarded<F, Fut>(
+    abandoned: &Abandoned,
+    key: String,
     limit: Duration,
-    call: impl std::future::Future<Output = Result<Value, (String, String)>>,
-) -> Result<Value, (String, String)> {
-    match tokio::time::timeout(limit, call).await {
-        Ok(result) => result,
-        Err(_) => Err((
-            "timeout".into(),
-            format!(
-                "the owning runtime did not answer within {}s",
-                limit.as_secs_f32()
-            ),
+    call: F,
+) -> QueryResult
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = QueryResult> + Send + 'static,
+{
+    if abandoned.contains(&key) {
+        return Err((
+            "client-timeout".into(),
+            "An earlier query to this runtime timed out and is still running at the owner; \
+             the console will ask again once it resolves."
+                .into(),
+        ));
+    }
+    let mut task = tokio::spawn(call());
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err((
+            "client-error".into(),
+            "the management query task failed".into(),
         )),
+        Err(_) => {
+            abandoned.set(&key, true);
+            let abandoned = abandoned.clone();
+            tokio::spawn(async move {
+                let _ = task.await;
+                abandoned.set(&key, false);
+            });
+            Err((
+                "client-timeout".into(),
+                format!(
+                    "The owning runtime did not answer within {}s; the query may still be \
+                     running there.",
+                    limit.as_secs_f32()
+                ),
+            ))
+        }
     }
 }
 
@@ -690,13 +774,21 @@ mod tests {
             r"\\server\share\registry.sqlite",
             r"\\?\UNC\server\share\registry.sqlite",
             r"\\.\pipe\registry.sqlite",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\registry.sqlite",
+            r"\\?\pipe\registry.sqlite",
         ] {
             let body = json!({"schemaVersion": 1, "watcherRegistry": registry}).to_string();
             let err = parse_record(body.as_bytes()).unwrap_err();
             assert!(err.contains("not a local file path"), "{registry}: {err}");
         }
-        let local = json!({"schemaVersion": 1, "watcherRegistry": r"\\?\C:\w\registry.sqlite"});
-        assert!(parse_record(local.to_string().as_bytes()).is_ok());
+        for registry in [
+            r"C:\w\registry.sqlite",
+            r"\\?\C:\w\registry.sqlite",
+            r"\\?\Volume{0b6c4a4e-0000-0000-0000-100000000000}\w\registry.sqlite",
+        ] {
+            let body = json!({"schemaVersion": 1, "watcherRegistry": registry}).to_string();
+            assert!(parse_record(body.as_bytes()).is_ok(), "{registry}");
+        }
     }
 
     #[test]
@@ -884,13 +976,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slow_owner_is_reported_as_timeout_not_waited_on() {
+    async fn timed_out_query_blocks_further_queries_until_it_resolves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let abandoned = Abandoned::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let limit = Duration::from_millis(50);
+
+        // A wedged owner: the call does not finish within the limit.
+        let counter = calls.clone();
         let started = std::time::Instant::now();
-        let result = bounded(Duration::from_millis(50), std::future::pending()).await;
-        let (code, message) = result.unwrap_err();
-        assert_eq!(code, "timeout");
-        assert!(message.contains("did not answer"));
+        let (code, message) = guarded(&abandoned, "reg".into(), limit, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _ = released.await;
+                Ok(Value::Null)
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(code, "client-timeout");
+        assert!(message.contains("did not answer"), "{message}");
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        // While it is still outstanding, no second query is issued to that registry...
+        let counter = calls.clone();
+        let (code, message) = guarded(&abandoned, "reg".into(), limit, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Value::Null) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(code, "client-timeout");
+        assert!(message.contains("still running"), "{message}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // ...but other registries are unaffected.
+        assert!(guarded(&abandoned, "other".into(), limit, || async {
+            Ok(Value::Null)
+        })
+        .await
+        .is_ok());
+
+        // Once the abandoned call resolves, the registry is queried again.
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while abandoned.contains("reg") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let counter = calls.clone();
+        let result = guarded(&abandoned, "reg".into(), limit, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!("ok")) }
+        })
+        .await;
+        assert_eq!(result.unwrap(), json!("ok"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn oversized_record_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("installation.json");
+        std::fs::write(&path, vec![b' '; MAX_RECORD_BYTES as usize + 1]).unwrap();
+        assert!(read_record(&path).unwrap_err().contains("larger than"));
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(read_record(&path).unwrap(), b"{}");
     }
 
     // Contract with the Watcher: real evidence types projected by
