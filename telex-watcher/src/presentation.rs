@@ -450,6 +450,7 @@ fn membership_reason(reason: &MembershipLossReason) -> &'static str {
         MembershipLossReason::DaemonRestart => "daemon-restart",
         MembershipLossReason::PredicateDeath => "predicate-death",
         MembershipLossReason::Collision => "collision",
+        MembershipLossReason::SessionEnded => "session-ended",
         MembershipLossReason::DeliberateDetach => "deliberate-detach",
         MembershipLossReason::NeedsAttach => "needs-attach",
         MembershipLossReason::OwnerDemoted => "owner-demoted",

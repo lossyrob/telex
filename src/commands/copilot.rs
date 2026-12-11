@@ -111,6 +111,7 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
         CopilotCmd::WatchBridge { for_secs } => {
             watch_bridge(ctx, for_secs.map(Duration::from_secs)).await
         }
+
         CopilotCmd::SessionStart => {
             if cfg!(windows) {
                 let payload = read_stdin_payload();
@@ -1483,6 +1484,13 @@ fn push_exit_for_response(ok: bool, error: Option<&str>) -> i32 {
     }
 }
 
+fn push_fence_exit_code(reason: &str) -> i32 {
+    match reason {
+        "SessionEnd" | "WatchPidDeath" => 2,
+        _ => PUSH_EXIT_PERMANENT,
+    }
+}
+
 /// `telex copilot push --session <id>`: the daemon's registered on-deliver handler.
 /// Reads a message descriptor from stdin, resolves the session's bridge endpoint from the
 /// registry, and hands the message to the in-session bridge over the local pipe/socket.
@@ -1510,10 +1518,10 @@ async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
         }
     };
 
-    // Self-stop honor: if this session was deliberately detached from the delivered-to address, a
-    // durable detach tombstone exists. Refuse to push and return the permanent exit code so the
-    // daemon dead-letters and stops re-pushing — even if an in-flight push races member removal
-    // (the commit-to-helper-exec window; steady-state stop is the daemon dropping the member).
+    // Self-stop honor: if this session has a durable lifecycle fence for the delivered-to address,
+    // refuse to push and return the permanent exit code so the daemon stops this old delivery path
+    // even if an in-flight push races member removal. Explicit SessionEnd may be resumed later, but
+    // an in-flight helper from the ended attendance must not inject a turn.
     // Fail-open on a transient tombstone-query error: the check is defense-in-depth, not the
     // primary stop, so a backend blip must not block all delivery.
     match ctx.backend().await {
@@ -1521,12 +1529,19 @@ async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
             .detach_tombstone(&session, &descriptor.address)
             .await
         {
-            Ok(Some(_)) => {
+            Ok(Some(tombstone)) => {
+                let recovery = if tombstone.reason == "SessionEnd" {
+                    "ended normally; this is not an explicit detach, but verify this same session \
+                     still owns and desires the binding, then resume it explicitly"
+                } else {
+                    "was deliberately detached; do not resume it automatically"
+                };
                 eprintln!(
-                    "telex copilot push: session {session} was deliberately detached from {}; not pushing (message stays durable, read it via `telex inbox`)",
+                    "telex copilot push: session {session} {recovery} for {}; not pushing \
+                     (message stays durable, read it via `telex inbox`)",
                     descriptor.address
                 );
-                return Ok(PUSH_EXIT_PERMANENT);
+                return Ok(push_fence_exit_code(&tombstone.reason));
             }
             Ok(None) => {}
             Err(e) => {
@@ -5164,6 +5179,17 @@ mod tests {
     #[test]
     fn push_attendance_copilot_skill_checks_daemon_and_ownership_before_resume() {
         let doc = render_copilot_skill(None);
+        for required in [
+            "`session_ended` is a recoverable lifecycle outcome",
+            "not a deliberate detach",
+            "generic send/reply/wait cannot resurrect it",
+            "explicitly run `copilot resume`",
+        ] {
+            assert!(
+                doc.contains(required),
+                "Copilot session-end recovery guidance missing {required:?}"
+            );
+        }
         let recovery = doc
             .split_once("**If an already-loaded bridge stops receiving turns:**")
             .expect("guidance for an already-loaded bridge")
@@ -5355,6 +5381,29 @@ mod tests {
         // Other rejections stay transient (retryable).
         assert_eq!(push_exit_for_response(false, Some("bad_json")), 1);
         assert_eq!(push_exit_for_response(false, None), 1);
+    }
+
+    #[test]
+    fn push_lifecycle_fence_exit_preserves_session_end_recovery() {
+        assert_ne!(
+            push_fence_exit_code("SessionEnd"),
+            PUSH_EXIT_PERMANENT,
+            "an explicit resume must be able to retry SessionEnd backlog"
+        );
+        assert_ne!(
+            push_fence_exit_code("WatchPidDeath"),
+            PUSH_EXIT_PERMANENT,
+            "predicate recovery must remain possible"
+        );
+        assert_eq!(
+            push_fence_exit_code("Detach"),
+            PUSH_EXIT_PERMANENT,
+            "explicit detach must not become retryable"
+        );
+        assert_eq!(
+            push_fence_exit_code("ApplicationDetach"),
+            PUSH_EXIT_PERMANENT
+        );
     }
 
     #[test]

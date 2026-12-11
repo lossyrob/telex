@@ -48,6 +48,14 @@ absent and this session has recoverable push intent. Follow it before waiting
 for more messages. The turn-stop guard can also report a stale bridge.
 A queued Telex message cannot initiate this check while the bridge is down.
 
+`session_ended` is a recoverable lifecycle outcome, not a deliberate detach.
+It means the daemon fenced the old attendance and withdrew its durable push intent
+so daemon restart or a generic send/reply/wait cannot resurrect it. If the current
+session is still the same owner, a live bridge has been verified, and the binding
+is still desired and authorized, explicitly run `copilot resume` for its original
+backend, address, and options. Resume clears the lifecycle fence and re-seeds the
+durable intent. Never use this to undo an explicit detach, stop, or handoff.
+
 1. Check `telex --backend <backend> --address <addr> --json status` using the
    original backend (omit `--backend` for implicit SQLite). Confirm from the
    session's prior attachment that this is **your** still-desired push binding;

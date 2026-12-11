@@ -267,6 +267,13 @@ async fn wait_loop<C: WaitConnector>(
                 if needs_attach_reason == Some(NeedsAttachReason::DeliberatelyDetached) {
                     return Err(anyhow!("{code}: {message}"));
                 }
+                if needs_attach_reason == Some(NeedsAttachReason::SessionEnded) {
+                    return Err(anyhow!(
+                        "{code}: {message}. A normal session end is not an explicit detach, but \
+                         waiting will not resurrect it implicitly; verify ownership and \
+                         continued desire, then run `telex copilot resume` for this binding"
+                    ));
+                }
                 // A pending station intent means an attach is mid-flight (or crashed before it
                 // finalized). Re-registering here would race it, and the daemon will not act on a
                 // pending intent anyway, so this is terminal with an actionable message rather

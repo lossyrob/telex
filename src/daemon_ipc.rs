@@ -455,6 +455,9 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedsAttachReason {
     RestartLost,
+    /// Attendance ended through the session lifecycle hook rather than through an explicit detach.
+    /// Recovery is allowed only through an explicit, authorized attach/resume.
+    SessionEnded,
     DeliberatelyDetached,
     /// A `pending` station intent exists for this binding: an attach is mid-flight (or crashed
     /// before finalizing). Explicit attach/resume is the way forward; the daemon will not act on a
@@ -471,6 +474,7 @@ impl NeedsAttachReason {
     fn as_wire_value(&self) -> &str {
         match self {
             Self::RestartLost => "restart_lost",
+            Self::SessionEnded => "session_ended",
             Self::DeliberatelyDetached => "deliberately_detached",
             Self::PushIntentPending => "push_intent_pending",
             Self::PushIntentUnrecoverable => "push_intent_unrecoverable",
@@ -496,6 +500,7 @@ impl<'de> Deserialize<'de> for NeedsAttachReason {
     {
         Ok(match String::deserialize(deserializer)?.as_str() {
             "restart_lost" => Self::RestartLost,
+            "session_ended" => Self::SessionEnded,
             "deliberately_detached" => Self::DeliberatelyDetached,
             "push_intent_pending" => Self::PushIntentPending,
             "push_intent_unrecoverable" => Self::PushIntentUnrecoverable,
