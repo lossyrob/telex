@@ -7,6 +7,7 @@ mod feed;
 mod reader;
 pub mod theme;
 mod thread;
+mod watches;
 
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -43,6 +44,7 @@ pub fn render(f: &mut Frame, st: &AppState) {
     match st.view {
         View::Feed => feed::render(f, chunks[1], st),
         View::Addresses => addresses::render(f, chunks[1], st),
+        View::Watches => watches::render(f, chunks[1], st),
         View::Thread => thread::render(f, chunks[1], st),
         View::Reader => reader::render(f, chunks[1], st),
     }
@@ -53,6 +55,7 @@ fn render_header(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState) {
     let view = match st.view {
         View::Feed => "FEED",
         View::Addresses => "ADDRESSES",
+        View::Watches => "WATCHES",
         View::Thread => "THREAD",
         View::Reader => "READER",
     };
@@ -77,12 +80,21 @@ fn render_header(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState) {
             st.backend_name, st.backend_kind
         )),
         Span::styled(live_txt, Style::default().fg(live_color)),
-        Span::raw(format!(
-            "{filter_txt} │ msgs:{} addrs:{} │ {}",
-            st.feed.len(),
-            st.addresses.len(),
-            theme::tz_label()
-        )),
+        Span::raw(if st.view == View::Watches {
+            // Only shown here: the watch list is refreshed only while this view is open.
+            format!(
+                "{filter_txt} │ watches:{} │ {}",
+                st.watch_count(),
+                theme::tz_label()
+            )
+        } else {
+            format!(
+                "{filter_txt} │ msgs:{} addrs:{} │ {}",
+                st.feed.len(),
+                st.addresses.len(),
+                theme::tz_label()
+            )
+        }),
     ];
     if let Some(err) = &st.status {
         spans.push(Span::styled(
@@ -114,6 +126,10 @@ fn render_footer(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState) {
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
+        Mode::Normal if st.view == View::Watches => Line::from(Span::styled(
+            " q quit · Tab view · f filter · r refresh · a removed · Enter zoom · j/k move · g/G ends · Esc back",
+            Style::default().fg(Color::DarkGray),
+        )),
         Mode::Normal => {
             // Surface the tail state in the key hint, and a prominent resume hint when paused
             // so it's discoverable that new messages are still arriving but auto-scroll is off.
@@ -213,5 +229,103 @@ mod tests {
         assert!(out.contains("impl-215"));
         assert!(out.contains("orch"));
         assert!(out.contains("PR ready"));
+    }
+
+    fn watcher_snapshots() -> Vec<crate::watches::WatcherSnapshot> {
+        use crate::watches::{
+            FailureInfo, RuntimeInfo, RuntimeState, WatchInfo, WatcherSnapshot, WatcherSource,
+        };
+        let source = |label: &str| WatcherSource {
+            labels: vec![label.into()],
+            registry: Some(std::path::PathBuf::from(format!("/reg/{label}.sqlite"))),
+            records: Vec::new(),
+            backend_profile: Some("local".into()),
+            sender: Some(format!("watcher:{label}")),
+            record_error: None,
+        };
+        vec![
+            WatcherSnapshot {
+                source: source("pr-review"),
+                runtime: RuntimeState::Running(RuntimeInfo {
+                    pid: Some(4242),
+                    heartbeat_stale: false,
+                    ..RuntimeInfo::default()
+                }),
+                watches: vec![WatchInfo {
+                    id: "pr-292".into(),
+                    lifecycle: "active".into(),
+                    health: "degraded".into(),
+                    target: Some("agent:impl".into()),
+                    consecutive_failures: 2,
+                    latest_failure: Some(FailureInfo {
+                        attempt_id: Some("attempt-9".into()),
+                        diagnostic_category: Some("detector-degraded".into()),
+                        stderr_excerpt: Some("gh: API rate limit\x1b[31m exceeded".into()),
+                    }),
+                    ..WatchInfo::default()
+                }],
+                list_error: None,
+            },
+            WatcherSnapshot {
+                source: source("idle-install"),
+                runtime: RuntimeState::NotRunning,
+                watches: Vec::new(),
+                list_error: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn watches_view_lists_installations_and_watch_detail() {
+        let mut st = state();
+        st.view = View::Watches;
+        st.apply_watches(watcher_snapshots(), 0);
+        let out = render_to_string(140, 24, &st);
+        assert!(out.contains("WATCHES"));
+        assert!(out.contains("watches:1"));
+        assert!(out.contains("pr-review  running pid 4242 · 1 watch"));
+        assert!(out.contains("pr-292 → agent:impl"));
+        assert!(out.contains("idle-install  not running"));
+        assert!(out.contains("r refresh"));
+
+        // Select the watch: its route and sanitized failure excerpt are shown.
+        st.watch_sel = 1;
+        let out = render_to_string(140, 30, &st);
+        assert!(out.contains("notifies     agent:impl"), "{out}");
+        assert!(out.contains("detector-degraded"));
+        assert!(out.contains("gh: API rate limit[31m exceeded"));
+        assert!(out.contains("(loading…)"));
+    }
+
+    #[test]
+    fn watch_detail_shows_stderr_tail_and_zoom_shows_all_of_it() {
+        let mut snaps = watcher_snapshots();
+        let failure = snaps[0].watches[0].latest_failure.as_mut().unwrap();
+        let excerpt: Vec<String> = (1..=12).map(|n| format!("stderr line {n:02}")).collect();
+        failure.stderr_excerpt = Some(excerpt.join("\n"));
+        let mut st = state();
+        st.view = View::Watches;
+        st.apply_watches(snaps, 0);
+        st.watch_sel = 1;
+
+        let out = render_to_string(140, 40, &st);
+        assert!(out.contains("… 4 earlier lines"), "{out}");
+        assert!(!out.contains("stderr line 04"));
+        assert!(out.contains("stderr line 05"));
+        assert!(out.contains("stderr line 12"));
+
+        st.watch_zoom = true;
+        let out = render_to_string(140, 40, &st);
+        assert!(!out.contains("earlier line"));
+        assert!(out.contains("stderr line 01"));
+        assert!(out.contains("stderr line 12"));
+    }
+
+    #[test]
+    fn watches_view_before_first_refresh_shows_placeholder() {
+        let mut st = state();
+        st.view = View::Watches;
+        let out = render_to_string(100, 12, &st);
+        assert!(out.contains("looking for local Watcher installations"));
     }
 }
