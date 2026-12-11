@@ -115,6 +115,12 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 fn read_record(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    // An explicit `--watcher-record` may name anything; opening a FIFO would block.
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot read installation record: {e}"))?;
+    if !meta.is_file() {
+        return Err("installation record is not a regular file".to_owned());
+    }
     let file =
         std::fs::File::open(path).map_err(|e| format!("cannot read installation record: {e}"))?;
     let mut bytes = Vec::new();
@@ -550,8 +556,9 @@ type QueryResult = Result<Value, (String, String)>;
 /// Giving up on the client side does not free the owner: it keeps running an admitted
 /// command (and holding one of its bounded client slots) until its own execute and write
 /// deadlines pass. So a timed-out call keeps running in the background, and no new query
-/// is sent to that registry until it resolves; this console holds at most one abandoned
-/// slot per registry.
+/// is sent to that registry until it resolves. The check is not atomic with the call, so
+/// concurrent refresh paths (the snapshot and an Attempts load) can each abandon one: a
+/// small fixed number of slots per registry, well below the owner's client limit.
 #[derive(Clone, Default)]
 struct Abandoned(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
 
@@ -1045,6 +1052,9 @@ mod tests {
         assert!(read_record(&path).unwrap_err().contains("larger than"));
         std::fs::write(&path, b"{}").unwrap();
         assert_eq!(read_record(&path).unwrap(), b"{}");
+        assert!(read_record(root.path())
+            .unwrap_err()
+            .contains("not a regular file"));
     }
 
     // Contract with the Watcher: real evidence types projected by
