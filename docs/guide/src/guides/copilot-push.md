@@ -124,10 +124,16 @@ turn hook updates the intent. The old process must be provably gone and the same
 daemon must still own the binding. The watch does not rewrite the intent or
 switch producers once armed. Every five seconds it checks the original
 member and lease epoch in daemon memory. If the daemon demotes the receiver or
-cannot confirm ownership, the watch ends; it does not poll the remote mailbox
+answers that the member is no longer current, the watch ends immediately; if the
+daemon cannot answer at all (each check has a three-second limit), the watch keeps
+retrying and ends only after 30 seconds without confirmation. It does not poll the remote mailbox
 or reclaim the lease. This watch requires daemon IPC 1.6 or later with
 `check_push_member_v1`; older daemons can still serve existing operations.
-Initial attendance and withdrawal checks each have a three-second timeout. If
+The initial attendance check and the withdrawal check both reach the backend, so
+each has a 30-second timeout to accommodate a remote PostgreSQL store. Set
+`TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS` (1 to 600) for a slower backend; a slow
+answer is waited out, but a missing member or anything other than registered,
+`attended_push` coverage still refuses to arm. If
 the pending intent disappears, the watch checks the existing backend read-only
 for the matching detach record. On PostgreSQL it uses one read-only transaction
 against the selected schema; it never creates the schema or retries against
