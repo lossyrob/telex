@@ -225,6 +225,13 @@ pub enum Request {
         from_epoch: i64,
         proof: String,
     },
+    Scheduled {
+        store_key: String,
+        session_id: String,
+        address: String,
+        binding: Option<String>,
+        action: crate::scheduled::Action,
+    },
     Register {
         store_key: String,
         address: String,
@@ -688,6 +695,9 @@ pub enum Response {
     PushMemberChecked {
         current: bool,
     },
+    Scheduled {
+        result: serde_json::Value,
+    },
     Registered {
         lease_epoch: i64,
         owner_instance_id: String,
@@ -932,6 +942,8 @@ pub struct MemberStatus {
     pub inbound_actionable_count: i64,
     #[serde(default)]
     pub station_health: StationHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_check: Option<crate::scheduled::Observation>,
     /// Configured delivery path, separate from whether that path is currently healthy/armed.
     #[serde(default)]
     pub delivery_mode: DeliveryMode,
@@ -1009,6 +1021,9 @@ pub enum WaiterOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StationHealth {
+    AwaitingFirstCheck,
+    AttendedScheduled,
+    ScheduledOverdue,
     Armed,
     RecentlyDelivered,
     #[default]
@@ -1032,6 +1047,7 @@ pub enum StationHealth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
+    Scheduled,
     Push,
     Pull,
     Conflict,
@@ -1224,6 +1240,7 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
     caps.push(CAP_BINDING_LIFETIME.to_string());
     caps.push(CAP_CHECK_PUSH_MEMBER.to_string());
+    caps.push(crate::scheduled::CAPABILITY.to_string());
     caps
 }
 

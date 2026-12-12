@@ -91,6 +91,7 @@ async fn list(ctx: &Ctx, args: AddressListArgs) -> Result<i32> {
             "durable_lease_live": occ.occupied,
             "daemon_member_present": daemon_member.is_some(),
             "daemon_observation_scope": "local-daemon-selected-store",
+            "scheduled_check": daemon_member.and_then(|m| m.scheduled_check.as_ref()),
             "station_health": daemon_member.map(|m| serde_json::json!(m.station_health)),
             "health_detail": daemon_member.and_then(|m| m.health_detail.clone()),
             "pending_unconsumed_count": daemon_member.map(|m| m.pending_unconsumed_count),

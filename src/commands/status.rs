@@ -304,6 +304,7 @@ pub(super) fn project_attendance(
             && m.push_delivery == crate::daemon_ipc::PushDeliveryHealth::StaleAccepted));
     if let Some(m) = current {
         info["station_health"] = serde_json::json!(m.station_health);
+        info["scheduled_check"] = serde_json::json!(m.scheduled_check);
         info["delivery_mode"] = serde_json::json!(m.delivery_mode);
         info["health_detail"] = serde_json::json!(m.health_detail);
         info["pending_unconsumed_count"] = serde_json::json!(m.pending_unconsumed_count);
