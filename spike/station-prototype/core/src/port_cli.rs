@@ -1,6 +1,6 @@
 //! CLI-backed port: Station attends its addresses as an ordinary Telex session
 //! through the `telex` binary (`attach` / `wait` / `ack` / `reply` / dispositions
-//! / `export`). Prototype seam for macOS; see `port.rs` for why.
+//! / `export`). Select with `STATION_PORT=cli`.
 //!
 //! Known gaps versus the Application Client, each surfaced in the UI or design
 //! notes rather than papered over:
@@ -160,6 +160,12 @@ pub fn presence_from_directory(value: &Value) -> (BTreeMap<String, Presence>, BT
         let push = member.and_then(|m| m.get("push_registered")).and_then(Value::as_bool).unwrap_or(false);
         let state = if !occupied {
             "offline"
+        } else if station_health == "scheduled_overdue" {
+            "overdue"
+        } else if station_health == "awaiting_first_check" {
+            "awaiting"
+        } else if station_health == "attended_scheduled" {
+            "scheduled"
         } else if matches!(station_health, "armed" | "recently_delivered" | "attended_push") || live_waiters > 0 || push {
             "listening"
         } else {
@@ -191,12 +197,7 @@ impl TelexPort for CliPort {
     }
 
     fn note(&self) -> Option<String> {
-        Some(
-            "Attending through the telex CLI. On macOS, Telex refuses the Application Client daemon \
-             bootstrap, so exact send reconciliation, human-authored reply metadata and “seen” \
-             receipts are unavailable in this build."
-                .into(),
-        )
+        Some("CLI mode cannot reconcile interrupted sends, tag human replies or send “seen” receipts.".into())
     }
 
     fn store_id(&self) -> String {
@@ -462,5 +463,26 @@ impl TelexPort for CliPort {
         let (presence, pending) = presence_from_directory(&self.directory().await?);
         *self.pending.lock().unwrap() = pending;
         Ok(presence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_presence_is_distinct_from_immediate_delivery() {
+        for (health, occupied, expected) in [
+            ("awaiting_first_check", true, "awaiting"),
+            ("attended_scheduled", true, "scheduled"),
+            ("scheduled_overdue", true, "overdue"),
+            ("attended_scheduled", false, "offline"),
+            ("armed", true, "listening"),
+        ] {
+            let directory = serde_json::json!({
+                "addresses": [{"address": "agent:check", "occupied": occupied, "station_health": health}]
+            });
+            assert_eq!(presence_from_directory(&directory).0["agent:check"].state, expected);
+        }
     }
 }

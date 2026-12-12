@@ -27,6 +27,7 @@ import zipfile
 from release_candidate import (
     Proof, clean_environment, create_private_directory, read_fixture_identity, require,
 )
+import release_bundle
 
 if os.name == "nt":
     import ctypes
@@ -113,13 +114,14 @@ def unpack_archive(archive, destination, target):
     require(len(fields) == 2 and fields[1] == archive.name,
             "archive checksum sidecar must name the exact archive")
     require(fields[0].lower() == sha256(archive), "archive checksum mismatch")
-    expected = {"telex.exe", "telex-watcher.exe", "LICENSE"}
+    expected = {"telex.exe", "telex-watcher.exe", "bundle.json", "LICENSE"}
     with zipfile.ZipFile(archive) as package:
         names = package.namelist()
         require(len(names) == len(set(names)) and set(names) == expected,
-                "Windows x64 archive must contain only telex.exe, telex-watcher.exe and LICENSE")
+                "Windows x64 archive must contain the complete recorded bundle and LICENSE")
         # Read fixed member names, never extract arbitrary archive paths or links.
         contents = {name: package.read(name) for name in expected}
+    release_bundle.verify(contents, target, json.loads(contents["bundle.json"])["build_id"])
     destination.mkdir()
     for name, content in contents.items():
         require(content, f"empty archive member: {name}")

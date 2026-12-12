@@ -1,11 +1,12 @@
 # Install and launch Watcher
 
-Watcher is a separate per-user process with **Windows x86_64 initial support**.
-Linux has automated SQLite/PostgreSQL runtime coverage, not a clean-host
-production-soak claim; macOS fails closed before detector launch. This procedure
+Watcher is a separate per-user process. Telex release bundles install it on
+Windows x64/ARM64, Linux x64 and macOS Apple Silicon/Intel; Unix bundles include
+the matching adjacent process guard. Native SQLite/PostgreSQL runtime coverage is not a clean-host field-soak
+or universal App acceptance claim. This procedure
 creates a discoverable installation record, then starts the ordinary runtime.
-It requires **PowerShell 7.4 or newer on either platform**. It does not install a
-service or restart supervisor. macOS bootstrap remains unsupported.
+It requires **PowerShell 7.4 or newer**. It does not install a service or restart
+supervisor.
 
 An agent reads an operator-supplied absolute record path, or otherwise exactly
 `<config root>/watcher/installation.json`. The config root is `TELEX_HOME` when
@@ -35,13 +36,19 @@ Choose and record the exact trusted binaries before running bootstrap:
   the exact selected versioned executable from `telex --json version --root
   <root>` (`version.install.current_binary`), not the mutable `bin` launcher.
   `copilot stall-detect --help` must succeed for session-group monitoring.
-- Obtain **Watcher** from the Windows x86_64 release archive, or build it
-  from a trusted pinned checkout, and retain its executable
-  outside `target` so subsequent builds cannot replace a running binary. Watcher
-  is included in that Windows archive, but not installed by the single-binary
-  Telex installer. ARM/macOS archives omit Watcher. Record the source/archive
-  commit and build command with your operational evidence.
-- On **Linux**, also retain the executable `watcher_process_guard` from that
+- Read **Watcher** from `version.install.current_watcher` in that same JSON
+  response. It names the verified selected bundle's immutable
+  `versions/<tag>/watcher/telex-watcher(.exe)` path. A null value means no complete
+  bundle, even if a leftover directory exists. Never search PATH or pin an
+  unpublished directory. From published RC3, invoke
+  `telex upgrade --version v0.3.0-rc.4` twice through the installed launcher:
+  the old updater installs only Telex, then the successor completes the bundle.
+  Bootstrap starts only after `current_watcher` is non-null.
+- Alternatively build Watcher from a trusted pinned checkout and retain it
+  outside `target` and outside the Telex versions tree, so later builds cannot
+  replace a running binary. Record the source/archive commit and build command
+  with your operational evidence.
+- On **Linux and macOS**, also retain the executable `watcher_process_guard` from that
   same build in the **same directory** as the retained Watcher. This existing
   containment helper is required to execute detectors. Bootstrap refuses a
   missing/non-executable helper and pins its hash. Do not copy only `telex-watcher`.
@@ -52,7 +59,7 @@ Choose and record the exact trusted binaries before running bootstrap:
   never a member's receive address. Watcher attaches it as send-only when a watch
   is registered; an empty runtime does not establish sender/backend readiness.
 
-A standalone copy of Watcher starts and attaches but cannot run detectors on Linux.
+A standalone copy of Watcher cannot run detectors on Linux or macOS.
 
 For the existing Entra authentication path, **both packages need `entra`**:
 
@@ -141,7 +148,7 @@ The record contains only these fields:
 | `telexBuildId` | Selected Telex's reported build identity. |
 | `watcherSha256` | Hash of the retained Watcher binary. |
 | `verificationToolSha256` | SHA-256 of the owner-only `installation.ps1` beside this record. |
-| `processGuardSha256` | Linux: SHA-256 of the adjacent `watcher_process_guard` executable; Windows: `null` (uses native Job Objects). |
+| `processGuardSha256` | Linux/macOS: SHA-256 of the adjacent `watcher_process_guard` executable; Windows: `null` (uses native Job Objects). |
 
 The record is configuration, not a live-process claim or credential store.
 It does not contain tokens, connection strings, password commands or environment
@@ -300,9 +307,14 @@ state move before registering on the candidate; never copy a live registry or di
 procedure does not infer a registry/state migration. A new empty registry does
 not preserve an old watch's recurrence history.
 
-At upgrade or rollback, retain, copy, verify and swap Watcher and its Linux guard
-as one same-build pair in a separate directory. Preserve the previous pair for
-reversal; never leave a new Watcher beside an old guard or replace a running pair.
+At upgrade or rollback, retain Watcher and its Unix guard as one same-build set.
+Bundled versions already provide separate immutable directories; source copies
+must preserve that adjacency themselves. Never mix a new Watcher with an old
+guard or replace a running member. Telex rollback selects an existing complete
+bundle, or a valid legacy Telex-only version without inventing a Watcher.
+Ordinary bundle-aware `gc` retains both old and new bundles even with `--force`.
+For explicit named cleanup and the **pre-bundle/RC3 gc hazard**, follow the
+[operating guide](operating.md#retain-and-remove-a-bundled-version).
 
 For a forward upgrade that preserves the existing registry, stop its exact owner
 and preserve an owner-only compatible registry snapshot, the old executable(s),

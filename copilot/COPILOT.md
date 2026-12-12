@@ -35,6 +35,56 @@ pull fallback, you launch one prepared wait, process its completion artifacts, a
 explicitly re-arm when needed. Neither path acks for you; record consumption and
 workflow disposition by message id.
 
+**Windows Desktop:** setting up a push station includes starting its `watch-bridge`
+task. Complete the watch step below before reporting the station ready; the
+operator does not need to request a background task separately.
+
+## Recover your bridge on the first turn after an App restart
+
+If you previously attended a push station, check it on your **first available
+turn** after reopening. On Windows, the plugin's `userPromptSubmitted` hook
+adds a recovery instruction to that turn if a provisioned bridge's pipe is
+absent and this session has recoverable push intent. Follow it before waiting
+for more messages. The turn-stop guard can also report a stale bridge.
+A queued Telex message cannot initiate this check while the bridge is down.
+
+`session_ended` is a recoverable lifecycle outcome, not a deliberate detach.
+It means the daemon fenced the old attendance and withdrew its durable push intent
+so daemon restart or a generic send/reply/wait cannot resurrect it. If the current
+session is still the same owner, a live bridge has been verified, and the binding
+is still desired and authorized, explicitly run `copilot resume` for its original
+backend, address, and options. Resume clears the lifecycle fence and re-seeds the
+durable intent. Never use this to undo an explicit detach, stop, or handoff.
+
+1. Check `telex --backend <backend> --address <addr> --json status` using the
+   original backend (omit `--backend` for implicit SQLite). Confirm from the
+   session's prior attachment that this is **your** still-desired push binding;
+   never undo a detach, stop, or handoff. A live lease or `push_registered: true`
+   alongside an exited bridge PID does not mean the bridge is live.
+2. If the bridge is already live, leave it loaded. If the provisioned bridge
+   is stale, **search this recipient session's available and deferred tools for
+   `extensions_reload`**. If available, call it once, with `{}`, in **this
+   session**. It is a host tool, not a shell command; it reloads all extensions
+   in the session. If you already ran `copilot resume`, don't repeat it in place
+   of the reload.
+3. Check for a fresh bridge-ready event or call `telex_bridge_info` if available
+   and confirm the new producer belongs to this session. Recheck daemon and
+   address status as described below. If the bridge is live but your authorized
+   attendance is still missing, run `copilot resume` with the original backend,
+   address and options, then recheck. Confirm delivery from a **separate pushed
+   turn** and acknowledge on that backend; do not fetch or ack a queued message
+   just because you know its ID.
+
+If the reload tool is absent, refused, or produces no live bridge, say which
+occurred. `install_extension` cannot reload an existing name. Do not detach to
+force installation, start the module with Node, or loop on resume/restart.
+The hook offers reload once for the missing producer, not on every prompt.
+The stop guard records the stale binding without asking again. It still checks
+other stations for uncovered work.
+If the loader becomes available later, explicitly request a retry in the recipient.
+If push must be preserved, report the blocker and leave the queue alone. When
+pull is acceptable, follow the [fallback instructions](#fallback-no-bridge-pull-mode) instead.
+
 ## App session installer
 
 When the App exposes `install_extension`, discover its schema and install the
@@ -114,12 +164,16 @@ recovery; reinstalling is not a drop-in replacement for reload.
    For **first-time App setup without an advertised `extensions_reload`**, use
    the App session installer before provisioning when available. Otherwise use
    startup discovery when a restart is acceptable: after provisioning above,
-   restart the App session, then run:
+   restart the App session, then run the following for the binding you just
+   provisioned, adding its original options (including `--wake-on-cc` if set):
 
    ```sh
-   telex --address <addr> copilot resume --description "<what this session is doing>"
-   telex --address <addr> --json status
+   telex --backend <backend> --address <addr> copilot resume --description "<what this session is doing>"
+   telex --backend <backend> --address <addr> --json status
    ```
+
+   Use the original named profile for `<backend>` throughout; for implicit
+   SQLite, omit `--backend` and keep any original `--db` or `TELEX_DB` selection.
 
    `copilot resume` re-provisions the same push bridge registration that `copilot
    attach --copilot-bridge` creates, re-arms daemon attendance and re-scans queued
@@ -135,13 +189,64 @@ recovery; reinstalling is not a drop-in replacement for reload.
    path and a pushed message on one Windows App build, not every App build or a
    plain conversation clear. Liveness verification, not an App version, is the gate.
 
-   For recovery, re-provision with `copilot resume` and use the supported live
-   loader, or use the attach/restart/resume path above. If a restart is
-   unacceptable or liveness does not verify, use the supported pull fallback
-   below, or detach with `telex --address <addr> copilot detach`.
+   If a bridge needs loading, use the supported live loader or the
+   attach/restart/resume path above for a binding you own and intend to keep.
+   If a restart is unacceptable or liveness does not verify, use the supported
+   pull fallback below, or detach with `telex --address <addr> copilot detach`.
    The App installer has the existing-name restriction above; do not call it
    after provisioning and assume it reloads an existing bridge.
    Do not repeat unavailable-tool calls or claim push is live.
+
+   **If an already-loaded bridge stops receiving turns:** `telex_bridge_info`
+   shows that the bridge responds, not that the daemon is reachable or push is
+   attended. Check both without starting a daemon:
+
+   ```sh
+   telex --backend <backend> --json daemon status
+   telex --backend <backend> --address <addr> --json status
+   ```
+
+   A successful daemon status response with an `instance_id` identifies the
+   authenticated daemon that answered. `running: false` means no authenticated
+   status was obtained; it can also mean the capability file was missing.
+   Only a check that confirms no endpoint is present establishes absence at
+   that moment, not a process exit or its cause. Authentication, identity,
+   timeout, transport, or protocol errors leave daemon status unverified.
+   For the binding, check for a `daemon_members` entry for your session and
+   verify `station_health: attended_push` and `push_registered: true` on that
+   member. `durable_lease_live` is a separate observation: a lease can outlast
+   the daemon. Without a daemon snapshot, address `status --text` reports
+   membership as unknown; an empty JSON `daemon_members` list alone does not
+   distinguish unavailable status from a verified empty snapshot. Neither
+   outcome establishes whether a binding was intentionally stopped.
+
+   Membership and push-health observations are local to the queried daemon and
+   selected store (`daemon_observation_scope: local-daemon-selected-store`).
+   Another daemon, machine, or connection profile can attend the same PostgreSQL
+   address. A live durable lease without a matching local member means remote
+   attendance and push health are unknown, not that no session can receive push.
+   Ask the recipient owner to verify its own status if needed; do not infer a
+   need to nudge or reattach it from this sender-side view.
+
+   Send/reply `occupied` is sampled before commit from the shared backend: a
+   live lease whose current owner has a non-idle, inbound-capable member, seen
+   locally or published by the owning daemon for that owner and epoch. Send-only
+   and idle members do not count. `delivered` means accepted while that
+   attendance was observed, not proof of push delivery, reading, or
+   acknowledgment. `queued-unoccupied` means attendance could not be confirmed
+   (no live lease, a send-only or idle owner, or an owner on an older telex that
+   does not publish attendance); the recipient may already have re-attended by
+   the time you inspect status. Neither receipt alone justifies nudging or
+   recovering another session.
+
+   If push attendance needs restoring, first confirm that the original push
+   binding is still desired and authorized for this session. Only then run
+   `telex --backend <backend> --address <addr> copilot resume` with the same
+   backend, address, and original options (including `--wake-on-cc` if set).
+   Keep a bridge that is already loaded. Repeat both status checks after
+   resuming. Do not resume a stopped or detached binding, a binding owned by
+   another session, or one whose ownership or intent you cannot verify. Report
+   what is unknown and ask the binding owner to verify it.
 
    On CLI hosts supporting `/clear` and `extensions_reload`, after `/clear`
    (which clears the conversation), **re-provision first** --
@@ -161,6 +266,33 @@ recovery; reinstalling is not a drop-in replacement for reload.
 
    Do not start `telex wait --wake-on-cc` alongside push; the bridge registration
    above enables live CC turns. In pull fallback, use `prepare --wake-on-cc` instead.
+
+   **Complete Windows Desktop push setup:** once you have verified the live
+   binding, launch exactly one bridge watch using **this recipient's PowerShell
+   tool**, `mode: "async"`, `detach: true`, subject to normal host approval.
+   Use the same binary, backend and config as attach (omit `--backend` for
+   implicit SQLite). If this binding already has a running watch, keep its
+   shell handle; do not repeat attach or launch another.
+
+   ```powershell
+   telex --backend <backend> --address <addr> copilot watch-bridge
+   ```
+
+   Check for `Watching authenticated push bridge PID ...` before claiming the
+   watch is armed. It does not read the inbox, inject turns or consume messages.
+   Keep its shell ID and continue the original task. Do not start a copy on
+   each turn, run it from another session, or loop on completion. The default
+   watch follows the binding with **no 24-hour expiry or renewal turn**. Use
+   `--for-secs` only if a limited window was explicitly requested.
+   If the producer exits, the binding changes, or the task is denied, stopped,
+   or fails to arm, report that attendance ended or was not established.
+   Do not relaunch on task completion or override a refusal, detach or handoff.
+   Stop the shell if coverage is no longer wanted, and use `copilot detach` when
+   leaving the station. Respect denied shell permissions; do not start a detached
+   process through a different tool. The watch cannot wake an already unloaded
+   session or keep an exited App running. After an App restart, manually resume
+   the **same** session, reverify ownership and live push on the original backend,
+   and start a fresh watch only if continued attendance is still wanted.
 
 3. **Receive messages as turns.** A delivered telex message arrives as a new turn
    labelled `[telex] from <addr> (<attention>)`. An `interrupt` message is delivered as

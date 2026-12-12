@@ -19,8 +19,8 @@ use crate::daemon_ipc::{
 };
 use crate::model::{
     cc_recipients, delivery_role, now_ms, requires_disposition_for_recipient,
-    ApplicationMessageOperation, Attention, DeliveryOutcome, Disposition, EpochClaimResult,
-    MessageRow, NewMessage, STATUS_RETIRED,
+    subject_without_reply_prefixes, ApplicationMessageOperation, Attention, DeliveryOutcome,
+    Disposition, EpochClaimResult, MessageRow, NewMessage, STATUS_RETIRED,
 };
 #[cfg(all(test, feature = "sqlite"))]
 use crate::model::{ApplicationOperationBegin, NewApplicationOperation};
@@ -45,6 +45,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_postgres::AsyncMessage;
 
 pub const READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HOST_CONTAINMENT_WARNING: &str =
+    "warning: the daemon is in a Windows kill-on-close job. Unloading its host can interrupt push for every session using it.";
 pub const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 pub const BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 pub const BACKOFF_MAX: Duration = Duration::from_millis(500);
@@ -70,6 +72,10 @@ pub type Result<T> = std::result::Result<T, DaemonError>;
 /// `crate::daemon_reconcile`.
 #[path = "daemon_reconcile.rs"]
 pub mod reconcile;
+
+#[cfg(windows)]
+#[path = "daemon_lifecycle.rs"]
+mod lifecycle;
 
 #[cfg(windows)]
 const WINDOWS_ELEVATION_MISMATCH_HINT: &str = "On Windows, this usually means the telex daemon and this process are running at different elevations (Administrator vs non-Administrator), so they cannot authenticate over the daemon named pipe. Stop the existing daemon from a matching-elevation terminal, or restart/attach from the same elevation as this session (for an elevated session, start telex from an Administrator terminal).";
@@ -412,6 +418,11 @@ fn verify_cap_bootstrap_evidence(
     Ok(())
 }
 
+/// (store key, address).
+type AttendanceKey = (String, String);
+/// (owner instance id, lease epoch, inbound).
+type PublishedAttendance = (String, i64, bool);
+
 pub struct DaemonState {
     paths: DaemonPaths,
     instance_id: String,
@@ -429,7 +440,11 @@ pub struct DaemonState {
     wait_fetch_delay_ms: AtomicU64,
     next_waiter_id: AtomicU64,
     recent_errors: Arc<Mutex<VecDeque<RecentErrorStatus>>>,
+    #[cfg(windows)]
+    lifecycle_history: std::sync::OnceLock<lifecycle::History>,
     ended_sessions: Mutex<BTreeMap<SessionKey, EndedSessionRecord>>,
+    /// Last inbound attendance this daemon published per (store, address): (owner, epoch, inbound).
+    attendance_published: Mutex<HashMap<AttendanceKey, PublishedAttendance>>,
     draining: AtomicBool,
     on_deliver: OnDeliverState,
     /// Station-intent reconciliation state: the cached index, the per-scope single-flight guard,
@@ -600,6 +615,7 @@ struct WatchPidRecord {
     pid: u32,
     start_time: Option<u64>,
     role: WatchPidRole,
+    binding_lifetime: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -667,6 +683,7 @@ impl DaemonState {
 
     fn status_minimal(&self) -> DaemonStatus {
         DaemonStatus {
+            daemon_host_contained: None,
             capabilities: proto::daemon_capabilities(),
             protocol_version: current_protocol_version(),
             daemon_version: proto::DAEMON_VERSION.to_string(),
@@ -924,6 +941,10 @@ impl DaemonState {
         let intent_index = self.intent_index_snapshot();
         let intents = self.intent_statuses(None);
         DaemonStatus {
+            #[cfg(windows)]
+            daemon_host_contained: lifecycle::host_contained(),
+            #[cfg(not(windows))]
+            daemon_host_contained: None,
             capabilities: proto::daemon_capabilities(),
             protocol_version: current_protocol_version(),
             daemon_version: proto::DAEMON_VERSION.to_string(),
@@ -1107,15 +1128,6 @@ impl DaemonState {
             .collect()
     }
 
-    fn has_address_member(&self, store_key: &str, address: &str) -> bool {
-        self.members.lock().unwrap().values().any(|m| {
-            m.store_key == store_key
-                && m.address == address
-                && !m.idle
-                && m.capability == StationCapability::Bidirectional
-        })
-    }
-
     fn note_backlog_for_unattended_address(&self, store_key: &str, address: &str) {
         let now = now_ms();
         let mut members = self.members.lock().unwrap();
@@ -1187,6 +1199,19 @@ impl DaemonState {
     ) {
         let addresses = affected.iter().map(|m| m.address.clone()).collect();
         let occupant = affected.first().map(|m| m.occupant.clone());
+        self.record_definite_session_end_addresses(
+            store_key, session_id, reason, addresses, occupant,
+        );
+    }
+
+    fn record_definite_session_end_addresses(
+        &self,
+        store_key: &str,
+        session_id: &str,
+        reason: &str,
+        addresses: BTreeSet<String>,
+        occupant: Option<String>,
+    ) {
         self.ended_sessions.lock().unwrap().insert(
             Self::session_key(store_key, session_id),
             EndedSessionRecord {
@@ -1244,13 +1269,7 @@ impl DaemonState {
             .unwrap()
             .iter()
             .flat_map(|(session, ended)| {
-                let reason = match ended.reason.as_str() {
-                    "WatchPidDeath" => NeedsAttachReason::PredicateDeath,
-                    "SessionEnd" | "Detach" | "ApplicationDetach" => {
-                        NeedsAttachReason::DeliberatelyDetached
-                    }
-                    raw => NeedsAttachReason::Unknown(raw.to_string()),
-                };
+                let reason = needs_attach_reason_for_lifecycle_end(&ended.reason);
                 ended
                     .addresses
                     .iter()
@@ -1795,6 +1814,7 @@ impl WatchPidRecord {
         WatchPidStatus {
             pid: self.pid,
             role: self.role,
+            binding_lifetime: self.binding_lifetime,
             alive: crate::session_watch::process_alive_with_start_time(self.pid, self.start_time),
             start_time: self.start_time,
         }
@@ -2079,6 +2099,15 @@ pub(crate) async fn connect_existing_with_selection(
             crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
         ));
     }
+    #[cfg(target_os = "macos")]
+    let exe_witness = crate::daemon_bootstrap::open_macos_witness(&expected_exe)
+        .map_err(DaemonError::Bootstrap)?;
+    #[cfg(target_os = "macos")]
+    if exe_witness.identity != expected_identity {
+        return Err(DaemonError::Bootstrap(
+            crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
+        ));
+    }
 
     let paths = DaemonPaths::current()?;
     let conn = platform::connect(&paths.endpoint).await?;
@@ -2108,6 +2137,8 @@ pub(crate) async fn connect_existing_with_selection(
         #[cfg(windows)]
         exe_witness,
         #[cfg(target_os = "linux")]
+        exe_witness,
+        #[cfg(target_os = "macos")]
         exe_witness,
     };
     verify_cap_bootstrap_evidence(&cap, &paths, &resolved).map_err(bootstrap_error_from_peer)?;
@@ -2354,6 +2385,9 @@ struct ResolvedBootstrap {
     exe_witness: crate::daemon_bootstrap::WindowsExecutableWitness,
     #[cfg(target_os = "linux")]
     exe_witness: crate::daemon_bootstrap::LinuxExecutableWitness,
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    exe_witness: crate::daemon_bootstrap::MacosExecutableWitness,
 }
 
 impl ResolvedBootstrap {
@@ -2412,6 +2446,15 @@ async fn resolve_bootstrap_expected(
                     crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
                 ));
             }
+            #[cfg(target_os = "macos")]
+            let exe_witness = crate::daemon_bootstrap::open_macos_witness(&expected_exe)
+                .map_err(DaemonError::Bootstrap)?;
+            #[cfg(target_os = "macos")]
+            if exe_witness.identity != expected_identity {
+                return Err(DaemonError::Bootstrap(
+                    crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
+                ));
+            }
             Ok(ResolvedBootstrap {
                 expected_exe,
                 expected_identity,
@@ -2420,6 +2463,8 @@ async fn resolve_bootstrap_expected(
                 #[cfg(windows)]
                 exe_witness,
                 #[cfg(target_os = "linux")]
+                exe_witness,
+                #[cfg(target_os = "macos")]
                 exe_witness,
             })
         }
@@ -2447,6 +2492,15 @@ async fn resolve_bootstrap_expected(
                     crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
                 ));
             }
+            #[cfg(target_os = "macos")]
+            let exe_witness = crate::daemon_bootstrap::open_macos_witness(executable)
+                .map_err(DaemonError::Bootstrap)?;
+            #[cfg(target_os = "macos")]
+            if exe_witness.identity != *file_identity {
+                return Err(DaemonError::Bootstrap(
+                    crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
+                ));
+            }
             Ok(ResolvedBootstrap {
                 expected_exe: executable.clone(),
                 expected_identity: *file_identity,
@@ -2456,12 +2510,19 @@ async fn resolve_bootstrap_expected(
                 exe_witness,
                 #[cfg(target_os = "linux")]
                 exe_witness,
+                #[cfg(target_os = "macos")]
+                exe_witness,
             })
         }
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Bootstrap requires a kernel-backed way to read the file identity of the
+/// image a running peer is executing. Linux reads `/proc/<pid>/exe`, Windows
+/// holds the image open, and macOS reads the vnode of the peer's mapped main
+/// image. Any other Unix has no such primitive wired and refuses before
+/// selection, spawn, or connection.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn ensure_bootstrap_mapped_identity_supported() -> Result<()> {
     Err(DaemonError::Unsupported {
         capability: "running peer executable file identity",
@@ -2469,7 +2530,7 @@ fn ensure_bootstrap_mapped_identity_supported() -> Result<()> {
     })
 }
 
-#[cfg(any(not(unix), target_os = "linux"))]
+#[cfg(any(not(unix), target_os = "linux", target_os = "macos"))]
 fn ensure_bootstrap_mapped_identity_supported() -> Result<()> {
     Ok(())
 }
@@ -3098,7 +3159,8 @@ pub async fn serve() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))).await;
         }
     }
-    let state = Arc::new(new_state(paths, bootstrap_evidence)?);
+    let cap = publish_capability(&paths, bootstrap_evidence)?;
+    let state = Arc::new(new_state(paths, cap.instance_id, cap.admin_cap));
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let heartbeat_task = tokio::spawn(heartbeat_loop(state.clone()));
     // Readiness is now published: endpoint is bound, capability file is
@@ -3107,6 +3169,21 @@ pub async fn serve() -> Result<()> {
     // rollback exclusive-before-drain acquisition is not deadlocked by the
     // child's own shared lease for the entire serve lifetime.
     crate::daemon_bootstrap::release_after_readiness_publication(bootstrap_admission);
+
+    #[cfg(windows)]
+    match lifecycle::History::start(
+        &state.paths,
+        &state.instance_id,
+        cap.server_pid,
+        cap.server_start_time,
+        state.recent_errors.clone(),
+    ) {
+        Ok(history) => {
+            history.record(lifecycle::Observation::EndpointPublished);
+            let _ = state.lifecycle_history.set(history);
+        }
+        Err(_) => state.push_recent_error("LifecycleHistory", "diagnostic thread unavailable"),
+    }
 
     // Startup scan (trigger (a) of ADR 0052). Spawned, never awaited: the daemon accepts
     // connections immediately, so a large or corrupt intent scope cannot delay readiness.
@@ -3132,6 +3209,10 @@ pub async fn serve() -> Result<()> {
             _ = drain_rx.recv() => break,
         }
     }
+    #[cfg(windows)]
+    if let Some(history) = state.lifecycle_history.get() {
+        history.record(lifecycle::Observation::ExitIntent);
+    }
     heartbeat_task.abort();
     // Fault hook (issue #212): drop the endpoint, then keep this process -- and with it every
     // store lock `state` still owns -- alive for a bounded window. This widens the natural
@@ -3150,27 +3231,28 @@ pub async fn serve() -> Result<()> {
     Ok(())
 }
 
-fn new_state(
-    paths: DaemonPaths,
+fn publish_capability(
+    paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
-) -> Result<DaemonState> {
-    let instance_id = random_token("inst")?;
-    let admin_cap = random_token("cap")?;
-    let server_start_time = current_process_start_time_for_cap()?;
+) -> Result<CapFile> {
     let cap = CapFile {
-        instance_id: instance_id.clone(),
-        admin_cap: admin_cap.clone(),
+        instance_id: random_token("inst")?,
+        admin_cap: random_token("cap")?,
         singleton_hash: paths.singleton_hash.clone(),
         protocol_major: paths.singleton.protocol_major,
         server_pid: Some(std::process::id()),
-        server_start_time,
+        server_start_time: current_process_start_time_for_cap()?,
         bootstrap_admission_version: bootstrap_evidence
             .and_then(|evidence| evidence.admission_version),
         startup_executable_file_identity: bootstrap_evidence
             .map(|evidence| evidence.startup_executable_file_identity.into()),
     };
     write_cap_file(&paths.cap_path, &cap)?;
-    Ok(DaemonState {
+    Ok(cap)
+}
+
+fn new_state(paths: DaemonPaths, instance_id: String, admin_cap: String) -> DaemonState {
+    DaemonState {
         paths,
         instance_id,
         admin_cap,
@@ -3187,11 +3269,14 @@ fn new_state(
         wait_fetch_delay_ms: AtomicU64::new(0),
         next_waiter_id: AtomicU64::new(1),
         recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+        #[cfg(windows)]
+        lifecycle_history: std::sync::OnceLock::new(),
         ended_sessions: Mutex::new(BTreeMap::new()),
+        attendance_published: Mutex::new(HashMap::new()),
         draining: AtomicBool::new(false),
         on_deliver: OnDeliverState::default(),
         intents: reconcile::IntentRuntime::default(),
-    })
+    }
 }
 
 fn current_process_start_time_for_cap() -> Result<Option<u64>> {
@@ -4401,6 +4486,12 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             continue;
         }
         if let Some(reason) = watch_pid_reap_reason(&member.watch_pids) {
+            if member.watch_pids.iter().all(|watch| watch.binding_lifetime) {
+                if let Err(detail) = release_unloaded_binding(&state, &member).await {
+                    state.push_recent_error("BindingLifetime", detail);
+                }
+                continue;
+            }
             let _ = end_session_members(
                 state.clone(),
                 member.store_key.clone(),
@@ -4461,6 +4552,7 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             }
         }
     }
+    publish_station_attendance(&state, None).await;
 }
 
 fn presence_ended_detail(kind: &str) -> String {
@@ -4504,6 +4596,41 @@ fn watch_pid_reap_reason(watch_pids: &[WatchPidRecord]) -> Option<String> {
     None
 }
 
+async fn release_unloaded_binding(
+    state: &DaemonState,
+    observed: &MemberRecord,
+) -> std::result::Result<(), String> {
+    let (store, session, address) = (&observed.store_key, &observed.session_id, &observed.address);
+    let _admission = state
+        .admit_binding(store, session, address, reconcile::TEARDOWN_DEADLINE)
+        .await?;
+    let Some(current) = state.get_member(store, session, address) else {
+        return Ok(());
+    };
+    if current.idle
+        || current.watch_pids.is_empty()
+        || !current
+            .watch_pids
+            .iter()
+            .all(|watch| watch.binding_lifetime)
+        || watch_pid_reap_reason(&current.watch_pids).is_none()
+    {
+        return Ok(());
+    }
+    // Unlike an explicit session end, unload must not write a detach tombstone
+    // or revoke the intent. Reconciliation still has to verify a live producer.
+    let backend = state
+        .backend_for(store)
+        .await
+        .map_err(|e| format!("unload {address}: {e:?}"))?;
+    backend
+        .release_epoch_lease(address, &current.owner_instance_id, current.lease_epoch)
+        .await
+        .map_err(|e| format!("unload {address}: {e}"))?;
+    state.remove_member_if_current(&current);
+    Ok(())
+}
+
 fn capture_watch_pids(watch_pids: Vec<WatchPidSpec>) -> Vec<WatchPidRecord> {
     watch_pids
         .into_iter()
@@ -4512,6 +4639,7 @@ fn capture_watch_pids(watch_pids: Vec<WatchPidSpec>) -> Vec<WatchPidRecord> {
             pid: watch.pid,
             start_time: crate::session_watch::capture_process_start_time(watch.pid),
             role: watch.role,
+            binding_lifetime: watch.binding_lifetime,
         })
         .collect()
 }
@@ -4544,12 +4672,12 @@ async fn needs_attach_for_missing_member(
 ) -> Response {
     match backend.detach_tombstone(session_id, address).await {
         Ok(Some(tombstone)) => {
-            return proto::needs_attach_with_reason(
-                format!(
-                    "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                    tombstone.reason, tombstone.at_ms
-                ),
-                NeedsAttachReason::DeliberatelyDetached,
+            return lifecycle_end_needs_attach(
+                store_key,
+                session_id,
+                address,
+                &tombstone.reason,
+                tombstone.at_ms,
             )
         }
         Ok(None) => {}
@@ -4560,12 +4688,12 @@ async fn needs_attach_for_missing_member(
         }
     }
     if let Some(ended) = state.session_definite_end(store_key, session_id) {
-        return proto::needs_attach_with_reason(
-            format!(
-                "session {session_id} was definitely ended by {} at {}; deliberate re-attach required for {address} in {store_key}",
-                ended.reason, ended.at_ms
-            ),
-            NeedsAttachReason::DeliberatelyDetached,
+        return lifecycle_end_needs_attach(
+            store_key,
+            session_id,
+            address,
+            &ended.reason,
+            ended.at_ms,
         );
     }
     // A `pending` station intent means a push attach for this binding is mid-flight, or crashed
@@ -4589,6 +4717,47 @@ async fn needs_attach_for_missing_member(
         format!("session {session_id} is not attached to {address} in {store_key}"),
         NeedsAttachReason::RestartLost,
     )
+}
+
+fn needs_attach_reason_for_lifecycle_end(reason: &str) -> NeedsAttachReason {
+    match reason {
+        "SessionEnd" => NeedsAttachReason::SessionEnded,
+        "Detach" | "ApplicationDetach" => NeedsAttachReason::DeliberatelyDetached,
+        "WatchPidDeath" => NeedsAttachReason::PredicateDeath,
+        raw => NeedsAttachReason::Unknown(raw.to_string()),
+    }
+}
+
+fn lifecycle_end_needs_attach(
+    store_key: &str,
+    session_id: &str,
+    address: &str,
+    end_reason: &str,
+    at_ms: i64,
+) -> Response {
+    let reason = needs_attach_reason_for_lifecycle_end(end_reason);
+    let message = match &reason {
+        NeedsAttachReason::SessionEnded => format!(
+            "session {session_id} ended normally for {address} in {store_key} at {at_ms}; \
+             this was not an explicit detach. Explicit attach/resume is allowed only after \
+             verifying that the same owned session still desires this binding"
+        ),
+        NeedsAttachReason::DeliberatelyDetached => format!(
+            "session {session_id} deliberately detached from {address} in {store_key} by \
+             {end_reason} at {at_ms}; explicit attach required"
+        ),
+        NeedsAttachReason::PredicateDeath => format!(
+            "session {session_id} lost attendance for {address} in {store_key} because its \
+             watch predicate ended at {at_ms}; verify the replacement session and explicitly \
+             resume if attendance is still desired"
+        ),
+        NeedsAttachReason::Unknown(raw) => format!(
+            "session {session_id} ended for {address} in {store_key} by {raw} at {at_ms}; \
+             inspect lifecycle state before explicit recovery"
+        ),
+        _ => unreachable!("lifecycle end classifier returned a non-lifecycle reason"),
+    };
+    proto::needs_attach_with_reason(message, reason)
 }
 
 fn annotate_wait_ownership_loss(
@@ -4794,6 +4963,30 @@ async fn handle_request_with_capabilities(
             instance_id: state.instance_id.clone(),
             capabilities: proto::daemon_capabilities(),
         },
+        Request::CheckPushMember {
+            store_key,
+            session_id,
+            address,
+            owner_instance_id,
+            lease_epoch,
+            proof,
+        } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            Response::PushMemberChecked {
+                current: state
+                    .get_member(&store_key, &session_id, &address)
+                    .is_some_and(|m| {
+                        !m.idle
+                            && m.on_deliver.is_some()
+                            && m.waiters == 0
+                            && m.owner_instance_id == owner_instance_id
+                            && m.lease_epoch == lease_epoch
+                            && state.instance_id == owner_instance_id
+                    }),
+            }
+        }
         Request::Status {
             store_key,
             detail,
@@ -4848,6 +5041,10 @@ async fn handle_request_with_capabilities(
         Request::Drain { proof } => {
             if let Err(response) = state.check_admin_cap(proof.as_deref()) {
                 return (response, ClientAction::Continue);
+            }
+            #[cfg(windows)]
+            if let Some(history) = state.lifecycle_history.get() {
+                history.record(lifecycle::Observation::AuthenticatedDrainRequested);
             }
             // Computed from in-memory members plus the cached intent index, *before* the
             // lease-release loop, so it describes what a successor will find and cannot push the
@@ -4907,6 +5104,49 @@ async fn handle_request_with_capabilities(
                 },
             }
         }
+        Request::StationTakeover {
+            store_key,
+            address,
+            session_id,
+            occupant,
+            watch_pids,
+            from_instance,
+            from_epoch,
+            proof,
+        } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            if from_epoch < 1 || from_instance.is_empty() || from_instance == state.instance_id {
+                return (
+                    proto::error_response(
+                        proto::ERROR_INCOMPATIBLE,
+                        "takeover requires a foreign owner and a positive epoch",
+                    ),
+                    ClientAction::Continue,
+                );
+            }
+            register_member(
+                state.clone(),
+                store_key,
+                address,
+                session_id,
+                occupant,
+                None,
+                None,
+                None,
+                watch_pids,
+                false,
+                false,
+                None,
+                false,
+                false,
+                None,
+                None,
+                Some((from_instance, from_epoch)),
+            )
+            .await
+        }
         Request::Register {
             store_key,
             address,
@@ -4937,6 +5177,7 @@ async fn handle_request_with_capabilities(
                 on_deliver,
                 replace_on_deliver,
                 on_deliver_wake_on_cc,
+                None,
                 None,
                 None,
             )
@@ -4972,6 +5213,7 @@ async fn handle_request_with_capabilities(
                 false,
                 Some(application_responsibility),
                 Some(capability),
+                None,
             )
             .await
         }
@@ -5217,6 +5459,55 @@ async fn register_member(
     on_deliver_wake_on_cc: bool,
     application_responsibility: Option<String>,
     capability: Option<StationCapability>,
+    takeover: Option<(String, i64)>,
+) -> Response {
+    let response = register_member_inner(
+        state.clone(),
+        store_key.clone(),
+        address.clone(),
+        session_id,
+        occupant,
+        description,
+        scope,
+        tags,
+        watch_pids,
+        replace_watch_pids,
+        recovery,
+        on_deliver,
+        replace_on_deliver,
+        on_deliver_wake_on_cc,
+        application_responsibility,
+        capability,
+        takeover,
+    )
+    .await;
+    if !matches!(response, Response::Error { .. }) {
+        // Publish promptly so senders attached through other daemons see this attach
+        // without waiting for the next heartbeat pass.
+        publish_station_attendance(&state, Some((&store_key, &address))).await;
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_member_inner(
+    state: Arc<DaemonState>,
+    store_key: String,
+    address: String,
+    session_id: String,
+    occupant: String,
+    description: Option<String>,
+    scope: Option<String>,
+    tags: Option<String>,
+    watch_pids: Vec<WatchPidSpec>,
+    replace_watch_pids: bool,
+    recovery: bool,
+    on_deliver: Option<Vec<String>>,
+    replace_on_deliver: bool,
+    on_deliver_wake_on_cc: bool,
+    application_responsibility: Option<String>,
+    capability: Option<StationCapability>,
+    takeover: Option<(String, i64)>,
 ) -> Response {
     if state.is_draining() {
         return proto::error_response(proto::ERROR_NOT_RUNNING, "daemon is draining");
@@ -5287,6 +5578,12 @@ async fn register_member(
     }
 
     if let Some(existing) = state.get_member(&store_key, &session_id, &address) {
+        if takeover.is_some() {
+            return proto::error_response(
+                proto::ERROR_COLLISION,
+                "station already has a local member; inspect status before retrying",
+            );
+        }
         let backend = match state.backend_for(&store_key).await {
             Ok(backend) => backend,
             Err(response) => return response,
@@ -5498,6 +5795,9 @@ async fn register_member(
                 );
             }
             reconcile::LiveIntentLookup::Live(intent) => {
+                if takeover.is_some() {
+                    return proto::incompatible("takeover would replace a local push intent; detach it explicitly before transferring the station");
+                }
                 let outcome = reconcile::reconcile_intent_locked(state.clone(), &intent).await;
                 reconcile::apply_inline_success_projection(&state, &intent, &outcome);
                 match outcome {
@@ -5591,53 +5891,73 @@ async fn register_member(
         }
         match backend.detach_tombstone(&session_id, &address).await {
             Ok(Some(tombstone)) => {
-                return proto::needs_attach_with_reason(
-                    format!(
-                        "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                        tombstone.reason, tombstone.at_ms
-                    ),
-                    NeedsAttachReason::DeliberatelyDetached,
+                return lifecycle_end_needs_attach(
+                    &store_key,
+                    &session_id,
+                    &address,
+                    &tombstone.reason,
+                    tombstone.at_ms,
                 )
             }
             Ok(None) => {}
             Err(e) => {
                 return proto::internal(format!(
                     "checking detach tombstone before recovery register {session_id}/{address}: {e:#}"
-                ))
+                ));
             }
         }
     }
-    if let Err(e) = backend
-        .ensure_address(
-            &address,
-            description.as_deref(),
-            scope.as_deref(),
-            tags.as_deref(),
-        )
-        .await
-    {
-        return proto::internal(format!("ensuring address {address}: {e:#}"));
-    }
-
-    let claimed = match backend
-        .claim_epoch_lease(&address, &state.instance_id, liveness_window_secs())
-        .await
-    {
-        Ok(EpochClaimResult::Claimed(claimed)) => claimed,
-        Ok(EpochClaimResult::AlreadyOwned {
-            lease_epoch,
-            owner_instance_id,
-            lease_row,
-        }) => {
-            return proto::error_response(
-                proto::ERROR_INCOMPATIBLE,
-                format!(
-                    "address {} is already owned at epoch {} by {} ({:?})",
-                    address, lease_epoch, owner_instance_id, lease_row.occupant
-                ),
-            );
+    let claimed = if let Some((old, epoch)) = &takeover {
+        match backend
+            .takeover_epoch(&address, old, *epoch, &state.instance_id, &session_id)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(e) => {
+                use crate::backend::HandoffRefusal;
+                let detail = format!("taking over {address}: {e:#}");
+                return match e.downcast_ref::<HandoffRefusal>() {
+                    Some(HandoffRefusal::NotOwnerRole) => proto::unauthorized(detail),
+                    Some(HandoffRefusal::WrongGeneration) => proto::incompatible(detail),
+                    None => proto::internal(detail),
+                };
+            }
         }
-        Err(e) => return proto::unsupported(format!("claiming epoch lease for {address}: {e:#}")),
+    } else {
+        if let Err(e) = backend
+            .ensure_address(
+                &address,
+                description.as_deref(),
+                scope.as_deref(),
+                tags.as_deref(),
+            )
+            .await
+        {
+            return proto::internal(format!("ensuring address {address}: {e:#}"));
+        }
+
+        match backend
+            .claim_epoch_lease(&address, &state.instance_id, liveness_window_secs())
+            .await
+        {
+            Ok(EpochClaimResult::Claimed(claimed)) => claimed,
+            Ok(EpochClaimResult::AlreadyOwned {
+                lease_epoch,
+                owner_instance_id,
+                lease_row,
+            }) => {
+                return proto::error_response(
+                    proto::ERROR_INCOMPATIBLE,
+                    format!(
+                        "address {} is already owned at epoch {} by {} ({:?})",
+                        address, lease_epoch, owner_instance_id, lease_row.occupant
+                    ),
+                );
+            }
+            Err(e) => {
+                return proto::unsupported(format!("claiming epoch lease for {address}: {e:#}"))
+            }
+        }
     };
     if claimed.legacy_cutover {
         state.push_recent_error(
@@ -5690,12 +6010,12 @@ async fn register_member(
                 let _ = backend
                     .release_epoch_lease(&address, &claimed.owner_instance_id, claimed.lease_epoch)
                     .await;
-                return proto::needs_attach_with_reason(
-                    format!(
-                        "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                        tombstone.reason, tombstone.at_ms
-                    ),
-                    NeedsAttachReason::DeliberatelyDetached,
+                return lifecycle_end_needs_attach(
+                    &store_key,
+                    &session_id,
+                    &address,
+                    &tombstone.reason,
+                    tombstone.at_ms,
                 );
             }
             Ok(None) => {}
@@ -5708,7 +6028,7 @@ async fn register_member(
                 ));
             }
         }
-    } else {
+    } else if takeover.is_none() {
         if let Err(e) = backend.clear_detach_tombstone(&session_id, &address).await {
             let _ = backend
                 .release_epoch_lease(&address, &claimed.owner_instance_id, claimed.lease_epoch)
@@ -6027,8 +6347,8 @@ async fn drain_deferred(
     }
 }
 
-/// End a session's membership: release each binding's durable lease, mark it idle, and withdraw its
-/// durable desired state — **each binding under its own admission guard, held across all three**.
+/// End a session's membership: release each binding's durable lease, mark it idle, durably fence
+/// lifecycle recovery, and withdraw its desired push state — each binding under one admission guard.
 ///
 /// Holding the guard across the whole per-binding transition is the correctness property, not an
 /// optimization. Before it, the member snapshot, the lease releases and the idle marking all ran
@@ -6072,7 +6392,8 @@ async fn end_session_members(
         .collect();
     addresses.extend(durable.into_iter().map(|binding| binding.address));
 
-    let mut affected = Vec::new();
+    let ended_addresses = addresses.clone();
+    let mut occupant = None;
     for address in addresses {
         let admission_budget = match teardown_budget(deadline) {
             Ok(budget) => budget,
@@ -6099,23 +6420,40 @@ async fn end_session_members(
         // *now*, including one a reconcile pass published while this loop was waiting for
         // admission. Acting on the pre-admission snapshot is what let a freshly restored member
         // outlive the desired state that authorized it.
+        let mut durable_marker_written = false;
         if let Some(member) = state.get_member(&store_key, &session_id, &address) {
             if !member.idle {
-                if let Some(response) =
-                    release_definite_end_members(&state, std::slice::from_ref(&member), kind).await
-                {
-                    return response;
+                match release_definite_end_member(&state, &member, kind).await {
+                    Ok(written) => durable_marker_written = written,
+                    Err(response) => return response,
                 }
             }
             if let Some(prior) =
                 state.mark_member_idle(&store_key, &session_id, &address, kind, reason)
             {
-                affected.push(prior);
+                occupant.get_or_insert_with(|| prior.occupant.clone());
+            }
+        }
+        // A lifecycle end is durable like detach, but its reason is not collapsed into an explicit
+        // detach. The marker survives daemon replacement and makes generic recovery retry refuse
+        // resurrection; an explicit attach/resume clears it and seeds the desired state again.
+        if !durable_marker_written {
+            let backend = match state.backend_for(&store_key).await {
+                Ok(backend) => backend,
+                Err(response) => return response,
+            };
+            if let Err(e) = backend
+                .record_detach_tombstone(&session_id, &address, kind)
+                .await
+            {
+                state.push_recent_error(kind, e.to_string());
+                return proto::internal(format!(
+                    "{kind} could not record lifecycle recovery fence for {session_id}/{address}: {e:#}"
+                ));
             }
         }
         // An ended session must never be re-attended by a stale intent. This is daemon-owned and
-        // harness-neutral: it covers `sessionEnd`, watch-pid death, and idle-TTL reaping alike,
-        // because intents are generic records the daemon owns rather than Copilot state.
+        // harness-neutral: it covers `sessionEnd`, watch-pid death, and other definite ends alike.
         //
         // Fallible, and it fails the request. A swallowed error here left desired state saying
         // "restore push" for a session that had ended, and the next reconcile pass — or the next
@@ -6130,18 +6468,24 @@ async fn end_session_members(
         // is a member the withdrawn record no longer authorizes.
         if let Some(stray) = state.mark_member_idle(&store_key, &session_id, &address, kind, reason)
         {
-            affected.push(stray);
+            occupant.get_or_insert(stray.occupant);
         }
         drop(admit);
     }
 
-    if affected.is_empty() {
+    if ended_addresses.is_empty() {
         state.push_recent_error(
             kind,
             format!("{kind} no-op store={store_key} session={session_id}: no active members"),
         );
     } else {
-        state.record_definite_session_end(&store_key, &session_id, kind, &affected);
+        state.record_definite_session_end_addresses(
+            &store_key,
+            &session_id,
+            kind,
+            ended_addresses,
+            occupant,
+        );
     }
     Response::Ack {
         message: Some(presence_ended_detail(kind)),
@@ -6171,28 +6515,27 @@ fn teardown_budget(
     }
 }
 
-async fn release_definite_end_members(
+async fn release_definite_end_member(
     state: &DaemonState,
-    members: &[MemberRecord],
+    member: &MemberRecord,
     reason: &str,
-) -> Option<Response> {
-    for member in members {
-        let backend = match state.backend_for(&member.store_key).await {
-            Ok(backend) => backend,
-            Err(response) => return Some(response),
-        };
-        match backend
-            .release_epoch_lease_for_detach(
-                &member.address,
-                &member.owner_instance_id,
-                member.lease_epoch,
-                &member.session_id,
-                reason,
-            )
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
+) -> std::result::Result<bool, Response> {
+    let backend = match state.backend_for(&member.store_key).await {
+        Ok(backend) => backend,
+        Err(response) => return Err(response),
+    };
+    match backend
+        .release_epoch_lease_for_detach(
+            &member.address,
+            &member.owner_instance_id,
+            member.lease_epoch,
+            &member.session_id,
+            reason,
+        )
+        .await
+    {
+        Ok(released) => {
+            if !released {
                 state.push_recent_error(
                     "NotOwner",
                     format!(
@@ -6204,22 +6547,22 @@ async fn release_definite_end_members(
                     ),
                 );
             }
-            Err(e) => {
-                state.push_recent_error(
-                    "BackendDisconnect",
-                    format!(
-                        "{reason} durable release failed for {} {} epoch {}: {e:#}",
-                        member.store_key, member.address, member.lease_epoch
-                    ),
-                );
-                return Some(proto::internal(format!(
-                    "{reason} durable release failed for {} at epoch {}: {e:#}",
-                    member.address, member.lease_epoch
-                )));
-            }
+            Ok(released)
+        }
+        Err(e) => {
+            state.push_recent_error(
+                "BackendDisconnect",
+                format!(
+                    "{reason} durable release failed for {} {} epoch {}: {e:#}",
+                    member.store_key, member.address, member.lease_epoch
+                ),
+            );
+            Err(proto::internal(format!(
+                "{reason} durable release failed for {} at epoch {}: {e:#}",
+                member.address, member.lease_epoch
+            )))
         }
     }
-    None
 }
 
 /// `Reset`: withdraw an address's attendance, in every session that holds it.
@@ -7398,6 +7741,7 @@ async fn wait_for_message_with_idle_ttl(
                     Some("idle-ttl-reap".to_string()),
                     waiter_pid_for_status,
                 );
+                publish_station_attendance(&state, Some((&store_key, &address))).await;
                 return Response::PresenceEnded;
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -7428,6 +7772,7 @@ async fn wait_for_message_with_idle_ttl(
                     Some("idle-ttl-reap".to_string()),
                     waiter_pid_for_status,
                 );
+                publish_station_attendance(&state, Some((&store_key, &address))).await;
                 return Response::PresenceEnded;
             }
             let duration = match poll_mode.sleep_duration(
@@ -7527,12 +7872,12 @@ async fn ack_message_inner(
         None => {
             match backend.detach_tombstone(&session_id, &address).await {
                 Ok(Some(tombstone)) => {
-                    return proto::needs_attach_with_reason(
-                        format!(
-                            "session {session_id} deliberately detached from {address} in {store_key} by {} at {}; explicit attach required",
-                            tombstone.reason, tombstone.at_ms
-                        ),
-                        NeedsAttachReason::DeliberatelyDetached,
+                    return lifecycle_end_needs_attach(
+                        &store_key,
+                        &session_id,
+                        &address,
+                        &tombstone.reason,
+                        tombstone.at_ms,
                     );
                 }
                 Ok(None) => {}
@@ -7543,12 +7888,12 @@ async fn ack_message_inner(
                 }
             }
             if let Some(ended) = state.session_definite_end(&store_key, &session_id) {
-                return proto::needs_attach_with_reason(
-                    format!(
-                        "session {session_id} was definitely ended by {} at {}; deliberate re-attach required for {address} in {store_key}",
-                        ended.reason, ended.at_ms
-                    ),
-                    NeedsAttachReason::DeliberatelyDetached,
+                return lifecycle_end_needs_attach(
+                    &store_key,
+                    &session_id,
+                    &address,
+                    &ended.reason,
+                    ended.at_ms,
                 );
             }
             state.push_recent_error(
@@ -7620,6 +7965,13 @@ async fn ack_message_inner(
                 lease_epoch: Some(member.lease_epoch),
                 drain_intents: None,
             }
+        }
+        #[cfg(feature = "postgres")]
+        Err(e) if e.is::<crate::backend::postgres::AckCommitUnconfirmed>() => {
+            proto::error_response(
+                proto::ERROR_ACK_COMMIT_UNCONFIRMED,
+                format!("acking message {message_id}: {e:#}"),
+            )
         }
         Err(e) => proto::unsupported(format!("acking message {message_id}: {e:#}")),
     }
@@ -7767,7 +8119,7 @@ async fn send_message(
         Ok(backend) => backend,
         Err(response) => return response,
     };
-    let from = match resolve_sender(
+    let sender = match resolve_sender(
         &state,
         &backend,
         &store_key,
@@ -7783,6 +8135,7 @@ async fn send_message(
         Ok(recipients) => recipients,
         Err(response) => return response,
     };
+    let from = sender.address.clone();
     let new = NewMessage {
         parent_id: None,
         from_addr: Some(from.clone()),
@@ -7814,25 +8167,18 @@ async fn send_message(
         }
         Err(e) => return proto::internal(format!("checking destination {to_addr}: {e:#}")),
     }
-    let row = match application_operation {
-        Some((logical_store_id, application_responsibility, operation_id, payload_fingerprint)) => {
-            backend
-                .insert_application_message(
-                    &new,
-                    &ApplicationMessageOperation {
-                        logical_store_id,
-                        application_responsibility,
-                        operation_id,
-                        payload_fingerprint,
-                    },
-                )
-                .await
+    // Sample shared occupancy before committing: a failed lookup must not turn an
+    // accepted send into a retryable error. The recipient may attend through another daemon.
+    let occupied = match receipt_occupied(&state, &backend, &store_key, &to_addr).await {
+        Ok(occupied) => occupied,
+        Err(e) => {
+            return proto::internal(format!("checking destination occupancy {to_addr}: {e:#}"))
         }
-        None => backend.insert_message(&new).await,
     };
+    let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
-        Err(e) => return proto::internal(format!("inserting message: {e:#}")),
+        Err(response) => return response,
     };
     if let Err(e) = backend.notify_new(&to_addr, row.id, row.sent_at_ms).await {
         state.push_recent_error(
@@ -7845,7 +8191,6 @@ async fn send_message(
     }
     state.note_backlog_for_unattended_address(&store_key, &to_addr);
     state.fire_on_deliver_on_commit(&store_key, &row);
-    let occupied = state.has_address_member(&store_key, &to_addr);
     Response::Sent {
         receipt: SentReceipt {
             receipt: if occupied {
@@ -7894,7 +8239,7 @@ async fn reply_message(
         Ok(backend) => backend,
         Err(response) => return response,
     };
-    let from = match resolve_sender(
+    let sender = match resolve_sender(
         &state,
         &backend,
         &store_key,
@@ -7906,6 +8251,7 @@ async fn reply_message(
         Ok(from) => from,
         Err(response) => return response,
     };
+    let from = sender.address.clone();
     let parent = match backend.get_message(message_id).await {
         Ok(Some(parent)) => parent,
         Ok(None) => {
@@ -7929,7 +8275,12 @@ async fn reply_message(
         Ok(recipients) => recipients,
         Err(response) => return response,
     };
-    let subject = subject.or_else(|| parent.subject.as_ref().map(|s| format!("Re: {s}")));
+    let subject = subject.or_else(|| {
+        parent
+            .subject
+            .as_deref()
+            .map(|s| format!("Re: {}", subject_without_reply_prefixes(s)))
+    });
     let new = NewMessage {
         parent_id: Some(parent.id),
         from_addr: Some(from.clone()),
@@ -7951,25 +8302,16 @@ async fn reply_message(
     if let Err(e) = backend.ensure_address(&to, None, None, None).await {
         return proto::internal(format!("ensuring reply destination {to}: {e:#}"));
     }
-    let row = match application_operation {
-        Some((logical_store_id, application_responsibility, operation_id, payload_fingerprint)) => {
-            backend
-                .insert_application_message(
-                    &new,
-                    &ApplicationMessageOperation {
-                        logical_store_id,
-                        application_responsibility,
-                        operation_id,
-                        payload_fingerprint,
-                    },
-                )
-                .await
+    let occupied = match receipt_occupied(&state, &backend, &store_key, &to).await {
+        Ok(occupied) => occupied,
+        Err(e) => {
+            return proto::internal(format!("checking reply destination occupancy {to}: {e:#}"))
         }
-        None => backend.insert_message(&new).await,
     };
+    let row = insert_from_member(&state, &backend, &sender, &new, application_operation).await;
     let row = match row {
         Ok(row) => row,
-        Err(e) => return proto::internal(format!("inserting reply: {e:#}")),
+        Err(response) => return response,
     };
     if let Err(e) = backend.notify_new(&to, row.id, row.sent_at_ms).await {
         state.push_recent_error(
@@ -7982,7 +8324,6 @@ async fn reply_message(
     }
     state.note_backlog_for_unattended_address(&store_key, &to);
     state.fire_on_deliver_on_commit(&store_key, &row);
-    let occupied = state.has_address_member(&store_key, &to);
     Response::Sent {
         receipt: SentReceipt {
             receipt: if occupied {
@@ -8002,20 +8343,119 @@ async fn reply_message(
     }
 }
 
+async fn receipt_occupied(
+    state: &DaemonState,
+    backend: &Arc<dyn Backend>,
+    store_key: &str,
+    address: &str,
+) -> anyhow::Result<bool> {
+    if !backend
+        .occupancy(address, liveness_window_secs())
+        .await?
+        .occupied
+    {
+        return Ok(false);
+    }
+    let Some((owner, epoch)) = backend
+        .get_lease(address)
+        .await?
+        .and_then(|lease| Some((lease.owner_instance_id?, lease.lease_epoch?)))
+    else {
+        return Ok(false);
+    };
+    // A local member of the current owner/epoch decides directly, including an idle member
+    // whose lease has not aged out yet and a send-only member.
+    let local: Vec<_> = state
+        .members
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|m| {
+            m.store_key == store_key
+                && m.address == address
+                && m.owner_instance_id == owner
+                && m.lease_epoch == epoch
+        })
+        .map(member_inbound)
+        .collect();
+    if !local.is_empty() {
+        return Ok(local.into_iter().any(|inbound| inbound));
+    }
+    // Otherwise only the owner's published attendance for this exact owner/epoch counts. An
+    // owner that publishes nothing (an older build) stays unverified, not attended.
+    Ok(backend
+        .station_attendance(address)
+        .await?
+        .is_some_and(|a| a.owner_instance_id == owner && a.lease_epoch == epoch && a.inbound))
+}
+
+fn member_inbound(member: &MemberRecord) -> bool {
+    !member.idle && member.capability == StationCapability::Bidirectional
+}
+
+/// Publish this daemon's inbound attendance for each address it attends, or only `only`.
+/// Writes happen when the observed (owner, epoch, inbound) changes and are fenced by the backend
+/// to the current lease owner/epoch.
+async fn publish_station_attendance(state: &Arc<DaemonState>, only: Option<(&str, &str)>) {
+    let mut observed: BTreeMap<AttendanceKey, PublishedAttendance> = BTreeMap::new();
+    for m in state.members.lock().unwrap().values() {
+        if only.is_some_and(|(store_key, address)| m.store_key != store_key || m.address != address)
+        {
+            continue;
+        }
+        let entry = observed
+            .entry((m.store_key.clone(), m.address.clone()))
+            .or_insert_with(|| (m.owner_instance_id.clone(), m.lease_epoch, false));
+        if m.lease_epoch > entry.1 {
+            *entry = (m.owner_instance_id.clone(), m.lease_epoch, false);
+        }
+        if m.lease_epoch == entry.1 && m.owner_instance_id == entry.0 {
+            entry.2 |= member_inbound(m);
+        }
+    }
+    for (key, value) in observed {
+        if state.attendance_published.lock().unwrap().get(&key) == Some(&value) {
+            continue;
+        }
+        let Ok(backend) = state.backend_for(&key.0).await else {
+            continue;
+        };
+        match backend
+            .record_station_attendance(&key.1, &value.0, value.1, value.2)
+            .await
+        {
+            Ok(_) => {
+                state
+                    .attendance_published
+                    .lock()
+                    .unwrap()
+                    .insert(key, value);
+            }
+            Err(e) => state.push_recent_error(
+                "AttendancePublish",
+                format!(
+                    "publishing attendance for {} {} epoch {}: {e:#}",
+                    key.0, key.1, value.1
+                ),
+            ),
+        }
+    }
+}
+
 async fn resolve_sender(
     state: &DaemonState,
     backend: &Arc<dyn Backend>,
     store_key: &str,
     session_id: &str,
     from_addr: Option<&str>,
-) -> std::result::Result<String, Response> {
+) -> std::result::Result<MemberRecord, Response> {
     let from_addr = from_addr.filter(|addr| !addr.trim().is_empty());
     if let Some(addr) = from_addr {
         if let Some(member) = state
             .get_member(store_key, session_id, addr)
             .filter(|m| !m.idle)
         {
-            return Ok(member.address);
+            return Ok(member);
         }
         return Err(needs_attach_for_missing_member(
             state,
@@ -8034,12 +8474,26 @@ async fn resolve_sender(
                 "NeedsAttach",
                 format!("Send/Reply NeedsAttach store={store_key} session={session_id}"),
             );
+            if let Some(ended) = state.session_definite_end(store_key, session_id) {
+                let address = ended
+                    .addresses
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("<unknown>");
+                return Err(lifecycle_end_needs_attach(
+                    store_key,
+                    session_id,
+                    address,
+                    &ended.reason,
+                    ended.at_ms,
+                ));
+            }
             Err(proto::needs_attach_with_reason(
                 format!("session {session_id} has no attached address in {store_key}"),
                 NeedsAttachReason::RestartLost,
             ))
         }
-        [one] => Ok(one.address.clone()),
+        [one] => Ok(one.clone()),
         many => Err(proto::ambiguous(format!(
             "session {session_id} attends multiple addresses in {store_key}: {}",
             many.iter()
@@ -8047,6 +8501,44 @@ async fn resolve_sender(
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
+    }
+}
+
+async fn insert_from_member(
+    state: &DaemonState,
+    backend: &Arc<dyn Backend>,
+    member: &MemberRecord,
+    message: &NewMessage,
+    operation: Option<(String, String, String, String)>,
+) -> std::result::Result<MessageRow, Response> {
+    let operation = operation.map(
+        |(logical_store_id, application_responsibility, operation_id, payload_fingerprint)| {
+            ApplicationMessageOperation {
+                logical_store_id,
+                application_responsibility,
+                operation_id,
+                payload_fingerprint,
+            }
+        },
+    );
+    match backend
+        .insert_owned_message(
+            message,
+            operation.as_ref(),
+            &member.owner_instance_id,
+            member.lease_epoch,
+        )
+        .await
+    {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => {
+            self_demote_member(state, member, "sender lease no longer current");
+            Err(proto::error_response(
+                proto::ERROR_NOT_OWNER,
+                "sender lease no longer current",
+            ))
+        }
+        Err(e) => Err(proto::internal(format!("inserting message: {e:#}"))),
     }
 }
 
@@ -8138,7 +8630,10 @@ mod p3_tests {
             wait_fetch_delay_ms: AtomicU64::new(0),
             next_waiter_id: AtomicU64::new(1),
             recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(windows)]
+            lifecycle_history: std::sync::OnceLock::new(),
             ended_sessions: Mutex::new(BTreeMap::new()),
+            attendance_published: Mutex::new(HashMap::new()),
             draining: AtomicBool::new(false),
             on_deliver: OnDeliverState::default(),
             intents: reconcile::IntentRuntime::default(),
@@ -9234,8 +9729,8 @@ mod p3_tests {
     fn register_member_commits_durable_state_before_it_publishes_the_member() {
         let source = include_str!("daemon.rs");
         let start = source
-            .find("async fn register_member(")
-            .expect("register_member must exist");
+            .find("async fn register_member_inner(")
+            .expect("register_member_inner must exist");
         let body = &source[start..];
         let end = body
             .find("\nasync fn commit_armed_proof")
@@ -10296,6 +10791,99 @@ mod p3_tests {
         // The backstop is much longer than the fast failure backoff, so an accepted-but-unacked
         // message is not re-pushed on the fast churn cadence.
         assert!(ON_DELIVER_ACCEPTED_BACKSTOP > on_deliver_backoff(1));
+    }
+
+    #[tokio::test]
+    async fn accepted_push_sweep_redelivers_after_rollback_but_not_after_commit() {
+        let state = test_state("ack-backstop-sweep");
+        let store = store_key("ack-backstop-sweep");
+        let db_path = std::path::Path::new(store.strip_prefix("sqlite:").unwrap());
+        let descriptor = db_path.with_extension("push.json");
+        let backend = state.backend_for(&store).await.unwrap();
+        let id = backend
+            .insert_message(&NewMessage {
+                to_addr: "addr:a".into(),
+                from_addr: Some("addr:sender".into()),
+                body: "ack this".into(),
+                kind: "task".into(),
+                requires_disposition: true,
+                attention: Attention::Interrupt,
+                sent_at_ms: now_ms(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        let mut reg = register_req(&store, "s1", "addr:a");
+        if let Request::Register { on_deliver, .. } = &mut reg {
+            *on_deliver = Some(record_stdin_argv(&descriptor));
+        }
+        assert!(matches!(
+            request(state.clone(), reg).await,
+            Response::Registered { .. }
+        ));
+        let member = state.get_member(&store, "s1", "addr:a").unwrap();
+        let key = mk(&store, "s1", "addr:a");
+        let accepted = |n| {
+            state
+                .on_deliver
+                .pushed
+                .lock()
+                .unwrap()
+                .get(&key)
+                .and_then(|map| map.get(&id))
+                .is_some_and(|a| a.accepted && a.attempts == n)
+                && state.on_deliver.inflight.lock().unwrap().is_empty()
+        };
+        let take_descriptor = || {
+            let pushed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
+            assert_eq!(pushed["message_id"], id);
+            std::fs::remove_file(&descriptor).unwrap();
+        };
+        let expire_backstop = || {
+            let mut pushed = state.on_deliver.pushed.lock().unwrap();
+            let attempt = pushed.get_mut(&key).unwrap().get_mut(&id).unwrap();
+            attempt.last -= ON_DELIVER_ACCEPTED_BACKSTOP;
+        };
+        let ack = || Request::Ack {
+            store_key: store.clone(),
+            session_id: "s1".into(),
+            address: "addr:a".into(),
+            message_id: id,
+        };
+        assert!(wait_for(|| accepted(1)).await);
+        take_descriptor();
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_ack BEFORE UPDATE OF consumed_at_ms ON deliveries
+            BEGIN SELECT RAISE(ABORT, 'ack rejected'); END",
+        )
+        .unwrap();
+        assert!(
+            matches!(request(state.clone(), ack()).await, Response::Error { message, .. } if message.contains("ack rejected"))
+        );
+        expire_backstop();
+        on_deliver_sweep_member(state.clone(), &backend, &member).await;
+        assert!(wait_for(|| accepted(2)).await);
+        take_descriptor();
+
+        db.execute_batch("DROP TRIGGER reject_ack").unwrap();
+        assert!(matches!(
+            request(state.clone(), ack()).await,
+            Response::Ack {
+                delivery_outcome: Some(DeliveryOutcome::Marked),
+                ..
+            }
+        ));
+        expire_backstop();
+        on_deliver_sweep_member(state.clone(), &backend, &member).await;
+        // The inflight slot is taken synchronously, before spawning the handler.
+        assert!(wait_for(|| state.on_deliver.inflight.lock().unwrap().is_empty()).await);
+        assert!(
+            !descriptor.exists(),
+            "committed ack must not dispatch another push"
+        );
     }
 
     #[tokio::test]
@@ -12027,6 +12615,95 @@ mod p3_tests {
                 needs_attach_reason: Some(NeedsAttachReason::DeliberatelyDetached),
                 ..
             } if code == proto::ERROR_NEEDS_ATTACH
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_end_is_recoverable_but_not_implicitly_reattachable_by_send_or_reply() {
+        let store = store_key("session-end-recovery");
+        let parent_id;
+        {
+            let state = test_state("session-end-recovery-before");
+            registered_epoch(state.clone(), &store, "s1", "addr:a").await;
+            let backend = state.backend_for(&store).await.unwrap();
+            parent_id = insert_test_message(&backend, "addr:a", None).await;
+
+            assert!(matches!(
+                request(state.clone(), session_end_req(&state, &store, "s1")).await,
+                Response::Ack { .. }
+            ));
+
+            let ended_tombstone = backend
+                .detach_tombstone("s1", "addr:a")
+                .await
+                .unwrap()
+                .expect("session end recovery fence");
+            assert_eq!(ended_tombstone.reason, "SessionEnd");
+            assert!(state.status().await.membership_losses.iter().any(|loss| {
+                loss.session_id == "s1"
+                    && loss.address == "addr:a"
+                    && loss.reason == NeedsAttachReason::SessionEnded
+            }));
+        }
+
+        let state = test_state("session-end-recovery-after");
+        let backend = state.backend_for(&store).await.unwrap();
+
+        for response in [
+            request(state.clone(), send_req(&store, "s1", Some("addr:a"))).await,
+            request(
+                state.clone(),
+                Request::Reply {
+                    store_key: store.clone(),
+                    session_id: "s1".to_string(),
+                    from_addr: Some("addr:a".to_string()),
+                    message_id: parent_id,
+                    kind: "note".to_string(),
+                    attention: "background".to_string(),
+                    requires_disposition: false,
+                    subject: None,
+                    cc: None,
+                    body: "reply".to_string(),
+                },
+            )
+            .await,
+        ] {
+            match response {
+                Response::Error {
+                    code,
+                    message,
+                    needs_attach_reason: Some(NeedsAttachReason::SessionEnded),
+                } => {
+                    assert_eq!(code, proto::ERROR_NEEDS_ATTACH);
+                    assert!(message.contains("not an explicit detach"));
+                    assert!(message.contains("Explicit attach/resume"));
+                }
+                other => panic!("session end should be recoverable, not deliberate: {other:?}"),
+            }
+        }
+
+        let mut implicit = register_req(&store, "s1", "addr:a");
+        if let Request::Register { recovery, .. } = &mut implicit {
+            *recovery = true;
+        }
+        assert!(matches!(
+            request(state.clone(), implicit).await,
+            Response::Error {
+                ref code,
+                needs_attach_reason: Some(NeedsAttachReason::SessionEnded),
+                ..
+            } if code == proto::ERROR_NEEDS_ATTACH
+        ));
+
+        registered_epoch(state.clone(), &store, "s1", "addr:a").await;
+        assert!(backend
+            .detach_tombstone("s1", "addr:a")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            request(state, send_req(&store, "s1", Some("addr:a"))).await,
+            Response::Sent { .. }
         ));
     }
 
@@ -14710,6 +15387,7 @@ mod p3_tests {
                 WatchPidSpec {
                     pid: 2_000_000_000,
                     role: WatchPidRole::Anchor,
+                    binding_lifetime: false,
                 },
             ];
         }
@@ -15025,7 +15703,10 @@ pub mod test_support {
                 wait_fetch_delay_ms: AtomicU64::new(0),
                 next_waiter_id: AtomicU64::new(1),
                 recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+                #[cfg(windows)]
+                lifecycle_history: std::sync::OnceLock::new(),
                 ended_sessions: Mutex::new(BTreeMap::new()),
+                attendance_published: Mutex::new(HashMap::new()),
                 draining: AtomicBool::new(false),
                 on_deliver: OnDeliverState::default(),
                 intents: reconcile::IntentRuntime::default(),
@@ -16104,15 +16785,20 @@ mod platform {
                 "server uid {uid} does not match client uid {current}"
             )));
         }
+        // Start time of the process instance the image identity was read
+        // from, where the platform reads that identity by PID.
+        let mut identity_instance: Option<u64> = None;
         if let Some(expected) = expected_identity {
             // On Linux this reads /proc/<pid>/exe which is TOCTOU-safe:
-            // the kernel captures the image inode at exec time.
-            let peer_identity = peer_process_file_identity(pid, expected_exe)?;
+            // the kernel captures the image inode at exec time. On macOS it
+            // reads the vnode behind the peer's mapped main image.
+            let (peer_identity, instance) = peer_process_file_identity(pid, expected_exe)?;
             if peer_identity != *expected {
                 return Err(DaemonError::Unauthorized(
                     "server executable file identity does not match selection".into(),
                 ));
             }
+            identity_instance = instance;
         }
         let exe = server_executable(pid)?;
         if !same_canonical_path(&exe, expected_exe) {
@@ -16123,6 +16809,11 @@ mod platform {
             )));
         }
         let start_time = server_process_start_time(pid)?;
+        if identity_instance.is_some_and(|instance| instance != start_time) {
+            return Err(DaemonError::Unauthorized(format!(
+                "server pid {pid} changed process instance during peer verification"
+            )));
+        }
         verify_expected_peer_identity(pid, Some(start_time), expected_pid, expected_start_time)?;
         Ok(())
     }
@@ -16131,7 +16822,7 @@ mod platform {
     fn peer_process_file_identity(
         pid: u32,
         _fallback_path: &Path,
-    ) -> Result<crate::daemon_bootstrap::FileIdentity> {
+    ) -> Result<(crate::daemon_bootstrap::FileIdentity, Option<u64>)> {
         use std::os::unix::fs::MetadataExt;
         // `/proc/<pid>/exe` is a magic symlink resolved by the kernel to the
         // actual mapped image, closing the TOCTOU window that would exist if
@@ -16143,18 +16834,51 @@ mod platform {
                 std::io::Error::new(e.kind(), format!("{path}: {e}")),
             )
         })?;
-        Ok(crate::daemon_bootstrap::FileIdentity {
-            kind: crate::daemon_bootstrap::FileIdentityKind::UnixDevIno,
-            high: meta.dev(),
-            low: meta.ino(),
-        })
+        Ok((
+            crate::daemon_bootstrap::FileIdentity {
+                kind: crate::daemon_bootstrap::FileIdentityKind::UnixDevIno,
+                high: meta.dev(),
+                low: meta.ino(),
+            },
+            None,
+        ))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// macOS has no `/proc/<pid>/exe`. The identity is the `(dev, ino)` of the
+    /// vnode the kernel reports behind the peer's mapped main image, which a
+    /// rename, replacement, or unlink of the image path does not change. The
+    /// read names the peer by PID, so it is bracketed by the peer's start
+    /// time: a PID that was recycled during the read is refused, and the
+    /// returned start time lets the caller hold the rest of peer
+    /// verification, including the capability-record pin, to that instance.
+    #[cfg(target_os = "macos")]
+    fn peer_process_file_identity(
+        pid: u32,
+        _fallback_path: &Path,
+    ) -> Result<(crate::daemon_bootstrap::FileIdentity, Option<u64>)> {
+        let before = server_process_start_time(pid)?;
+        let (dev, ino) = crate::platform_fs::process_main_image_file_identity(pid)?;
+        let after = server_process_start_time(pid)?;
+        if before != after {
+            return Err(DaemonError::Unauthorized(format!(
+                "server pid {pid} changed process instance during image identity read"
+            )));
+        }
+        Ok((
+            crate::daemon_bootstrap::FileIdentity {
+                kind: crate::daemon_bootstrap::FileIdentityKind::UnixDevIno,
+                high: dev,
+                low: ino,
+            },
+            Some(after),
+        ))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn peer_process_file_identity(
         _pid: u32,
         _fallback_path: &Path,
-    ) -> Result<crate::daemon_bootstrap::FileIdentity> {
+    ) -> Result<(crate::daemon_bootstrap::FileIdentity, Option<u64>)> {
         Err(DaemonError::Unsupported {
             capability: "running peer executable file identity",
             message: "this Unix platform cannot prove the mapped executable file identity".into(),
@@ -17330,7 +18054,7 @@ mod tests {
     use crate::daemon_ipc::{ERROR_UNAUTHORIZED, REDACTED_SECRET};
     use crate::ipc::test_support::short_runtime_root;
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     #[test]
     fn bootstrap_refuses_before_spawn_without_mapped_image_identity() {
         assert!(matches!(
@@ -17345,6 +18069,7 @@ mod tests {
     #[test]
     fn wait_ownership_detail_preserves_durable_membership_classification() {
         for reason in [
+            NeedsAttachReason::SessionEnded,
             NeedsAttachReason::DeliberatelyDetached,
             NeedsAttachReason::PushIntentPending,
         ] {

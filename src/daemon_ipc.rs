@@ -9,7 +9,7 @@ use std::fmt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 5;
+pub const PROTOCOL_MINOR: u16 = 6;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTH_POLICY_VERSION: u16 = 1;
 pub const MAX_JSONL_FRAME_BYTES: usize = 1024 * 1024;
@@ -50,6 +50,7 @@ pub const ON_DELIVER_DEFERRED_EXIT: i32 = 4;
 pub const CAP_ON_DELIVER_DEFERRED: &str = "on_deliver_deferred_v1";
 pub const CAP_APPLICATION_CLIENT_V1: &str = "application_client_v1";
 pub const CAP_DELIVERY_QUARANTINE_V1: &str = "delivery_quarantine_v1";
+pub const CAP_STATION_TAKEOVER: &str = "station_takeover_v1";
 pub const CAP_WAIT_BACKEND_RECOVERY: &str = "wait-backend-recovery";
 
 /// Advertised (not required): the daemon owns durable station intents and reconciles them
@@ -79,6 +80,7 @@ pub const ERROR_NOT_RUNNING: &str = "DaemonNotRunning";
 pub const ERROR_INTERNAL: &str = "Internal";
 pub const ERROR_NEEDS_ATTACH: &str = "NeedsAttach";
 pub const ERROR_AMBIGUOUS: &str = "Ambiguous";
+pub const ERROR_ACK_COMMIT_UNCONFIRMED: &str = "AckCommitUnconfirmed";
 pub const ERROR_UNSUPPORTED: &str = "Unsupported";
 pub const ERROR_NOT_OWNER: &str = "NotOwner";
 pub const ERROR_COLLISION: &str = "Collision";
@@ -113,6 +115,9 @@ pub struct WatchPidSpec {
     pub pid: u32,
     #[serde(default)]
     pub role: WatchPidRole,
+    /// End this binding's attendance, not the durable session, when its runtime exits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_lifetime: bool,
 }
 
 impl WatchPidSpec {
@@ -120,6 +125,7 @@ impl WatchPidSpec {
         Self {
             pid,
             role: WatchPidRole::Anchor,
+            binding_lifetime: false,
         }
     }
 }
@@ -137,12 +143,22 @@ impl<'de> Deserialize<'de> for WatchPidSpec {
                 pid: u32,
                 #[serde(default)]
                 role: WatchPidRole,
+                #[serde(default)]
+                binding_lifetime: bool,
             },
         }
 
         match Wire::deserialize(deserializer)? {
             Wire::LegacyPid(pid) => Ok(WatchPidSpec::anchor(pid)),
-            Wire::Typed { pid, role } => Ok(WatchPidSpec { pid, role }),
+            Wire::Typed {
+                pid,
+                role,
+                binding_lifetime,
+            } => Ok(WatchPidSpec {
+                pid,
+                role,
+                binding_lifetime,
+            }),
         }
     }
 }
@@ -199,6 +215,16 @@ pub struct HelloAck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    StationTakeover {
+        store_key: String,
+        address: String,
+        session_id: String,
+        occupant: String,
+        watch_pids: Vec<WatchPidSpec>,
+        from_instance: String,
+        from_epoch: i64,
+        proof: String,
+    },
     Register {
         store_key: String,
         address: String,
@@ -370,6 +396,15 @@ pub enum Request {
         operation_id: String,
         payload_fingerprint: String,
     },
+    /// Check a pinned push member against daemon memory only, without renewing its lease.
+    CheckPushMember {
+        store_key: String,
+        session_id: String,
+        address: String,
+        owner_instance_id: String,
+        lease_epoch: i64,
+        proof: String,
+    },
     Status {
         #[serde(default)]
         store_key: Option<String>,
@@ -420,6 +455,9 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedsAttachReason {
     RestartLost,
+    /// Attendance ended through the session lifecycle hook rather than through an explicit detach.
+    /// Recovery is allowed only through an explicit, authorized attach/resume.
+    SessionEnded,
     DeliberatelyDetached,
     /// A `pending` station intent exists for this binding: an attach is mid-flight (or crashed
     /// before finalizing). Explicit attach/resume is the way forward; the daemon will not act on a
@@ -436,6 +474,7 @@ impl NeedsAttachReason {
     fn as_wire_value(&self) -> &str {
         match self {
             Self::RestartLost => "restart_lost",
+            Self::SessionEnded => "session_ended",
             Self::DeliberatelyDetached => "deliberately_detached",
             Self::PushIntentPending => "push_intent_pending",
             Self::PushIntentUnrecoverable => "push_intent_unrecoverable",
@@ -461,6 +500,7 @@ impl<'de> Deserialize<'de> for NeedsAttachReason {
     {
         Ok(match String::deserialize(deserializer)?.as_str() {
             "restart_lost" => Self::RestartLost,
+            "session_ended" => Self::SessionEnded,
             "deliberately_detached" => Self::DeliberatelyDetached,
             "push_intent_pending" => Self::PushIntentPending,
             "push_intent_unrecoverable" => Self::PushIntentUnrecoverable,
@@ -645,6 +685,9 @@ pub struct DrainIntentReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    PushMemberChecked {
+        current: bool,
+    },
     Registered {
         lease_epoch: i64,
         owner_instance_id: String,
@@ -769,6 +812,9 @@ pub struct SentReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// Windows daemon's own kill-on-close observation. None means unknown/not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_host_contained: Option<bool>,
     /// Optional capabilities this daemon advertises, so a client can gate on the capability
     /// string as well as on the protocol minor (the minor is the axis most likely to be reused
     /// for an unrelated additive change later). Absent from an older daemon's status.
@@ -833,6 +879,34 @@ pub struct EpochStatus {
     pub lease_epoch: i64,
     pub owner_instance_id: String,
     pub idle: bool,
+}
+
+impl MemberStatus {
+    /// Process binding is independent of delivery coverage: a healthy waiter or push
+    /// handler can serve an unbound station, and a live PID does not prove delivery.
+    pub fn session_binding(&self) -> &'static str {
+        if self.idle {
+            "inactive"
+        } else if self.watch_pids.is_empty() {
+            "unbound"
+        } else if self
+            .watch_pids
+            .iter()
+            .any(|p| p.role == WatchPidRole::Required && !p.alive)
+            || (self
+                .watch_pids
+                .iter()
+                .any(|p| p.role == WatchPidRole::Anchor)
+                && !self
+                    .watch_pids
+                    .iter()
+                    .any(|p| p.role == WatchPidRole::Anchor && p.alive))
+        {
+            "no-live-watch"
+        } else {
+            "bound"
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1024,6 +1098,8 @@ pub struct WatchPidStatus {
     pub pid: u32,
     pub role: WatchPidRole,
     pub alive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_lifetime: bool,
     #[serde(default)]
     pub start_time: Option<u64>,
 }
@@ -1144,8 +1220,23 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_STATION_INTENT.to_string());
     caps.push(CAP_APPLICATION_CLIENT_V1.to_string());
     caps.push(CAP_DELIVERY_QUARANTINE_V1.to_string());
+    caps.push(CAP_STATION_TAKEOVER.to_string());
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
+    caps.push(CAP_BINDING_LIFETIME.to_string());
+    caps.push(CAP_CHECK_PUSH_MEMBER.to_string());
     caps
+}
+
+pub const CAP_BINDING_LIFETIME: &str = "binding_lifetime_watch_v1";
+pub const CAP_CHECK_PUSH_MEMBER: &str = "check_push_member_v1";
+pub const CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR: u16 = 6;
+
+impl HelloAck {
+    pub fn supports_check_push_member(&self) -> bool {
+        self.protocol_version.major == PROTOCOL_MAJOR
+            && self.protocol_version.minor >= CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR
+            && self.capabilities.iter().any(|c| c == CAP_CHECK_PUSH_MEMBER)
+    }
 }
 
 pub fn daemon_required_capabilities() -> Vec<String> {
@@ -1532,6 +1623,21 @@ mod tests {
         assert_eq!(ack.protocol_version, current_protocol_version());
         assert_eq!(ack.required_capabilities, daemon_required_capabilities());
         assert_eq!(ack.build_id, crate::install::BUILD_ID);
+    }
+
+    #[test]
+    fn check_push_member_is_optional_and_requires_minor_six_and_an_offer() {
+        let mut legacy = client_hello("store");
+        legacy.protocol_version.minor = 5;
+        legacy.capabilities.retain(|c| c != CAP_CHECK_PUSH_MEMBER);
+        let mut ack = evaluate_hello(&legacy);
+        assert!(ack.accepted);
+        assert!(ack.supports_check_push_member());
+        ack.protocol_version.minor = 5;
+        assert!(!ack.supports_check_push_member());
+        ack.protocol_version.minor = 6;
+        ack.capabilities.retain(|c| c != CAP_CHECK_PUSH_MEMBER);
+        assert!(!ack.supports_check_push_member());
     }
 
     #[test]

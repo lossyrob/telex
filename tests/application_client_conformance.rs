@@ -1,6 +1,6 @@
 #![cfg(all(
     any(feature = "sqlite", feature = "postgres"),
-    any(windows, target_os = "linux")
+    any(windows, target_os = "linux", target_os = "macos")
 ))]
 //! One backend-neutral Application Client conformance battery.
 //!
@@ -680,6 +680,7 @@ async fn unknown_membership_reason_projects_without_collapse(ctx: &Ctx<'_>) {
         MembershipLossReason::DaemonRestart,
         MembershipLossReason::PredicateDeath,
         MembershipLossReason::Collision,
+        MembershipLossReason::SessionEnded,
         MembershipLossReason::DeliberateDetach,
         MembershipLossReason::NeedsAttach,
         MembershipLossReason::OwnerDemoted,

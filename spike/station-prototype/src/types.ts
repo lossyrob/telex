@@ -81,7 +81,7 @@ export interface Thread {
 }
 
 export interface Presence {
-  state: "listening" | "attached" | "offline" | "unknown";
+  state: "listening" | "scheduled" | "awaiting" | "overdue" | "attached" | "offline" | "unknown";
   detail: string | null;
   host: string | null;
   description: string | null;

@@ -493,7 +493,7 @@ pub struct ThreadView {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Presence {
-    /// "listening" | "attached" | "offline" | "unknown"
+    /// "listening" | "scheduled" | "awaiting" | "overdue" | "attached" | "offline" | "unknown"
     pub state: String,
     pub detail: Option<String>,
     /// Telex-recorded host of the current occupant, when known.

@@ -445,7 +445,7 @@ fn build_id_rebuilds_when_packed_branch_gains_a_loose_ref() {
     std::fs::write(root.join("build.rs"), read("build.rs")).expect("write fixture build.rs");
     std::fs::write(
         root.join("src").join("main.rs"),
-        "fn main() { println!(\"{}\", env!(\"TELEX_BUILD_ID\")); }\n",
+        "fn main() { println!(\"{}\\n{}\", env!(\"TELEX_BUILD_ID\"), env!(\"TELEX_SOURCE_REVISION\")); }\n",
     )
     .expect("write fixture main");
     std::fs::write(root.join("tracked.txt"), "one\n").expect("write fixture source");
@@ -520,10 +520,14 @@ fn build_id_rebuilds_when_packed_branch_gains_a_loose_ref() {
             "fixture executable failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let id = String::from_utf8(output.stdout)
-            .expect("fixture output utf8")
+        let actual = String::from_utf8(output.stdout).expect("fixture output utf8");
+        let (id, revision) = actual
             .trim()
-            .to_string();
+            .split_once('\n')
+            .expect("build and source IDs");
+        let expected = git(&["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"]);
+        assert_eq!(revision, String::from_utf8(expected.stdout).unwrap().trim());
+        let id = id.to_owned();
         (id, fresh)
     };
 
@@ -645,6 +649,18 @@ fn build_id_rebuilds_when_packed_branch_gains_a_loose_ref() {
     assert_ne!(second, linked_head, "linked fixture HEAD must advance");
     assert_eq!(run(&linked, &[]), (linked_head.clone(), false));
     assert_eq!(run(&linked, &[]), (linked_head, true));
+    let main_metadata = root.join(".git");
+    assert_eq!(
+        run(
+            &linked,
+            &[
+                ("GIT_DIR", main_metadata.to_str().unwrap()),
+                ("GIT_WORK_TREE", linked_path),
+                ("TELEX_BUILD_ID", "configured-label"),
+            ],
+        ),
+        ("configured-label".to_owned(), false)
+    );
     std::fs::remove_dir_all(root).expect("remove build-ID fixtures");
 }
 
@@ -1050,15 +1066,23 @@ fn release_workflow_enforces_the_version_and_publish_guards() {
         .nth(1)
         .expect("draft upload step");
     let (stage, finalize) = upload
-        .split_once("      - name: Publish the fully uploaded prerelease draft\n")
-        .expect("separate finalization after successful uploads");
+        .split_once("      - name: Verify the uploaded prerelease draft bytes\n")
+        .expect("separate byte verification after successful uploads");
     assert!(stage.contains("id: release"));
     assert!(stage.contains("draft: ${{ needs.verify-version.outputs.prerelease == 'true' }}"));
     assert!(stage.contains("softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65"));
-    assert!(finalize.contains("if: needs.verify-version.outputs.prerelease == 'true'"));
-    assert!(!finalize.contains("always()") && !finalize.contains("continue-on-error"));
-    assert!(finalize.contains("RELEASE_ID: ${{ steps.release.outputs.id }}"));
-    assert!(finalize.contains("-F draft=false -F prerelease=true -f make_latest=false"));
+    assert!(finalize.contains("tests/release_draft.py"));
+    let (verification, publication) = finalize
+        .split_once("      - name: Publish the fully verified prerelease draft\n")
+        .expect("actual uploaded bytes must be verified before publication");
+    assert!(verification.contains("Retain the prepublication draft verification"));
+    assert!(verification.contains("path: evidence/draft-verification.json"));
+    assert!(
+        publication.contains("if: success() && needs.verify-version.outputs.prerelease == 'true'")
+    );
+    assert!(!publication.contains("always()") && !publication.contains("continue-on-error"));
+    assert!(publication.contains("RELEASE_ID: ${{ steps.release.outputs.id }}"));
+    assert!(publication.contains("--finalize"));
 }
 
 #[test]
@@ -1262,9 +1286,10 @@ fn station_intent_version_axes_match_the_frozen_previous_release_contract() {
     );
     assert_eq!(
         telex::daemon_reconcile::RECONCILE_MIN_DAEMON_MINOR,
-        telex::daemon_ipc::PROTOCOL_MINOR,
+        5,
         "the client capability gate must name the minor that actually introduced reconciliation"
     );
+    assert_eq!(telex::daemon_ipc::CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR, 6);
     assert_eq!(
         telex::station_intent::STATION_INTENT_SCHEMA_MIN_SUPPORTED,
         1

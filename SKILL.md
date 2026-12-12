@@ -309,6 +309,26 @@ telex send --to <addr> --subject "Status" --body-file body.txt
 
 `send` prints a receipt: `delivered`, `queued-unoccupied`, or `rejected-retired`, plus the new message id.
 
+For `send` and `reply`, `occupied` is sampled before the message is committed
+from the shared backend, not from membership in the sender's local daemon. It is
+true only when the address has a live lease whose current owner has a non-idle,
+inbound-capable member: either one the sender's daemon sees for that owner and
+epoch, or attendance the owning daemon published for that owner and epoch (so
+attendance through another daemon or PostgreSQL connection profile counts).
+Send-only application members and idle members are not inbound attendance.
+`delivered` is an acceptance hint, not proof of a push, read, or acknowledgment.
+`queued-unoccupied` means none of that could be confirmed: no live lease, a
+send-only or idle owner, or an owner running an older telex that does not
+publish attendance. It does not mean the recipient cannot receive it now. Do
+not nudge or reattach another session based on the receipt alone.
+
+Address `status` and `address show` report shared `durable_lease_live`, but
+`daemon_member_present`, `daemon_members`, and push health cover only the local
+daemon and selected store (`daemon_observation_scope: local-daemon-selected-store`).
+A live lease with no matching local member leaves remote attendance unknown,
+not absent. This is normal when PostgreSQL peers use different daemons or
+connection profiles for the same database/schema.
+
 A `queued-unoccupied` receipt is **durable**: the message is persisted and
 delivered by a later `telex wait` once a station re-attends the address. Delivery
 is at-least-once: printing a message is transport only, and the message remains

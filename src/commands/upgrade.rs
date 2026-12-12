@@ -38,6 +38,12 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
         if let Some(binary) = info.install.current_binary.as_deref() {
             println!("current_binary {binary}");
         }
+        if let Some(watcher) = info.install.current_watcher.as_deref() {
+            println!("current_watcher {watcher}");
+        }
+        if let Some(error) = &info.install.bundle_verification_error {
+            println!("warning bundled Watcher unavailable: {error}");
+        }
         println!(
             "protocol {}.{}",
             daemon_metadata.protocol_version.major, daemon_metadata.protocol_version.minor
@@ -70,6 +76,7 @@ struct InstallPlan {
     /// installing, so a mislabeled release asset cannot be installed under the wrong tag.
     #[cfg_attr(not(feature = "self-update"), allow(dead_code))]
     expected_version: Option<String>,
+    bundle_required: bool,
 }
 
 /// Local/manual upgrade path (`telex upgrade --from <binary>`).
@@ -84,12 +91,21 @@ async fn upgrade_local(
         .clone()
         .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
     let source = resolve_source_binary(from)?;
+    let mut bundle_required = false;
+    if from.is_dir() {
+        for name in std::iter::once(crate::bundle::MANIFEST_NAME)
+            .chain(crate::bundle::member_names().into_iter().skip(1))
+        {
+            bundle_required |= from.join(name).try_exists()?;
+        }
+    }
     let plan = InstallPlan {
         tag,
         source,
         source_label: format!("local:{}", from.display()),
         release: None,
         expected_version: None,
+        bundle_required,
     };
     perform_upgrade(ctx, layout, plan, args).await
 }
@@ -133,14 +149,18 @@ async fn upgrade_release(
     // Already-current short-circuit — only when BOTH tags normalize successfully and are equal,
     // so two un-normalizable tags are never treated as "the same".
     if !args.force {
-        let current = install::version_info(Some(layout.root.clone()))?
-            .install
-            .current_tag;
-        if let Some(cur) = &current {
+        let current = install::version_info(Some(layout.root.clone()))?.install;
+        if let Some(cur) = &current.current_tag {
             if let (Ok(cur_norm), Ok(tag_norm)) =
                 (release::normalize_tag(cur), release::normalize_tag(&tag))
             {
-                if cur_norm == tag_norm {
+                if cur_norm == tag_norm
+                    && current.current_watcher.is_some()
+                    && current
+                        .current_manifest
+                        .as_ref()
+                        .is_some_and(|manifest| manifest.bundle.is_some())
+                {
                     let out = json!({
                         "upgrade": false,
                         "status": "already_current",
@@ -148,7 +168,7 @@ async fn upgrade_release(
                         "current": cur,
                     });
                     emit(ctx.fmt, &out, || {
-                        println!("already current {tag} (use --force to reinstall)");
+                        println!("already current {tag}; complete bundle verified");
                     });
                     return Ok(0);
                 }
@@ -179,7 +199,7 @@ async fn upgrade_release(
     // Stage the verified binary before promoting it through the versioned installer. `Staging`
     // cleans itself up on drop (including the early-return path below).
     let staging = staging_dir(layout)?;
-    let staged = release::safe_extract(kind, &archive, &staging.path)?;
+    let staged = release::safe_extract_bundle(kind, &archive, &staging.path)?;
     let plan = InstallPlan {
         tag: tag.clone(),
         source: staged,
@@ -193,6 +213,7 @@ async fn upgrade_release(
             "prerelease": rel.prerelease,
         })),
         expected_version: Some(tag.clone()),
+        bundle_required: true,
     };
     perform_upgrade(ctx, layout, plan, args).await
     // `staging` is dropped here (after install copies the staged binary), removing the temp dir.
@@ -236,20 +257,16 @@ async fn perform_upgrade(
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before install/switch: {error}")
             })?;
-    let selected_predecessor = if args.no_switch || args.skip_drain {
-        None
-    } else {
-        preflight_selected_predecessor_for_drain(layout)?
-    };
-    if layout.versions_dir.join(&plan.tag).exists() {
-        bail!(
-            "installed version {} is immutable; choose a new version tag or use rollback/switch",
-            plan.tag
-        );
+    let mut source_metadata = source_metadata(&plan.source, &layout.root)?;
+    if plan.bundle_required {
+        let directory = plan
+            .source
+            .parent()
+            .context("bundle source has no parent")?;
+        let bundle = crate::bundle::BundleManifest::read(directory)?;
+        bundle.verify(directory, &source_metadata.build_id, false)?;
+        source_metadata.bundle = Some(bundle);
     }
-    let source_metadata = source_metadata(&plan.source, &layout.root)?;
-    // Release path only: the asset's self-reported version must match the tag it was published
-    // under, so a mislabeled/renamed release asset cannot be installed under the wrong tag.
     #[cfg(feature = "self-update")]
     if let Some(expected) = &plan.expected_version {
         let probed = crate::release::normalize_tag(&source_metadata.package_version)?;
@@ -262,6 +279,51 @@ async fn perform_upgrade(
             );
         }
     }
+    if layout.versions_dir.join(&plan.tag).exists() {
+        if (args.force || plan.release.is_some()) && source_metadata.bundle.is_some() {
+            crate::daemon_bootstrap::validate_installed_target_for_switch(layout, &plan.tag)
+                .map_err(|error| anyhow!("unsafe bundle completion target: {error}"))?;
+            let changed =
+                install::complete_bundle(layout, &plan.tag, &plan.source, &source_metadata)?;
+            let watcher = layout
+                .versions_dir
+                .join(&plan.tag)
+                .join(crate::bundle::WATCHER_DIRECTORY)
+                .join(crate::bundle::watcher_name());
+            emit(
+                ctx.fmt,
+                &json!({
+                    "upgrade": changed, "status": if changed { "bundle_completed" } else { "already_bundled" },
+                    "tag": plan.tag, "watcher": watcher, "release": plan.release,
+                    "runtime_changed": false,
+                }),
+                || {
+                    println!(
+                        "{} {}",
+                        if changed {
+                            "completed bundle"
+                        } else {
+                            "already bundled"
+                        },
+                        plan.tag
+                    );
+                    println!("watcher {}", watcher.display());
+                    println!("Watcher runtime and installation record unchanged; explicit cutover is required.");
+                },
+            );
+            return Ok(0);
+        }
+        bail!(
+            "installed version {} is immutable; choose a new version tag or use rollback/switch; \
+             a verified bundle can complete the selected Telex-only version with --force",
+            plan.tag
+        );
+    }
+    let selected_predecessor = if args.no_switch || args.skip_drain {
+        None
+    } else {
+        preflight_selected_predecessor_for_drain(layout)?
+    };
     let mut installed = install::install_binary_without_launcher(
         layout,
         &plan.tag,
@@ -285,6 +347,11 @@ async fn perform_upgrade(
         };
     }
     let installed_binary = PathBuf::from(&installed.binary);
+    if installed.watcher.is_some() {
+        installed.warnings.push(
+            "Watcher files installed only; any installation record remains pinned and requires explicit cutover after a Telex selector change. No Watcher runtime was changed.".into(),
+        );
+    }
     installed
         .warnings
         .extend(install::refresh_launcher(layout, &installed_binary)?);
@@ -339,6 +406,9 @@ async fn perform_upgrade(
             println!("binary {}", switched.current_binary);
         } else {
             println!("current unchanged (--no-switch)");
+        }
+        if let Some(watcher) = &installed.watcher {
+            println!("watcher {watcher}");
         }
         print_station_intent_summary(&drain, &reconcile);
     });
@@ -503,7 +573,12 @@ pub async fn gc(ctx: &Ctx, args: GcArgs) -> Result<i32> {
         crate::daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
             .await
             .map_err(|error| anyhow!("acquire exclusive selector admission before gc: {error}"))?;
-    let report = install::gc(&layout, args.dry_run, args.force)?;
+    let report = install::gc_with_bundle_removal(
+        &layout,
+        args.dry_run,
+        args.force,
+        args.remove_bundle.as_deref(),
+    )?;
     emit(ctx.fmt, &report, || {
         println!("install_root {}", report.root);
         for entry in &report.entries {
@@ -641,6 +716,7 @@ fn parse_source_metadata(value: &serde_json::Value) -> Result<install::SourceMet
         copilot_bridge_protocol: required_u32(copilot, "bridge_protocol")?,
         min_compatible_plugin_version: required_str(copilot, "min_compatible_plugin_version")?
             .to_string(),
+        bundle: None,
     })
 }
 

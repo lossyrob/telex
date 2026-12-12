@@ -20,7 +20,7 @@ use crate::cli::{
 use crate::daemon_ipc::{
     DaemonStatus, MemberStatus, Request, Response, WaiterOutcome, WatchPidSpec, DAEMON_VERSION,
 };
-use crate::model::{now_ms, Attention};
+use crate::model::{now_ms, subject_without_reply_prefixes, Attention};
 use crate::output::emit;
 use crate::station_intent::ProducerIdentity;
 
@@ -28,7 +28,32 @@ pub mod session_state;
 pub mod stall_detect;
 
 const DEFAULT_TURN_GUARD_MAX_NUDGES: u32 = 3;
-const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration do not prove the bridge loaded. Keep an already-loaded, live bridge in push mode. App `install_extension` can load a version-matched bridge with scope `session` and name `telex-bridge`, but installation must precede provisioning: it refuses an existing extension name. Follow `telex copilot skill` for pinned installer arguments and safe existing-binding recovery; do not install a second bridge under another name. If this host exposes a supported live bridge loader, re-provision with `telex --address <station> copilot resume` and use that loader (`extensions_reload` where available). On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: if a restart is acceptable, provision with `telex --address <station> copilot attach --copilot-bridge`, restart the App session, then run `telex --address <station> copilot resume`. After loading, verify bridge liveness with `telex --address <station> --json status`: require `station_health: attended_push` and `push_registered: true`; where available, call `telex_bridge_info` for supporting bridge evidence. A restart is not proof by itself. Startup loading was reported on one Windows App build, not every App build or a plain conversation clear. Liveness is not end-to-end delivery proof. If a live bridge is unavailable and a restart is unacceptable or liveness does not verify, use the supported pull fallback: run `telex --address <station> copilot fallback prepare` and launch exactly one returned command as a detached task; follow `telex copilot skill` for completion artifacts, ack/deduplication, re-arming and stopping. Preparation is not wakeup proof; report setup/backend failures. Do not use --force unless intentionally downgrading. Or detach with `telex --address <station> copilot detach`.";
+const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration do not prove the bridge loaded. \
+    Keep an already-loaded, live bridge in push mode; a bridge response does not verify daemon readiness or push attendance. \
+    App `install_extension` can load a version-matched bridge with scope `session` and name `telex-bridge`, \
+    but installation must precede provisioning: it refuses an existing extension name. \
+    Follow `telex copilot skill` for pinned installer arguments and no-spawn status checks; do not install a second bridge under another name. \
+    Before recovering an existing binding, confirm it is still desired and authorized for this session. \
+    Do not resume a stopped, detached, unowned, or unverifiable binding. Keep the original backend, address, and options. \
+    Use the original named profile for `--backend`, or omit `--backend` for implicit SQLite and preserve its original database selection. \
+    If this host exposes a supported live bridge loader, re-provision with `telex --backend <backend> --address <station> copilot resume` \
+    and use that loader (`extensions_reload` where available). If resume already provisioned the bridge but the producer is stale, \
+    search this recipient session's available and deferred tools for `extensions_reload`; call it once with {} if available, \
+    then verify a fresh producer for this session. Repeating resume is not a reload. \
+    On Copilot CLI only, enabling Copilot Extensions under `/experimental` may expose that tool. \
+    In App without a usable installer or live loader, startup extension discovery can load the provisioned bridge: \
+    if a restart is acceptable, provision with `telex --backend <backend> --address <station> copilot attach --copilot-bridge`, \
+    restart the App session, then run `telex --backend <backend> --address <station> copilot resume`. \
+    Include the binding's existing options (including `--wake-on-cc` if set). \
+    After loading, verify the authenticated daemon with `telex --backend <backend> --json daemon status` \
+    and push attendance with `telex --backend <backend> --address <station> --json status`: \
+    require `station_health: attended_push` and `push_registered: true` for this session; where available, call `telex_bridge_info` for supporting bridge evidence. \
+    A restart is not proof by itself. Startup loading was reported on one Windows App build, not every App build or a plain conversation clear. \
+    Liveness is not end-to-end delivery proof. If a live bridge is unavailable and a restart is unacceptable or liveness does not verify, \
+    use the supported pull fallback: run `telex --backend <backend> --address <station> copilot fallback prepare` and launch exactly one returned command as a detached task; \
+    follow `telex copilot skill` for completion artifacts, ack/deduplication, re-arming and stopping. \
+    Preparation is not wakeup proof; report setup/backend failures. Do not use --force unless intentionally downgrading. \
+    Or detach with `telex --backend <backend> --address <station> copilot detach`.";
 const TURN_GUARD_DISABLED: &str = "turn_guard_disabled";
 const HOOK_LOG_FILE: &str = "hook-events.ndjson";
 const HOOK_LOG_ROTATE_BYTES: u64 = 1_048_576;
@@ -82,6 +107,36 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
     match cmd {
         CopilotCmd::Attach(args) => attach(ctx, args).await,
         CopilotCmd::Resume(args) => resume(ctx, args).await,
+        #[cfg(windows)]
+        CopilotCmd::WatchBridge { for_secs } => {
+            watch_bridge(ctx, for_secs.map(Duration::from_secs)).await
+        }
+
+        CopilotCmd::SessionStart => {
+            if cfg!(windows) {
+                let payload = read_stdin_payload();
+                if let Some(session) = resolve_copilot_session(None, payload.as_deref()) {
+                    recover_at_boundary(&session, "sessionStart").await;
+                }
+            }
+            print_json(&serde_json::json!({}));
+            Ok(0)
+        }
+        CopilotCmd::PromptStart => {
+            #[cfg(windows)]
+            if let Some(session) = resolve_copilot_session(None, read_stdin_payload().as_deref()) {
+                match needs_prompt_reload(&session) {
+                    Ok(true) => {
+                        print_json(&serde_json::json!({"additionalContext": PROMPT_RELOAD}));
+                        return Ok(0);
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("telex: cannot verify prompt-start recovery: {error}"),
+                }
+            }
+            print_json(&serde_json::json!({}));
+            Ok(0)
+        }
         CopilotCmd::SessionEnd(args) => session_end(ctx, args).await,
         CopilotCmd::TurnGuard(args) => turn_guard(ctx, args).await,
         CopilotCmd::Skill(args) => skill(args),
@@ -926,14 +981,13 @@ fn write_pending_intent(
 /// then the same probe the daemon will run), the admission decision is re-made under the per-intent
 /// write lock against the record as it actually is, and a concurrent revocation always wins.
 async fn finalize_intent(
-    ctx: &Ctx,
+    store_key: &str,
     session: &str,
     address: &str,
     member: Option<&MemberStatus>,
 ) -> Result<()> {
-    let store_key = ctx.store_key()?;
     let store = intent_store()?;
-    let id = crate::station_intent::IntentId::derive(&store_key, session, address);
+    let id = crate::station_intent::IntentId::derive(store_key, session, address);
     // Confirm the record exists before doing the (comparatively expensive) capture + probe, so a
     // missing manifest still reports the same error it always did.
     let existing = store
@@ -953,7 +1007,16 @@ async fn finalize_intent(
     // the bridge may have reloaded between provisioning and arming.
     let (identity, secret) = capture_producer_identity(session)?;
     probe_local_bridge(session, &identity, &secret).await?;
+    finalize_probed_intent(&store, &id, &identity, member)
+}
 
+fn finalize_probed_intent(
+    store: &crate::station_intent::IntentStore,
+    id: &crate::station_intent::IntentId,
+    identity: &ProducerIdentity,
+    member: Option<&MemberStatus>,
+) -> Result<()> {
+    let armed_now = member.is_some();
     // Under the per-intent write lock: a turn-boundary finalize and a daemon reconcile pass are
     // genuinely concurrent writers, and the loser of an unserialized read-modify-write would
     // silently discard the other's update.
@@ -962,7 +1025,7 @@ async fn finalize_intent(
     let member = member.cloned();
     let mut refused = None;
     let updated = store
-        .update_locked(&id, |intent| {
+        .update_locked(id, |intent| {
             // Re-decided here, not only above: between the check and the lock a detach, a session
             // end, or an operator reset can revoke this binding, and a finalize that overwrote a
             // revocation would auto-return a station the user explicitly gave up.
@@ -982,7 +1045,7 @@ async fn finalize_intent(
             // process re-announces is recorded without forgiving a ladder it is still earning.
             // Lifetime counters and historical timestamps are kept either way: they are the
             // binding's audit trail, not a schedule.
-            intent.apply_producer_identity(&identity);
+            intent.apply_producer_identity(identity);
             // Address metadata the user may have changed on a later `copilot resume`: refreshed
             // here so a restore cannot revert a description/scope/tags/occupant edit to whatever
             // the *first* attach recorded. Only from a live member — a memberless identity refresh
@@ -1385,10 +1448,18 @@ fn push_display_prompt(d: &OnDeliverDescriptor) -> String {
     let subject = d
         .subject
         .as_deref()
-        .map(|s| compact_one_line(s, 96))
+        .map(|s| {
+            let bare = subject_without_reply_prefixes(s);
+            let normalized = if bare != s {
+                format!("Re: {bare}")
+            } else {
+                s.to_string()
+            };
+            compact_one_line(&normalized, 96)
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(no subject)".to_string());
-    format!("[telex] FROM: {from} SUBJECT: {subject}")
+    format!("[telex] SUBJECT: {subject} FROM: {from}")
 }
 
 /// Map a bridge push response to the handler exit code: 0 on success, `PUSH_EXIT_PERMANENT`
@@ -1410,6 +1481,13 @@ fn push_exit_for_response(ok: bool, error: Option<&str>) -> i32 {
         PUSH_EXIT_DEFERRED
     } else {
         1
+    }
+}
+
+fn push_fence_exit_code(reason: &str) -> i32 {
+    match reason {
+        "SessionEnd" | "WatchPidDeath" => 2,
+        _ => PUSH_EXIT_PERMANENT,
     }
 }
 
@@ -1440,10 +1518,10 @@ async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
         }
     };
 
-    // Self-stop honor: if this session was deliberately detached from the delivered-to address, a
-    // durable detach tombstone exists. Refuse to push and return the permanent exit code so the
-    // daemon dead-letters and stops re-pushing — even if an in-flight push races member removal
-    // (the commit-to-helper-exec window; steady-state stop is the daemon dropping the member).
+    // Self-stop honor: if this session has a durable lifecycle fence for the delivered-to address,
+    // refuse to push and return the permanent exit code so the daemon stops this old delivery path
+    // even if an in-flight push races member removal. Explicit SessionEnd may be resumed later, but
+    // an in-flight helper from the ended attendance must not inject a turn.
     // Fail-open on a transient tombstone-query error: the check is defense-in-depth, not the
     // primary stop, so a backend blip must not block all delivery.
     match ctx.backend().await {
@@ -1451,12 +1529,19 @@ async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
             .detach_tombstone(&session, &descriptor.address)
             .await
         {
-            Ok(Some(_)) => {
+            Ok(Some(tombstone)) => {
+                let recovery = if tombstone.reason == "SessionEnd" {
+                    "ended normally; this is not an explicit detach, but verify this same session \
+                     still owns and desires the binding, then resume it explicitly"
+                } else {
+                    "was deliberately detached; do not resume it automatically"
+                };
                 eprintln!(
-                    "telex copilot push: session {session} was deliberately detached from {}; not pushing (message stays durable, read it via `telex inbox`)",
+                    "telex copilot push: session {session} {recovery} for {}; not pushing \
+                     (message stays durable, read it via `telex inbox`)",
                     descriptor.address
                 );
-                return Ok(PUSH_EXIT_PERMANENT);
+                return Ok(push_fence_exit_code(&tombstone.reason));
             }
             Ok(None) => {}
             Err(e) => {
@@ -1676,6 +1761,588 @@ fn no_bridge_fast_path(registry_path: Result<PathBuf>) -> bool {
     }
 }
 
+type SessionIntents = (
+    crate::station_intent::IntentStore,
+    Vec<crate::station_intent::StationIntentV1>,
+);
+
+/// Deadline for watch-bridge proofs that reach the backend: the initial attendance proof (the
+/// detailed daemon status, which counts mailbox rows per address) and the durable detach record.
+/// A remote PostgreSQL store routinely needs several seconds for either.
+#[cfg(any(windows, test))]
+const DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const WATCH_BACKEND_PROOF_TIMEOUT_ENV: &str = "TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS";
+#[cfg(any(windows, test))]
+const MAX_WATCH_BACKEND_PROOF_TIMEOUT_SECS: u64 = 600;
+/// Deadline for one daemon-memory `check_push_member_v1` round trip.
+#[cfg(windows)]
+const WATCH_MEMBER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the periodic member check may stay unanswered (timeout or IPC failure) before the
+/// watch ends. A definitive "not current" answer ends the watch immediately regardless.
+#[cfg(any(windows, test))]
+const WATCH_MEMBER_UNCONFIRMED_GRACE: Duration = Duration::from_secs(30);
+
+#[cfg(any(windows, test))]
+fn parse_watch_backend_proof_timeout(value: Option<&str>) -> Result<Duration> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT);
+    };
+    match value.trim().parse::<u64>() {
+        Ok(secs @ 1..=MAX_WATCH_BACKEND_PROOF_TIMEOUT_SECS) => Ok(Duration::from_secs(secs)),
+        _ => Err(anyhow!(
+            "invalid {WATCH_BACKEND_PROOF_TIMEOUT_ENV}={value:?}; expected 1 to {MAX_WATCH_BACKEND_PROOF_TIMEOUT_SECS} seconds"
+        )),
+    }
+}
+
+/// Prove the daemon holds this session's member with registered, attended push before arming.
+/// Only a slow answer is waited out; an absent member or any other health refuses to arm.
+#[cfg(any(windows, test))]
+async fn verify_initial_attendance<F>(probe: F, timeout: Duration) -> Result<MemberStatus>
+where
+    F: std::future::Future<Output = std::result::Result<Option<MemberStatus>, String>>,
+{
+    let member = tokio::time::timeout(timeout, probe)
+        .await
+        .with_context(|| {
+            format!(
+                "timed out after {}s verifying initial push attendance (set {WATCH_BACKEND_PROOF_TIMEOUT_ENV} for a slower backend)",
+                timeout.as_secs()
+            )
+        })?
+        .map_err(anyhow::Error::msg)?
+        .context("daemon does not have this session's active member")?;
+    anyhow::ensure!(
+        member.push_registered
+            && member.station_health == crate::daemon_ipc::StationHealth::AttendedPush,
+        "this station does not have attended push coverage"
+    );
+    Ok(member)
+}
+
+/// One periodic `check_push_member_v1` result.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+enum MemberCheck {
+    /// The daemon answered: the pinned member is (or is not) still current.
+    Answered(bool),
+    /// No answer: the round trip timed out or the IPC failed.
+    Unconfirmed(anyhow::Error),
+}
+
+/// Fold one periodic check into the watch: `Ok(true)` keeps watching, `Ok(false)` is a definitive
+/// loss, and `Err` means the member has gone unconfirmed for longer than `grace`.
+#[cfg(any(windows, test))]
+fn member_check_verdict(
+    check: MemberCheck,
+    now: std::time::Instant,
+    last_confirmed: &mut std::time::Instant,
+    grace: Duration,
+) -> Result<bool> {
+    match check {
+        MemberCheck::Answered(true) => {
+            *last_confirmed = now;
+            Ok(true)
+        }
+        MemberCheck::Answered(false) => Ok(false),
+        MemberCheck::Unconfirmed(error) => {
+            let unconfirmed_for = now.saturating_duration_since(*last_confirmed);
+            if unconfirmed_for >= grace {
+                return Err(error.context(format!(
+                    "could not confirm the original push member for {}s",
+                    unconfirmed_for.as_secs()
+                )));
+            }
+            eprintln!(
+                "telex copilot watch-bridge: push member check unanswered ({error:#}); retrying"
+            );
+            Ok(true)
+        }
+    }
+}
+
+/// Classify one `check_push_member_v1` round trip (connect included). An outer `Err` ends the
+/// watch at once: the daemon is gone (the member is pinned to its instance, so it can never be
+/// confirmed again), cannot speak this verb, or broke the protocol. A daemon error response or a
+/// transport failure is `Unconfirmed`, which the grace period bounds.
+#[cfg(any(windows, test))]
+fn classify_member_check(
+    result: std::result::Result<Response, crate::daemon::DaemonError>,
+) -> Result<MemberCheck> {
+    use crate::daemon::DaemonError;
+    match result {
+        Ok(Response::PushMemberChecked { current }) => Ok(MemberCheck::Answered(current)),
+        Ok(Response::Error { code, message, .. }) => {
+            Ok(MemberCheck::Unconfirmed(anyhow!("{code}: {message}")))
+        }
+        Ok(other) => Err(anyhow!(
+            "unexpected response while checking the original push member: {other:?}"
+        )),
+        Err(
+            error @ (DaemonError::NotRunning(_)
+            | DaemonError::Incompatible(_)
+            | DaemonError::Unsupported { .. }),
+        ) => Err(anyhow!(error).context("daemon can no longer confirm the original push member")),
+        Err(error) => Ok(MemberCheck::Unconfirmed(anyhow!(error))),
+    }
+}
+
+/// How often a pending withdrawal proof also checks producer exit and the `--window` deadline.
+#[cfg(any(windows, test))]
+const WATCH_WITHDRAWAL_POLL: Duration = Duration::from_secs(1);
+
+/// After the local intent vanished, wait for the durable withdrawal record without going blind:
+/// producer exit and the `--window` deadline still end the watch while a slow backend answers.
+/// Only a tombstone at or after the arming intent proves withdrawal; anything else is an error.
+#[cfg(any(windows, test))]
+async fn await_withdrawal_proof<F>(
+    proof: F,
+    timeout: Duration,
+    window_end: Option<tokio::time::Instant>,
+    armed_at_ms: i64,
+    address: &str,
+    mut producer_exited: impl FnMut() -> Result<bool>,
+) -> Result<&'static str>
+where
+    F: std::future::Future<Output = Result<Option<crate::model::DetachTombstone>>>,
+{
+    let proof_deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(proof);
+    loop {
+        let poll_at = (tokio::time::Instant::now() + WATCH_WITHDRAWAL_POLL).min(proof_deadline);
+        tokio::select! {
+            tombstone = &mut proof => {
+                anyhow::ensure!(
+                    tombstone?.is_some_and(|t| t.at_ms >= armed_at_ms),
+                    "bridge-watch intent disappeared without a durable withdrawal for {address}"
+                );
+                return Ok("binding_changed");
+            }
+            () = tokio::time::sleep_until(poll_at) => {}
+        }
+        if producer_exited()? {
+            return Ok("producer_exited");
+        }
+        let now = tokio::time::Instant::now();
+        if window_end.is_some_and(|end| now >= end) {
+            return Ok("window_ended");
+        }
+        anyhow::ensure!(
+            now < proof_deadline,
+            "timed out after {}s verifying durable bridge-watch withdrawal",
+            timeout.as_secs()
+        );
+    }
+}
+
+#[cfg(windows)]
+async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
+    use crate::station_intent::{IntentId, IntentStore};
+    use std::time::Instant;
+
+    let session = env_nonempty("COPILOT_AGENT_SESSION_ID")
+        .context("watch-bridge must run in the receiving Copilot session")?;
+    crate::station_intent::validate_session_id(&session)?;
+    let address = ctx
+        .address
+        .as_deref()
+        .context("watch-bridge requires --address")?;
+    let (_, profile) = ctx.resolved()?;
+    let db_override = ctx.cfg.db_override.as_deref();
+    let backend_proof_timeout = parse_watch_backend_proof_timeout(
+        env_nonempty(WATCH_BACKEND_PROOF_TIMEOUT_ENV).as_deref(),
+    )?;
+    let key = crate::profiles::store_key(&profile, db_override);
+    let paths = crate::daemon::DaemonPaths::current()?;
+    let store = IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
+        .context("no existing station intents; attach push before watching")?;
+    let id = IntentId::derive(&key, &session, address);
+    let initial = store
+        .load_if_present(&id)?
+        .context("binding is not armed for push")?;
+    let authorized = |i: &crate::station_intent::StationIntentV1| {
+        i.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
+            && i.is_armed()
+            && matches!(
+                i.state,
+                crate::daemon_ipc::IntentRecoveryState::Live
+                    | crate::daemon_ipc::IntentRecoveryState::Pending
+            )
+    };
+    anyhow::ensure!(authorized(&initial), "binding is not armed for push");
+    let _lock = crate::platform_fs::try_acquire_owner_private_advisory_lock(
+        &store.root().join(format!("{id}.bridge-watch.lock")),
+    )
+    .context("cannot acquire exclusive bridge watch for this binding")?;
+    let member = verify_initial_attendance(
+        daemon_member_status(&key, &session, address),
+        backend_proof_timeout,
+    )
+    .await?;
+    let (producer, secret) = capture_producer_identity(&session)?;
+    probe_local_bridge(&session, &producer, &secret).await?;
+    drop(secret);
+    let watch = crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
+        .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))?;
+
+    // Reload can replace a warm bridge between attach and the first watch, before
+    // the turn hook records its identity. Never follow replacements after arming.
+    let awaiting_refresh = watch_started_after_reload(&initial, &member, &producer)?;
+    let deadline = window.map(|duration| Instant::now() + duration);
+    let mut announced = false;
+    let mut generation = initial.generation;
+    let mut check_member_at = Instant::now();
+    let mut member_confirmed_at = Instant::now();
+    let outcome = loop {
+        // Check the binding, not the mailbox. Detach or handoff must end this
+        // watch even if another station keeps the same bridge process alive.
+        let Some(current) = store.load_if_present(&id)? else {
+            // Explicit detach deletes a pending record rather than tombstoning it locally.
+            // A missing file by itself is not evidence that the binding was withdrawn.
+            break await_withdrawal_proof(
+                crate::profiles::read_withdrawal_proof(&profile, db_override, &session, address),
+                backend_proof_timeout,
+                deadline.map(tokio::time::Instant::from_std),
+                initial.created_at_ms,
+                address,
+                || {
+                    watch
+                        .wait_until(Instant::now())
+                        .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))
+                },
+            )
+            .await?;
+        };
+        // Reconciliation rewrites evidence and the CC watermark without changing
+        // the generation. Neither withdraws the original producer authorization.
+        let still_awaiting_refresh = awaiting_refresh
+            && current.generation == initial.generation
+            && current.state == initial.state
+            && current.handler == initial.handler
+            && current.producer == initial.producer;
+        if !authorized(&current)
+            || current.created_at_ms != initial.created_at_ms
+            || current.armed != initial.armed
+            || (current.producer.pid != 0
+                && !current.producer.names_same_process(&producer)
+                && !still_awaiting_refresh)
+        {
+            break "binding_changed";
+        }
+        let generation_changed = current.generation != generation;
+        if generation_changed {
+            // A normal turn can finalize the armed pending intent. Stay only for
+            // the same proven producer, arming proof and active daemon lease.
+            if current.generation < generation
+                || current.armed.is_none()
+                || current.state != crate::daemon_ipc::IntentRecoveryState::Live
+                || !current.producer.names_same_process(&producer)
+            {
+                break "binding_changed";
+            }
+            generation = current.generation;
+        }
+        // Heartbeat demotion removes the member without rewriting the intent.
+        // Do not poll detailed status here: it queries the backend for mailbox counts.
+        if generation_changed || Instant::now() >= check_member_at {
+            let check =
+                match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(&member))
+                    .await
+                {
+                    Ok(check) => check?,
+                    Err(_) => MemberCheck::Unconfirmed(anyhow!(
+                        "timed out after {}s",
+                        WATCH_MEMBER_CHECK_TIMEOUT.as_secs()
+                    )),
+                };
+            if !member_check_verdict(
+                check,
+                Instant::now(),
+                &mut member_confirmed_at,
+                WATCH_MEMBER_UNCONFIRMED_GRACE,
+            )? {
+                break "binding_changed";
+            }
+            check_member_at = Instant::now() + Duration::from_secs(5);
+        }
+        if !announced {
+            eprintln!(
+                "Watching authenticated push bridge PID {} for {address} ({})",
+                producer.pid,
+                window.map_or_else(
+                    || "binding lifetime".to_string(),
+                    |d| format!("{} seconds", d.as_secs())
+                )
+            );
+            announced = true;
+        }
+        let now = Instant::now();
+        if deadline.is_some_and(|end| now >= end) {
+            break "window_ended";
+        }
+        let next_check = check_member_at.min(now + Duration::from_secs(2));
+        if watch
+            .wait_until(deadline.map_or(next_check, |end| end.min(next_check)))
+            .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))?
+        {
+            break "producer_exited";
+        }
+    };
+    emit(
+        ctx.fmt,
+        &serde_json::json!({"outcome":outcome,"session_id":session,"address":address,"pid":producer.pid}),
+        || println!("{outcome}: push bridge {} for {address}", producer.pid),
+    );
+    Ok(i32::from(outcome == "producer_exited"))
+}
+
+#[cfg(windows)]
+fn watch_started_after_reload(
+    intent: &crate::station_intent::StationIntentV1,
+    member: &MemberStatus,
+    successor: &ProducerIdentity,
+) -> Result<bool> {
+    use crate::session_watch::{ExitWatchError, ProcessExitWatch};
+    let old = &intent.producer;
+    if old.pid == 0
+        || old.start_time == 0
+        || old.start_time >= successor.start_time
+        || old.host_id != successor.host_id
+        || old.boot_id != successor.boot_id
+        || old.exe_path != successor.exe_path
+        || old.endpoint_path != bridge_endpoint_path(&member.session_id)?
+        || old.credential.path != bridge_registry_path(&member.session_id)?
+        || !intent
+            .armed
+            .as_ref()
+            .is_some_and(|proof| proof.daemon_instance_id == member.owner_instance_id)
+    {
+        return Ok(false);
+    }
+    // A PID lookup denied by the OS is not proof of exit. This checks the
+    // exact previous kernel process; `watch` pins the authenticated successor.
+    match ProcessExitWatch::open(old.pid, old.start_time) {
+        Ok(handle) => handle
+            .wait_until(std::time::Instant::now())
+            .map_err(anyhow::Error::msg),
+        Err(ExitWatchError::Gone | ExitWatchError::IdentityMismatch) => Ok(true),
+        Err(error) => Err(anyhow!("cannot verify the previous bridge exited: {error}")),
+    }
+}
+
+/// Outer `Err` is fatal; see [`classify_member_check`] for which failures are only `Unconfirmed`.
+#[cfg(windows)]
+async fn check_push_member(member: &MemberStatus) -> Result<MemberCheck> {
+    let connected = async {
+        let paths = crate::daemon::DaemonPaths::current()?;
+        let cap = crate::daemon::read_cap_file(&paths.cap_path)?;
+        let client = crate::daemon::connect_existing(&member.store_key).await?;
+        Ok::<_, crate::daemon::DaemonError>((client, cap))
+    }
+    .await;
+    let (mut client, cap) = match connected {
+        Ok(connected) => connected,
+        Err(error) => return classify_member_check(Err(error)),
+    };
+    anyhow::ensure!(
+        client.ack.supports_check_push_member(),
+        "watch-bridge requires daemon IPC 1.6 or later with check_push_member_v1"
+    );
+    let response = client
+        .request(&Request::CheckPushMember {
+            store_key: member.store_key.clone(),
+            session_id: member.session_id.clone(),
+            address: member.address.clone(),
+            owner_instance_id: member.owner_instance_id.clone(),
+            lease_epoch: member.lease_epoch,
+            proof: cap.admin_cap,
+        })
+        .await;
+    classify_member_check(response)
+}
+
+fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
+    anyhow::ensure!(
+        env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session),
+        "hook session differs from the current Copilot session"
+    );
+    let paths = crate::daemon::DaemonPaths::current()?;
+    let Some(store) =
+        crate::station_intent::IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
+    else {
+        return Ok(None);
+    };
+    let deadline =
+        crate::station_intent::PassDeadline::at(std::time::Instant::now() + Duration::from_secs(2));
+    let (ids, truncated) = store.list_ids_bounded(deadline)?;
+    anyhow::ensure!(!truncated, "intent enumeration exceeded recovery budget");
+    let mut mine = Vec::new();
+    for id in ids {
+        anyhow::ensure!(!deadline.expired(), "intent scan exceeded recovery budget");
+        match store.load(&id) {
+            Ok(intent)
+                if intent.session_id == session
+                    && intent.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
+                    && crate::station_intent::finalize_admission(
+                        intent.state,
+                        intent.is_armed(),
+                        false,
+                    )
+                    .is_allowed() =>
+            {
+                mine.push(intent);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("telex copilot recovery: ignoring unverifiable intent: {error}")
+            }
+        }
+    }
+    Ok(Some((store, mine)))
+}
+
+#[cfg(windows)]
+const PROMPT_RELOAD: &str = "Telex next-turn recovery: a provisioned bridge is missing for a previously armed push binding of this session. Unless the user stopped, detached or handed it off, search this session's available and deferred tools for extensions_reload and call it once if the bridge is still absent. This is a host tool, not a shell command. Verify a fresh producer for this session and attendance on the original backend and address. Acknowledge only from a distinct pushed turn. If reload is unavailable or refused, report the limitation; do not loop, reinstall, fetch the queue or change delivery modes. Then continue the user's request.";
+
+#[cfg(windows)]
+fn needs_prompt_reload(session: &str) -> Result<bool> {
+    crate::station_intent::validate_session_id(session)?;
+    if !bridge_extension_dir(session)?
+        .join("extension.mjs")
+        .try_exists()?
+    {
+        return Ok(false);
+    }
+    // A successful open or a busy pipe is *not* proof of ownership, but it does
+    // rule out absence. Never send data or a credential during this check.
+    match tokio::net::windows::named_pipe::ClientOptions::new().open(bridge_endpoint_path(session)?)
+    {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e)
+            if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
+        {
+            return Ok(false)
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let Some((_store, mine)) = recoverable_intents(session)? else {
+        return Ok(false);
+    };
+    // The generation counter changes on reconciliation. Deduplicate by the
+    // outgoing producer instance instead, including across command processes.
+    let Some(instance) = mine
+        .iter()
+        .map(|i| (i.producer.start_time, i.producer.pid))
+        .max()
+    else {
+        return Ok(false);
+    };
+    let marker = prompt_reload_marker(session)?;
+    let _lock = StateLock::acquire(&marker)?;
+    if read_prompt_offer(&marker)? == Some(instance) {
+        return Ok(false);
+    }
+    write_private_json(&marker, &instance)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn prompt_reload_marker(session: &str) -> Result<PathBuf> {
+    Ok(crate::daemon::DaemonPaths::current()?
+        .run_dir
+        .join("copilot")
+        .join("prompt-reload")
+        .join(format!("{}.json", path_token(session))))
+}
+
+#[cfg(windows)]
+fn read_prompt_offer(marker: &Path) -> Result<Option<(u64, u32)>> {
+    match std::fs::read(marker) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn offered_bindings(session: &str, store_key: &str) -> Result<Vec<String>> {
+    let Some(instance) = read_prompt_offer(&prompt_reload_marker(session)?)? else {
+        return Ok(Vec::new());
+    };
+    Ok(recoverable_intents(session)?
+        .into_iter()
+        .flat_map(|(_, mine)| mine)
+        .filter(|i| i.store_key == store_key && (i.producer.start_time, i.producer.pid) == instance)
+        .map(|i| i.address)
+        .collect())
+}
+
+// Never infer a binding from a bridge registry or .bindings.json. Only validated durable
+// intents authorize recovery. Let normal daemon reconciliation arbitrate lease ownership.
+async fn recover_session(session: &str) -> Result<()> {
+    use crate::daemon_ipc::IntentRecoveryState::Pending;
+    let Some((store, mine)) = recoverable_intents(session)? else {
+        return Ok(());
+    };
+    let Some(first) = mine.first() else {
+        return Ok(());
+    };
+    let (identity, secret) = capture_producer_identity(session)?;
+    let needs_refresh = |intent: &crate::station_intent::StationIntentV1| {
+        intent.state == Pending || !intent.producer.names_same_process(&identity)
+    };
+    if !mine.iter().any(needs_refresh)
+        && crate::daemon::connect_existing(&first.store_key)
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    probe_local_bridge(session, &identity, &secret).await?;
+    // Nothing from the scan alone authorizes bootstrap: recheck admission under the
+    // binding lock. A lost race on one address doesn't invalidate a verified sibling.
+    let mut bootstrap_store = None;
+    let mut failures = Vec::new();
+    for intent in &mine {
+        match finalize_probed_intent(&store, &intent.id(), &identity, None) {
+            Ok(()) => {
+                bootstrap_store.get_or_insert(&intent.store_key);
+            }
+            Err(error) => failures.push(format!("{}: {error}", intent.address)),
+        }
+    }
+    if let Some(key) = bootstrap_store {
+        crate::daemon::connect_or_spawn(key).await?;
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "bindings deferred: {}",
+        failures.join("; ")
+    );
+    Ok(())
+}
+
+async fn recover_at_boundary(session: &str, hook: &'static str) {
+    let detail = match tokio::time::timeout(Duration::from_secs(8), recover_session(session)).await
+    {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "recovery deadline exceeded".into(),
+    };
+    write_hook_log_best_effort(&HookLogEvent {
+        ts_ms: now_ms(),
+        hook,
+        subhook: "session_recovery",
+        reason_code: "recovery_deferred",
+        session_id: Some(session),
+        detail: Some(&detail),
+        nudges: None,
+        cap: None,
+    });
+}
+
 /// `telex copilot drain`: the dedicated, ungated `agentStop` drain trigger (issue #65). On turn
 /// stop it asks the daemon to re-attempt messages this session deferred while the bridge was busy.
 /// Independent of `TELEX_TURN_GUARD`/nudge caps, but honors its own `TELEX_COPILOT_DRAIN`
@@ -1716,6 +2383,9 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         return Ok(0);
     }
 
+    if cfg!(windows) {
+        recover_at_boundary(&session, "agentStop").await;
+    }
     let store_key = match ctx.store_key() {
         Ok(store_key) => store_key,
         Err(e) => {
@@ -1732,7 +2402,7 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         }
     };
 
-    let (mut client, mut cap) = match connect_existing_with_cap(&store_key).await {
+    let (mut client, cap) = match connect_existing_with_cap(&store_key).await {
         Ok(connection) => connection,
         Err(e) => {
             write_hook_log_best_effort(&HookLogEvent::drain(
@@ -1753,15 +2423,14 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
     //   1. Any `pending` intent for this session is finalized to `live` now that the bridge is
     //      loaded and answering. This is what makes recovery armed after a *first* attach without
     //      requiring the agent to run an extra command after `extensions_reload`.
-    //   2. An explicit reconcile is requested on the already-connected daemon. It never spawns one;
-    //      spawning is `attach`'s job (ADR 0028) and, for a successor, upgrade/rollback's.
+    //   2. An explicit reconcile is requested on the already-connected daemon.
     //
     // The two share one budget rather than each taking a fresh one: this is a hook on the turn
     // boundary, and a slow finalize followed by a full-length reconcile wait is a stall the agent
     // sees, so what the finalize spends is taken out of what the reconcile may wait.
     let intent_maintenance_started = std::time::Instant::now();
     let intent_outcome =
-        finalize_pending_intents_for_session(ctx, &store_key, &session, &cap.admin_cap).await;
+        finalize_pending_intents_for_session(&store_key, &session, &cap.admin_cap).await;
     let reconcile_outcome = request_reconcile_best_effort(
         &mut client,
         &cap.admin_cap,
@@ -1769,33 +2438,26 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
             .saturating_sub(intent_maintenance_started.elapsed()),
     )
     .await;
-    if reconcile_outcome.connection_spent {
-        // The reconcile response is still in flight on this stream, so the drain below must not be
-        // written to it: it would read the reconcile's frame as its own answer and report a drain
-        // outcome that describes a different request. Take a fresh connection instead — the drain
-        // is the part of this hook that has to happen.
-        match connect_existing_with_cap(&store_key).await {
-            Ok((fresh_client, fresh_cap)) => {
-                client = fresh_client;
-                cap = fresh_cap;
-            }
-            Err(e) => {
-                write_hook_log_best_effort(&HookLogEvent::drain(
-                    "daemon_unavailable",
-                    Some(&session),
-                    Some(&e),
-                ));
-                print_json(&serde_json::json!({
-                    "drain": false,
-                    "session_id": session,
-                    "outcome": "daemon_unavailable",
-                    "station_intents": intent_outcome,
-                    "reconcile": reconcile_outcome.detail,
-                }));
-                return Ok(0);
-            }
+    // The daemon serves one application request per authenticated connection, even on success.
+    drop(client);
+    let (mut client, cap) = match connect_existing_with_cap(&store_key).await {
+        Ok(connection) => connection,
+        Err(e) => {
+            write_hook_log_best_effort(&HookLogEvent::drain(
+                "daemon_unavailable",
+                Some(&session),
+                Some(&e),
+            ));
+            print_json(&serde_json::json!({
+                "drain": false,
+                "session_id": session,
+                "outcome": "daemon_unavailable",
+                "station_intents": intent_outcome,
+                "reconcile": reconcile_outcome,
+            }));
+            return Ok(0);
         }
-    }
+    };
 
     let request = Request::DrainDeferred {
         store_key: store_key.clone(),
@@ -1852,7 +2514,7 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         );
         map.insert(
             "reconcile".to_string(),
-            serde_json::json!(reconcile_outcome.detail),
+            serde_json::json!(reconcile_outcome),
         );
     }
     print_json(&outcome);
@@ -1890,7 +2552,6 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
 /// armed. Returns a short outcome string for the hook's JSON output so the state is observable
 /// rather than silent.
 async fn finalize_pending_intents_for_session(
-    ctx: &Ctx,
     store_key: &str,
     session: &str,
     admin_cap: &str,
@@ -1963,7 +2624,7 @@ async fn finalize_pending_intents_for_session(
             unarmed += 1;
             continue;
         }
-        match finalize_intent(ctx, session, &intent.address, member).await {
+        match finalize_intent(store_key, session, &intent.address, member).await {
             Ok(()) if is_pending => finalized += 1,
             Ok(()) => refreshed += 1,
             Err(_) => failed += 1,
@@ -1997,56 +2658,10 @@ async fn inform_daemon_of_finalize(store_key: &str) -> Option<String> {
         crate::daemon_reconcile::RECONCILE_REQUEST_DEADLINE.saturating_sub(started.elapsed()),
     )
     .await;
-    if outcome.detail.starts_with("pass=") {
+    if outcome.starts_with("pass=") {
         return None;
     }
-    Some(outcome.detail)
-}
-
-/// The outcome of a best-effort reconcile request, plus whether the connection survived it.
-///
-/// The second half is the point. A request whose response never arrived leaves a *framed stream*
-/// with an answer still in flight: the next request written to it reads the previous request's
-/// response as its own. Reusing the stream after a timeout therefore does not merely risk a stale
-/// answer, it mis-attributes one — the drain that follows would read the reconcile's `Reconciled`
-/// frame and report an unexpected response, or worse, read an `Ack` meant for something else.
-struct ReconcileRequestOutcome {
-    detail: String,
-    /// The stream must not be reused: either the response never arrived, or framing broke.
-    connection_spent: bool,
-}
-
-impl ReconcileRequestOutcome {
-    /// A frame came back and was consumed, so the stream is still positioned on a boundary —
-    /// whatever the daemon said.
-    fn answered(response: &Response) -> Self {
-        let detail = match response {
-            Response::Reconciled { report } => format!(
-                "pass={} restored={} deferred_lease={} failed={}",
-                report.pass_seq, report.restored, report.deferred_lease, report.failed
-            ),
-            Response::Error { code, .. } => format!("error:{code}"),
-            _ => "unexpected_response".to_string(),
-        };
-        Self {
-            detail,
-            connection_spent: false,
-        }
-    }
-
-    fn transport_error() -> Self {
-        Self {
-            detail: "transport_error".to_string(),
-            connection_spent: true,
-        }
-    }
-
-    fn timed_out() -> Self {
-        Self {
-            detail: "timeout".to_string(),
-            connection_spent: true,
-        }
-    }
+    Some(outcome)
 }
 
 /// Ask an already-connected daemon to run a reconciliation pass. Never spawns a daemon.
@@ -2061,16 +2676,21 @@ async fn request_reconcile_best_effort(
     client: &mut crate::daemon::DaemonClient,
     admin_cap: &str,
     caller_budget: Duration,
-) -> ReconcileRequestOutcome {
+) -> String {
     let request = Request::ReconcileIntents {
         proof: Some(admin_cap.to_string()),
         scope: None,
     };
     let deadline = caller_budget.min(crate::daemon_reconcile::RECONCILE_REQUEST_DEADLINE);
     match tokio::time::timeout(deadline, client.request(&request)).await {
-        Ok(Ok(response)) => ReconcileRequestOutcome::answered(&response),
-        Ok(Err(_)) => ReconcileRequestOutcome::transport_error(),
-        Err(_) => ReconcileRequestOutcome::timed_out(),
+        Ok(Ok(Response::Reconciled { report })) => format!(
+            "pass={} restored={} deferred_lease={} failed={}",
+            report.pass_seq, report.restored, report.deferred_lease, report.failed
+        ),
+        Ok(Ok(Response::Error { code, .. })) => format!("error:{code}"),
+        Ok(Ok(_)) => "unexpected_response".into(),
+        Ok(Err(_)) => "transport_error".into(),
+        Err(_) => "timeout".into(),
     }
 }
 
@@ -2282,7 +2902,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                                 );
                                 result = Ok(1);
                             } else if let Err(e) =
-                                finalize_intent(ctx, &session, &address, Some(&member)).await
+                                finalize_intent(&store_key, &session, &address, Some(&member)).await
                             {
                                 eprintln!(
                                     "telex: push is registered, but station-intent recovery is not finalized yet ({e}). \
@@ -2345,6 +2965,10 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                 rollback_bridge_binding(&session, &address, &binding_write, lock);
             }
         }
+    }
+    #[cfg(windows)]
+    if bridge_provisioned && matches!(result, Ok(0)) {
+        eprintln!("Windows Desktop push setup: after verifying the live binding, follow the watch-bridge step in `telex copilot skill` before ending setup. Keep an existing watch; do not restart stopped or denied attendance.");
     }
     result
 }
@@ -2697,8 +3321,8 @@ async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
     // Copilot App emits sessionEnd(reason=complete) whenever a turn finishes and the durable App
     // session becomes idle. One-shot CLI runs also use `complete`, so reason alone is insufficient.
     // A live bridge proves the session can still receive turns; refresh every member with that
-    // exact bridge process as an anchor. App attendance remains live, while a true CLI/App teardown
-    // kills the bridge and the daemon's ordinary watch-pid reaper ends the session.
+    // exact host process as an anchor. On Windows this host can unload and return, so losing
+    // the anchor releases attendance but does not end the durable session.
     if reason.as_deref() == Some("complete") {
         if let Some(lifecycle_pid) = live_bridge_lifecycle_pid(&session) {
             match bind_session_to_bridge_lifecycle(ctx, &session, lifecycle_pid).await {
@@ -2735,6 +3359,14 @@ async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
                     ));
                     bridge_watch_failure = Some(e);
                 }
+            }
+            if cfg!(windows) {
+                // A failed watch refresh is not evidence that the durable session ended.
+                print_json(
+                    &serde_json::json!({"session_end": false, "session_id": session,
+                    "outcome": "bridge_watch_failed", "detail": bridge_watch_failure}),
+                );
+                return Ok(0);
             }
         }
     }
@@ -2876,7 +3508,46 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
     // is an intent this daemon cannot reconcile, and `member_missing_live_producer` is the existing
     // stale-bridge-heartbeat signal below. Only the first two need a new input.
     let unrestored_push_intents = unrestored_push_intents(&status, &store_key, &session);
-    let decision = evaluate_guard(
+    #[cfg(windows)]
+    let offered = if !unrestored_push_intents.is_empty()
+        || (!bridge_live
+            && active_members
+                .iter()
+                .any(|m| m.push_registered && m.live_waiters_count == 0))
+    {
+        offered_bindings(&session, &store_key).unwrap_or_else(|e| {
+            eprintln!("telex: cannot verify prior prompt reload offer: {e}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(windows))]
+    let offered: Vec<String> = Vec::new();
+    let mut stale_offered = std::collections::BTreeSet::new();
+    let mut active_members = active_members;
+    active_members.retain(|m| {
+        if !bridge_live
+            && m.push_registered
+            && m.live_waiters_count == 0
+            && offered.contains(&m.address)
+        {
+            stale_offered.insert(m.address.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let mut unrestored_push_intents = unrestored_push_intents;
+    unrestored_push_intents.retain(|i| {
+        if offered.contains(&i.address) {
+            stale_offered.insert(i.address.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let mut decision = evaluate_guard(
         &session,
         &active_members,
         settings,
@@ -2885,6 +3556,18 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
         enforce_delivery_exclusivity,
         &unrestored_push_intents,
     );
+    if !stale_offered.is_empty() {
+        let detail = format!("Push remains unavailable for {}; recovery was already offered for this producer. Queued messages remain durable.", stale_offered.into_iter().collect::<Vec<_>>().join(", "));
+        if decision.reason_code == "no_attended_stations" || decision.reason_code == "covered" {
+            decision.reason_code = "push_recovery_already_offered";
+            decision.summary = detail;
+        } else {
+            decision.summary.push_str(&format!(" {detail}"));
+            if let HookDecision::Block { reason } = &mut decision.decision {
+                reason.push_str(&format!(" {detail}"));
+            }
+        }
+    }
     if let Some(next_state) = &decision.next_state {
         if let Err(e) = write_guard_state(&state_path, next_state) {
             return allow_with_log(
@@ -3237,6 +3920,14 @@ async fn bind_session_to_bridge_lifecycle(
     let store_key = ctx.store_key().map_err(|e| e.to_string())?;
     let (mut client, cap) = connect_existing_with_cap(&store_key).await?;
     let status = daemon_status(&mut client, &store_key, &cap.admin_cap).await?;
+    if cfg!(windows)
+        && !status
+            .capabilities
+            .iter()
+            .any(|c| c == crate::daemon_ipc::CAP_BINDING_LIFETIME)
+    {
+        return Err("daemon does not support resumable binding lifetime; update it before binding the bridge host".into());
+    }
     let members = active_session_members(&status, &store_key, session);
     let mut bound = 0usize;
     for member in members {
@@ -3252,7 +3943,10 @@ async fn bind_session_to_bridge_lifecycle(
                 description: member.description,
                 scope: member.scope,
                 tags: member.tags,
-                watch_pids: vec![WatchPidSpec::anchor(lifecycle_pid)],
+                watch_pids: vec![WatchPidSpec {
+                    binding_lifetime: cfg!(windows),
+                    ..WatchPidSpec::anchor(lifecycle_pid)
+                }],
                 replace_watch_pids: true,
                 recovery: false,
                 on_deliver: None,
@@ -3278,10 +3972,9 @@ async fn bind_session_to_bridge_lifecycle(
     let verified = active_session_members(&verified_status, &store_key, session)
         .iter()
         .filter(|member| {
-            member
-                .watch_pids
-                .iter()
-                .any(|watch| watch.pid == lifecycle_pid)
+            member.watch_pids.iter().any(|watch| {
+                watch.pid == lifecycle_pid && (!cfg!(windows) || watch.binding_lifetime)
+            })
         })
         .count();
     if verified != bound {
@@ -3352,6 +4045,9 @@ async fn daemon_armed_push(
 ) -> std::result::Result<bool, String> {
     let (mut client, cap) = connect_existing_with_cap(store_key).await?;
     let status = daemon_status(&mut client, store_key, &cap.admin_cap).await?;
+    if status.daemon_host_contained == Some(true) {
+        eprintln!("{}", crate::daemon::HOST_CONTAINMENT_WARNING);
+    }
     let members = active_session_members(&status, store_key, session);
     Ok(members
         .iter()
@@ -4412,54 +5108,6 @@ mod tests {
         }
     }
 
-    /// A timed-out or broken reconcile request poisons the stream; an answered one does not.
-    ///
-    /// The regression this pins: the drain hook reused the same connection after the reconcile
-    /// request timed out. A timeout does not cancel the daemon's work, it abandons a response that
-    /// is still in flight on a framed stream — so the *next* request written to that stream reads
-    /// the reconcile's frame as its own answer. The failure is silent and mis-attributed, which is
-    /// worse than the missing reconcile it was papering over.
-    #[test]
-    fn a_reconcile_that_never_answered_spends_the_connection_and_an_answered_one_does_not() {
-        let answered = ReconcileRequestOutcome::answered(&Response::Reconciled {
-            report: crate::daemon_ipc::ReconcileReport {
-                pass_seq: 7,
-                restored: 2,
-                ..Default::default()
-            },
-        });
-        assert!(!answered.connection_spent);
-        assert_in_order(&answered.detail, &["pass=7", "restored=2"]);
-
-        // A refusal is still a consumed frame: the stream is on a boundary and stays usable.
-        let refused = ReconcileRequestOutcome::answered(&Response::Error {
-            code: "unauthorized".to_string(),
-            message: "no proof".to_string(),
-            needs_attach_reason: None,
-        });
-        assert!(!refused.connection_spent);
-        assert_eq!(refused.detail, "error:unauthorized");
-
-        // An unexpected variant was still read off the wire, so framing is intact.
-        let unexpected = ReconcileRequestOutcome::answered(&Response::Registered {
-            lease_epoch: 1,
-            owner_instance_id: "other".to_string(),
-        });
-        assert!(!unexpected.connection_spent);
-        assert_eq!(unexpected.detail, "unexpected_response");
-
-        for spent in [
-            ReconcileRequestOutcome::timed_out(),
-            ReconcileRequestOutcome::transport_error(),
-        ] {
-            assert!(
-                spent.connection_spent,
-                "{} must force a reconnect before any further request",
-                spent.detail
-            );
-        }
-    }
-
     /// The turn-stop drain skips the daemon only for a registry that is **provably** not there.
     ///
     /// `exists()` reported "no bridge" for a registry it merely could not stat, so a session with
@@ -4567,6 +5215,11 @@ mod tests {
         assert!(doc.contains(MIN_COMPATIBLE_PLUGIN_VERSION));
         // The workflow and --help source of truth are shipped with the binary.
         assert!(doc.contains("copilot attach --copilot-bridge"));
+        assert!(doc
+            .lines()
+            .any(|line| line.trim()
+                == "telex --backend <backend> --address <addr> copilot watch-bridge"));
+        assert!(doc.contains("`mode: \"async\"`, `detach: true`"));
         assert!(doc.contains("extensions_reload"));
         assert!(doc.contains("install_extension"));
         assert!(doc.contains(&render_bridge_installer(crate::install::BUILD_ID)));
@@ -4635,6 +5288,11 @@ mod tests {
                 "verify liveness",
                 "**Restart is unacceptable or liveness does not verify:**",
                 "copilot fallback prepare",
+                "first available turn",
+                "never undo a detach, stop, or handoff",
+                "available and deferred tools for `extensions_reload`",
+                "call it once, with `{}`",
+                "separate pushed turn",
             ],
         );
         assert!(
@@ -4699,6 +5357,52 @@ mod tests {
     }
 
     #[test]
+    fn push_attendance_copilot_skill_checks_daemon_and_ownership_before_resume() {
+        let doc = render_copilot_skill(None);
+        for required in [
+            "`session_ended` is a recoverable lifecycle outcome",
+            "not a deliberate detach",
+            "generic send/reply/wait cannot resurrect it",
+            "explicitly run `copilot resume`",
+        ] {
+            assert!(
+                doc.contains(required),
+                "Copilot session-end recovery guidance missing {required:?}"
+            );
+        }
+        let recovery = doc
+            .split_once("**If an already-loaded bridge stops receiving turns:**")
+            .expect("guidance for an already-loaded bridge")
+            .1
+            .split_once("On CLI hosts supporting")
+            .expect("loaded-bridge recovery is separate from loading")
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_in_order(
+            &recovery,
+            &[
+                "`telex_bridge_info`",
+                "telex --backend <backend> --json daemon status",
+                "telex --backend <backend> --address <addr> --json status",
+                "`running: false` means no authenticated status was obtained",
+                "Only a check that confirms no endpoint is present establishes absence at that moment",
+                "Authentication, identity, timeout, transport, or protocol errors leave daemon status unverified",
+                "a `daemon_members` entry for your session",
+                "station_health: attended_push",
+                "push_registered: true",
+                "`durable_lease_live` is a separate observation",
+                "first confirm that the original push binding is still desired and authorized for this session. Only then run",
+                "telex --backend <backend> --address <addr> copilot resume",
+                "original options (including `--wake-on-cc` if set)",
+                "Repeat both status checks",
+                "Do not resume a stopped or detached binding, a binding owned by another session, or one whose ownership or intent you cannot verify",
+            ],
+        );
+    }
+
+    #[test]
     fn copilot_skill_app_installer_precedes_bind_and_preserves_existing_bindings() {
         let doc = render_copilot_skill(None);
         let installer = doc
@@ -4735,6 +5439,10 @@ mod tests {
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("installation must precede provisioning"));
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("refuses an existing extension name"));
         assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE.contains("do not install a second bridge"));
+        assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE
+            .contains("telex --backend <backend> --json daemon status"));
+        assert!(PUSH_BRIDGE_RECOVERY_GUIDANCE
+            .contains("telex --backend <backend> --address <station> --json status"));
     }
 
     #[test]
@@ -4856,6 +5564,29 @@ mod tests {
     }
 
     #[test]
+    fn push_lifecycle_fence_exit_preserves_session_end_recovery() {
+        assert_ne!(
+            push_fence_exit_code("SessionEnd"),
+            PUSH_EXIT_PERMANENT,
+            "an explicit resume must be able to retry SessionEnd backlog"
+        );
+        assert_ne!(
+            push_fence_exit_code("WatchPidDeath"),
+            PUSH_EXIT_PERMANENT,
+            "predicate recovery must remain possible"
+        );
+        assert_eq!(
+            push_fence_exit_code("Detach"),
+            PUSH_EXIT_PERMANENT,
+            "explicit detach must not become retryable"
+        );
+        assert_eq!(
+            push_fence_exit_code("ApplicationDetach"),
+            PUSH_EXIT_PERMANENT
+        );
+    }
+
+    #[test]
     fn drain_off_switch_disables_via_env() {
         // Default (unset) is enabled; explicit off values disable. Uses a process-global env, so
         // this test sets and restores it and does not run in parallel with other env readers.
@@ -4963,7 +5694,7 @@ mod tests {
 
     #[test]
     fn push_display_prompt_uses_from_and_subject() {
-        let descriptor = OnDeliverDescriptor {
+        let mut descriptor = OnDeliverDescriptor {
             message_id: 42,
             address: "addr:rcv".to_string(),
             delivered_to: Some("addr:rcv".to_string()),
@@ -4980,7 +5711,305 @@ mod tests {
         };
         assert_eq!(
             push_display_prompt(&descriptor),
-            "[telex] FROM: addr:sender SUBJECT: Status update"
+            "[telex] SUBJECT: Status update FROM: addr:sender"
+        );
+
+        descriptor.from = Some("telex://lossyrob/waldemort/dbagent-saturn".to_string());
+        descriptor.subject = Some(format!(
+            "{}Actual status\n update",
+            " \tRE :\n re:".repeat(40)
+        ));
+        assert_eq!(
+            push_display_prompt(&descriptor),
+            "[telex] SUBJECT: Re: Actual status update FROM: telex://lossyrob/waldemort/dbagent-saturn"
+        );
+        assert!(descriptor.subject.as_ref().unwrap().starts_with(" \tRE :"));
+
+        descriptor.subject = Some(format!("{}{}", "Re: ".repeat(40), "\u{1f600}".repeat(100)));
+        assert_eq!(
+            push_display_prompt(&descriptor),
+            format!(
+                "[telex] SUBJECT: Re: {}... FROM: telex://lossyrob/waldemort/dbagent-saturn",
+                "\u{1f600}".repeat(89)
+            )
+        );
+
+        descriptor.from = None;
+        for subject in [None, Some(" \n\t".to_string())] {
+            descriptor.subject = subject;
+            assert_eq!(
+                push_display_prompt(&descriptor),
+                "[telex] SUBJECT: (no subject) FROM: unknown"
+            );
+        }
+    }
+
+    fn attended_push_member() -> MemberStatus {
+        let mut member = member("addr", 0, 0);
+        member.push_registered = true;
+        member.delivery_mode = DeliveryMode::Push;
+        member.station_health = StationHealth::AttendedPush;
+        member
+    }
+
+    /// A remote PostgreSQL status proof takes ~10s from a laptop; the watch must wait it out
+    /// rather than fail with "deadline has elapsed" (it used a 3s deadline).
+    #[tokio::test(start_paused = true)]
+    async fn watch_initial_attendance_waits_out_a_slow_backend_probe() {
+        let probe = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Some(attended_push_member()))
+        };
+        let member = verify_initial_attendance(probe, DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT)
+            .await
+            .expect("a slow but healthy attendance proof arms the watch");
+        assert_eq!(member.station_health, StationHealth::AttendedPush);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_initial_attendance_still_refuses_negative_or_missing_proof() {
+        let not_registered = {
+            let mut m = attended_push_member();
+            m.push_registered = false;
+            m
+        };
+        let unattended = {
+            let mut m = attended_push_member();
+            m.station_health = StationHealth::UnattendedWithBacklog;
+            m
+        };
+        for (answer, expected) in [
+            (Ok(None), "active member"),
+            (Ok(Some(not_registered)), "attended push coverage"),
+            (Ok(Some(unattended)), "attended push coverage"),
+            (Err("daemon unreachable".to_string()), "daemon unreachable"),
+        ] {
+            let probe = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                answer
+            };
+            let error = verify_initial_attendance(probe, DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT)
+                .await
+                .expect_err("a negative proof must refuse to arm");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+
+        let hung = std::future::pending();
+        let error = verify_initial_attendance(hung, Duration::from_secs(5))
+            .await
+            .expect_err("an unanswered proof must refuse to arm");
+        let error = format!("{error:#}");
+        assert!(error.contains("timed out after 5s"), "{error}");
+        assert!(error.contains(WATCH_BACKEND_PROOF_TIMEOUT_ENV), "{error}");
+    }
+
+    #[test]
+    fn watch_backend_proof_timeout_override_is_bounded() {
+        assert_eq!(
+            parse_watch_backend_proof_timeout(None).unwrap(),
+            DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT
+        );
+        assert!(DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT >= Duration::from_secs(20));
+        assert_eq!(
+            parse_watch_backend_proof_timeout(Some("90")).unwrap(),
+            Duration::from_secs(90)
+        );
+        for bad in ["0", "601", "-1", "ten", ""] {
+            assert!(
+                parse_watch_backend_proof_timeout(Some(bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_member_check_tolerates_transient_silence_but_not_a_negative_answer() {
+        let grace = WATCH_MEMBER_UNCONFIRMED_GRACE;
+        let start = std::time::Instant::now();
+        let mut confirmed = start;
+
+        // An unanswered check inside the grace keeps watching and does not refresh confirmation.
+        let at = start + grace / 2;
+        assert!(member_check_verdict(
+            MemberCheck::Unconfirmed(anyhow!("timed out")),
+            at,
+            &mut confirmed,
+            grace
+        )
+        .unwrap());
+        assert_eq!(confirmed, start);
+
+        // A positive answer renews the grace window.
+        assert!(
+            member_check_verdict(MemberCheck::Answered(true), at, &mut confirmed, grace).unwrap()
+        );
+        assert_eq!(confirmed, at);
+        assert!(member_check_verdict(
+            MemberCheck::Unconfirmed(anyhow!("timed out")),
+            at + grace - Duration::from_millis(1),
+            &mut confirmed,
+            grace
+        )
+        .unwrap());
+
+        // Silence past the grace ends the watch with the underlying cause.
+        let error = member_check_verdict(
+            MemberCheck::Unconfirmed(anyhow!("pipe busy")),
+            at + grace,
+            &mut confirmed,
+            grace,
+        )
+        .expect_err("prolonged silence must end the watch");
+        assert!(format!("{error:#}").contains("pipe busy"), "{error:#}");
+
+        // A definitive negative is loss immediately, even right after a confirmation.
+        let mut confirmed = at;
+        assert!(
+            !member_check_verdict(MemberCheck::Answered(false), at, &mut confirmed, grace).unwrap()
+        );
+    }
+
+    #[test]
+    fn watch_member_check_classifies_definitive_failures_as_fatal() {
+        use crate::daemon::DaemonError;
+        assert!(matches!(
+            classify_member_check(Ok(Response::PushMemberChecked { current: true })).unwrap(),
+            MemberCheck::Answered(true)
+        ));
+        assert!(matches!(
+            classify_member_check(Ok(Response::PushMemberChecked { current: false })).unwrap(),
+            MemberCheck::Answered(false)
+        ));
+
+        // Transient: a daemon error response or a busy/broken transport stays inside the grace.
+        for transient in [
+            Ok(Response::Error {
+                code: "busy".to_string(),
+                message: "try again".to_string(),
+                needs_attach_reason: None,
+            }),
+            Err(DaemonError::Timeout("pipe stayed busy".to_string())),
+            Err(DaemonError::Io {
+                action: "reading daemon response",
+                source: std::io::Error::other("broken pipe"),
+            }),
+        ] {
+            assert!(matches!(
+                classify_member_check(transient).unwrap(),
+                MemberCheck::Unconfirmed(_)
+            ));
+        }
+
+        // Definitive: a gone daemon can never confirm its pinned member again, and an unexpected
+        // response or missing verb is a protocol failure, not silence.
+        for (fatal, expected) in [
+            (
+                Err(DaemonError::NotRunning(
+                    "endpoint does not exist".to_string(),
+                )),
+                "endpoint does not exist",
+            ),
+            (
+                Err(DaemonError::Unsupported {
+                    capability: "check_push_member_v1",
+                    message: "too old".to_string(),
+                }),
+                "too old",
+            ),
+            (Ok(Response::Timeout), "unexpected response"),
+        ] {
+            let error = classify_member_check(fatal).expect_err("must end the watch");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_withdrawal_proof_keeps_watching_producer_and_window() {
+        let timeout = Duration::from_secs(600);
+        let armed_at_ms = 1_000;
+        let tombstone = |at_ms| crate::model::DetachTombstone {
+            session_id: "s".to_string(),
+            address: "agent:a".to_string(),
+            reason: "detach".to_string(),
+            at_ms,
+        };
+
+        // A slow but valid proof is waited out.
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(Some(tombstone(armed_at_ms)))
+        };
+        let outcome =
+            await_withdrawal_proof(slow, timeout, None, armed_at_ms, "agent:a", || Ok(false))
+                .await
+                .unwrap();
+        assert_eq!(outcome, "binding_changed");
+
+        // A stale or missing tombstone is not withdrawal.
+        for answer in [Some(tombstone(armed_at_ms - 1)), None] {
+            let proof = async { Ok(answer) };
+            let error =
+                await_withdrawal_proof(proof, timeout, None, armed_at_ms, "agent:a", || Ok(false))
+                    .await
+                    .expect_err("no durable withdrawal");
+            assert!(format!("{error:#}").contains("without a durable withdrawal"));
+        }
+
+        // A hung proof does not blind the watch to producer exit or the window.
+        let start = tokio::time::Instant::now();
+        let mut polls = 0;
+        let outcome = await_withdrawal_proof(
+            std::future::pending(),
+            timeout,
+            None,
+            armed_at_ms,
+            "agent:a",
+            || {
+                polls += 1;
+                Ok(polls == 3)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, "producer_exited");
+        assert!(
+            start.elapsed() <= Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let start = tokio::time::Instant::now();
+        let outcome = await_withdrawal_proof(
+            std::future::pending(),
+            timeout,
+            Some(start + Duration::from_secs(10)),
+            armed_at_ms,
+            "agent:a",
+            || Ok(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, "window_ended");
+        assert!(
+            start.elapsed() <= Duration::from_secs(11),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // With nothing else ending the watch, the proof deadline still fails closed.
+        let error = await_withdrawal_proof(
+            std::future::pending(),
+            Duration::from_secs(30),
+            None,
+            armed_at_ms,
+            "agent:a",
+            || Ok(false),
+        )
+        .await
+        .expect_err("an unanswered withdrawal proof is an error");
+        assert!(
+            format!("{error:#}").contains("timed out after 30s"),
+            "{error:#}"
         );
     }
 
@@ -5075,6 +6104,7 @@ mod tests {
 
     fn daemon_status_with_minor(minor: u16) -> DaemonStatus {
         DaemonStatus {
+            daemon_host_contained: None,
             capabilities: crate::daemon_ipc::daemon_capabilities(),
             protocol_version: ProtocolVersion { major: 1, minor },
             daemon_version: "test".to_string(),
@@ -5860,9 +6890,14 @@ mod tests {
                             "installation must precede provisioning",
                             "refuses an existing extension name",
                             "do not install a second bridge under another name",
+                            "confirm it is still desired and authorized for this session",
+                            "Do not resume a stopped, detached, unowned, or unverifiable binding",
+                            "Keep the original backend, address, and options",
                             "If this host exposes a supported live bridge loader",
                             "copilot resume",
                             "extensions_reload` where available",
+                            "available and deferred tools for `extensions_reload`",
+                            "call it once with {} if available",
                             "On Copilot CLI only",
                             "In App without a usable installer or live loader",
                             "startup extension discovery",
@@ -5870,6 +6905,7 @@ mod tests {
                             "copilot attach --copilot-bridge",
                             "restart the App session",
                             "copilot resume",
+                            "--json daemon status",
                             "--json status",
                             "station_health: attended_push",
                             "push_registered: true",
@@ -6172,6 +7208,7 @@ mod tests {
         let other_store = member_in_store("sqlite:/other.db", "s1", "other-store", 0, 0);
         let active = member("active", 0, 0);
         let status = DaemonStatus {
+            daemon_host_contained: None,
             capabilities: crate::daemon_ipc::daemon_capabilities(),
             protocol_version: ProtocolVersion { major: 1, minor: 2 },
             daemon_version: "test".to_string(),

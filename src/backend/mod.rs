@@ -9,6 +9,25 @@ use std::sync::Mutex;
 
 use crate::model::*;
 
+#[derive(Debug)]
+pub enum HandoffRefusal {
+    NotOwnerRole,
+    WrongGeneration,
+}
+
+impl fmt::Display for HandoffRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotOwnerRole => "handoff requires the PostgreSQL leases table owner role",
+            Self::WrongGeneration => {
+                "handoff refused: expected a different current owner at the specified epoch"
+            }
+        })
+    }
+}
+
+impl std::error::Error for HandoffRefusal {}
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "sqlite")]
@@ -196,6 +215,18 @@ impl WaitCandidate {
 
 #[async_trait]
 pub trait Backend: Send + Sync {
+    /// Operator-only compare-and-swap. Never fall back to an ordinary claim on mismatch.
+    async fn takeover_epoch(
+        &self,
+        address: &str,
+        old_instance: &str,
+        old_epoch: i64,
+        new_instance: &str,
+        session_id: &str,
+    ) -> Result<EpochClaimed>;
+
+    async fn last_handoff(&self, address: &str) -> Result<Option<StationHandoff>>;
+
     fn kind(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
     fn supports_wake_on_cc(&self) -> bool {
@@ -203,6 +234,11 @@ pub trait Backend: Send + Sync {
     }
 
     async fn init_schema(&self) -> Result<()>;
+    /// Re-apply schema setup even when the store records it as current, for an explicit
+    /// `telex init`. Backends whose `init_schema` always runs the full setup inherit it.
+    async fn repair_schema(&self) -> Result<()> {
+        self.init_schema().await
+    }
     async fn logical_store_id(&self) -> Result<String>;
 
     // ---- addresses / directory ----
@@ -270,9 +306,10 @@ pub trait Backend: Send + Sync {
         bail!("release_epoch_lease: not supported by this backend")
     }
 
-    /// Detach-specific release path. Durable backends should atomically release the epoch lease
-    /// and record a terminal session/address tombstone so ack recovery can distinguish an
-    /// intentional detach from membership lost during daemon restart.
+    /// Definite-end release path, retained under its legacy detach-oriented name. Durable backends
+    /// atomically release the epoch lease and record a terminal session/address marker. Consumers
+    /// must classify its `reason`, because `SessionEnd` is recoverable through explicit resume while
+    /// `Detach` and `ApplicationDetach` remain deliberate.
     async fn release_epoch_lease_for_detach(
         &self,
         address: &str,
@@ -370,6 +407,23 @@ pub trait Backend: Send + Sync {
         _reason: &str,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Publish whether the current epoch-lease owner can receive inbound messages. Durable
+    /// backends write only while `owner_instance_id` still owns `address` at `lease_epoch`, and
+    /// return whether the row was written.
+    async fn record_station_attendance(
+        &self,
+        _address: &str,
+        _owner_instance_id: &str,
+        _lease_epoch: i64,
+        _inbound: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn station_attendance(&self, _address: &str) -> Result<Option<StationAttendance>> {
+        Ok(None)
     }
 
     async fn clear_detach_tombstone(&self, _session_id: &str, _address: &str) -> Result<()> {
@@ -497,6 +551,15 @@ pub trait Backend: Send + Sync {
         Ok(false)
     }
     async fn insert_message(&self, m: &NewMessage) -> Result<MessageRow>;
+    /// Validate the sender lease and insert in one transaction. None means the
+    /// sender lost its generation before this write.
+    async fn insert_owned_message(
+        &self,
+        m: &NewMessage,
+        operation: Option<&ApplicationMessageOperation>,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<Option<MessageRow>>;
     async fn insert_application_message(
         &self,
         _message: &NewMessage,

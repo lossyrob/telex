@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 
 use crate::cli::Ctx;
-use crate::daemon_ipc::{DaemonStatus, Request, Response, ERROR_UNAUTHORIZED};
+use crate::daemon_ipc::{DaemonStatus, MemberStatus, Request, Response, ERROR_UNAUTHORIZED};
 use crate::identity::optional_session_id;
 use crate::output::emit;
 
@@ -26,12 +26,19 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         },
     });
 
+    let mut daemon_status_unavailable = false;
     if let Some(addr) = ctx.address.clone() {
         let occ = backend
             .occupancy(&addr, ctx.cfg.liveness_window_secs)
             .await?;
         let lease = backend.get_lease(&addr).await?;
+        info["last_handoff"] = serde_json::to_value(backend.last_handoff(&addr).await?)?;
         let daemon_status = daemon_detail(ctx).await?;
+        daemon_status_unavailable = daemon_status.is_none();
+        info["daemon_status_available"] = serde_json::json!(!daemon_status_unavailable);
+        info["daemon_host_contained"] = serde_json::json!(daemon_status
+            .as_ref()
+            .and_then(|status| status.daemon_host_contained));
         let daemon_members = daemon_status
             .as_ref()
             .map(|status| {
@@ -70,38 +77,12 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
             })
             .cloned()
             .collect();
-        let deaf_warn = daemon_members.iter().any(|member| member.deaf_warn);
         let daemon_member_present = !daemon_members.is_empty();
         info["address"] = serde_json::json!(addr);
         info["occupancy"] = serde_json::to_value(&occ)?;
         info["durable_lease_live"] = serde_json::json!(occ.occupied);
         info["daemon_member_present"] = serde_json::json!(daemon_member_present);
-        if daemon_member_present {
-            info["station_health"] = serde_json::json!(daemon_members[0].station_health);
-            info["delivery_mode"] = serde_json::json!(daemon_members[0].delivery_mode);
-            info["health_detail"] = serde_json::json!(daemon_members[0].health_detail);
-            info["pending_unconsumed_count"] =
-                serde_json::json!(daemon_members[0].pending_unconsumed_count);
-            info["live_waiters_count"] = serde_json::json!(daemon_members[0].live_waiters_count);
-            info["unattended_since_ms"] = serde_json::json!(daemon_members[0].unattended_since_ms);
-            info["unattended_for_ms"] = serde_json::json!(daemon_members[0].unattended_for_ms);
-            info["deaf_since_ms"] = serde_json::json!(daemon_members[0].deaf_since_ms);
-            info["deaf_for_ms"] = serde_json::json!(daemon_members[0].deaf_for_ms);
-            info["deaf_warn"] = serde_json::json!(deaf_warn);
-            info["push_registered"] = serde_json::json!(daemon_members[0].push_registered);
-            info["push_delivery"] = serde_json::json!(daemon_members[0].push_delivery);
-            info["push_wake_on_cc"] = serde_json::json!(daemon_members[0].push_wake_on_cc);
-            info["push_deferred_count"] = serde_json::json!(daemon_members[0].push_deferred_count);
-            info["push_suppressed_count"] =
-                serde_json::json!(daemon_members[0].push_suppressed_count);
-            info["watch_pids"] = serde_json::to_value(&daemon_members[0].watch_pids)?;
-            info["last_waiter_outcome"] = serde_json::json!(daemon_members[0].last_waiter_outcome);
-            info["last_waiter_exit_code"] =
-                serde_json::json!(daemon_members[0].last_waiter_exit_code);
-            info["last_waiter_detail"] =
-                serde_json::json!(daemon_members[0].last_waiter_detail.clone());
-            info["last_waiter_pid"] = serde_json::json!(daemon_members[0].last_waiter_pid);
-        }
+        project_attendance(&mut info, occ.occupied, lease.as_ref(), &daemon_members);
         info["lease"] = serde_json::to_value(&lease)?;
         info["daemon_members"] = serde_json::to_value(&daemon_members)?;
         info["foreign_members"] = serde_json::to_value(&foreign_members)?;
@@ -129,12 +110,6 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         info["live_intent_missing_member"] = serde_json::json!(station_intents
             .iter()
             .any(|intent| !intent.has_member && intent.state.is_recoverable()));
-        info["member_missing_live_producer"] =
-            serde_json::json!(daemon_members.iter().any(|member| member.push_registered
-                && matches!(
-                    member.push_delivery,
-                    crate::daemon_ipc::PushDeliveryHealth::StaleAccepted
-                )));
         info["intent_protocol_incompatible"] =
             serde_json::json!(station_intents.iter().any(|intent| matches!(
                 intent.state,
@@ -150,6 +125,9 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
 
     emit(ctx.fmt, &info, || {
         println!("telex   {}", env!("CARGO_PKG_VERSION"));
+        if let Some(error) = info["version"]["install"]["bundle_verification_error"].as_str() {
+            println!("warning bundled Watcher unavailable: {error}");
+        }
         if let Some(current) = info
             .get("version")
             .and_then(|v| v.get("install"))
@@ -160,6 +138,9 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
         }
         println!("backend  {} ({})", name, backend.kind());
         println!("target   {}", profile.target());
+        if info["daemon_host_contained"] == true {
+            println!("{}", crate::daemon::HOST_CONTAINMENT_WARNING);
+        }
         println!(
             "address  {}",
             ctx.address.clone().unwrap_or_else(|| "(none)".into())
@@ -170,8 +151,23 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
                 occ["occupied"], occ["age_secs"]
             );
         }
-        if let Some(members) = info.get("daemon_members").and_then(|v| v.as_array()) {
-            println!("daemon_members {}", members.len());
+        if let Some(line) = daemon_members_line(daemon_status_unavailable, &info) {
+            println!("{line}");
+        }
+        if let Some(binding) = info["session_binding"].as_str() {
+            println!("session_binding {binding}");
+        }
+        if let Some(note) = info["attendance_note"].as_str() {
+            println!("attendance {note}");
+        }
+        if let Some(handoff) = info["last_handoff"].as_object() {
+            println!(
+                "last_handoff {} -> {} epoch={} at_ms={}",
+                handoff["old_instance"],
+                handoff["new_instance"],
+                handoff["lease_epoch"],
+                handoff["at_ms"]
+            );
         }
         if let Some(intents) = info.get("station_intents").and_then(|v| v.as_array()) {
             for intent in intents {
@@ -202,25 +198,8 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
                 );
             }
         }
-        if info
-            .get("live_intent_missing_member")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            println!(
-                "station_intent WARNING live_intent_missing_member: push is desired here but not armed; \
-                 run `telex --address <station> copilot resume` (messages stay durable)"
-            );
-        }
-        if info
-            .get("intent_protocol_incompatible")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            println!(
-                "station_intent WARNING intent_protocol_incompatible: this daemon cannot reconcile the recorded intent; \
-                 re-provision with `telex --address <station> copilot resume`"
-            );
+        for note in push_intent_notes(&info) {
+            println!("{note}");
         }
         if info
             .get("member_missing_live_producer")
@@ -285,14 +264,94 @@ pub async fn run(ctx: &Ctx) -> Result<i32> {
                 println!("foreign_sessions {}", foreign.len());
             }
         }
-        if let Some(waiters) = info.get("live_waiters").and_then(|v| v.as_array()) {
-            println!("live_waiters {}", waiters.len());
+        if !daemon_status_unavailable {
+            if let Some(waiters) = info.get("live_waiters").and_then(|v| v.as_array()) {
+                println!("live_waiters {}", waiters.len());
+            }
         }
         if let Some(warning) = info.get("backend_warning").and_then(|v| v.as_str()) {
             println!("warning  {warning}");
         }
     });
     Ok(0)
+}
+
+pub(super) fn project_attendance(
+    info: &mut serde_json::Value,
+    occupied: bool,
+    lease: Option<&crate::model::LeaseRow>,
+    members: &[MemberStatus],
+) {
+    info["daemon_observation_scope"] = serde_json::json!("local-daemon-selected-store");
+    let current = members.iter().find(|m| {
+        lease.is_some_and(|l| {
+            l.owner_instance_id.as_deref() == Some(m.owner_instance_id.as_str())
+                && l.lease_epoch == Some(m.lease_epoch)
+        })
+    });
+    info["session_binding"] = serde_json::json!(if !occupied {
+        "inactive"
+    } else {
+        current.map_or("unknown", MemberStatus::session_binding)
+    });
+    if occupied && current.is_none() {
+        info["attendance_note"] = serde_json::json!(
+            "durable lease is live; its owner is not visible in this local daemon/store snapshot; remote membership and push health are unknown, not absent"
+        );
+    }
+    info["member_missing_live_producer"] = serde_json::json!(current
+        .is_some_and(|m| m.push_registered
+            && m.push_delivery == crate::daemon_ipc::PushDeliveryHealth::StaleAccepted));
+    if let Some(m) = current {
+        info["station_health"] = serde_json::json!(m.station_health);
+        info["delivery_mode"] = serde_json::json!(m.delivery_mode);
+        info["health_detail"] = serde_json::json!(m.health_detail);
+        info["pending_unconsumed_count"] = serde_json::json!(m.pending_unconsumed_count);
+        info["live_waiters_count"] = serde_json::json!(m.live_waiters_count);
+        info["unattended_since_ms"] = serde_json::json!(m.unattended_since_ms);
+        info["unattended_for_ms"] = serde_json::json!(m.unattended_for_ms);
+        info["deaf_since_ms"] = serde_json::json!(m.deaf_since_ms);
+        info["deaf_for_ms"] = serde_json::json!(m.deaf_for_ms);
+        info["deaf_warn"] = serde_json::json!(m.deaf_warn);
+        info["push_registered"] = serde_json::json!(m.push_registered);
+        info["push_delivery"] = serde_json::json!(m.push_delivery);
+        info["push_wake_on_cc"] = serde_json::json!(m.push_wake_on_cc);
+        info["push_deferred_count"] = serde_json::json!(m.push_deferred_count);
+        info["push_suppressed_count"] = serde_json::json!(m.push_suppressed_count);
+        info["watch_pids"] = serde_json::json!(m.watch_pids);
+        info["last_waiter_outcome"] = serde_json::json!(m.last_waiter_outcome);
+        info["last_waiter_exit_code"] = serde_json::json!(m.last_waiter_exit_code);
+        info["last_waiter_detail"] = serde_json::json!(m.last_waiter_detail);
+        info["last_waiter_pid"] = serde_json::json!(m.last_waiter_pid);
+    }
+}
+
+fn daemon_members_line(
+    daemon_status_unavailable: bool,
+    info: &serde_json::Value,
+) -> Option<String> {
+    if daemon_status_unavailable {
+        return Some(
+            "daemon_members unknown (daemon status unavailable; push attendance could not be verified)"
+                .to_string(),
+        );
+    }
+    info["daemon_members"]
+        .as_array()
+        .map(|members| format!("daemon_members {}", members.len()))
+}
+
+fn push_intent_notes(info: &serde_json::Value) -> impl Iterator<Item = &'static str> {
+    [
+        (info["live_intent_missing_member"].as_bool() == Some(true)).then_some(
+            "station_intent WARNING live_intent_missing_member: a recorded push intent has no member in this snapshot",
+        ),
+        (info["intent_protocol_incompatible"].as_bool() == Some(true)).then_some(
+            "station_intent WARNING intent_protocol_incompatible: this daemon cannot reconcile the recorded intent",
+        ),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 fn alternate_backend_activity(
@@ -376,4 +435,125 @@ async fn daemon_detail(ctx: &Ctx) -> Result<Option<DaemonStatus>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{daemon_members_line, push_intent_notes};
+    use serde_json::json;
+
+    #[test]
+    fn remote_lease_does_not_imply_absent_push_attendance() {
+        let mut info = json!({});
+        super::project_attendance(&mut info, true, None, &[]);
+        assert_eq!(
+            info["daemon_observation_scope"],
+            "local-daemon-selected-store"
+        );
+        assert_eq!(info["session_binding"], "unknown");
+        assert!(info["attendance_note"]
+            .as_str()
+            .unwrap()
+            .contains("unknown, not absent"));
+        assert!(info.get("push_registered").is_none());
+        assert!(info.get("station_health").is_none());
+
+        let mut inactive = json!({});
+        super::project_attendance(&mut inactive, false, None, &[]);
+        assert_eq!(inactive["session_binding"], "inactive");
+        assert!(inactive.get("attendance_note").is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stale_source_snapshot_does_not_project_push_after_takeover() {
+        use crate::daemon::test_support::{register_request, TestDaemon};
+        use crate::daemon_ipc::{Request, Response};
+        let source = TestDaemon::new("source-status");
+        let store = source.store_key("handoff");
+        let address = "station:moved";
+        let mut register = register_request(&store, "s", address);
+        if let Request::Register { on_deliver, .. } = &mut register {
+            *on_deliver = Some(vec!["unused-handler".into()]);
+        }
+        let Response::Registered {
+            lease_epoch,
+            owner_instance_id,
+        } = source.request(register).await
+        else {
+            panic!("source registration failed");
+        };
+        let backend = source.open_backend(&store).await;
+        let project = |lease: &crate::model::LeaseRow, members: &[super::MemberStatus]| {
+            let mut info = json!({});
+            super::project_attendance(&mut info, true, Some(lease), members);
+            info
+        };
+        let before = backend.get_lease(address).await.unwrap().unwrap();
+        let snapshot = source.status().await;
+        assert_eq!(project(&before, &snapshot.members)["push_registered"], true);
+        let mut expired = json!({});
+        super::project_attendance(&mut expired, false, Some(&before), &snapshot.members);
+        assert_eq!(expired["session_binding"], "inactive");
+        assert_eq!(expired["push_registered"], true);
+        backend
+            .takeover_epoch(address, &owner_instance_id, lease_epoch, "remote", "s")
+            .await
+            .unwrap();
+        let after = backend.get_lease(address).await.unwrap().unwrap();
+        let snapshot = source.status().await;
+        assert!(snapshot.members[0].push_registered);
+        let info = project(&after, &snapshot.members);
+        assert_eq!(info["session_binding"], "unknown");
+        for field in [
+            "station_health",
+            "delivery_mode",
+            "push_registered",
+            "push_delivery",
+            "live_waiters_count",
+        ] {
+            assert!(
+                info.get(field).is_none(),
+                "{field} describes the fenced source"
+            );
+        }
+    }
+
+    #[test]
+    fn push_attendance_missing_daemon_snapshot_does_not_infer_health_from_lease() {
+        for live_lease in [true, false] {
+            let info = json!({
+                "durable_lease_live": live_lease,
+                "daemon_members": [],
+            });
+            assert_eq!(
+                daemon_members_line(true, &info).as_deref(),
+                Some("daemon_members unknown (daemon status unavailable; push attendance could not be verified)")
+            );
+            assert_eq!(
+                daemon_members_line(false, &info).as_deref(),
+                Some("daemon_members 0")
+            );
+        }
+        assert!(daemon_members_line(false, &json!({})).is_none());
+    }
+
+    #[test]
+    fn push_attendance_intent_warnings_do_not_authorize_recovery() {
+        // Address status may expose someone else's recorded intent.
+        let info = json!({
+            "live_intent_missing_member": true,
+            "intent_protocol_incompatible": true,
+        });
+        let notes: Vec<_> = push_intent_notes(&info).collect();
+        assert_eq!(notes.len(), 2);
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("live_intent_missing_member")));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("intent_protocol_incompatible")));
+        assert!(notes.iter().all(|note| !note.contains("resume")));
+        assert_eq!(push_intent_notes(&json!({})).count(), 0);
+    }
 }

@@ -390,6 +390,9 @@ function Composer({ thread, agent, replyTo, clearReplyTo, inputRef }: {
         <span className="spacer" />
         <span className={`deliver-hint presence-${presence}`}>
           {presence === "listening" && "Will reach the session right away"}
+          {presence === "scheduled" && "Queued for the next scheduled check"}
+          {presence === "awaiting" && "Waiting for the first successful check"}
+          {presence === "overdue" && "Check overdue. Replies stay queued."}
           {presence === "attached" && "Session is attached; it reads this at its next check"}
           {presence === "offline" && "No session attending: kept until one re-attaches"}
         </span>

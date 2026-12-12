@@ -243,7 +243,14 @@ response to a concrete constraint, not a stylistic preference.
 ### 7. displayPrompt label
 
 - **Change:** the bridge sends with `displayPrompt` so the timeline shows a
-  clean `[telex] FROM: <addr> SUBJECT: <subject>` label instead of the raw injected prompt.
+  clean `[telex] SUBJECT: <subject> FROM: <addr>` label instead of the raw injected prompt.
+  The subject comes first so long sender URIs do not hide the topic. Leading
+  `Re:` chains (case-insensitive, allowing whitespace around the markers) collapse
+  to one `Re: ` before the subject is flattened to one line and capped at 96
+  characters, including `...` when truncated. This also makes legacy threads
+  readable without changing stored subjects or the full injected message.
+  New replies inherit the parent subject with exactly one `Re: `; explicitly
+  authored subjects are stored unchanged.
 - **Why:** operator legibility. `displayPrompt` is a first-class send option in
   the current SDK (`MessageOptions.displayPrompt`, 1.0.66) and is preserved on
   the underlying session RPC; the bridge uses the path that preserves it. (An

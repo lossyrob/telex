@@ -221,10 +221,28 @@ pub struct DetachArgs {
 
 #[derive(Subcommand)]
 pub enum StationCmd {
+    /// Operator recovery: transfer the specified foreign lease generation to this daemon.
+    Takeover(StationTakeoverArgs),
     /// Show this session's attended addresses and waiter state.
     Status(StationStatusArgs),
     /// Stop this session's station: release membership and drain its live waiters.
     Stop(StationStopArgs),
+}
+
+#[derive(Args)]
+pub struct StationTakeoverArgs {
+    /// Current owner_instance_id from address status.
+    #[arg(long)]
+    pub from_instance: String,
+    /// Current lease_epoch from address status.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    pub from_epoch: i64,
+    /// Session to attend the station after the transfer (not an authorization credential).
+    #[arg(long, env = "TELEX_SESSION_ID")]
+    pub session: Option<String>,
+    /// Bind the new pull station to its long-lived session process.
+    #[arg(long, env = "TELEX_SESSION_PID", value_parser = clap::value_parser!(u32).range(1..))]
+    pub session_pid: Option<u32>,
 }
 
 #[derive(Args)]
@@ -328,7 +346,7 @@ pub struct ReplyArgs {
     /// non-ASCII content, or write a UTF-8 file and use `--body-file <path>` instead.
     #[arg(long)]
     pub body_stdin: bool,
-    /// Subject (defaults to "Re: <parent subject>").
+    /// Subject (defaults to the parent subject with one leading "Re: ").
     #[arg(long)]
     pub subject: Option<String>,
     /// CC addresses (visible observers). May be repeated and/or comma-separated.
@@ -491,6 +509,19 @@ pub enum CopilotCmd {
     /// Re-provision this Copilot session's push bridge and re-register the address after resume.
     #[command(alias = "repair")]
     Resume(CopilotResumeArgs),
+    /// Watch an already attached Windows push bridge from a host-managed task.
+    #[cfg(windows)]
+    WatchBridge {
+        /// Optional time limit in seconds (1 through 86400); normally watch until the binding ends.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        for_secs: Option<u64>,
+    },
+    /// Recover previously armed push bindings for the local session-start hook.
+    #[command(hide = true)]
+    SessionStart,
+    /// Contribute recovery context on a Windows user turn if its expected bridge is absent.
+    #[command(hide = true)]
+    PromptStart,
     /// Handle Copilot sessionEnd by non-destructively ending this session in the daemon.
     #[command(hide = true)]
     SessionEnd(CopilotSessionEndArgs),
@@ -527,7 +558,7 @@ pub struct VersionArgs {
 
 #[derive(Args)]
 pub struct UpgradeArgs {
-    /// Local telex binary or directory containing telex(.exe) to install (manual/local
+    /// Local telex binary or complete bundle directory to install (manual/local
     /// upgrade path). Omit to discover, download, verify, and install the latest
     /// compatible public GitHub release.
     #[arg(long = "from", value_name = "PATH")]
@@ -537,8 +568,8 @@ pub struct UpgradeArgs {
     /// binary's package version).
     #[arg(long)]
     pub version: Option<String>,
-    /// Bypass the already-current shortcut to repair a missing immutable version target.
-    /// An existing version directory is never overwritten.
+    /// Re-fetch an already-current release. Complete a Telex-only version with its
+    /// matching bundle, without replacing Telex or changing selectors/runtime.
     #[arg(long)]
     pub force: bool,
     /// GitHub repository (owner/name) to fetch releases from. Hidden: for tests and
@@ -592,6 +623,10 @@ pub struct GcArgs {
     /// previous, or the active process version.
     #[arg(long)]
     pub force: bool,
+    /// Remove only this stale bundle after explicitly stopping/unpinning its files.
+    /// Current, previous and active versions remain protected.
+    #[arg(long, value_name = "TAG")]
+    pub remove_bundle: Option<String>,
 }
 
 #[derive(Args)]
@@ -854,12 +889,14 @@ fn parse_watch_pid(raw: &str) -> std::result::Result<WatchPidSpec, String> {
             return Ok(WatchPidSpec {
                 pid: parse_pid(b)?,
                 role,
+                binding_lifetime: false,
             });
         }
         if let Ok(role) = parse_role(b) {
             return Ok(WatchPidSpec {
                 pid: parse_pid(a)?,
                 role,
+                binding_lifetime: false,
             });
         }
         return Err(format!(
@@ -886,6 +923,13 @@ impl Ctx {
     pub async fn backend(&self) -> Result<Arc<dyn Backend>> {
         let (_name, profile) = self.resolved()?;
         crate::profiles::build(&profile, self.cfg.db_override.as_deref()).await
+    }
+
+    /// Like [`Ctx::backend`], but re-applies schema setup even on a store that records it as
+    /// current (explicit `telex init`).
+    pub async fn backend_repairing_schema(&self) -> Result<Arc<dyn Backend>> {
+        let (_name, profile) = self.resolved()?;
+        crate::profiles::build_repairing_schema(&profile, self.cfg.db_override.as_deref()).await
     }
 
     /// Resolve which backend is selected, without connecting.

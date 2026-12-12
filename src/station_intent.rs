@@ -1610,7 +1610,26 @@ impl IntentStore {
     pub fn load(&self, id: &IntentId) -> Result<StationIntentV1> {
         let path = self.path_for(id);
         let bytes = platform_fs::read_owner_only_file(&path, STATION_INTENT_MAX_BYTES)?;
-        let intent: StationIntentV1 = serde_json::from_slice(&bytes)
+        self.decode_intent(id, &path, &bytes)
+    }
+
+    /// Like `load`, but distinguish an absent file from an insecure or unreadable one.
+    #[cfg(windows)]
+    pub fn load_if_present(&self, id: &IntentId) -> Result<Option<StationIntentV1>> {
+        let path = self.path_for(id);
+        match platform_fs::read_owner_only_file(&path, STATION_INTENT_MAX_BYTES) {
+            Ok(bytes) => self.decode_intent(id, &path, &bytes).map(Some),
+            Err(platform_fs::FsError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn decode_intent(&self, id: &IntentId, path: &Path, bytes: &[u8]) -> Result<StationIntentV1> {
+        let intent: StationIntentV1 = serde_json::from_slice(bytes)
             .map_err(|e| IntentError::Json(format!("parsing {}: {e}", path.display())))?;
         intent.validate()?;
         if intent.id() != *id {
@@ -1840,15 +1859,24 @@ impl IntentStore {
     /// Native locking and privacy checks remain real; elapsed-budget tests must not use this.
     #[cfg(test)]
     pub(crate) fn write_pending_fixture(&self, intent: &StationIntentV1) -> Result<PendingWrite> {
+        self.write_pending_acquiring(intent, |id| self.lock_intent_fixture(id))
+    }
+
+    #[cfg(test)]
+    fn write_atomic_fixture(&self, intent: &StationIntentV1) -> Result<()> {
+        let _lock = self.lock_intent_fixture(&intent.id())?;
+        self.write_atomic_held(intent)
+    }
+
+    #[cfg(test)]
+    fn lock_intent_fixture(&self, id: &IntentId) -> Result<platform_fs::OwnerPrivateAdvisoryLock> {
         let admitted_at = Instant::now();
-        self.write_pending_acquiring(intent, |id| {
-            acquire_intent_lock(
-                id,
-                || platform_fs::try_acquire_owner_private_advisory_lock(&self.lock_path_for(id)),
-                || admitted_at,
-                std::thread::sleep,
-            )
-        })
+        acquire_intent_lock(
+            id,
+            || platform_fs::try_acquire_owner_private_advisory_lock(&self.lock_path_for(id)),
+            || admitted_at,
+            std::thread::sleep,
+        )
     }
 
     fn write_pending_acquiring(
@@ -3657,10 +3685,10 @@ mod tests {
         let a = sample_intent("sqlite:/a", "sess", "addr-1");
         let b = sample_intent("sqlite:/a", "sess-other", "addr-2");
         for intent in [&a, &b] {
-            store.write_atomic(intent).expect("write");
+            store.write_atomic_fixture(intent).expect("write");
         }
         let corrupt = sample_intent("sqlite:/a", "sess", "addr-corrupt");
-        store.write_atomic(&corrupt).expect("write");
+        store.write_atomic_fixture(&corrupt).expect("write");
         let corrupt_path = store.path_for(&corrupt.id());
         let mut document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&corrupt_path).expect("read"))
@@ -3785,15 +3813,17 @@ mod tests {
         let store = IntentStore::open(&run_dir, "hash").expect("store");
         for i in 0..STATION_INTENT_MAX_COUNT {
             let intent = sample_intent("sqlite:/a", "sess", &format!("addr-{i}"));
-            store.write_atomic(&intent).expect("write under cap");
+            store
+                .write_atomic_fixture(&intent)
+                .expect("write under cap");
         }
         let overflow = sample_intent("sqlite:/a", "sess", "one-too-many");
         assert!(matches!(
-            store.write_atomic(&overflow),
+            store.write_atomic_fixture(&overflow),
             Err(IntentError::CapExceeded { .. })
         ));
         let guidance = store
-            .write_atomic(&overflow)
+            .write_atomic_fixture(&overflow)
             .expect_err("the cap must remain enforced")
             .to_string();
         assert!(guidance.contains("seven-day terminal TTL"), "{guidance}");
@@ -3807,7 +3837,9 @@ mod tests {
         // always be revoked and GC'd back down.
         let mut existing = sample_intent("sqlite:/a", "sess", "addr-0");
         existing.generation = 2;
-        store.write_atomic(&existing).expect("rewrite at cap");
+        store
+            .write_atomic_fixture(&existing)
+            .expect("rewrite at cap");
         let _ = std::fs::remove_dir_all(&run_dir);
     }
 
@@ -4198,7 +4230,7 @@ mod tests {
         for i in 0..total {
             let mut pending = sample_intent("sqlite:/a", "sess", &format!("addr-{i:02}"));
             pending.state = IntentRecoveryState::Pending;
-            store.write_atomic(&pending).expect("seed");
+            store.write_atomic_fixture(&pending).expect("seed");
         }
         let past_ttl = 1_000 + STATION_INTENT_PENDING_TTL.as_millis() as i64 + 1;
 
@@ -4242,12 +4274,12 @@ mod tests {
         let target = "sqlite:/zzz-target";
         for i in 0..100 {
             store
-                .write_atomic(&sample_intent(noise, "sess", &format!("addr-{i:03}")))
+                .write_atomic_fixture(&sample_intent(noise, "sess", &format!("addr-{i:03}")))
                 .expect("seed noise");
         }
         for i in 0..3 {
             store
-                .write_atomic(&sample_intent(target, "sess", &format!("addr-{i:03}")))
+                .write_atomic_fixture(&sample_intent(target, "sess", &format!("addr-{i:03}")))
                 .expect("seed target");
         }
 
@@ -5545,12 +5577,14 @@ mod tests {
         unarmed.producer.start_time = 0;
         unarmed.producer.host_id = String::new();
         unarmed.producer.boot_id = String::new();
-        store.write_pending(&unarmed).expect("write unarmed");
+        store
+            .write_pending_fixture(&unarmed)
+            .expect("write unarmed");
 
         let mut armed = unarmed.clone();
         armed.address = "armed".to_string();
         armed.handler.session_id = armed.session_id.clone();
-        store.write_pending(&armed).expect("write armed");
+        store.write_pending_fixture(&armed).expect("write armed");
         store
             .stamp_armed_proof("sqlite:/a", "sess", "armed", "inst-1", 1_000_000)
             .expect("arm");

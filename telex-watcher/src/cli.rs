@@ -25,6 +25,11 @@ pub struct Cli {
 }
 
 fn build_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| format!("{}\nbuild {}", feature_version(), telex::install::BUILD_ID))
+}
+
+fn feature_version() -> &'static str {
     if cfg!(all(feature = "sqlite", feature = "entra")) {
         concat!(
             env!("CARGO_PKG_VERSION"),

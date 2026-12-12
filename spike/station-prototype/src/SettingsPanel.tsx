@@ -124,7 +124,7 @@ function Notifications() {
           <input type="checkbox" checked={s.read_receipts} onChange={(e) => update({ ...s, read_receipts: e.target.checked })} />
           <span>Tell agents when I have seen a message that asks for an outcome</span>
         </label>
-        {snap.station.port === "cli" && <div className="muted small indent">Unavailable over the CLI connection used on macOS today.</div>}
+        {snap.station.port === "cli" && <div className="muted small indent">Unavailable in CLI mode.</div>}
         <label className="check">
           <input type="checkbox" checked={s.use_project_hints} onChange={(e) => update({ ...s, use_project_hints: e.target.checked })} />
           <span>File agents by their own project hint when it names a project I already have</span>

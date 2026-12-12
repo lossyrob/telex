@@ -222,6 +222,9 @@ async fn status(ctx: &Ctx) -> Result<i32> {
                     Response::StatusReport { status } => {
                         emit(ctx.fmt, &status, || {
                             println!("daemon  running");
+                            if status.daemon_host_contained == Some(true) {
+                                println!("{}", crate::daemon::HOST_CONTAINMENT_WARNING);
+                            }
                             println!("version {}", status.daemon_version);
                             println!("instance {}", status.instance_id);
                             println!("singleton {}", status.singleton_key);
@@ -240,7 +243,7 @@ async fn status(ctx: &Ctx) -> Result<i32> {
             Err(crate::daemon::DaemonError::NotRunning(_)) => {
                 let info = crate::daemon::local_status_metadata(&paths);
                 emit(ctx.fmt, &info, || {
-                    println!("daemon  not running");
+                    println!("daemon  unverified (no authenticated status)");
                     println!("endpoint {}", paths.endpoint.display());
                     println!("cap      {}", paths.cap_path.display());
                 });

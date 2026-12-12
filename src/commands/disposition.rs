@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 
 use crate::cli::{Ctx, DispArgs};
@@ -9,7 +9,7 @@ use crate::daemon_ipc::{
     NeedsAttachReason, Request, Response, ERROR_NEEDS_ATTACH, ERROR_NOT_RUNNING,
 };
 use crate::identity::{default_occupant, resolve_session_id};
-use crate::model::{cc_recipients, Disposition, MessageRow};
+use crate::model::{cc_recipients, DeliveryOutcome, Disposition, MessageRow};
 use crate::output::emit;
 
 pub async fn ack(ctx: &Ctx, args: DispArgs) -> Result<i32> {
@@ -21,7 +21,19 @@ pub async fn ack(ctx: &Ctx, args: DispArgs) -> Result<i32> {
     let store_key = ctx.store_key()?;
     let session_id = resolve_session_id(args.session.as_deref())?;
 
-    let response = ack_with_retry(&store_key, &session_id, &address, args.id).await?;
+    let response = match ack_with_retry(&store_key, &session_id, &address, args.id).await {
+        Err(e) if e.is::<AckOutcomeUnknown>() => {
+            let out = serde_json::json!({
+                "state": "outcome-unknown",
+                "message_id": args.id,
+                "recipient": address,
+                "message": e.to_string(),
+            });
+            emit(ctx.fmt, &out, || eprintln!("{e}"));
+            return Ok(1);
+        }
+        result => result?,
+    };
     match response {
         Response::Ack {
             delivery_outcome,
@@ -30,8 +42,14 @@ pub async fn ack(ctx: &Ctx, args: DispArgs) -> Result<i32> {
             lease_epoch,
             ..
         } => {
+            let consumed = confirmed(delivery_outcome);
+            let state = if consumed {
+                "acknowledged"
+            } else {
+                "not-acknowledged"
+            };
             let out = serde_json::json!({
-                "state": "acknowledged",
+                "state": state,
                 "message_id": message_id.unwrap_or(args.id),
                 "recipient": address,
                 "delivery_outcome": delivery_outcome,
@@ -39,18 +57,42 @@ pub async fn ack(ctx: &Ctx, args: DispArgs) -> Result<i32> {
             });
             emit(ctx.fmt, &out, || {
                 println!(
-                    "acknowledged #{} for {} ({:?})",
+                    "{state} #{} for {} ({:?})",
                     args.id,
                     out.get("recipient").and_then(|v| v.as_str()).unwrap_or("?"),
                     delivery_outcome
                 );
             });
-            Ok(0)
+            Ok(if consumed { 0 } else { 1 })
         }
         Response::Error { code, message, .. } => Err(anyhow!("{code}: {message}")),
         other => Err(anyhow!("unexpected daemon ack response: {other:?}")),
     }
 }
+
+fn confirmed(outcome: Option<DeliveryOutcome>) -> bool {
+    matches!(
+        outcome,
+        Some(DeliveryOutcome::Marked | DeliveryOutcome::AlreadyConsumed)
+    )
+}
+
+#[derive(Debug)]
+struct AckOutcomeUnknown(String);
+
+impl std::fmt::Display for AckOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ack outcome unknown: {}; retrying the same ack is safe",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AckOutcomeUnknown {}
+
+const ACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct AckLoopConfig {
     store_key: String,
@@ -114,17 +156,43 @@ impl AckConnector for RealAckConnector {
 }
 
 async fn ack_loop<C: AckConnector>(connector: &mut C, cfg: &AckLoopConfig) -> Result<Response> {
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(cfg.reconnect_grace_ms.max(1));
-    let mut retried_after_attach = false;
-    loop {
-        let mut client = connect_for_retry(connector, &cfg.store_key, deadline).await?;
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(anyhow!("reconnect grace expired before ack completed"));
+    let grace = Duration::from_millis(cfg.reconnect_grace_ms.max(1));
+    let mut ambiguous = None;
+    let result = ack_attempts(connector, cfg, grace, &mut ambiguous).await;
+    match (ambiguous, result) {
+        (
+            _,
+            Ok(
+                response @ Response::Ack {
+                    delivery_outcome, ..
+                },
+            ),
+        ) if confirmed(delivery_outcome) => Ok(response),
+        (Some(cause), result) => {
+            let retry = match result {
+                Err(e) => format!("{e:#}"),
+                Ok(Response::Error { code, message, .. }) => format!("{code}: {message}"),
+                Ok(other) => format!("{other:?}"),
+            };
+            Err(AckOutcomeUnknown(format!("{cause}; retry: {retry}")).into())
         }
+        (_, result) => result,
+    }
+}
+
+async fn ack_attempts<C: AckConnector>(
+    connector: &mut C,
+    cfg: &AckLoopConfig,
+    grace: Duration,
+    ambiguous: &mut Option<String>,
+) -> Result<Response> {
+    let mut retried_after_attach = false;
+    let mut draining_deadline = None;
+    loop {
+        let deadline = draining_deadline.unwrap_or_else(|| tokio::time::Instant::now() + grace);
+        let mut client = connect_for_retry(connector, &cfg.store_key, deadline).await?;
         let response = tokio::time::timeout(
-            deadline.duration_since(now),
+            ACK_REQUEST_TIMEOUT,
             client.request(Request::Ack {
                 store_key: cfg.store_key.clone(),
                 session_id: cfg.session_id.clone(),
@@ -132,11 +200,24 @@ async fn ack_loop<C: AckConnector>(connector: &mut C, cfg: &AckLoopConfig) -> Re
                 message_id: cfg.message_id,
             }),
         )
-        .await;
+        .await
+        .map_err(|_| anyhow!("ack request/response timed out after {ACK_REQUEST_TIMEOUT:?}"))
+        .and_then(|result| result.context("ack request/response"))
+        .and_then(|response| match response {
+            Response::Error { code, message, .. }
+                if code == crate::daemon_ipc::ERROR_ACK_COMMIT_UNCONFIRMED =>
+            {
+                Err(anyhow!("{code}: {message}"))
+            }
+            response => Ok(response),
+        });
         let response = match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) | Err(_) => {
-                sleep_until_deadline(deadline).await?;
+            Ok(response) => response,
+            Err(error) => {
+                if ambiguous.is_some() {
+                    return Err(error);
+                }
+                *ambiguous = Some(format!("{error:#}"));
                 continue;
             }
         };
@@ -149,11 +230,15 @@ async fn ack_loop<C: AckConnector>(connector: &mut C, cfg: &AckLoopConfig) -> Re
                 && !retried_after_attach
                 && *needs_attach_reason == Some(NeedsAttachReason::RestartLost) =>
             {
-                register_for_retry(connector, cfg, deadline).await?;
+                register_for_retry(connector, cfg, tokio::time::Instant::now() + grace)
+                    .await
+                    .context("ack re-registration")?;
                 retried_after_attach = true;
             }
-            Response::Error { code, .. } if code == ERROR_NOT_RUNNING => {
-                sleep_until_deadline(deadline).await?;
+            Response::Error { code, message, .. } if code == ERROR_NOT_RUNNING => {
+                let deadline =
+                    *draining_deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+                retry_before(deadline, format!("ack request: {code}: {message}")).await?;
             }
             _ => return Ok(response),
         }
@@ -169,9 +254,12 @@ fn remaining_before(deadline: tokio::time::Instant, context: &str) -> Result<Dur
     }
 }
 
-async fn sleep_until_deadline(deadline: tokio::time::Instant) -> Result<()> {
-    let remaining = remaining_before(deadline, "ack retry sleep")?;
+async fn retry_before(deadline: tokio::time::Instant, cause: String) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(anyhow!("reconnect grace exhausted: {cause}"));
+    }
     Ok(())
 }
 
@@ -181,13 +269,14 @@ async fn connect_for_retry<C: AckConnector>(
     deadline: tokio::time::Instant,
 ) -> Result<Box<dyn AckClient>> {
     loop {
-        let remaining = remaining_before(deadline, "ack connected")?;
+        let remaining = remaining_before(deadline, "ack connect/Hello")?;
         match tokio::time::timeout(remaining, connector.connect_or_spawn(store_key)).await {
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(crate::daemon::DaemonError::Incompatible(e))) => {
                 return Err(anyhow!("Incompatible: {e}"));
             }
-            Ok(Err(_)) | Err(_) => sleep_until_deadline(deadline).await?,
+            Ok(Err(e)) => retry_before(deadline, format!("ack connect/Hello: {e}")).await?,
+            Err(_) => return Err(anyhow!("ack connect/Hello timed out")),
         }
     }
 }
@@ -200,9 +289,8 @@ async fn register_for_retry<C: AckConnector>(
     loop {
         remaining_before(deadline, "ack re-attach completed")?;
         let mut client = connect_for_retry(connector, &cfg.store_key, deadline).await?;
-        let remaining = remaining_before(deadline, "ack register response")?;
         let response = tokio::time::timeout(
-            remaining,
+            ACK_REQUEST_TIMEOUT,
             client.request(Request::Register {
                 store_key: cfg.store_key.clone(),
                 address: cfg.address.clone(),
@@ -222,14 +310,15 @@ async fn register_for_retry<C: AckConnector>(
         .await;
         match response {
             Ok(Ok(Response::Registered { .. })) => return Ok(()),
-            Ok(Ok(Response::Error { code, .. })) if code == ERROR_NOT_RUNNING => {
-                sleep_until_deadline(deadline).await?;
+            Ok(Ok(Response::Error { code, message, .. })) if code == ERROR_NOT_RUNNING => {
+                retry_before(deadline, format!("ack re-registration: {code}: {message}")).await?;
             }
             Ok(Ok(Response::Error { code, message, .. })) => {
                 return Err(anyhow!("{code}: {message}"))
             }
             Ok(Ok(other)) => return Err(anyhow!("unexpected daemon register response: {other:?}")),
-            Ok(Err(_)) | Err(_) => sleep_until_deadline(deadline).await?,
+            Ok(Err(e)) => retry_before(deadline, format!("ack re-registration: {e}")).await?,
+            Err(_) => return Err(anyhow!("ack re-registration response timed out")),
         }
     }
 }
@@ -476,7 +565,7 @@ mod tests {
         assert_eq!(connector.request_ops(), vec!["ack"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ack_connect_or_spawn_is_bounded_by_reconnect_grace() {
         let mut connector = ScriptConnector::new()
             .connect_delay(Duration::from_millis(25))
@@ -485,15 +574,13 @@ mod tests {
         let err = ack_loop(&mut connector, &short_grace_cfg(5))
             .await
             .expect_err("connect delay should exhaust the ack grace");
-        assert!(
-            err.to_string().contains("ack retry sleep")
-                || err.to_string().contains("ack connected")
-        );
+        assert!(err.to_string().contains("ack connect/Hello timed out"));
+        assert!(!err.is::<AckOutcomeUnknown>());
         assert!(connector.request_ops().is_empty());
     }
 
-    #[tokio::test]
-    async fn ack_register_request_is_bounded_by_reconnect_grace() {
+    #[tokio::test(start_paused = true)]
+    async fn ack_register_request_has_its_own_bound() {
         let mut connector = ScriptConnector::new()
             .client(vec![ScriptAction::Response(
                 crate::daemon_ipc::needs_attach_with_reason(
@@ -502,7 +589,7 @@ mod tests {
                 ),
             )])
             .client(vec![ScriptAction::DelayThenResponse(
-                Duration::from_millis(25),
+                ACK_REQUEST_TIMEOUT + Duration::from_secs(1),
                 Response::Registered {
                     lease_epoch: 2,
                     owner_instance_id: "new-daemon".to_string(),
@@ -512,11 +599,113 @@ mod tests {
         let err = ack_loop(&mut connector, &short_grace_cfg(5))
             .await
             .expect_err("register delay should exhaust the ack grace");
-        assert!(
-            err.to_string().contains("ack retry sleep")
-                || err.to_string().contains("ack register response")
-        );
+        assert!(format!("{err:#}").contains("ack re-registration response timed out"));
+        assert!(!err.is::<AckOutcomeUnknown>());
         assert_eq!(connector.request_ops(), vec!["ack", "register"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_ack_can_confirm_without_resending() {
+        let mut connector = ScriptConnector::new().client(vec![ScriptAction::DelayThenResponse(
+            Duration::from_secs(4),
+            ack_marked(),
+        )]);
+        let response = ack_loop(&mut connector, &short_grace_cfg(3000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            Response::Ack {
+                delivery_outcome: Some(DeliveryOutcome::Marked),
+                ..
+            }
+        ));
+        assert_eq!(connector.request_ops(), ["ack"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_reply_retries_exact_ack_and_requires_confirmation() {
+        for outcome in [
+            DeliveryOutcome::AlreadyConsumed,
+            DeliveryOutcome::Marked,
+            DeliveryOutcome::NotOwner,
+        ] {
+            let mut reply = ack_marked();
+            if let Response::Ack {
+                delivery_outcome, ..
+            } = &mut reply
+            {
+                *delivery_outcome = Some(outcome);
+            }
+            let mut connector = ScriptConnector::new()
+                .client(vec![ScriptAction::DelayThenResponse(
+                    Duration::from_secs(30),
+                    ack_marked(),
+                )])
+                .client(vec![ScriptAction::Response(reply)]);
+            let result = ack_loop(&mut connector, &cfg()).await;
+            if outcome == DeliveryOutcome::NotOwner {
+                let err = result.unwrap_err();
+                assert!(err.is::<AckOutcomeUnknown>() && err.to_string().contains("NotOwner"));
+            } else {
+                assert!(
+                    matches!(result, Ok(Response::Ack { delivery_outcome: Some(actual), .. }) if actual == outcome)
+                );
+            }
+            let requests = connector.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(|r| matches!(r, Request::Ack { store_key, session_id, address, message_id: 7 }
+                if store_key == &cfg().store_key && session_id == "session-1" && address == "addr:a")));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_reply_then_failed_reconnect_is_still_unknown() {
+        let mut connector = ScriptConnector::new()
+            .connect_delay(Duration::ZERO)
+            .connect_delay(Duration::from_secs(2))
+            .client(vec![ScriptAction::Error(DaemonError::Protocol(
+                "reply lost".into(),
+            ))]);
+        let err = ack_loop(&mut connector, &cfg()).await.unwrap_err();
+        assert!(err.is::<AckOutcomeUnknown>());
+        assert!(err.to_string().contains("reply lost"));
+        assert!(err.to_string().contains("connect/Hello timed out"));
+        assert_eq!(connector.request_ops(), ["ack"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_response_timeout_stops_after_one_replay() {
+        let stalled = || {
+            vec![ScriptAction::DelayThenResponse(
+                2 * ACK_REQUEST_TIMEOUT,
+                ack_marked(),
+            )]
+        };
+        let mut connector = ScriptConnector::new().client(stalled()).client(stalled());
+        let err = ack_loop(&mut connector, &cfg()).await.unwrap_err();
+        assert!(err.is::<AckOutcomeUnknown>());
+        assert!(err
+            .to_string()
+            .contains("retry: ack request/response timed out"));
+        assert_eq!(connector.request_ops(), ["ack", "ack"]);
+    }
+
+    #[tokio::test]
+    async fn two_unconfirmed_database_commits_remain_unknown() {
+        let unconfirmed = || {
+            vec![ScriptAction::Response(crate::daemon_ipc::error_response(
+                crate::daemon_ipc::ERROR_ACK_COMMIT_UNCONFIRMED,
+                "lost COMMIT reply",
+            ))]
+        };
+        let mut connector = ScriptConnector::new()
+            .client(unconfirmed())
+            .client(unconfirmed());
+        let error = ack_loop(&mut connector, &cfg()).await.unwrap_err();
+        assert!(error.is::<AckOutcomeUnknown>());
+        assert!(error.to_string().contains("lost COMMIT reply"));
+        assert_eq!(connector.request_ops(), ["ack", "ack"]);
     }
 
     #[tokio::test]

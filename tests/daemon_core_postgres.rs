@@ -28,6 +28,71 @@ mod credential_helpers;
 #[path = "fixtures/pg_latency_proxy.rs"]
 mod pg_latency_proxy;
 
+#[path = "fixtures/attendance_receipts.rs"]
+mod attendance_receipts;
+
+#[tokio::test]
+async fn cross_daemon_receipts_follow_shared_postgres_lease() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(url) = pg_url_or_skip("cross_daemon_receipts_follow_shared_postgres_lease") else {
+        return;
+    };
+    let cfg = pg_config(&url);
+    let schema = sanitize_ident(&format!(
+        "telex_receipts_{}_{}",
+        std::process::id(),
+        now_ms()
+    ))
+    .unwrap();
+    let profile = BackendProfile {
+        kind: "postgres".into(),
+        path: None,
+        url: Some(url.clone()),
+        auth: Some("password".into()),
+        password_env: std::env::var("TELEX_PG_PASSWORD")
+            .ok()
+            .filter(|pw| !pw.is_empty())
+            .map(|_| "TELEX_PG_PASSWORD".into()),
+        password_command: None,
+        schema: Some(schema.clone()),
+        entra_cred: None,
+        entra_scope: None,
+    };
+    let mut alias = profile.clone();
+    alias.url = Some(pg_url_with_application_name(&url, "receipt-recipient"));
+    let sender_store = profiles::store_key(&profile, None);
+    let recipient_store = profiles::store_key(&alias, None);
+    assert_ne!(sender_store, recipient_store);
+    let config = ConfigFile {
+        default: None,
+        backends: BTreeMap::from([("sender".into(), profile), ("recipient".into(), alias)]),
+    };
+    let config_path = write_temp_config("receipts", &config);
+    let previous_config = std::env::var_os("TELEX_CONFIG");
+    std::env::set_var("TELEX_CONFIG", &config_path);
+    let result = tokio::spawn(async move {
+        let sender = TestDaemon::new("receipt-sender");
+        let recipient = TestDaemon::new("receipt-recipient");
+        attendance_receipts::attendance_receipts(
+            &sender,
+            &recipient,
+            &sender_store,
+            &recipient_store,
+        )
+        .await;
+        let single = TestDaemon::new("receipt-profile-aliases");
+        attendance_receipts::attendance_receipts(&single, &single, &sender_store, &recipient_store)
+            .await;
+    })
+    .await;
+    restore_env("TELEX_CONFIG", previous_config);
+    admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    std::fs::remove_file(config_path).unwrap();
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn application_client_schema_v3_operation_smoke() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -1670,6 +1735,15 @@ async fn postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc() {
 
 #[tokio::test]
 async fn postgres_competing_daemon_epoch_self_demotes_without_double_delivery() {
+    competing_daemon_epoch(false).await
+}
+
+#[tokio::test]
+async fn station_takeover_postgres_transfers_live_generation_without_double_delivery() {
+    competing_daemon_epoch(true).await
+}
+
+async fn competing_daemon_epoch(takeover: bool) {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(url) =
         pg_url_or_skip("postgres_competing_daemon_epoch_self_demotes_without_double_delivery")
@@ -1679,7 +1753,10 @@ async fn postgres_competing_daemon_epoch_self_demotes_without_double_delivery() 
 
     let prior_config = std::env::var_os("TELEX_CONFIG");
     let prior_liveness = std::env::var_os("TELEX_LIVENESS_WINDOW_SECS");
-    std::env::set_var("TELEX_LIVENESS_WINDOW_SECS", "0");
+    std::env::set_var(
+        "TELEX_LIVENESS_WINDOW_SECS",
+        if takeover { "600" } else { "0" },
+    );
 
     let schema = sanitize_ident(&format!(
         "telex_daemon_pg_{}_{}",
@@ -1736,8 +1813,88 @@ async fn postgres_competing_daemon_epoch_self_demotes_without_double_delivery() 
     let backend = first.backend(&store_key).await.expect("backend");
     let message_id = insert_message(&backend, "addr:a").await;
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let (epoch2, _) = registered_epoch(&second, &store_key, "s2", "addr:a").await;
+    let third = TestDaemon::new("pg-compete-third");
+    let (successor, session, epoch2) = if takeover {
+        assert!(matches!(
+            second.register(&store_key, "s1", "addr:a").await,
+            Response::Error { .. }
+        ));
+        // The isolated integration database runs as postgres. Even a role with
+        // unrestricted table writes is not a telex handoff operator.
+        let mut restricted_config = cfg.clone();
+        restricted_config.options(format!("-c role=pg_write_all_data -c search_path={schema}"));
+        let restricted = PgBackend::connect_with(restricted_config, None)
+            .await
+            .unwrap();
+        let denied = restricted
+            .takeover_epoch("addr:a", first.instance_id(), epoch1, "denied", "s1")
+            .await
+            .unwrap_err();
+        assert!(
+            denied.to_string().contains("leases table owner role"),
+            "{denied}"
+        );
+        let request = |destination: &TestDaemon| Request::StationTakeover {
+            store_key: store_key.clone(),
+            session_id: "s1".into(),
+            address: "addr:a".into(),
+            occupant: "moved".into(),
+            watch_pids: vec![WatchPidSpec::anchor(std::process::id())],
+            from_instance: first.instance_id().into(),
+            from_epoch: epoch1,
+            proof: destination.admin_cap().into(),
+        };
+        // Force independent connections before racing their conditional updates.
+        third.open_backend(&store_key).await;
+        let (b, c) = tokio::join!(
+            second.request(request(&second)),
+            third.request(request(&third))
+        );
+        let (winner, loser, epoch) = match (b, c) {
+            (Response::Registered { lease_epoch, .. }, Response::Error { .. }) => {
+                (&second, &third, lease_epoch)
+            }
+            (Response::Error { .. }, Response::Registered { lease_epoch, .. }) => {
+                (&third, &second, lease_epoch)
+            }
+            other => panic!("expected exactly one takeover, got {other:?}"),
+        };
+        assert_eq!(epoch, epoch1 + 1);
+        assert!(!loser.has_member(&store_key, "s1", "addr:a"));
+        let record = backend.last_handoff("addr:a").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                record.old_instance.as_str(),
+                record.new_instance.as_str(),
+                record.lease_epoch
+            ),
+            (first.instance_id(), winner.instance_id(), epoch)
+        );
+        assert!(winner
+            .status()
+            .await
+            .members
+            .iter()
+            .any(|m| m.session_binding() == "bound"));
+        assert!(
+            matches!(first.request(send_request(&store_key, "s1", None, "addr:a", None, "stale")).await,
+            Response::Error { code, .. } if code == proto::ERROR_NOT_OWNER)
+        );
+        assert!(!backend
+            .release_epoch_lease("addr:a", first.instance_id(), epoch1)
+            .await
+            .unwrap());
+        (winner, "s1", epoch)
+    } else {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        (
+            &second,
+            "s2",
+            registered_epoch(&second, &store_key, "s2", "addr:a")
+                .await
+                .0,
+        )
+    };
     assert!(epoch2 > epoch1, "successor must claim a higher epoch");
 
     let stale_wait = first.wait(&store_key, "s1", "addr:a", 1_000).await;
@@ -1747,24 +1904,26 @@ async fn postgres_competing_daemon_epoch_self_demotes_without_double_delivery() 
     );
     assert!(first.status().await.members.is_empty());
 
-    let successor_wait = second.wait(&store_key, "s2", "addr:a", 1_000).await;
+    let successor_wait = successor.wait(&store_key, session, "addr:a", 1_000).await;
     assert!(
         matches!(successor_wait, Response::Message { id, .. } if id == message_id),
         "successor should deliver the pending message once, got {successor_wait:?}"
     );
-    match second.ack(&store_key, "s2", "addr:a", message_id).await {
+    match successor
+        .ack(&store_key, session, "addr:a", message_id)
+        .await
+    {
         Response::Ack {
             delivery_outcome, ..
         } => assert_eq!(delivery_outcome, Some(DeliveryOutcome::Marked)),
         other => panic!("expected successor Ack, got {other:?}"),
     }
 
-    let after_ack = second.wait(&store_key, "s2", "addr:a", 1).await;
+    let after_ack = successor.wait(&store_key, session, "addr:a", 1).await;
     assert!(
         matches!(after_ack, Response::Timeout),
         "Ack must consume the delivery for the current owner, got {after_ack:?}"
     );
-
     admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .await
         .expect("post-test schema cleanup");

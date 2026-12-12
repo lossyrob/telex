@@ -76,7 +76,7 @@ trap 'rm -rf "${tmp}"' EXIT
 say "Downloading ${asset} ..."
 curl -fsSL "${url}" -o "${tmp}/${asset}" || err "download failed: ${url}"
 
-# Best-effort checksum verification.
+# Refuse an unverified archive.
 if curl -fsSL "${url}.sha256" -o "${tmp}/${asset}.sha256" 2>/dev/null; then
   expected="$(awk '{print $1}' "${tmp}/${asset}.sha256")"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -86,11 +86,25 @@ if curl -fsSL "${url}.sha256" -o "${tmp}/${asset}.sha256" 2>/dev/null; then
   fi
   [ "${expected}" = "${actual}" ] || err "checksum mismatch for ${asset}"
   say "Checksum OK."
+else
+  err "missing checksum sidecar for ${asset}; refusing to install"
 fi
 
 tar -C "${tmp}" -xzf "${tmp}/${asset}"
 chmod 0755 "${tmp}/telex"
-if ! "${tmp}/telex" --json upgrade --from "${tmp}/telex" --version "${tag}" --root "${install_root}" >/dev/null; then
+if ! "${tmp}/telex" --json version --root "${install_root}" >"${tmp}/version.json"; then
+  err "downloaded Telex metadata probe failed"
+fi
+source="${tmp}/telex"
+bundled=false
+if grep -q '"current_watcher"' "${tmp}/version.json"; then
+  bundled=true
+  source="${tmp}"
+  for member in telex telex-watcher watcher_process_guard bundle.json; do
+    [ -f "${tmp}/${member}" ] || err "incomplete release bundle: missing ${member}"
+  done
+fi
+if ! "${tmp}/telex" --json upgrade --from "${source}" --version "${tag}" --root "${install_root}" --force >/dev/null; then
   err "downloaded telex ${tag} could not run the versioned installer; install a newer release or use cargo install"
 fi
 if [ -n "${legacy_link}" ]; then
@@ -101,6 +115,12 @@ fi
 say ""
 say "Installed telex ${tag} under ${install_root}"
 say "Launcher: ${bin_dir}/telex"
+if [ "${bundled}" = true ]; then
+  say "Watcher files: ${install_root}/versions/${tag}/watcher/telex-watcher"
+  say "Watcher runtime setup/cutover remains explicit; see the Watcher installation guide."
+else
+  say "Legacy release: Telex only; no Watcher bundle installed."
+fi
 if [ -n "${legacy_link}" ]; then
   say "PATH shim: ${legacy_link} -> ${bin_dir}/telex"
 fi
