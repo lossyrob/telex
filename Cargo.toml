@@ -89,7 +89,9 @@ windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Securit
 # tracing-attributes 0.1.32 moved to syn 3, which left nothing enabling it in fresh resolutions
 # (e.g. `cargo install` without --locked, or the lockfile-less consumer fixture in CI). Proc-macros
 # take features from the host dependency graph, which build-dependencies share and normal
-# dependencies do not, so this is a build-dependency. build.rs does not use it.
+# dependencies do not, so this is a build-dependency. build.rs does not use it. Upstream main
+# (azure_core_macros 1.1.0-beta.1) still requests only `full`; drop this once a released
+# azure_core_macros enables syn's `extra-traits` itself.
 [build-dependencies]
 syn = { version = "2", default-features = false, features = ["extra-traits"], optional = true }
 
