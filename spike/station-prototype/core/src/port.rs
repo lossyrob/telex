@@ -3,13 +3,9 @@
 //! Two implementations exist:
 //!
 //! * [`crate::port_client`] uses the supported `telex::application_client`. This
-//!   is the intended production path, and what Linux and Windows builds use.
-//! * [`crate::port_cli`] drives the `telex` CLI as an ordinary session. It
-//!   exists because, on macOS today, Telex deliberately refuses the Application
-//!   Client daemon bootstrap ("running peer executable file identity is
-//!   unsupported on this platform"), and the legacy path requires the client and
-//!   daemon to be the same executable. The CLI *is* that executable, so a Mac
-//!   prototype can attend an address honestly without working around the guard.
+//!   is the default on every platform, including macOS.
+//! * [`crate::port_cli`] drives the CLI as an ordinary session when explicitly
+//!   selected. Both implementations use the CLI for counterpart presence.
 //!
 //! Everything above this trait (projection, policy, organization, UI) is
 //! identical for both.

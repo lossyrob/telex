@@ -33,19 +33,8 @@ pub enum TelexMode {
 pub enum PortKind {
     /// Supported `telex::application_client` (production seam).
     ApplicationClient,
-    /// Drive the `telex` CLI as an ordinary session (macOS prototype seam).
+    /// Optional fallback for testing ordinary CLI sessions.
     Cli,
-}
-
-impl PortKind {
-    /// macOS cannot use the Application Client bootstrap today; see `port.rs`.
-    pub fn platform_default() -> PortKind {
-        if cfg!(target_os = "macos") {
-            PortKind::Cli
-        } else {
-            PortKind::ApplicationClient
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

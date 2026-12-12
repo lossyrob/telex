@@ -4,7 +4,6 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -43,12 +42,16 @@ export class Station {
   }
 
   async start() {
-    const log = fs.openSync(path.join(os.tmpdir(), `station-headless-${this.port}.log`), "a");
+    const log = fs.openSync(path.join(this.home, "headless.log"), "a");
+    const env = { ...this.env, STATION_HOME: this.home, STATION_OPERATOR: this.operator, STATION_ADDRESS: this.address, STATION_TELEX_EXE: TELEX };
+    // Never let an ambient installed profile or data root escape this test sandbox.
+    for (const key of ["STATION_INSTALLED_ROOT", "STATION_SANDBOX", "STATION_DATA", "STATION_BACKEND"]) delete env[key];
     this.proc = spawn(HEADLESS, ["--port", String(this.port)], {
-      env: { ...process.env, STATION_HOME: this.home, STATION_OPERATOR: this.operator, STATION_ADDRESS: this.address, STATION_TELEX_EXE: TELEX },
+      env,
       stdio: ["ignore", log, log],
       detached: true,
     });
+    fs.closeSync(log);
     this.proc.unref();
     await this.waitFor("station attending", (s) => s.station.connected && s.health.some((h) => h.registered && h.receive_ready && !h.last_error), 30_000);
   }
@@ -100,16 +103,18 @@ export class Station {
     }
   }
 
-  telex(args, { input, session } = {}) {
+  telex(args, { input, session, codexThread } = {}) {
     const env = { ...this.env };
     if (session) env.TELEX_SESSION_ID = session;
+    if (codexThread) env.CODEX_THREAD_ID = codexThread;
     const r = spawnSync(TELEX, args, { env, encoding: "utf8", input });
     return { code: r.status, out: r.stdout, err: r.stderr, json: () => JSON.parse(r.stdout) };
   }
 
   /** Stop the sandbox daemon so a later run starts clean. */
   stopDaemon() {
-    this.telex(["daemon", "stop", "--drain"]);
+    const result = this.telex(["daemon", "stop", "--drain"]);
+    if (result.code !== 0) throw new Error(`sandbox drain failed: ${result.err}`);
   }
 }
 

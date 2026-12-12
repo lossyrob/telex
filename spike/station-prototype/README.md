@@ -27,9 +27,10 @@ to an address you attend, and you triage, reply and organize from one window.
 Prerequisites: Rust, Node 22, and the `telex` binary built from this worktree.
 
 ```bash
-export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk   # this Mac only
+# If the local linker rejects the default SDK, select a compatible installed SDK.
+# export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
 cargo build --bin telex                       # at the repo root
-cd spike/station-prototype && npm install
+cd spike/station-prototype && npm ci
 ```
 
 By default the Station runs in an **isolated Telex sandbox** under
@@ -67,30 +68,29 @@ Run one or the other against a given sandbox, not both: the Mac app and
 | `STATION_OPERATOR` | `$USER` | Your name; default address is `operator:<name>`. |
 | `STATION_ADDRESS` | `operator:$USER` | First attended address (more can be added in Settings). |
 | `STATION_TELEX_EXE` | worktree `target/debug/telex` | The `telex` binary to use. |
-| `STATION_PORT` | `cli` on macOS, `client` elsewhere | How Station talks to Telex. See below. |
+| `STATION_PORT` | `client` | How Station talks to Telex. See below. |
 | `STATION_INSTALLED_ROOT` | unset | Use a real Telex install root instead of the sandbox. |
 | `STATION_BACKEND` | config default | Named Telex backend profile. |
 
 ## How it talks to Telex
 
-`core/src/port.rs` defines one seam with two implementations:
+The default build includes both SQLite and PostgreSQL. The Rust Application
+Client uses the exact sandbox executable or
+the selected binary under `STATION_INSTALLED_ROOT`. Keep the executable
+stable during a session. Rebuilding it while Station is running can trigger
+an identity mismatch. Restart Station with the matching daemon after a rebuild.
+Counterpart presence still uses `telex address list --json` on the selected
+backend, so set `STATION_TELEX_EXE` to the corresponding versioned binary
+when using an installed root.
 
-- **Application Client** (`port_client.rs`): the supported
-  `telex::application_client`. Intended production path; default on Linux and
-  Windows. Compiles here but **cannot run on macOS**.
-- **CLI session** (`port_cli.rs`): Station attends as an ordinary Telex session
-  through the `telex` binary. Default on macOS.
+A local scheduled Codex session can appear as **Awaiting first check**,
+**Scheduled checks** or **Check overdue**. These states come from Telex's
+observed checks. The next successful check can pick up a queued message.
+Scheduled checks require a Telex binary with [Codex support](https://github.com/lossyrob/telex/pull/267).
 
-Why: on macOS, Telex deliberately refuses the Application Client daemon
-bootstrap (`running peer executable file identity is unsupported on this
-platform`, `ensure_bootstrap_mapped_identity_supported` in `src/daemon.rs`), and
-the legacy connect path requires client and daemon to be the same executable.
-That is a Local Daemon / Application Client decision, so this prototype does not
-work around it. Everything above the seam is identical for both.
-
-What the CLI path cannot do, each shown honestly in the UI rather than hidden:
-exact reconciliation of an interrupted send, human-authored metadata on
-replies, and "seen by a person" (`acknowledged`) receipts.
+Set `STATION_PORT=cli` for the ordinary CLI session fallback. This mode lacks
+exact reconciliation of interrupted sends, human-authored metadata on
+replies and “seen by a person” receipts.
 
 ## Giving agents the other half
 
@@ -113,10 +113,34 @@ variables `scenarios/lib.mjs` sets in `sandboxEnv()`.
 ## Tests
 
 ```bash
-cargo test -p station-core     # 14 unit tests: card parsing, rules, policy, thread state
+cargo test --locked -p station-core
+cargo build --locked -p station-core --bin station-headless
 npm test                       # 9 UI model tests
-npm run e2e                    # 14 end-to-end scenarios against real telex
+npm run e2e                    # Application Client
+STATION_PORT=cli npm run e2e    # CLI fallback
 ```
+
+For a native smoke test, run these commands from the repository root after
+`npm ci` in this prototype. The test opens the Mac app in a temporary home,
+installs a private copy of Telex and checks the webview connection and
+Station acknowledgment of a Watcher event. With a Codex-enabled CLI, set
+`STATION_TEST_CODEX=1` for both suites to include the scheduled inbox.
+Use `STATION_TELEX_EXE` to select that binary. The extra scenario uses a
+synthetic Codex thread and creates no desktop automation.
+
+```bash
+cargo build --locked --workspace --bins
+cd spike/station-prototype
+npm run app:build
+node scenarios/mac-smoke.mjs
+# Optional, with TELEX_PG_URL and TELEX_PG_PASSWORD set for a disposable DB
+node scenarios/mac-smoke.mjs --postgres
+```
+
+The PostgreSQL run creates a unique schema that lasts until you discard
+the test database. If your home path is too long for a Watcher socket,
+set `TELEX_TEST_HOME_ROOT` to a short private directory as described in
+[the fixture instructions](../../CONTRIBUTING.md#stall-detector-fixture-isolation).
 
 The end-to-end suite starts a real `station-headless` in a throwaway sandbox and
 drives simulated agents through the real agent kit and CLI:
@@ -132,9 +156,10 @@ drives simulated agents through the real agent kit and CLI:
 9. notification overrides: project mute, agent elevate, thread mute, focus
 10. a burst of banners folds into one summary; Blocked is never folded
 11. the human can start a conversation and the agent can answer it
-12. multiple attended addresses, and a deliberate stop
-13. untrusted content stays inert data
-14. crash and restart: nothing lost, nothing duplicated, one summary
+12. optional scheduled Codex delivery, threaded reply retry, acknowledgment and late tick rejection
+13. multiple attended addresses, and a deliberate stop
+14. untrusted content stays inert data
+15. crash and restart: nothing lost, nothing duplicated, one summary
 
 Also exercised by hand, with evidence in `evidence/`:
 
@@ -157,8 +182,6 @@ Also exercised by hand, with evidence in `evidence/`:
   are implemented but were not exercised by an automated check. Keyboard
   shortcuts, the Organize sheet, replying, Settings and dark mode were driven in
   the browser.
-- The Application Client port has never run (see above).
-- Postgres and real multi-machine use. Machines in the demo are simulated by
-  what agents report.
-- Claude Code and Codex as live harnesses. Only Copilot CLI was run live; the
-  helper is harness-neutral.
+- Real multi-machine use. The PostgreSQL smoke test runs on one Mac.
+- Desktop scheduling across sleep and app restarts. The Codex scenario drives
+  the CLI checks directly using a synthetic thread and automation identifier.

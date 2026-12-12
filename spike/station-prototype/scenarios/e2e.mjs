@@ -7,11 +7,12 @@
 //   node scenarios/e2e.mjs restart    # run scenarios whose name contains "restart"
 
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { Agent, Station, sleep } from "./lib.mjs";
 
-const home = path.join(os.homedir(), `.tsx-e2e-${process.pid}`);
+const home = fs.mkdtempSync(path.join(os.homedir(), ".tsx-e2e-"));
 const station = new Station({ home, port: 4318, operator: "rob", address: "operator:rob" });
 const only = process.argv[2];
 const results = [];
@@ -308,6 +309,40 @@ await scenario("the human can start a conversation and the agent can answer it",
   check(t.status === "needs-me", "agent's answer puts the ball back in my court");
 });
 
+if (process.env.STATION_TEST_CODEX === "1") await scenario("scheduled Codex station receives, replies once and stops", async () => {
+  const address = "agent:scheduled";
+  const codexThread = randomUUID();
+  const run = (args, code = 0, input) => {
+    const r = station.telex(args, { codexThread, input });
+    check(r.code === code, `${args[0]} exited ${r.code}: ${r.out} ${r.err}`);
+    return r.json();
+  };
+  const { binding } = run(["--address", address, "codex", "bind", "--every", "5m"]);
+  // Simulate desktop ticks. No real automation is created or modified.
+  const invoke = (verb, ...args) => ["codex", verb, "--binding", binding, ...args];
+  const presence = (state) => station.waitFor(state, (s) =>
+    s.agents.some((a) => a.address === address && a.presence.state === state));
+  try {
+    run(invoke("confirm", "--automation", "station-fixture"));
+    const sent = await station.call("compose", { to: address, subject: "check", body: "Ready?", attention: "background", requires_disposition: false });
+    await presence("awaiting");
+    const { message, receipt } = run(invoke("check"));
+    check(message.id === sent.message_id && message.body === "Ready?", "scheduled delivery matches the Station message");
+    await presence("scheduled");
+    const reply = invoke("reply", "--receipt", receipt, "--body-file", "-");
+    const first = run(reply, 0, "Ready.").reply;
+    check(run(reply, 0, "Ready.").reply.id === first.id, "retry returns the same reply");
+    run(invoke("ack", "--receipt", receipt));
+    check(run(invoke("check")).result === "empty", "no redelivery after ack");
+    const thread = await waitThread(sent.thread_id, (t) => t.messages.length === 2 && t.messages[0].receipt?.consumed, "reply and pickup receipt");
+    check(thread.messages[1].body === "Ready." && first.parent_id === message.id, "reply attached to original thread");
+  } finally {
+    run(invoke("unbind"));
+  }
+  check(run(invoke("check"), 5).result === "inactive", "late tick cannot restart the station");
+  await presence("offline");
+});
+
 await scenario("multiple attended addresses, and a deliberate stop", async () => {
   const a = agent("multi");
   await station.call("address_add", { address: "oncall:rob", label: "On call" });
@@ -378,11 +413,16 @@ await scenario("crash and restart: nothing lost, nothing duplicated, one summary
   check(health.registered && health.receive_ready, "re-attached and receiving");
 });
 
-station.kill();
-station.stopDaemon();
-await sleep(1500);
-// The daemon may still be flushing as it drains; retry rather than leave a sandbox behind.
-fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+// Cancel the final receiver before draining. An orphaned CLI waiter can otherwise
+// reconnect after the drain and recreate its runtime directory during cleanup.
+try {
+  const result = await station.call("address_remove", { address: station.address });
+  check(!result.detach_error, `detach primary address: ${result.detach_error}`);
+} finally {
+  station.kill();
+  station.stopDaemon();
+}
+await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} scenarios passed`);

@@ -183,10 +183,9 @@ Carry forward:
 
 Found by building against it:
 
-1. **macOS cannot host an Application Client.** The daemon bootstrap is refused
-   on non-Linux Unix, and the legacy path needs the same executable. A Mac
-   Station is blocked on that Local Daemon / Application Client decision. The
-   prototype drives the `telex` CLI on macOS instead, behind a port.
+1. **Mac bootstrap now works.** The original spike used the CLI while
+   macOS executable identity checks were unavailable. Station now defaults
+   to the Application Client on macOS and keeps the CLI as an explicit fallback.
 2. **No way to read another address's presence** through the Application
    Client. "Is this session listening?" is central to the reply experience. The
    prototype reads `telex address list --json`.
@@ -198,8 +197,7 @@ Found by building against it:
 5. **CLI `reply` takes no metadata**, so a reply cannot be marked human-authored
    on that path.
 6. **There is no "a person has seen this" signal** on the CLI path (`ack` is
-   transport consumption). The prototype has the setting but cannot honour it on
-   macOS.
+   transport consumption). The setting is available with the Application Client.
 7. **A crashed session leaves a dead anchor pid and an orphaned waiter** that
    end every later `wait` with "presence ended" until the membership is stopped
    and re-attached. Worth a first-class recovery.

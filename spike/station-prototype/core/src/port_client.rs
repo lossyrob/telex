@@ -22,6 +22,7 @@ pub struct ClientPort {
     client: ApplicationClient,
     /// Optional CLI used only for the counterpart-presence prototype seam.
     cli: Option<PathBuf>,
+    backend: Option<String>,
     acks: Mutex<BTreeMap<(i64, String), AckHandle>>,
 }
 
@@ -73,11 +74,11 @@ impl ClientPort {
     ) -> Result<Self, PortError> {
         let config = ApplicationClientConfig {
             responsibility: ApplicationResponsibility(responsibility),
-            backend,
+            backend: backend.clone(),
             db_override: None,
         };
         let client = ApplicationClient::connect_with_daemon(config, bootstrap).await.map_err(port_error)?;
-        Ok(ClientPort { client, cli, acks: Mutex::new(BTreeMap::new()) })
+        Ok(ClientPort { client, cli, backend, acks: Mutex::new(BTreeMap::new()) })
     }
 
     fn reply_request(item: &OutboxItem, reply_to: i64) -> ReplyRequest {
@@ -371,7 +372,11 @@ impl TelexPort for ClientPort {
     /// `address list --json`. Production needs a shared-client semantic for it.
     async fn presence(&self) -> Result<BTreeMap<String, Presence>, PortError> {
         let Some(cli) = &self.cli else { return Ok(BTreeMap::new()) };
-        let output = tokio::process::Command::new(cli)
+        let mut command = tokio::process::Command::new(cli);
+        if let Some(backend) = &self.backend {
+            command.arg("--backend").arg(backend);
+        }
+        let output = command
             .args(["address", "list", "--json"])
             .stdin(std::process::Stdio::null())
             .output()

@@ -113,7 +113,9 @@ kbd { font-family: inherit; background: var(--bg-inset); border: 1px solid var(-
 .presence { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-2); flex-shrink: 0; }
 .presence-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
 .presence-listening .presence-dot { background: var(--ok); }
-.presence-attached .presence-dot { background: transparent; border: 2px solid var(--ok); }
+.presence-overdue .presence-dot { background: var(--needs); }
+.presence-awaiting .presence-dot { background: var(--text-3); }
+.presence-scheduled .presence-dot, .presence-attached .presence-dot { background: transparent; border: 2px solid var(--ok); }
 .presence-offline .presence-dot { background: transparent; border: 2px solid var(--text-3); }
 .presence-unknown .presence-dot { background: transparent; border: 1px dashed var(--text-3); }
 
@@ -287,7 +289,7 @@ kbd { font-family: inherit; background: var(--bg-inset); border: 1px solid var(-
 .urgency select { border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; background: var(--bg-raised); }
 .check { display: inline-flex !important; flex-direction: row !important; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); cursor: pointer; }
 .deliver-hint { font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.deliver-hint.presence-offline { color: var(--needs); }
+.deliver-hint.presence-overdue, .deliver-hint.presence-offline { color: var(--needs); }
 .deliver-hint.presence-listening { color: var(--ok); }
 .suggested { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; flex-wrap: wrap; }
 .suggested-label { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }

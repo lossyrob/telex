@@ -46,8 +46,7 @@ pub fn config_from_env() -> anyhow::Result<StationConfig> {
         telex,
         port: match std::env::var("STATION_PORT").ok().as_deref() {
             Some("cli") => PortKind::Cli,
-            Some("client") | Some("application-client") => PortKind::ApplicationClient,
-            _ => PortKind::platform_default(),
+            _ => PortKind::ApplicationClient,
         },
         backend: std::env::var("STATION_BACKEND").ok().filter(|v| !v.is_empty()),
         default_address: std::env::var("STATION_ADDRESS")

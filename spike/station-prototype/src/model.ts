@@ -243,6 +243,9 @@ export function whereParts(agent: Agent | undefined): { label: string; value: st
 
 export const PRESENCE_LABEL: Record<string, string> = {
   listening: "Listening now",
+  scheduled: "Scheduled checks",
+  awaiting: "Awaiting first check",
+  overdue: "Check overdue",
   attached: "Attached, not listening",
   offline: "Session gone",
   unknown: "Presence unknown",
@@ -250,6 +253,9 @@ export const PRESENCE_LABEL: Record<string, string> = {
 
 export const PRESENCE_HELP: Record<string, string> = {
   listening: "A reply reaches this session immediately.",
+  scheduled: "This session checks periodically. Replies wait in its inbox between checks.",
+  awaiting: "The schedule is confirmed. Telex has yet to observe a successful check.",
+  overdue: "The session missed its expected check. Replies stay queued until checks resume.",
   attached: "The session is registered but not waiting. It sees a reply at its next check.",
   offline: "No session attends this address. A reply is kept durably until one re-attaches.",
   unknown: "Telex has no record of this address yet.",
