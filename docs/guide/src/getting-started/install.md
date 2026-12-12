@@ -81,11 +81,17 @@ wanted addresses after ordered daemon replacement.
 ### Opt into a prerelease
 
 The default installers and `telex upgrade` select GitHub's latest stable release.
-They do not opt you into `v0.3.0-rc.9`. The following commands require its
+They do not opt you into `v0.3.0-rc.10`. The following commands require its
 published release assets; preparation/build-only artifacts are not installable
 through this public release path.
 
-RC5 was not published. For an existing installation, use `telex upgrade --version v0.3.0-rc.9`.
+**PostgreSQL with runtime-only roles:** RC10 raises the PostgreSQL setup
+revision. Have the schema owner run RC10's `telex init --backend <name>` before
+upgrading or installing RC10 on hosts that use runtime-only roles; until then,
+commands that open that store fail. See the
+[RC10 PostgreSQL warning](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.10.md).
+
+RC5 was not published. For an existing installation, use `telex upgrade --version v0.3.0-rc.10`.
 **When upgrading from published RC3, run that command twice.** RC3's immutable
 updater installs only the successor Telex on the first invocation. The second
 invocation through the ordinary installed launcher runs the successor, verifies
@@ -96,24 +102,24 @@ repairs it. This is two invocations, not immediate one-command agent pickup.
 For a fresh install, pin both the installer source and the requested version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.9/install.sh |
-  TELEX_VERSION=v0.3.0-rc.9 sh
+curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.10/install.sh |
+  TELEX_VERSION=v0.3.0-rc.10 sh
 ```
 
 ```powershell
 $previousTelexVersion = $env:TELEX_VERSION
 try {
-    $env:TELEX_VERSION = 'v0.3.0-rc.9'
-    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.9/install.ps1 | iex
+    $env:TELEX_VERSION = 'v0.3.0-rc.10'
+    irm https://raw.githubusercontent.com/lossyrob/telex/v0.3.0-rc.10/install.ps1 | iex
 } finally {
     $env:TELEX_VERSION = $previousTelexVersion
 }
 ```
 
 Pin the CLI plugin marketplace to the same tag:
-`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.9`, followed by
+`copilot plugin marketplace add lossyrob/telex#v0.3.0-rc.10`, followed by
 `copilot plugin install telex@telex`. See the
-[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.9.md)
+[candidate notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.10.md)
 for platform limits and rollback cautions. For Copilot App, use the separate
 [installer-first bridge procedure](../guides/copilot-push.md#app-session-installer):
 INSTALL, then ATTACH, then VERIFY; the CLI plugin command is not an App loader.
