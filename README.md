@@ -145,14 +145,12 @@ compatibility notes.
 ## Watcher runtime
 
 `telex-watcher` runs trusted local detectors and sends receipt-gated events.
-**Windows x86_64 is the initial supported Watcher distribution**: its release
-archive includes the separate executable. The single-binary Telex installer
-does not install or supervise Watcher. Linux has automated SQLite/PostgreSQL
-runtime coverage and requires a same-build `watcher_process_guard`; that test
-scope is not a clean-host production-soak claim. macOS Watcher is unsupported
-and refuses detector launch; macOS/Windows ARM archives do not include it.
-See [installation](docs/guide/src/guides/watcher-installation.md) and the
-[recovery, capacity and backup runbook](docs/watcher-runtime.md).
+Release bundles include Watcher on macOS (Apple Silicon and Intel), Linux x64
+and Windows x64/ARM64. On macOS and Linux keep `watcher_process_guard` beside
+Watcher from the same build. Mac detectors and their children must stay in
+the assigned process group. Installation leaves runtime setup and startup
+to the operator. See [installation](docs/guide/src/guides/watcher-installation.md)
+and the [recovery, capacity and backup runbook](docs/watcher-runtime.md).
 
 ## Watch the line (TUI)
 
