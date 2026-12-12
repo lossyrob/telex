@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::daemon::DaemonPaths;
 use crate::platform_fs as fs;
 
+pub const WAKE_CAPABILITY: &str = "scheduled-wake-v1";
 pub const CAPABILITY: &str = "scheduled-check-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,12 @@ pub enum Action {
     Reply {
         receipt: String,
         body: String,
+    },
+    /// Claim a bounded notification opportunity without reserving or consuming mail.
+    Wake,
+    WakeQueued {
+        delivery_id: i64,
+        attempted_ms: i64,
     },
     Status,
     Disable,
@@ -93,6 +100,23 @@ pub struct Reservation {
     pub expires_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wake {
+    pub delivery_id: i64,
+    pub attempted_ms: i64,
+    #[serde(default)]
+    pub queued: bool,
+}
+
+impl Wake {
+    pub fn suppresses(&self, delivery_id: i64, now: i64, interval: u32) -> bool {
+        self.delivery_id == delivery_id
+            && (self.queued
+                || (now >= self.attempted_ms
+                    && now.saturating_sub(self.attempted_ms) < i64::from(interval) * 1000))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Binding {
     version: u32,
@@ -107,6 +131,10 @@ pub struct Binding {
     pub observation: Observation,
     pub reservation: Option<Reservation>,
     pub last_ack: Option<String>,
+    /// Persist before queueing. Concurrent/restarted watchers share this debounce.
+    #[serde(default)]
+    pub wake: Option<Wake>,
+
     pub lease_epoch: Option<i64>,
 }
 impl Binding {
@@ -134,6 +162,7 @@ impl Binding {
             automation: None,
             reservation: None,
             last_ack: None,
+            wake: None,
             lease_epoch: None,
             observation: Observation {
                 interval_seconds,
@@ -227,6 +256,19 @@ pub fn sessions_for_address(
 mod tests {
     use super::*;
     use crate::daemon_ipc::StationHealth::*;
+    #[test]
+    fn wake_claim_recovers_after_crash_but_queue_acceptance_stops_retries() {
+        let mut wake = Wake {
+            delivery_id: 10,
+            attempted_ms: 100,
+            queued: false,
+        };
+        assert!(wake.suppresses(10, 60_099, 60));
+        assert!(!wake.suppresses(10, 60_100, 60));
+        wake.queued = true;
+        assert!(wake.suppresses(10, 86_400_000, 60));
+        assert!(!wake.suppresses(11, 101, 60));
+    }
     #[test]
     fn attendance_follows_observed_success_and_clock() {
         let mut o = Observation {

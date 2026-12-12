@@ -74,7 +74,7 @@ fn summary(b: &Binding) -> Response {
     outcome(
         json!({"result":"binding","binding":b.generation,"session":b.session,"address":b.address,
         "phase":b.phase,"automation":b.automation,"backend":b.selector,"interval_seconds":b.observation.interval_seconds,
-        "scheduled_check":b.observation,"next_due_ms":b.observation.due_ms(),"health":if b.phase==Phase::Active {Some(b.observation.health(now_ms()))}else{None}}),
+        "last_wake_attempt":b.wake,"scheduled_check":b.observation,"next_due_ms":b.observation.due_ms(),"health":if b.phase==Phase::Active {Some(b.observation.health(now_ms()))}else{None}}),
     )
 }
 
@@ -207,6 +207,25 @@ pub(super) async fn request(
     {
         return outcome(json!({"result":"inactive"}));
     }
+    if let Action::WakeQueued {
+        delivery_id,
+        attempted_ms,
+    } = action
+    {
+        // A fast check can finish before the queue subprocess exits. Never let
+        // its late completion overwrite another delivery's claim.
+        if let Some(wake) = b
+            .wake
+            .as_mut()
+            .filter(|w| w.delivery_id == delivery_id && w.attempted_ms == attempted_ms)
+        {
+            wake.queued = true;
+            if let Err(e) = b.save(&state.paths) {
+                return proto::internal(e.to_string());
+            }
+        }
+        return outcome(json!({"result":"recorded"}));
+    }
     if let Action::Confirm { automation } = &action {
         if automation.trim().is_empty() || automation.len() > 256 {
             return proto::incompatible("invalid automation identifier");
@@ -216,10 +235,12 @@ pub(super) async fn request(
         }
     }
     let checking = matches!(action, Action::Check { .. });
+    let waking = matches!(action, Action::Wake);
+    let before = (b.lease_epoch, b.wake.clone());
     if checking {
         b.observation.last_attempt_ms = Some(now_ms())
     }
-    let response = if checking {
+    let response = if checking || waking {
         match tokio::time::timeout(Duration::from_secs(10), run(&state, &mut b, action)).await {
             Ok(response) => response,
             Err(_) => proto::error_response(
@@ -230,6 +251,11 @@ pub(super) async fn request(
     } else {
         run(&state, &mut b, action).await
     };
+    // A quiet background watcher is not a chat check. Avoid rewriting the
+    // private binding file on every poll, but persist a recovered lease.
+    if waking && before == (b.lease_epoch, b.wake.clone()) {
+        return response;
+    }
     if checking {
         match &response {
             Response::Error { .. } => b.observation.last_outcome = Some("failed".into()),
@@ -285,7 +311,10 @@ async fn run(state: &Arc<DaemonState>, b: &mut Binding, action: Action) -> Respo
     if member.is_none() {
         // An intentional detach is sticky. Only the explicit setup/confirm can clear it.
         if !explicit {
-            if !matches!(action, Action::Check { .. } | Action::Confirm { .. }) {
+            if !matches!(
+                action,
+                Action::Check { .. } | Action::Wake | Action::Confirm { .. }
+            ) {
                 return proto::incompatible(
                     "membership lost; check again before settling delivery",
                 );
@@ -353,6 +382,45 @@ async fn run(state: &Arc<DaemonState>, b: &mut Binding, action: Action) -> Respo
             b.phase = Phase::Active;
             b.observation.confirmed_at_ms.get_or_insert_with(now_ms);
             summary(b)
+        }
+        Action::Wake => {
+            let now = now_ms();
+            if b.reservation
+                .as_ref()
+                .is_some_and(|r| r.epoch == m.lease_epoch && now < r.expires_ms)
+            {
+                return outcome(json!({"result":"waiting"}));
+            }
+            let candidate = match backend.first_pending_delivery(&b.address).await {
+                Ok(v) => v,
+                Err(e) => return proto::internal(e.to_string()),
+            };
+            let Some(candidate) = candidate else {
+                return outcome(json!({"result":"waiting"}));
+            };
+            let Some(delivery_id) = candidate.delivery_id else {
+                return proto::internal("missing exact delivery row");
+            };
+            if b.wake
+                .as_ref()
+                .is_some_and(|w| w.suppresses(delivery_id, now, b.observation.interval_seconds))
+            {
+                return outcome(json!({"result":"waiting"}));
+            }
+            match backend
+                .heartbeat_epoch(&b.address, &m.owner_instance_id, m.lease_epoch)
+                .await
+            {
+                Ok(true) if !state.is_draining() => {}
+                Ok(_) => return proto::incompatible("lost lease during wake"),
+                Err(e) => return proto::internal(e.to_string()),
+            }
+            b.wake = Some(records::Wake {
+                delivery_id,
+                attempted_ms: now,
+                queued: false,
+            });
+            outcome(json!({"result":"wake","delivery_id":delivery_id,"attempted_ms":now}))
         }
         Action::Check { receipt } => scan(state, b, &m, &backend, receipt).await,
         Action::Ack { receipt } if b.last_ack.as_ref() == Some(&receipt) => {
@@ -483,6 +551,9 @@ async fn scan(
             Err(e) => proto::internal(e.to_string()),
         };
     }
+    // A new receipt supersedes the queued wake. If abandoned, its expiry
+    // makes this delivery eligible for another notification.
+    b.wake = None;
     b.reservation = Some(Reservation {
         receipt,
         message_id: id,

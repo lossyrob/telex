@@ -1241,6 +1241,7 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_BINDING_LIFETIME.to_string());
     caps.push(CAP_CHECK_PUSH_MEMBER.to_string());
     caps.push(crate::scheduled::CAPABILITY.to_string());
+    caps.push(crate::scheduled::WAKE_CAPABILITY.to_string());
     caps
 }
 

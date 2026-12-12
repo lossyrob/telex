@@ -6351,3 +6351,127 @@ fn scheduled_inbox_round_trip_and_revocation() {
         "inactive"
     );
 }
+
+/// Only the external Codex executable is a fixture. Use the real scheduled
+/// station across processes, including daemon restart and failed dispatch.
+#[cfg(unix)]
+#[test]
+fn codex_watch_wakes_without_consuming_or_exposing_mail() {
+    use std::os::unix::fs::PermissionsExt;
+    const THREAD: &str = "77777777-1234-4321-9876-012345678902";
+    let env = ProcessEnv::new("codex-watch");
+    let tool = env.root.join("test codex");
+    let log = env.root.join("calls");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> calls
+if test -f fail; then exit 7; fi
+echo "Warning: queued but could not resume" >&2
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str], code: i32| -> Value {
+        let mut cmd = env.command_with_session(THREAD);
+        cmd.current_dir(&env.root)
+            .env("CODEX_THREAD_ID", THREAD)
+            .args(["--json"])
+            .args(args);
+        let out = run_command_with_capture(cmd, &env.root, Duration::from_secs(15));
+        assert_eq!(out.code, Some(code), "{args:?}: {out:?}");
+        out.json("watch integration")
+    };
+    let prepared = run(
+        &["--address", "desk:rx", "codex", "bind", "--every", "1m"],
+        0,
+    );
+    let b = prepared["binding"].as_str().unwrap();
+    let watch = [
+        "codex",
+        "watch",
+        "--binding",
+        b,
+        "--once",
+        "--codex-bin",
+        tool.to_str().unwrap(),
+    ];
+    let check = ["codex", "check", "--binding", b];
+    assert_eq!(run(&watch, 5)["result"], "inactive");
+    run(
+        &[
+            "codex",
+            "confirm",
+            "--binding",
+            b,
+            "--automation",
+            "fixture",
+        ],
+        0,
+    );
+    assert_eq!(run(&watch, 0)["result"], "waiting");
+    run(&["--address", "desk:tx", "attach", "--session", "tx"], 0);
+    let send = || {
+        run(
+            &[
+                "send",
+                "--from",
+                "desk:tx",
+                "--session",
+                "tx",
+                "--to",
+                "desk:rx",
+                "--body",
+                "private-body",
+                "--subject",
+                "private-subject",
+            ],
+            0,
+        )
+    };
+    let first = send();
+    let (a, both) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| run(&watch, 0));
+        let other = run(&watch, 0);
+        let first = a.join().unwrap();
+        if first["result"] == "queued" {
+            (first, other)
+        } else {
+            (other, first)
+        }
+    });
+    assert_eq!(a["result"], "queued");
+    assert_eq!(a["acknowledged"], false);
+    assert_eq!(both["result"], "waiting");
+    let args = std::fs::read_to_string(&log).unwrap();
+    assert!(args.starts_with(&format!("queue\n--thread\n{THREAD}\n--resume\n--message\n")));
+    assert!(args.contains(&format!("codex check --binding {b}")));
+    assert!(!args.contains("private-") && !args.contains("desk:"));
+    let status = run(&["codex", "status", "--binding", b], 0);
+    assert_eq!(status["health"], "awaiting_first_check");
+    assert_eq!(status["last_wake_attempt"]["queued"], true);
+    assert!(status["scheduled_check"]["last_success_ms"].is_null());
+    assert!(env.stop_daemon_best_effort());
+    assert_eq!(run(&watch, 0)["result"], "waiting");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), args);
+    let got = run(&check, 0);
+    assert_eq!(got["message"]["id"], first["id"]);
+    run(
+        &[
+            "codex",
+            "ack",
+            "--binding",
+            b,
+            "--receipt",
+            got["receipt"].as_str().unwrap(),
+        ],
+        0,
+    );
+    let second = send();
+    std::fs::write(env.root.join("fail"), "").unwrap();
+    assert_eq!(run(&watch, 1)["result"], "error");
+    assert_eq!(run(&watch, 0)["result"], "waiting");
+    assert_eq!(run(&check, 0)["message"]["id"], second["id"]);
+    run(&["codex", "unbind", "--binding", b], 0);
+    assert_eq!(run(&watch, 5)["result"], "inactive");
+}

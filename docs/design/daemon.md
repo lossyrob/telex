@@ -3245,4 +3245,13 @@ A confirmed schedule supplies expected cadence. Only an empty or delivered scan
 advances the last successful check. Standard status projects local attendance and
 continues to count pending deliveries independently. A generic detach, station reset
 or session end revokes the binding. The host adapter owns scheduler cleanup.
+The optional `scheduled-wake-v1` capability lets an external watcher claim
+a notification on the first pending primary delivery. The daemon serializes
+the claim with checks and teardown, without reserving the message. The CLI
+queues a fixed prompt outside admission and reports acceptance against the
+same generation, delivery and attempt time. Successful acceptance suppresses
+repeat prompts until the chat checks. An uncertain claim can retry after the
+interval. Neither action advances observed chat attendance. The normal
+receipt, epoch and explicit acknowledgment rules still apply.
+
 The [Codex desktop guide](../guide/src/guides/codex-scheduled.md) describes the CLI protocol.

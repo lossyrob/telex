@@ -144,7 +144,12 @@ compatibility notes.
 
 ## Codex desktop
 
-A local Codex chat can attend an address with a native recurring heartbeat. In the receiving chat, ask Codex to read `telex codex skill` and attend your address every five minutes. The chat can finish its turn between checks. Remote senders use the usual Telex address and shared backend. [Scheduled station setup and troubleshooting](docs/guide/src/guides/codex-scheduled.md)
+Ask the receiving chat to read `telex codex skill` and attend an address
+every five minutes. A native heartbeat checks for mail while the chat can
+finish each turn. An optional `telex codex watch` process can wake it sooner
+through a local Codex app-server. Other agents and Watcher send ordinary
+Telex messages. Use shared PostgreSQL between machines.
+[Setup, macOS supervision and teardown](docs/guide/src/guides/codex-scheduled.md)
 
 ## Watcher runtime
 
