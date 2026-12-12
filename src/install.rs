@@ -9,6 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::bundle::{self, BundleManifest};
+
 pub const LAUNCHER_GUARD_ENV: &str = "TELEX_LAUNCHER_ACTIVE";
 pub const INSTALL_ROOT_ENV: &str = "TELEX_INSTALL_ROOT";
 pub const UNKNOWN_BUILD_ID: &str = "unknown";
@@ -50,6 +52,8 @@ pub struct VersionManifest {
     pub min_compatible_plugin_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleManifest>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +68,7 @@ pub struct SourceMetadata {
     pub application_bootstrap_admission_version: u16,
     pub copilot_bridge_protocol: u32,
     pub min_compatible_plugin_version: String,
+    pub bundle: Option<BundleManifest>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +92,8 @@ pub struct InstallInfo {
     pub active_tag: Option<String>,
     pub current_binary: Option<String>,
     pub current_manifest: Option<VersionManifest>,
+    pub current_watcher: Option<String>,
+    pub bundle_verification_error: Option<String>,
     pub layout_detected: bool,
 }
 
@@ -100,6 +107,7 @@ pub struct InstallResult {
     pub previous_tag: Option<String>,
     pub switched: bool,
     pub warnings: Vec<String>,
+    pub watcher: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +278,25 @@ pub fn version_info(root: Option<PathBuf>) -> Result<VersionInfo> {
     let current_manifest = current_tag
         .as_deref()
         .and_then(|tag| read_manifest(&layout, tag).ok());
+    let (current_watcher, bundle_verification_error) = match &current_manifest {
+        Some(manifest) if manifest.bundle.is_some() => {
+            let directory = layout.versions_dir.join(&manifest.tag);
+            match verify_installed_bundle(&directory, manifest) {
+                Ok(()) => (
+                    Some(
+                        directory
+                            .join(bundle::WATCHER_DIRECTORY)
+                            .join(bundle::watcher_name())
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    None,
+                ),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            }
+        }
+        _ => (None, None),
+    };
     Ok(VersionInfo {
         package_version: env!("CARGO_PKG_VERSION"),
         build_id: BUILD_ID,
@@ -290,6 +317,8 @@ pub fn version_info(root: Option<PathBuf>) -> Result<VersionInfo> {
             active_tag,
             current_binary: current_binary.map(|p| p.to_string_lossy().into_owned()),
             current_manifest,
+            current_watcher,
+            bundle_verification_error,
             layout_detected: layout.current_path.exists() && layout.versions_dir.exists(),
         },
     })
@@ -367,6 +396,20 @@ fn install_binary_inner(
     let staged = (|| -> Result<()> {
         copy_if_different(source_binary, &staging_binary)
             .with_context(|| format!("staging binary into {}", staging_binary.display()))?;
+        if let Some(metadata) = &source_metadata {
+            if let Some(bundle) = &metadata.bundle {
+                let source_dir = source_binary
+                    .parent()
+                    .context("bundle source has no parent")?;
+                bundle.verify(source_dir, &metadata.build_id, false)?;
+                stage_companions(
+                    source_dir,
+                    &staging_dir.join(bundle::WATCHER_DIRECTORY),
+                    bundle,
+                )?;
+                bundle.verify(&staging_dir, &metadata.build_id, true)?;
+            }
+        }
         let canonical_versions =
             std::fs::canonicalize(&layout.versions_dir).with_context(|| {
                 format!(
@@ -417,6 +460,13 @@ fn install_binary_inner(
         previous_tag,
         switched: switch_current,
         warnings,
+        watcher: read_manifest(layout, tag)?.bundle.map(|_| {
+            version_dir
+                .join(bundle::WATCHER_DIRECTORY)
+                .join(bundle::watcher_name())
+                .to_string_lossy()
+                .into_owned()
+        }),
     })
 }
 
@@ -442,6 +492,121 @@ pub(crate) fn refresh_launcher(
     Ok(warnings)
 }
 
+fn stage_companions(source: &Path, destination: &Path, bundle: &BundleManifest) -> Result<()> {
+    ensure_private_dir(destination)?;
+    for member in &bundle.members {
+        if member.name != exe_name() {
+            copy_if_different(&source.join(&member.name), &destination.join(&member.name))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_installed_bundle(directory: &Path, manifest: &VersionManifest) -> Result<()> {
+    if let Some(bundle) = &manifest.bundle {
+        bundle.verify(directory, &manifest.build_id, true)?;
+    }
+    Ok(())
+}
+
+/// Complete an RC3-created version without replacing Telex or changing runtime selection.
+pub(crate) fn complete_bundle(
+    layout: &InstallLayout,
+    tag: &str,
+    source: &Path,
+    metadata: &SourceMetadata,
+) -> Result<bool> {
+    validate_tag(tag)?;
+    let bundle = metadata
+        .bundle
+        .as_ref()
+        .context("completion requires a complete release bundle")?;
+    let source_dir = source.parent().context("bundle source has no parent")?;
+    bundle.verify(source_dir, &metadata.build_id, false)?;
+    if read_tag_file(&layout.current_path)?.as_deref() != Some(tag) {
+        bail!("bundle completion requires {tag} to be selected; use rollback first");
+    }
+    let directory = layout.versions_dir.join(tag);
+    let mut manifest = read_manifest(layout, tag)?;
+    if manifest.build_id != metadata.build_id
+        || manifest.package_version != metadata.package_version
+    {
+        bail!("bundle completion refuses a different installed Telex build or package version");
+    }
+    let telex_member = bundle
+        .members
+        .iter()
+        .find(|member| member.name == exe_name())
+        .context("bundle is missing Telex")?;
+    if bundle::file_sha256(&directory.join(exe_name()))? != telex_member.sha256 {
+        bail!("bundle completion refuses a different installed Telex SHA-256");
+    }
+    if let Some(installed) = &manifest.bundle {
+        if installed != bundle {
+            bail!("installed bundle is immutable and differs from the requested bundle");
+        }
+        verify_installed_bundle(&directory, &manifest)?;
+        return Ok(false);
+    }
+    let destination = directory.join(bundle::WATCHER_DIRECTORY);
+    if !destination.try_exists()? {
+        let staging = directory.join(format!(
+            ".watcher-install-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        ensure_private_dir(&staging)?;
+        let result = (|| -> Result<()> {
+            stage_companions(source_dir, &staging, bundle)?;
+            for member in &bundle.members {
+                if member.name != exe_name()
+                    && bundle::file_sha256(&staging.join(&member.name))? != member.sha256
+                {
+                    bail!(
+                        "staged bundle companion {} has a SHA-256 mismatch",
+                        member.name
+                    );
+                }
+            }
+            fs::rename(&staging, &destination).context("publishing complete Watcher directory")?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let cleanup = fs::remove_dir_all(&staging);
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(anyhow!("{error}; staging cleanup failed: {cleanup}")),
+            };
+        }
+    }
+    // An interrupted completion can leave the directory but no published metadata.
+    // Reuse it only after verifying every existing member; never replace any file.
+    let expected: BTreeSet<_> = bundle
+        .members
+        .iter()
+        .filter(|member| member.name != exe_name())
+        .map(|member| member.name.clone())
+        .collect();
+    let actual = fs::read_dir(&destination)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if actual != expected {
+        bail!(
+            "existing Watcher directory differs from the complete bundle; no files were replaced"
+        );
+    }
+    bundle.verify(&directory, &metadata.build_id, true)?;
+    manifest.bundle = Some(bundle.clone());
+    crate::platform_fs::replace_owner_only_file_atomic(
+        &directory.join("manifest.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )
+    .context(
+        "publishing completed bundle metadata; verified Watcher directory retained for retry",
+    )?;
+    Ok(true)
+}
+
 pub fn switch_to(layout: &InstallLayout, tag: &str) -> Result<SwitchResult> {
     validate_tag(tag)?;
     let manifest = read_manifest(layout, tag)?;
@@ -453,6 +618,7 @@ pub fn switch_to(layout: &InstallLayout, tag: &str) -> Result<SwitchResult> {
             binary.display()
         );
     }
+    verify_installed_bundle(&layout.versions_dir.join(tag), &manifest)?;
     let previous_tag = read_tag_file(&layout.current_path)?;
     if let Some(previous) = previous_tag.as_deref().filter(|p| *p != tag) {
         atomic_write(&layout.previous_path, previous)?;
@@ -495,6 +661,21 @@ pub fn validate_manifest_for_current(manifest: &VersionManifest) -> Result<()> {
 }
 
 pub fn gc(layout: &InstallLayout, dry_run: bool, force: bool) -> Result<GcReport> {
+    gc_with_bundle_removal(layout, dry_run, force, None)
+}
+
+pub(crate) fn gc_with_bundle_removal(
+    layout: &InstallLayout,
+    dry_run: bool,
+    force: bool,
+    remove_bundle: Option<&str>,
+) -> Result<GcReport> {
+    if let Some(tag) = remove_bundle {
+        validate_tag(tag)?;
+        if !layout.versions_dir.join(tag).is_dir() {
+            bail!("bundled version {tag} is not installed");
+        }
+    }
     let current = read_tag_file(&layout.current_path)?;
     let previous = read_tag_file(&layout.previous_path)?;
     let active = std::env::current_exe()
@@ -504,6 +685,9 @@ pub fn gc(layout: &InstallLayout, dry_run: bool, force: bool) -> Result<GcReport
         .into_iter()
         .flatten()
         .collect();
+    if remove_bundle.is_some_and(|tag| protected.contains(tag)) {
+        bail!("cannot remove a current, previous, or active version");
+    }
     let mut entries = Vec::new();
     if !layout.versions_dir.exists() {
         return Ok(GcReport {
@@ -526,6 +710,48 @@ pub fn gc(layout: &InstallLayout, dry_run: bool, force: bool) -> Result<GcReport
                 path: path.to_string_lossy().into_owned(),
                 action: "keep",
                 reason: "current, previous, or active process version".to_string(),
+            });
+            continue;
+        }
+        let retention = match read_manifest(layout, &tag) {
+            Ok(manifest) if manifest.bundle.is_some() => {
+                Some("bundled Watcher may be pinned or running")
+            }
+            Ok(_) if path.join(bundle::WATCHER_DIRECTORY).try_exists()? => {
+                Some("unpublished Watcher directory retained after interrupted completion")
+            }
+            Ok(_) => None,
+            Err(error) => {
+                entries.push(GcEntry {
+                    tag,
+                    path: path.to_string_lossy().into_owned(),
+                    action: "keep",
+                    reason: format!("cannot establish bundle retention: {error}"),
+                });
+                continue;
+            }
+        };
+        if let Some(reason) = retention {
+            if remove_bundle != Some(tag.as_str()) {
+                entries.push(GcEntry {
+                    tag,
+                    path: path.to_string_lossy().into_owned(),
+                    action: "keep",
+                    reason: format!(
+                        "{reason}; explicit --remove-bundle <tag> required after unpinning"
+                    ),
+                });
+                continue;
+            }
+        } else if remove_bundle == Some(tag.as_str()) {
+            bail!("version {tag} has no bundled Watcher; use ordinary gc");
+        }
+        if remove_bundle.is_some_and(|selected| selected != tag) {
+            entries.push(GcEntry {
+                tag,
+                path: path.to_string_lossy().into_owned(),
+                action: "keep",
+                reason: "not the explicitly named bundle".to_string(),
             });
             continue;
         }
@@ -584,22 +810,7 @@ fn current_manifest(
     previous_tag: Option<String>,
     source_metadata: Option<SourceMetadata>,
 ) -> VersionManifest {
-    let source_metadata = source_metadata.unwrap_or_else(|| SourceMetadata {
-        package_version: env!("CARGO_PKG_VERSION").to_string(),
-        build_id: BUILD_ID.to_string(),
-        schema_min: SUPPORTED_SCHEMA_MIN,
-        schema_max: SUPPORTED_SCHEMA_MAX,
-        protocol_major: crate::daemon_ipc::PROTOCOL_MAJOR,
-        protocol_minor: crate::daemon_ipc::PROTOCOL_MINOR,
-        required_capabilities: crate::daemon_ipc::REQUIRED_CAPABILITIES
-            .iter()
-            .map(|cap| (*cap).to_string())
-            .collect(),
-        application_bootstrap_admission_version: APPLICATION_BOOTSTRAP_ADMISSION_VERSION,
-        copilot_bridge_protocol: crate::commands::copilot::COPILOT_BRIDGE_PROTOCOL,
-        min_compatible_plugin_version: crate::commands::copilot::MIN_COMPATIBLE_PLUGIN_VERSION
-            .to_string(),
-    });
+    let source_metadata = source_metadata.unwrap_or_else(current_source_metadata);
     VersionManifest {
         tag: tag.to_string(),
         package_version: source_metadata.package_version,
@@ -617,6 +828,27 @@ fn current_manifest(
         copilot_bridge_protocol: source_metadata.copilot_bridge_protocol,
         min_compatible_plugin_version: source_metadata.min_compatible_plugin_version,
         previous_tag,
+        bundle: source_metadata.bundle,
+    }
+}
+
+fn current_source_metadata() -> SourceMetadata {
+    SourceMetadata {
+        package_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_id: BUILD_ID.to_string(),
+        schema_min: SUPPORTED_SCHEMA_MIN,
+        schema_max: SUPPORTED_SCHEMA_MAX,
+        protocol_major: crate::daemon_ipc::PROTOCOL_MAJOR,
+        protocol_minor: crate::daemon_ipc::PROTOCOL_MINOR,
+        required_capabilities: crate::daemon_ipc::REQUIRED_CAPABILITIES
+            .iter()
+            .map(|cap| (*cap).to_string())
+            .collect(),
+        application_bootstrap_admission_version: APPLICATION_BOOTSTRAP_ADMISSION_VERSION,
+        copilot_bridge_protocol: crate::commands::copilot::COPILOT_BRIDGE_PROTOCOL,
+        min_compatible_plugin_version: crate::commands::copilot::MIN_COMPATIBLE_PLUGIN_VERSION
+            .to_string(),
+        bundle: None,
     }
 }
 
@@ -761,6 +993,241 @@ mod tests {
         path
     }
 
+    fn bundled_source(root: &Path) -> (PathBuf, SourceMetadata) {
+        let source = source_binary(root, "bundle");
+        let directory = source.parent().unwrap();
+        let members = bundle::member_names()
+            .into_iter()
+            .map(|name| {
+                let path = directory.join(name);
+                if name != exe_name() {
+                    fs::write(&path, format!("same-build {name}")).unwrap();
+                }
+                ensure_private_file(&path, true).unwrap();
+                bundle::BundleMember {
+                    name: name.into(),
+                    sha256: bundle::file_sha256(&path).unwrap(),
+                    build_id: BUILD_ID.into(),
+                }
+            })
+            .collect();
+        let bundle = BundleManifest {
+            schema_version: 1,
+            build_id: BUILD_ID.into(),
+            members,
+        };
+        fs::write(
+            directory.join(bundle::MANIFEST_NAME),
+            serde_json::to_vec(&bundle).unwrap(),
+        )
+        .unwrap();
+        let mut metadata = current_source_metadata();
+        metadata.bundle = Some(bundle);
+        (source, metadata)
+    }
+
+    #[test]
+    fn bundle_install_rollback_completion_and_retention() {
+        let root = temp_root("bundled");
+        let layout = layout_for_root(&root);
+        let (source, metadata) = bundled_source(&root);
+        install_binary(&layout, "legacy", &source, "test", true, None).unwrap();
+        assert!(read_manifest(&layout, "legacy").unwrap().bundle.is_none());
+        let telex = layout.versions_dir.join("legacy").join(exe_name());
+        let before = [
+            telex.clone(),
+            layout.current_path.clone(),
+            layout.bin_dir.join(exe_name()),
+        ]
+        .map(|path| (path.clone(), fs::read(path).unwrap()));
+        assert!(complete_bundle(&layout, "legacy", &source, &metadata).unwrap());
+        for (path, bytes) in before {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        assert!(!layout.previous_path.exists());
+        let manifest_path = layout.versions_dir.join("legacy").join("manifest.json");
+        let completed = fs::read(&manifest_path).unwrap();
+        assert!(!complete_bundle(&layout, "legacy", &source, &metadata).unwrap());
+        assert_eq!(fs::read(&manifest_path).unwrap(), completed);
+
+        // A crash after directory publication is recoverable without replacing members.
+        let watcher = layout
+            .versions_dir
+            .join("legacy")
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name());
+        let modified = fs::metadata(&watcher).unwrap().modified().unwrap();
+        let mut manifest = read_manifest(&layout, "legacy").unwrap();
+        manifest.bundle = None;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let original = fs::read(&manifest_path).unwrap();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&manifest_path)
+                .unwrap();
+            assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());
+            assert_eq!(fs::read(&manifest_path).unwrap(), original);
+            assert!(watcher.is_file());
+            drop(held);
+        }
+        assert!(complete_bundle(&layout, "legacy", &source, &metadata).unwrap());
+        assert_eq!(
+            fs::metadata(&watcher).unwrap().modified().unwrap(),
+            modified
+        );
+
+        install_binary(
+            &layout,
+            "next",
+            &source,
+            "test",
+            true,
+            Some(metadata.clone()),
+        )
+        .unwrap();
+        switch_to(&layout, "legacy").unwrap();
+        assert!(watcher.is_file());
+        install_binary(&layout, "third", &source, "test", true, None).unwrap();
+        install_binary(&layout, "fourth", &source, "test", true, None).unwrap();
+        let report = gc(&layout, false, true).unwrap();
+        assert!(report.entries.iter().any(|entry| entry.tag == "legacy"
+            && entry.action == "keep"
+            && entry.reason.contains("pinned")));
+        assert!(gc_with_bundle_removal(&layout, false, true, Some("fourth")).is_err());
+        gc_with_bundle_removal(&layout, false, true, Some("legacy")).unwrap();
+        assert!(!watcher.exists());
+        assert!(layout.versions_dir.join("next").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_selected_bundle_preserves_version_metadata_and_strict_selection() {
+        for name in bundle::member_names().into_iter().skip(1) {
+            for missing in [false, true] {
+                let root = temp_root("damaged-selected");
+                let layout = layout_for_root(&root);
+                let (source, metadata) = bundled_source(&root);
+                install_binary(&layout, "previous", &source, "test", true, None).unwrap();
+                install_binary(&layout, "broken", &source, "test", true, Some(metadata)).unwrap();
+                let member = layout
+                    .versions_dir
+                    .join("broken")
+                    .join("watcher")
+                    .join(name);
+                if missing {
+                    fs::remove_file(member).unwrap();
+                } else {
+                    fs::write(member, b"damaged").unwrap();
+                }
+                let info = version_info(Some(root.clone())).unwrap().install;
+                assert_eq!(info.current_tag.as_deref(), Some("broken"));
+                assert_eq!(info.previous_tag.as_deref(), Some("previous"));
+                assert!(info.current_watcher.is_none());
+                assert!(info.bundle_verification_error.unwrap().contains(name));
+                assert!(switch_to(&layout, "broken").is_err());
+                switch_to(&layout, "previous").unwrap();
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_completion_refuses_changed_members_without_replacing_them() {
+        let root = temp_root("interrupted-mismatch");
+        let layout = layout_for_root(&root);
+        let (source, metadata) = bundled_source(&root);
+        install_binary(&layout, "legacy", &source, "test", true, None).unwrap();
+        let directory = layout.versions_dir.join("legacy");
+        let watcher = directory.join(bundle::WATCHER_DIRECTORY);
+        stage_companions(
+            source.parent().unwrap(),
+            &watcher,
+            metadata.bundle.as_ref().unwrap(),
+        )
+        .unwrap();
+        let original_manifest = fs::read(directory.join("manifest.json")).unwrap();
+        let member = watcher.join(bundle::watcher_name());
+        fs::write(&member, b"different member").unwrap();
+        assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());
+        assert_eq!(fs::read(&member).unwrap(), b"different member");
+        assert_eq!(
+            fs::read(directory.join("manifest.json")).unwrap(),
+            original_manifest
+        );
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&watcher).unwrap();
+            std::os::unix::fs::symlink(source.parent().unwrap(), &watcher).unwrap();
+            assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());
+            assert_eq!(
+                fs::read(directory.join("manifest.json")).unwrap(),
+                original_manifest
+            );
+            fs::remove_file(&watcher).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_corrupt_or_mixed_bundle_never_replaces_selected_installation() {
+        for failure in ["missing", "corrupt", "mixed", "duplicate", "telex-mismatch"] {
+            let root = temp_root(failure);
+            let layout = layout_for_root(&root);
+            let (source, mut metadata) = bundled_source(&root);
+            install_binary(&layout, "legacy", &source, "test", true, None).unwrap();
+            let old_manifest =
+                fs::read(layout.versions_dir.join("legacy").join("manifest.json")).unwrap();
+            let bundle = metadata.bundle.as_mut().unwrap();
+            let companion = source.parent().unwrap().join(bundle::watcher_name());
+            match failure {
+                "missing" => fs::remove_file(companion).unwrap(),
+                "corrupt" => fs::write(companion, b"corrupt").unwrap(),
+                "mixed" => bundle.members[1].build_id = "other-build".into(),
+                "duplicate" => bundle.members.push(bundle.members[0].clone()),
+                "telex-mismatch" => {
+                    fs::write(
+                        layout.versions_dir.join("legacy").join(exe_name()),
+                        b"other",
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            if failure == "telex-mismatch" {
+                assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());
+            } else {
+                assert!(install_binary_without_launcher(
+                    &layout,
+                    "bad",
+                    &source,
+                    "test",
+                    Some(metadata.clone())
+                )
+                .is_err());
+                assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());
+            }
+            assert_eq!(
+                fs::read_to_string(&layout.current_path).unwrap().trim(),
+                "legacy"
+            );
+            assert_eq!(
+                fs::read(layout.versions_dir.join("legacy").join("manifest.json")).unwrap(),
+                old_manifest
+            );
+            assert!(!layout.versions_dir.join("bad").exists());
+            assert!(!layout
+                .versions_dir
+                .join("legacy")
+                .join(bundle::WATCHER_DIRECTORY)
+                .exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn install_switch_and_gc_preserve_current_and_previous() {
         let root = temp_root("switch-gc");
@@ -827,6 +1294,7 @@ mod tests {
             copilot_bridge_protocol: crate::commands::copilot::COPILOT_BRIDGE_PROTOCOL,
             min_compatible_plugin_version: crate::commands::copilot::MIN_COMPATIBLE_PLUGIN_VERSION
                 .to_string(),
+            bundle: None,
         };
         install_binary(
             &layout,

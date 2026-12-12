@@ -214,12 +214,29 @@ pub fn implicit_sqlite(db_override: Option<&str>) -> BackendProfile {
 }
 
 /// Build a live backend from a profile (initializing its schema).
-#[allow(unused_variables)]
 pub async fn build(
     profile: &BackendProfile,
     db_override: Option<&str>,
 ) -> Result<Arc<dyn Backend>> {
-    match profile.kind.as_str() {
+    build_with_setup(profile, db_override, false).await
+}
+
+/// Build a live backend for an explicit `telex init`: re-apply schema setup even on a store
+/// that records it as current, so the owner can repair objects that drifted.
+pub async fn build_repairing_schema(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+) -> Result<Arc<dyn Backend>> {
+    build_with_setup(profile, db_override, true).await
+}
+
+#[allow(unused_variables)]
+async fn build_with_setup(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+    repair: bool,
+) -> Result<Arc<dyn Backend>> {
+    let backend: Arc<dyn Backend> = match profile.kind.as_str() {
         #[cfg(feature = "sqlite")]
         "sqlite" => {
             let path = db_override
@@ -227,27 +244,28 @@ pub async fn build(
                 .or_else(|| profile.path.clone())
                 .map(|p| expand_tilde(&p))
                 .unwrap_or_else(default_sqlite_path);
-            let b = crate::backend::sqlite::SqliteBackend::open(&path)?;
-            b.init_schema().await?;
-            Ok(Arc::new(b))
+            Arc::new(crate::backend::sqlite::SqliteBackend::open(&path)?)
         }
         #[cfg(feature = "postgres")]
         "postgres" => {
-            let b = crate::backend::postgres::PgBackend::connect_profile(profile.clone()).await?;
-            b.init_schema().await?;
-            Ok(Arc::new(b))
+            Arc::new(crate::backend::postgres::PgBackend::connect_profile(profile.clone()).await?)
         }
         other => bail!(
             "backend kind '{other}' is not available in this build of telex. \
              Reinstall with `cargo install telex --features {other}`."
         ),
+    };
+    if repair {
+        backend.repair_schema().await?;
+    } else {
+        backend.init_schema().await?;
     }
+    Ok(backend)
 }
 
-/// Build a backend for **read-only** consumers (e.g. the console): no schema creation and, for
-/// SQLite, a read-only connection with no journal/synchronous pragmas — so pointing an inspector
-/// at a store never mutates it. Postgres skips `init_schema` (no DDL); enforce a `SELECT`-only
-/// role at the connection string for a hard guarantee there.
+/// Build a backend for inspection. SQLite uses a read-only connection with no
+/// journal/synchronous pragmas. Postgres skips `init_schema` but ordinary
+/// profile connection may create a missing schema; use a restricted inspection role.
 #[allow(unused_variables)]
 pub async fn build_readonly(
     profile: &BackendProfile,
@@ -261,7 +279,10 @@ pub async fn build_readonly(
                 .or_else(|| profile.path.clone())
                 .map(|p| expand_tilde(&p))
                 .unwrap_or_else(default_sqlite_path);
-            let b = crate::backend::sqlite::SqliteBackend::open_readonly(&path)?;
+            let b = tokio::task::spawn_blocking(move || {
+                crate::backend::sqlite::SqliteBackend::open_readonly(&path)
+            })
+            .await??;
             Ok(Arc::new(b))
         }
         #[cfg(feature = "postgres")]
@@ -275,6 +296,27 @@ pub async fn build_readonly(
         ),
     }
 }
+
+/// Observe only the exact store's detach record; never provision a missing schema or table.
+pub async fn read_withdrawal_proof(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+    session_id: &str,
+    address: &str,
+) -> Result<Option<crate::model::DetachTombstone>> {
+    #[cfg(feature = "postgres")]
+    if profile.kind == "postgres" {
+        return crate::backend::postgres::PgBackend::read_withdrawal_proof(
+            profile, session_id, address,
+        )
+        .await;
+    }
+    build_readonly(profile, db_override)
+        .await?
+        .detach_tombstone(session_id, address)
+        .await
+}
+
 #[cfg(feature = "postgres")]
 pub async fn pg_connect_config(
     profile: &BackendProfile,

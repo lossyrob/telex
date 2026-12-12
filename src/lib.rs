@@ -6,6 +6,7 @@
 
 pub mod application_client;
 pub mod backend;
+pub mod bundle;
 pub mod cli;
 pub mod commands;
 pub mod config;

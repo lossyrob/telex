@@ -1,0 +1,23 @@
+name: Exercise station-intent lock boundary
+description: Run the SQLite lock-boundary unit and filesystem proofs against the exact head.
+runs:
+  using: composite
+  steps:
+    - name: Exercise complete station-intent unit boundary
+      shell: pwsh
+      run: >-
+        cargo test --locked --no-default-features --features sqlite
+        --lib station_intent::tests:: -- --nocapture
+
+    - name: Exercise owner-private filesystem validation
+      shell: pwsh
+      run: >-
+        cargo test --locked --no-default-features --features sqlite
+        --lib platform_fs::tests:: -- --nocapture
+
+    - name: Exercise real pending seed and proof-write refusal
+      shell: pwsh
+      run: >-
+        cargo test --locked --no-default-features --features sqlite
+        --lib daemon::p3_tests::a_register_whose_proof_cannot_be_written_is_refused_and_leaves_no_member
+        -- --exact --nocapture

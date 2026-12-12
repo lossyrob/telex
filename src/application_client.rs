@@ -71,6 +71,7 @@ pub enum MembershipLossReason {
     DaemonRestart,
     PredicateDeath,
     Collision,
+    SessionEnded,
     DeliberateDetach,
     NeedsAttach,
     OwnerDemoted,
@@ -3671,6 +3672,7 @@ fn project_membership_loss(
 ) -> MembershipLossReason {
     match reason {
         Some(NeedsAttachReason::RestartLost) => MembershipLossReason::DaemonRestart,
+        Some(NeedsAttachReason::SessionEnded) => MembershipLossReason::SessionEnded,
         Some(NeedsAttachReason::DeliberatelyDetached) => MembershipLossReason::DeliberateDetach,
         Some(NeedsAttachReason::PredicateDeath) => MembershipLossReason::PredicateDeath,
         Some(NeedsAttachReason::PushIntentPending | NeedsAttachReason::PushIntentUnrecoverable) => {
@@ -5064,6 +5066,14 @@ mod tests {
         );
         assert_eq!(
             project_membership_loss(
+                Some(NeedsAttachReason::SessionEnded),
+                crate::daemon_ipc::ERROR_NEEDS_ATTACH,
+                "ended"
+            ),
+            MembershipLossReason::SessionEnded
+        );
+        assert_eq!(
+            project_membership_loss(
                 Some(NeedsAttachReason::PredicateDeath),
                 crate::daemon_ipc::ERROR_NEEDS_ATTACH,
                 "predicate"
@@ -5112,6 +5122,13 @@ mod tests {
             classify_peer_failure(
                 crate::daemon_ipc::ERROR_NEEDS_ATTACH,
                 Some(NeedsAttachReason::RestartLost)
+            ),
+            PeerFailureDisposition::NeedsAttach
+        ));
+        assert!(matches!(
+            classify_peer_failure(
+                crate::daemon_ipc::ERROR_NEEDS_ATTACH,
+                Some(NeedsAttachReason::SessionEnded)
             ),
             PeerFailureDisposition::NeedsAttach
         ));

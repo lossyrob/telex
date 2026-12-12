@@ -96,6 +96,59 @@ Do not delete shared files or disrupt another binding to force installation.
 These restrictions also apply to upgrades and recovery; this is not a
 reload-only API.
 
+### Keeping a Windows desktop push station attended
+
+The desktop can retire an idle session while the Telex daemon and its queue
+remain healthy. For a session expected to receive unattended push, first verify
+`attended_push`, then start **one asynchronous task using the recipient session's
+own PowerShell tool** (`mode: "async"`, `detach: true`, subject to host approval):
+
+```powershell
+telex --backend <profile> --address <station> copilot watch-bridge
+```
+
+The installed Copilot skill makes this part of ordinary Windows Desktop push
+setup; users do not need to request it separately. Use the same binary and
+profile/configuration as attach. The default has no time limit or renewal:
+the original process watches the same authorized binding until it changes,
+the producer exits, or the watch is stopped. Only an explicitly limited window
+uses `--for-secs` (1 to 86400 seconds). Wait for `Watching authenticated push bridge
+PID ...`. This is a monitor for the existing producer, not a second receiver:
+the App tracks the detached task while showing the conversation as idle. An
+attached task (`detach: false`) also retains the session, but can show it as
+busy. Both modes use the same command. The monitor verifies the session, binding and
+authenticated pipe, pins the producer's process identity, and exits on producer
+loss, a changed binding or timeout. If setup reloaded an already-running bridge
+after attach, the watch can start on the authenticated replacement before the
+turn hook updates the intent. The old process must be provably gone and the same
+daemon must still own the binding. The watch does not rewrite the intent or
+switch producers once armed. Every five seconds it checks the original
+member and lease epoch in daemon memory. If the daemon demotes the receiver,
+answers that the member is no longer current, has stopped (its pipe or capability
+file is gone), or returns an unexpected response, the watch ends immediately. If
+the daemon cannot confirm the member (a check times out after three seconds, the
+pipe is busy or broken, or the daemon returns an error response), the watch keeps
+retrying and ends with an error after 30 seconds without confirmation. It does not poll the remote mailbox
+or reclaim the lease. This watch requires daemon IPC 1.6 or later with
+`check_push_member_v1`; older daemons can still serve existing operations.
+The initial attendance check and the withdrawal check both reach the backend, so
+each has a 30-second timeout to accommodate a remote PostgreSQL store. Set
+`TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS` (1 to 600) for a slower backend; a slow
+answer is waited out, but a missing member or anything other than registered,
+`attended_push` coverage still refuses to arm. If
+the pending intent disappears, the watch checks the existing backend read-only
+for the matching detach record, still ending on producer exit or the `--window`
+deadline while it waits. On PostgreSQL it uses one read-only transaction
+against the selected schema; it never creates the schema or retries against
+`public`. Missing or timed-out proof ends the task with
+an error, not a successful detach. Explicit detach is authoritative. Never
+automatically reattach or restart it after a stop. A daemon started elsewhere,
+or a service started outside the recipient's host tool, does not provide this
+attendance. Do not use a hidden shell launcher to bypass host approval. This
+does not wake an already unloaded session. After an App restart, manually
+resume the original conversation, verify its binding and live push, and re-arm
+only if you still want it attended.
+
 ### Windows inherited permissions and RC1 upgrades
 
 RC2 uses the existing three-module Node bridge without a persistent helper.
@@ -304,6 +357,90 @@ and do not prepare another run. The version-matched `telex copilot skill` contai
 the full artifact, timeout, recovery, and re-arm procedure.
 
 ## Compatibility
+
+On Windows, the plugin's `sessionStart` hook checks this session's existing live
+or previously armed push intents. It verifies the current bridge, refreshes its
+process identity, and connects to the daemon (starting it normally if missing).
+If startup runs before bridge discovery, the enabled turn-stop drain retries.
+Neither hook creates a binding from bridge files alone or overrides a detach
+or a recorded session end. A binding withdrawn at shutdown needs an explicit,
+authorized `copilot resume` with its original backend and options.
+When the turn-complete hook binds attendance to a Windows bridge host, loss of
+that process releases the station lease without withdrawing its push intent.
+While the App session is unloaded it cannot accept pushed turns; after resume,
+check `--address <addr> --json status` for this session's `attended_push` member.
+A loaded bridge alone is not attendance. Check `session_recovery` events in
+the Copilot hook log if it stays unattended.
+
+On Windows, distinguish an App restart from a **cold resume of the recipient
+session**. In the observed App 1.5.0 / native runtime 1.0.115-7 incident, the
+App resumed the session, but its bridge registry still named the exited process.
+Retrying Telex `copilot resume` can restore a lease; it cannot start an SDK
+extension. Check for a **new** bridge-ready event and producer identity before
+troubleshooting delivery or credentials. Do not copy the registry, detach and
+reinstall, or fetch the queued message as proof of push.
+
+**What the recipient can do:** on Windows the plugin checks at prompt submission
+for a missing pipe for an existing, recoverable session binding. If it adds
+recovery context to the turn, follow it. On the first turn after reopening, check
+the original backend and address. If the session still owns and wants the binding
+and its provisioned bridge is stale, search the recipient's available **and
+deferred** tools for `extensions_reload`. Call it once with `{}` if offered;
+this is a host tool, not a Telex command. It reloads all extensions in that
+session. Check for a fresh producer for the same session, then check attendance.
+If the bridge is now live but attendance is missing, resume with the original
+backend, address and options. Verify a separate pushed turn before acknowledging
+on that backend. A dormant session cannot perform these steps on its own. If
+reload is unavailable or fails, preserve the binding and report the blocker, or
+use [pull fallback](#fallback) if a change of delivery mode is acceptable.
+
+Host integration: on a policy-admitted cold resume, register the supported
+extension launch provider on the new runtime connection and enable extensions
+on the resumed session. Passing the extension SDK path alone does not configure
+the native runtime's extension service. Discover the recipient's session-scoped
+extension, launch it inside normal host containment, and run recovery for
+previously armed bindings. An absent provider, denied policy, or failed launch
+must not be treated as attended push. If the recipient is never reopened, no
+session-scoped bridge is running; app-start wake of dormant sessions requires
+an explicit host lifecycle feature.
+
+To exercise the cold-resume boundary on Windows, run from the Telex checkout:
+
+```powershell
+node .\tests\copilot_sdk_cold_resume.mjs $sdkDirectory $nativeRuntimeExe $versionedTelexExe
+```
+
+Use the App's bundled JavaScript SDK directory, matching `copilot-runtime.exe`
+with its adjacent `preloads` directory, and the actual versioned Telex binary
+(not the launcher). This opt-in test uses fresh SDK processes, a disposable
+named SQLite backend and a loopback model. It compares a cold resume without
+an extension controller to a session that missed the module at startup but
+offers the native reload tool. The first ordinary user prompt must cause the
+fixture model to request that tool in response to the hook; the test acknowledges
+only after a separate pushed `user.message`. It does not restart the desktop UI
+or prove a model will obey the instruction when the tool is refused or absent.
+
+Pass `--watch-bridge` as the final argument to exercise the Windows attendance
+command instead: an explicitly timed watch expires; the ordinary watch
+continues past that interval and across finalization of the same binding.
+It must reject a concurrent watch, release its lock on a stalled withdrawal
+read, and stop on explicit detach or lease loss without rearming. This short
+SDK check does not exercise desktop idle retirement.
+
+`--watch-after-reload` exercises a warm attach followed by a host reload on a
+`telex://` address. With `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable
+PostgreSQL database, it also transfers the lease to a second isolated daemon
+and checks that the original watch stops without reclaiming it.
+
+`daemon_host_contained: true` in authenticated status means Windows reports
+that the daemon itself is in a kill-on-close job. When the host unloads, other
+sessions using the same daemon can lose push too. Missing or null means unknown,
+not independent. For a daemon independent of the App, use the installed `telex`
+in your own ordinary Windows terminal **outside the App**, and run `telex daemon
+reconcile` there when no daemon is running. It uses normal bootstrap and does
+not move an existing daemon out of a job. No scheduled task or service is installed.
+In Windows lifecycle history, `previous_without_recorded_exit` identifies the
+last observed predecessor and timestamp, not its time or cause of death.
 
 `telex copilot skill` prints the installed version and source build identifier, the
 bridge protocol version, and the minimum compatible plugin version, and warns if the

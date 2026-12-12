@@ -15,6 +15,15 @@ pub struct PgLatencyProxy {
 
 impl PgLatencyProxy {
     pub async fn start(host: String, port: u16) -> Self {
+        Self::listen(host, port, false).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn plaintext_commit_fault(host: String, port: u16) -> Self {
+        Self::listen(host, port, true).await
+    }
+
+    async fn listen(host: String, port: u16, commit_fault: bool) -> Self {
         assert!(
             host == "localhost"
                 || host
@@ -46,12 +55,21 @@ impl PgLatencyProxy {
                             server.set_nodelay(true)?;
                             let (cr, cw) = client.into_split();
                             let (sr, sw) = server.into_split();
-                            tokio::try_join!(pipe(cr, sw, delay.clone()), pipe(sr, cw, delay))?;
+                            if commit_fault {
+                                tokio::try_join!(pipe(cr, sw, delay), forward_until_marked_commit(sr, cw))?;
+                            } else {
+                                tokio::try_join!(pipe(cr, sw, delay.clone()), pipe(sr, cw, delay))?;
+                            }
                             Ok::<_, std::io::Error>(())
                         });
                     }
                     Some(result) = connections.join_next(), if !connections.is_empty() => {
-                        result.expect("proxy connection task").expect("proxy connection I/O");
+                        if let Err(e) = result.expect("proxy connection task") {
+                            // A CLI/daemon exiting can close its socket mid-forward.
+                            assert!(matches!(e.kind(), std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe), "proxy connection I/O: {e}");
+                        }
                     }
                 }
             }
@@ -98,6 +116,41 @@ async fn pipe(
         if ms != 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
+
         writer.write_all(&bytes[..size]).await?;
     }
+}
+
+// Only used on sslmode=disable connections. Arm on the deferred trigger's
+// NoticeResponse, then withhold its CommandComplete, not an earlier packet.
+async fn forward_until_marked_commit(
+    reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut tag = [0];
+    let mut body = Vec::new();
+    let mut armed = false;
+    while reader.read(&mut tag).await? != 0 {
+        let len = reader.read_u32().await?;
+        if !(4..=16_777_216).contains(&len) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        body.resize((len - 4) as usize, 0);
+        reader.read_exact(&mut body).await?;
+        if tag == *b"N"
+            && body
+                .split(|&b| b == 0)
+                .any(|field| field == b"Mtelex-test-drop-commit")
+        {
+            armed = true;
+        }
+        if armed && tag == *b"C" && body == b"COMMIT\0" {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        writer.write_all(&tag).await?;
+        writer.write_u32(len).await?;
+        writer.write_all(&body).await?;
+    }
+    writer.shutdown().await
 }

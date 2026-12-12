@@ -19,6 +19,44 @@ use crate::model::*;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
+/// Revision of the idempotent setup `init_schema` applies within `CURRENT_SCHEMA_VERSION`.
+/// A store whose version and recorded revision are both current skips the setup DDL entirely,
+/// so routine connects need no ownership privileges and take no schema locks. Bump this
+/// whenever that setup changes (objects, columns, indexes or one-time backfills) without a
+/// `CURRENT_SCHEMA_VERSION` bump, so stores marked current by an older build run it once more.
+/// The `schema_setup_changes_bump_the_setup_revision` test fingerprints the code between
+/// `schema-setup` markers to catch a setup change that forgot the bump. The recorded value is a
+/// decimal integer; changing that format needs a `CURRENT_SCHEMA_VERSION` bump.
+const SCHEMA_SETUP_REVISION: i64 = 2;
+const SCHEMA_SETUP_REVISION_KEY: &str = "postgres_schema_setup_revision";
+
+#[derive(Debug)]
+pub(crate) struct AckCommitUnconfirmed;
+
+impl std::fmt::Display for AckCommitUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PostgreSQL did not confirm the ack COMMIT")
+    }
+}
+
+async fn commit_ack(tx: Transaction<'_>) -> Result<()> {
+    tx.commit().await.map_err(|error| {
+        // A server rejection (e.g. a deferred constraint) is different from
+        // losing the connection before receiving the commit result.
+        let rejected = error.as_db_error().is_some_and(|db| {
+            db.parsed_severity() == Some(tokio_postgres::error::Severity::Error)
+                && !db.code().code().starts_with("08")
+                && db.code() != &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
+        });
+        let error = anyhow::Error::from(error);
+        if rejected {
+            error
+        } else {
+            error.context(AckCommitUnconfirmed)
+        }
+    })
+}
+
 pub struct PgBackend {
     connector: PgConnector,
     client: AsyncMutex<tokio_postgres::Client>,
@@ -173,6 +211,7 @@ pub fn sanitize_ident(s: &str) -> Result<String> {
     }
 }
 
+// schema-setup:begin
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS addresses (
     address       text PRIMARY KEY,
@@ -211,6 +250,10 @@ CREATE TABLE IF NOT EXISTS messages (
     metadata      text,
     sent_at_ms    bigint NOT NULL,
     created_at_ms bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS station_handoffs (
+    address text PRIMARY KEY, old_instance text NOT NULL, new_instance text NOT NULL,
+    lease_epoch bigint NOT NULL, at_ms bigint NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_to_id_idx ON messages(to_addr, id);
 CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages(thread_id, id);
@@ -343,6 +386,43 @@ CREATE TABLE IF NOT EXISTS application_state_deltas (
 CREATE INDEX IF NOT EXISTS application_state_deltas_axis_idx
     ON application_state_deltas(axis, version);
 "#;
+
+/// Columns, tables and indexes added after stores already existed; applied after `SCHEMA`.
+const SCHEMA_UPGRADES: &str = "ALTER TABLE leases ADD COLUMN IF NOT EXISTS lease_epoch bigint;
+     ALTER TABLE leases ADD COLUMN IF NOT EXISTS owner_instance_id text;
+     ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS consumed_at_ms bigint;
+     ALTER TABLE dispositions ADD COLUMN IF NOT EXISTS origin text;
+     CREATE TABLE IF NOT EXISTS clock_hwm (
+        id     integer PRIMARY KEY CHECK (id = 1),
+        hwm_ms bigint NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS deliveries_recipient_pending_idx
+        ON deliveries(recipient, consumed_at_ms, message_id);
+     CREATE TABLE IF NOT EXISTS telex_schema_meta (
+        key   text PRIMARY KEY,
+        value text NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS telex_schema_version (
+        singleton integer NOT NULL DEFAULT 1 UNIQUE,
+        version   bigint NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS detach_tombstones (
+        session_id text NOT NULL,
+        address    text NOT NULL,
+        reason     text NOT NULL,
+        at_ms      bigint NOT NULL,
+        PRIMARY KEY(session_id, address)
+     );
+     CREATE INDEX IF NOT EXISTS detach_tombstones_session_idx
+        ON detach_tombstones(session_id);
+     CREATE TABLE IF NOT EXISTS station_attendance (
+        address           text PRIMARY KEY,
+        owner_instance_id text NOT NULL,
+        lease_epoch       bigint NOT NULL,
+        inbound           boolean NOT NULL,
+        updated_at_ms     bigint NOT NULL
+     );";
+// schema-setup:end
 
 const MSG_COLS: &str = "id, thread_id, parent_id, from_addr, to_addr, cc, kind, attention, \
     requires_disposition, subject, body, metadata, sent_at_ms, created_at_ms";
@@ -730,6 +810,7 @@ async fn pg_insert_message(
     ))
 }
 
+// schema-setup:begin
 async fn raise_clock_hwm_to_existing_timestamps(
     client: &(impl GenericClient + Sync),
 ) -> Result<()> {
@@ -750,6 +831,7 @@ async fn raise_clock_hwm_to_existing_timestamps(
         .await?;
     Ok(())
 }
+// schema-setup:end
 
 async fn materialize_pending_delivery_rows_for_recipient(
     client: &tokio_postgres::Client,
@@ -804,6 +886,7 @@ async fn materialize_pending_delivery_rows_for_recipient_tx(
     Ok(())
 }
 
+// schema-setup:begin
 async fn backfill_existing_deliveries_consumed_once(
     client: &(impl GenericClient + Sync),
 ) -> Result<()> {
@@ -924,6 +1007,7 @@ async fn backfill_terminal_disposition_consumption_once(
 
     Ok(())
 }
+// schema-setup:end
 
 async fn acquire_schema_migration_lock(client: &(impl GenericClient + Sync)) -> Result<()> {
     client
@@ -935,24 +1019,83 @@ async fn acquire_schema_migration_lock(client: &(impl GenericClient + Sync)) -> 
     Ok(())
 }
 
-async fn current_schema_version(client: &(impl GenericClient + Sync)) -> Result<i64> {
-    let exists: bool = client
-        .query_one(
-            "SELECT to_regclass('telex_schema_version') IS NOT NULL",
-            &[],
-        )
-        .await?
-        .get(0);
-    if !exists {
-        return Ok(0);
+/// Quote `name` as a PostgreSQL identifier.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Schema version and setup revision recorded in the session's current schema.
+#[derive(Debug, Default)]
+struct SchemaSetupState {
+    version: i64,
+    revision: i64,
+}
+
+impl SchemaSetupState {
+    /// Whether this build's setup is already applied. Rejects a store whose schema version is
+    /// newer than this build supports.
+    fn is_current(&self) -> Result<bool> {
+        if self.version > CURRENT_SCHEMA_VERSION {
+            bail!(
+                "Postgres schema version {} is newer than supported version {CURRENT_SCHEMA_VERSION}",
+                self.version
+            );
+        }
+        Ok(self.version == CURRENT_SCHEMA_VERSION && self.revision >= SCHEMA_SETUP_REVISION)
     }
-    Ok(client
-        .query_one(
-            "SELECT COALESCE(MAX(version), 0) FROM telex_schema_version",
+}
+
+/// Read the setup markers from the current schema only (the one setup creates objects in).
+/// Resolving them through `search_path`, which ends in `public`, could find another store's
+/// markers there and certify an empty configured schema as set up.
+async fn schema_setup_state(client: &(impl GenericClient + Sync)) -> Result<SchemaSetupState> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT n.nspname,
+                    EXISTS(SELECT 1 FROM pg_catalog.pg_class c
+                           WHERE c.relnamespace = n.oid AND c.relname = 'telex_schema_version'),
+                    EXISTS(SELECT 1 FROM pg_catalog.pg_class c
+                           WHERE c.relnamespace = n.oid AND c.relname = 'telex_schema_meta')
+             FROM pg_catalog.pg_namespace n
+             WHERE n.nspname = pg_catalog.current_schema()",
             &[],
         )
         .await?
-        .get(0))
+    else {
+        return Ok(SchemaSetupState::default());
+    };
+    if !row.get::<_, bool>(1) {
+        return Ok(SchemaSetupState::default());
+    }
+    let schema = quote_ident(row.get(0));
+    let markers = if row.get::<_, bool>(2) {
+        client
+            .query_one(
+                &format!(
+                    "SELECT (SELECT COALESCE(MAX(version), 0) FROM {schema}.telex_schema_version),
+                            (SELECT value FROM {schema}.telex_schema_meta WHERE key = $1)"
+                ),
+                &[&SCHEMA_SETUP_REVISION_KEY],
+            )
+            .await?
+    } else {
+        client
+            .query_one(
+                &format!(
+                    "SELECT COALESCE(MAX(version), 0), NULL::text \
+                     FROM {schema}.telex_schema_version"
+                ),
+                &[],
+            )
+            .await?
+    };
+    Ok(SchemaSetupState {
+        version: markers.get(0),
+        revision: markers
+            .get::<_, Option<String>>(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+    })
 }
 
 async fn publish_schema_version(client: &(impl GenericClient + Sync)) -> Result<()> {
@@ -966,7 +1109,130 @@ async fn publish_schema_version(client: &(impl GenericClient + Sync)) -> Result<
     Ok(())
 }
 
+/// Record this build's setup revision without lowering one a newer build recorded; a value
+/// that is not a decimal integer is replaced.
+async fn publish_schema_setup_revision(client: &(impl GenericClient + Sync)) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO telex_schema_meta(key, value) VALUES ($1, $2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE CASE WHEN telex_schema_meta.value ~ '^[0-9]{1,18}$'
+                        THEN telex_schema_meta.value::bigint < excluded.value::bigint
+                        ELSE true END",
+            &[
+                &SCHEMA_SETUP_REVISION_KEY,
+                &SCHEMA_SETUP_REVISION.to_string(),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Select `schema` for this session, creating it only when it is missing.
+/// `CREATE SCHEMA IF NOT EXISTS` checks the database-level CREATE privilege even when the
+/// schema already exists, which a runtime-only role does not have.
+async fn enter_schema(client: &tokio_postgres::Client, schema: &str) -> Result<()> {
+    let schema = sanitize_ident(schema)?;
+    if !schema_exists(client, &schema).await? {
+        if let Err(err) = client
+            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+            .await
+        {
+            // `IF NOT EXISTS` does not serialize concurrent creators: the loser of the race
+            // fails on the catalog's unique index. The schema it wanted exists then.
+            let lost_race = err.code() == Some(&SqlState::UNIQUE_VIOLATION)
+                || err.code() == Some(&SqlState::DUPLICATE_SCHEMA);
+            if !lost_race || !schema_exists(client, &schema).await? {
+                return Err(err.into());
+            }
+        }
+    }
+    select_schema(client, &schema).await
+}
+
+async fn schema_exists(client: &tokio_postgres::Client, schema: &str) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT pg_catalog.to_regnamespace($1) IS NOT NULL",
+            &[&schema],
+        )
+        .await?
+        .get(0))
+}
+
+/// Put `schema` first on the session search path and confirm the session resolves into it.
+/// PostgreSQL silently skips search-path entries the role cannot use, which would otherwise
+/// send every unqualified statement to `public`.
+async fn select_schema(client: &tokio_postgres::Client, schema: &str) -> Result<()> {
+    let schema = sanitize_ident(schema)?;
+    client
+        .batch_execute(&format!("SET search_path TO {schema}, public"))
+        .await?;
+    let selected: bool = client
+        .query_one(
+            "SELECT COALESCE(
+                 (SELECT oid FROM pg_catalog.pg_namespace
+                  WHERE nspname = pg_catalog.current_schema())
+                     = pg_catalog.to_regnamespace($1)::oid,
+                 false)",
+            &[&schema],
+        )
+        .await?
+        .get(0);
+    if !selected {
+        bail!(
+            "this PostgreSQL role cannot use schema `{schema}`; grant it USAGE on the schema \
+             (GRANT USAGE ON SCHEMA {schema} TO <role>)"
+        );
+    }
+    Ok(())
+}
+
+fn tombstone_from_row(row: Row) -> DetachTombstone {
+    DetachTombstone {
+        session_id: row.get("session_id"),
+        address: row.get("address"),
+        reason: row.get("reason"),
+        at_ms: row.get("at_ms"),
+    }
+}
+
 impl PgBackend {
+    /// One read-only connection, without the writer's schema setup or reconnection paths.
+    pub(crate) async fn read_withdrawal_proof(
+        profile: &crate::profiles::BackendProfile,
+        session_id: &str,
+        address: &str,
+    ) -> Result<Option<DetachTombstone>> {
+        let (config, schema) = crate::profiles::pg_connect_config(profile).await?;
+        let (mut client, connection) = config.connect(make_tls()?).await?;
+        let _driver = ConnectionTaskGuard(Some(tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("[telex] postgres withdrawal proof connection ended: {error}");
+            }
+        })));
+        let tx = client.build_transaction().read_only(true).start().await?;
+        // Qualify the relation, not just the search path: even an existing named
+        // schema may lack the table, and a public tombstone proves nothing there.
+        let schema = match schema {
+            Some(schema) => sanitize_ident(&schema)?,
+            None => tx
+                .query_one(
+                    "SELECT pg_catalog.quote_ident(pg_catalog.current_schema())",
+                    &[],
+                )
+                .await?
+                .get::<_, Option<String>>(0)
+                .context("no current PostgreSQL schema for withdrawal proof")?,
+        };
+        let row = tx.query_opt(
+            &format!("SELECT session_id, address, reason, at_ms FROM {schema}.detach_tombstones WHERE session_id=$1 AND address=$2"),
+            &[&session_id, &address],
+        ).await?;
+        tx.commit().await?;
+        Ok(row.map(tombstone_from_row))
+    }
+
     /// Connect using a fully-built config (host/user/db/password) and an optional schema
     /// to isolate telex tables in. The password is resolved by the caller (profile).
     pub async fn connect_with(
@@ -1069,11 +1335,7 @@ impl PgBackend {
             .await
             .context("pinning READ COMMITTED isolation")?;
         if let Some(s) = schema {
-            let s = sanitize_ident(s)?;
-            client
-                .batch_execute(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS {s}; SET search_path TO {s}, public;"
-                ))
+            enter_schema(&client, s)
                 .await
                 .context("setting schema search_path")?;
         }
@@ -1104,11 +1366,7 @@ impl PgBackend {
             .await
             .context("initializing PostgreSQL release session")?;
         if let Some(schema) = schema {
-            let schema = sanitize_ident(schema)?;
-            client
-                .batch_execute(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}, public;"
-                ))
+            enter_schema(&client, schema)
                 .await
                 .context("setting PostgreSQL release schema search_path")?;
         }
@@ -1142,9 +1400,7 @@ impl PgBackend {
             .await
             .context("pinning candidate READ COMMITTED isolation")?;
         if let Some(schema) = schema {
-            let schema = sanitize_ident(schema)?;
-            client
-                .batch_execute(&format!("SET search_path TO {schema}, public"))
+            select_schema(&client, schema)
                 .await
                 .context("setting candidate schema search_path")?;
         }
@@ -1261,10 +1517,142 @@ impl PgBackend {
         }
         .context("reconnecting to postgres")
     }
+
+    /// Apply schema setup unless the store records it as current; `force` applies it anyway, so
+    /// an owner's explicit `telex init` can repair objects that drifted on a marked store.
+    async fn setup_schema(&self, force: bool) -> Result<()> {
+        let mut client = self.client().await?;
+        // Every command builds a backend, so a current store must not take the migration lock
+        // or run DDL: `ALTER TABLE` takes ACCESS EXCLUSIVE locks that block (and can deadlock
+        // with) concurrent clients, and it requires table ownership. This also skips the
+        // identity/`clock_hwm` seeding and the `clock_hwm` raise: setup commits them before it
+        // records the revision, and every write advances `clock_hwm` itself.
+        if !force && schema_setup_state(&*client).await?.is_current()? {
+            return Ok(());
+        }
+        let tx = client.transaction().await?;
+        acquire_schema_migration_lock(&tx).await?;
+        let state = schema_setup_state(&tx).await?;
+        if state.is_current()? && !force {
+            return Ok(());
+        }
+        // schema-setup:begin
+        tx.batch_execute(SCHEMA).await.map_err(|err| {
+            let needs_owner = err.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE);
+            let err = anyhow::Error::new(err);
+            if !needs_owner {
+                err
+            } else if force {
+                err.context(
+                    "`telex init` re-applies the Postgres schema setup, which needs the schema \
+                     owner's privileges; run it as the owner",
+                )
+            } else {
+                err.context(format!(
+                    "Postgres schema setup is pending (store schema version {}, setup revision \
+                     {}; this build applies version {CURRENT_SCHEMA_VERSION}, revision \
+                     {SCHEMA_SETUP_REVISION}) and needs the schema owner's privileges; run \
+                     `telex init --backend <name>` as the owner",
+                    state.version, state.revision
+                ))
+            }
+        })?;
+        let store_id = new_logical_store_id()?;
+        tx.execute(
+            "INSERT INTO application_store_identity(singleton, logical_store_id)
+                 VALUES (1, $1) ON CONFLICT(singleton) DO NOTHING",
+            &[&store_id],
+        )
+        .await?;
+        tx.batch_execute(SCHEMA_UPGRADES).await?;
+        let now = pg_now_ms(&tx).await?;
+        tx.execute(
+            "INSERT INTO clock_hwm(id, hwm_ms) VALUES (1, $1)
+                 ON CONFLICT(id) DO NOTHING",
+            &[&now],
+        )
+        .await?;
+        backfill_existing_deliveries_consumed_once(&tx).await?;
+        backfill_delivery_rows_once(&tx).await?;
+        backfill_terminal_disposition_consumption_once(&tx).await?;
+        raise_clock_hwm_to_existing_timestamps(&tx).await?;
+        // schema-setup:end
+        publish_schema_version(&tx).await?;
+        publish_schema_setup_revision(&tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Backend for PgBackend {
+    async fn takeover_epoch(
+        &self,
+        address: &str,
+        old_instance: &str,
+        old_epoch: i64,
+        new_instance: &str,
+        session_id: &str,
+    ) -> Result<EpochClaimed> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let allowed: bool = tx
+            .query_one(
+                "SELECT pg_catalog.pg_has_role(current_user, relowner, 'USAGE')
+                   FROM pg_catalog.pg_class WHERE oid='leases'::regclass",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !allowed {
+            return Err(super::HandoffRefusal::NotOwnerRole.into());
+        }
+        let now = pg_tx_now_ms(&tx).await?;
+        let row = tx
+            .query_opt(
+                "UPDATE leases SET owner_instance_id=$1, lease_epoch=lease_epoch+1,
+                                   since_ms=$2, heartbeat_at_ms=$2
+                  WHERE address=$3 AND owner_instance_id=$4 AND lease_epoch=$5 AND $1<>$4
+                  RETURNING lease_epoch",
+                &[&new_instance, &now, &address, &old_instance, &old_epoch],
+            )
+            .await?
+            .ok_or(super::HandoffRefusal::WrongGeneration)?;
+        let epoch: i64 = row.get(0);
+        tx.execute(
+            "INSERT INTO station_handoffs(address,old_instance,new_instance,lease_epoch,at_ms)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT(address) DO UPDATE SET
+               old_instance=excluded.old_instance, new_instance=excluded.new_instance,
+               lease_epoch=excluded.lease_epoch, at_ms=excluded.at_ms",
+            &[&address, &old_instance, &new_instance, &epoch, &now],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM detach_tombstones WHERE session_id=$1 AND address=$2",
+            &[&session_id, &address],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(EpochClaimed {
+            lease_epoch: epoch,
+            owner_instance_id: new_instance.to_owned(),
+            legacy_cutover: false,
+        })
+    }
+
+    async fn last_handoff(&self, address: &str) -> Result<Option<StationHandoff>> {
+        let row = self.client().await?.query_opt(
+            "SELECT old_instance,new_instance,lease_epoch,at_ms FROM station_handoffs WHERE address=$1",
+            &[&address],
+        ).await?;
+        Ok(row.map(|r| StationHandoff {
+            old_instance: r.get(0),
+            new_instance: r.get(1),
+            lease_epoch: r.get(2),
+            at_ms: r.get(3),
+        }))
+    }
+
     fn kind(&self) -> &'static str {
         "postgres"
     }
@@ -1282,67 +1670,11 @@ impl Backend for PgBackend {
     }
 
     async fn init_schema(&self) -> Result<()> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await?;
-        acquire_schema_migration_lock(&tx).await?;
-        let schema_version = current_schema_version(&tx).await?;
-        if schema_version > CURRENT_SCHEMA_VERSION {
-            bail!(
-                "Postgres schema version {schema_version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
-            );
-        }
-        tx.batch_execute(SCHEMA).await?;
-        let store_id = new_logical_store_id()?;
-        tx.execute(
-            "INSERT INTO application_store_identity(singleton, logical_store_id)
-                 VALUES (1, $1) ON CONFLICT(singleton) DO NOTHING",
-            &[&store_id],
-        )
-        .await?;
-        tx.batch_execute(
-            "ALTER TABLE leases ADD COLUMN IF NOT EXISTS lease_epoch bigint;
-                 ALTER TABLE leases ADD COLUMN IF NOT EXISTS owner_instance_id text;
-                 ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS consumed_at_ms bigint;
-                 ALTER TABLE dispositions ADD COLUMN IF NOT EXISTS origin text;
-                 CREATE TABLE IF NOT EXISTS clock_hwm (
-                    id     integer PRIMARY KEY CHECK (id = 1),
-                    hwm_ms bigint NOT NULL
-                 );
-                 CREATE INDEX IF NOT EXISTS deliveries_recipient_pending_idx
-                    ON deliveries(recipient, consumed_at_ms, message_id);
-                 CREATE TABLE IF NOT EXISTS telex_schema_meta (
-                    key   text PRIMARY KEY,
-                    value text NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS telex_schema_version (
-                    singleton integer NOT NULL DEFAULT 1 UNIQUE,
-                    version   bigint NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS detach_tombstones (
-                    session_id text NOT NULL,
-                    address    text NOT NULL,
-                    reason     text NOT NULL,
-                    at_ms      bigint NOT NULL,
-                    PRIMARY KEY(session_id, address)
-                 );
-                 CREATE INDEX IF NOT EXISTS detach_tombstones_session_idx
-                    ON detach_tombstones(session_id);",
-        )
-        .await?;
-        let now = pg_now_ms(&tx).await?;
-        tx.execute(
-            "INSERT INTO clock_hwm(id, hwm_ms) VALUES (1, $1)
-                 ON CONFLICT(id) DO NOTHING",
-            &[&now],
-        )
-        .await?;
-        backfill_existing_deliveries_consumed_once(&tx).await?;
-        backfill_delivery_rows_once(&tx).await?;
-        backfill_terminal_disposition_consumption_once(&tx).await?;
-        raise_clock_hwm_to_existing_timestamps(&tx).await?;
-        publish_schema_version(&tx).await?;
-        tx.commit().await?;
-        Ok(())
+        self.setup_schema(false).await
+    }
+
+    async fn repair_schema(&self) -> Result<()> {
+        self.setup_schema(true).await
     }
 
     async fn logical_store_id(&self) -> Result<String> {
@@ -1936,7 +2268,7 @@ impl Backend for PgBackend {
                 }
             }
         };
-        tx.commit().await?;
+        commit_ack(tx).await?;
         Ok(outcome)
     }
 
@@ -2015,7 +2347,7 @@ impl Backend for PgBackend {
                 }
             }
         };
-        tx.commit().await?;
+        commit_ack(tx).await?;
         Ok(outcome)
     }
 
@@ -2134,6 +2466,52 @@ impl Backend for PgBackend {
         Ok(())
     }
 
+    async fn record_station_attendance(
+        &self,
+        address: &str,
+        owner_instance_id: &str,
+        lease_epoch: i64,
+        inbound: bool,
+    ) -> Result<bool> {
+        let client = self.client().await?;
+        let now = pg_now_ms(&*client).await?;
+        let written = client
+            .execute(
+                "INSERT INTO station_attendance(
+                    address, owner_instance_id, lease_epoch, inbound, updated_at_ms
+                 )
+                 SELECT l.address, l.owner_instance_id, l.lease_epoch, $4, $5
+                 FROM leases l
+                 WHERE l.address=$1 AND l.owner_instance_id=$2 AND l.lease_epoch=$3
+                 ON CONFLICT(address) DO UPDATE SET
+                    owner_instance_id=excluded.owner_instance_id,
+                    lease_epoch=excluded.lease_epoch,
+                    inbound=excluded.inbound,
+                    updated_at_ms=excluded.updated_at_ms",
+                &[&address, &owner_instance_id, &lease_epoch, &inbound, &now],
+            )
+            .await?;
+        Ok(written > 0)
+    }
+
+    async fn station_attendance(&self, address: &str) -> Result<Option<StationAttendance>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT address, owner_instance_id, lease_epoch, inbound, updated_at_ms
+                 FROM station_attendance WHERE address=$1",
+                &[&address],
+            )
+            .await?;
+        Ok(row.map(|row| StationAttendance {
+            address: row.get(0),
+            owner_instance_id: row.get(1),
+            lease_epoch: row.get(2),
+            inbound: row.get(3),
+            updated_at_ms: row.get(4),
+        }))
+    }
+
     async fn detach_tombstone(
         &self,
         session_id: &str,
@@ -2148,12 +2526,7 @@ impl Backend for PgBackend {
                 &[&session_id, &address],
             )
             .await?;
-        Ok(row.map(|r| DetachTombstone {
-            session_id: r.get("session_id"),
-            address: r.get("address"),
-            reason: r.get("reason"),
-            at_ms: r.get("at_ms"),
-        }))
+        Ok(row.map(tombstone_from_row))
     }
 
     async fn release_epoch_lease_for_application_detach(
@@ -2455,6 +2828,24 @@ impl Backend for PgBackend {
         let message = pg_insert_message(&tx, m, None).await?;
         tx.commit().await?;
         Ok(message)
+    }
+
+    async fn insert_owned_message(
+        &self,
+        m: &NewMessage,
+        op: Option<&ApplicationMessageOperation>,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<Option<MessageRow>> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        if tx.query_opt("SELECT 1 FROM leases WHERE address=$1 AND owner_instance_id=$2 AND lease_epoch=$3 FOR SHARE",
+            &[&m.from_addr, &owner, &epoch]).await?.is_none() {
+            return Ok(None);
+        }
+        let message = pg_insert_message(&tx, m, op).await?;
+        tx.commit().await?;
+        Ok(Some(message))
     }
 
     async fn insert_application_message(
@@ -3757,13 +4148,42 @@ impl Backend for PgBackend {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_wait_error, run_bounded_release_repair, sanitize_ident, ReleaseRepairGate,
+        classify_wait_error, fnv1a64, run_bounded_release_repair, sanitize_ident,
+        terminal_dispositions_sql_list, ReleaseRepairGate, SCHEMA_SETUP_REVISION,
     };
     use crate::backend::is_retryable_backend_error;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Mutex;
+
+    /// Stores marked current skip setup until `SCHEMA_SETUP_REVISION` moves, so a setup change
+    /// without a bump never reaches them. Pins the revision to a fingerprint of the setup code.
+    #[test]
+    fn schema_setup_changes_bump_the_setup_revision() {
+        let (begin, end) = (
+            concat!("// schema", "-setup:begin"),
+            concat!("// schema", "-setup:end"),
+        );
+        let source = include_str!("postgres.rs").replace('\r', "");
+        let mut setup = String::new();
+        for region in source.split(begin).skip(1) {
+            let (body, _) = region
+                .split_once(end)
+                .expect("every schema-setup region is closed");
+            setup.push_str(body);
+        }
+        setup.push_str(&terminal_dispositions_sql_list());
+        assert_eq!(
+            (
+                SCHEMA_SETUP_REVISION,
+                format!("{:016x}", fnv1a64(setup.as_bytes()))
+            ),
+            (2, "27c2011c635dd5c5".to_string()),
+            "Postgres schema setup changed. If existing stores need the change, bump \
+             SCHEMA_SETUP_REVISION; then record the new revision and fingerprint here."
+        );
+    }
 
     struct DropEvidence(Arc<AtomicBool>);
 

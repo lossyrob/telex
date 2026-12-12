@@ -2449,7 +2449,7 @@ dependencies = [
 
 [[package]]
 name = "telex"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2473,6 +2473,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2",
+ "syn 2.0.117",
  "tar",
  "tokio",
  "tokio-postgres",

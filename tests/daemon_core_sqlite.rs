@@ -17,6 +17,16 @@ use telex::model::{now_ms, Attention, DeliveryOutcome, EpochClaimResult, NewMess
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::sync::Barrier;
 
+#[path = "fixtures/attendance_receipts.rs"]
+mod attendance_receipts;
+
+#[tokio::test]
+async fn attendance_receipts_follow_sqlite_lease() {
+    let fixture = TestDaemon::new("receipt-sqlite");
+    let store = fixture.store_key("shared");
+    attendance_receipts::attendance_receipts(&fixture, &fixture, &store, &store).await;
+}
+
 fn assert_needs_attach(response: Response) {
     assert!(
         matches!(response, Response::Error { ref code, .. } if code == proto::ERROR_NEEDS_ATTACH),
@@ -39,6 +49,117 @@ fn assert_registered(response: Response) -> (i64, String) {
         } => (lease_epoch, owner_instance_id),
         other => panic!("expected Registered, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn station_takeover_sqlite_checks_admin_generation_and_atomic_winner() {
+    let daemon = TestDaemon::new("handoff");
+    let store = daemon.store_key("handoff");
+    let backend = daemon.open_backend(&store).await;
+    let address = "station:moved";
+    let session = "same-session";
+    registered_epoch(&daemon, &store, "other", "station:other").await;
+    backend
+        .ensure_address(address, None, None, None)
+        .await
+        .unwrap();
+    backend
+        .claim_epoch_lease(address, "host-a", 60)
+        .await
+        .unwrap();
+    assert_error_code(
+        daemon.register(&store, session, address).await,
+        proto::ERROR_INCOMPATIBLE,
+    );
+    let takeover = |proof: &str, epoch| Request::StationTakeover {
+        store_key: store.clone(),
+        address: address.into(),
+        session_id: session.into(),
+        occupant: "new".into(),
+        watch_pids: vec![],
+        from_instance: "host-a".into(),
+        from_epoch: epoch,
+        proof: proof.into(),
+    };
+    assert_error_code(
+        daemon.request(takeover(session, 1)).await,
+        proto::ERROR_UNAUTHORIZED,
+    );
+    assert_error_code(
+        daemon.request(takeover(daemon.admin_cap(), 3)).await,
+        proto::ERROR_INCOMPATIBLE,
+    );
+    assert!(backend.last_handoff(address).await.unwrap().is_none());
+    backend
+        .record_detach_tombstone(session, address, "detach")
+        .await
+        .unwrap();
+    let db =
+        rusqlite::Connection::open(test_support::store_path_from_key(&store).unwrap()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_cleanup BEFORE DELETE ON detach_tombstones
+                      BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;",
+    )
+    .unwrap();
+    assert_error_code(
+        daemon.request(takeover(daemon.admin_cap(), 1)).await,
+        proto::ERROR_INTERNAL,
+    );
+    assert!(backend.heartbeat_epoch(address, "host-a", 1).await.unwrap());
+    assert!(backend.last_handoff(address).await.unwrap().is_none());
+    assert!(backend
+        .detach_tombstone(session, address)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(!daemon.has_member(&store, session, address));
+    db.execute_batch("DROP TRIGGER refuse_cleanup").unwrap();
+    let registered = daemon.request(takeover(daemon.admin_cap(), 1)).await;
+    assert!(backend
+        .detach_tombstone(session, address)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        assert_registered(registered),
+        (2, daemon.instance_id().into())
+    );
+    assert!(!backend.heartbeat_epoch(address, "host-a", 1).await.unwrap());
+    assert!(!backend
+        .release_epoch_lease(address, "host-a", 1)
+        .await
+        .unwrap());
+    assert_eq!(
+        backend
+            .last_handoff(address)
+            .await
+            .unwrap()
+            .unwrap()
+            .old_instance,
+        "host-a"
+    );
+    assert!(daemon
+        .status()
+        .await
+        .members
+        .iter()
+        .any(|m| m.address == address && m.session_binding() == "unbound"));
+
+    let rival = SqliteBackend::open(
+        test_support::store_path_from_key(&store)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let (b, c) = tokio::join!(
+        rival.takeover_epoch(address, daemon.instance_id(), 2, "host-b", session),
+        backend.takeover_epoch(address, daemon.instance_id(), 2, "host-c", session)
+    );
+    assert_ne!(b.is_ok(), c.is_ok());
+    daemon.heartbeat_once().await;
+    assert!(!daemon.has_member(&store, session, address));
+    assert!(daemon.has_member(&store, "other", "station:other"));
 }
 
 fn assert_ack_outcome(response: Response, expected: DeliveryOutcome) {
@@ -476,6 +597,7 @@ async fn section17_09_loader_pid_death() {
     let watch = WatchPidSpec {
         pid: std::process::id(),
         role: WatchPidRole::Anchor,
+        binding_lifetime: false,
     };
     assert_registered(
         daemon
@@ -494,6 +616,7 @@ async fn section17_09_loader_pid_death() {
                     vec![WatchPidSpec {
                         pid: u32::MAX,
                         role: WatchPidRole::Anchor,
+                        binding_lifetime: false,
                     }],
                 )
                 .await,

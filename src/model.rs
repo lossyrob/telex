@@ -14,6 +14,24 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Strip only leading reply markers, preserving subjects without one verbatim.
+pub(crate) fn subject_without_reply_prefixes(subject: &str) -> &str {
+    let mut rest = subject;
+    loop {
+        let candidate = rest.trim_start();
+        let Some(marker) = candidate.get(..2) else {
+            return rest;
+        };
+        if !marker.eq_ignore_ascii_case("re") {
+            return rest;
+        }
+        let Some(remainder) = candidate[2..].trim_start().strip_prefix(':') else {
+            return rest;
+        };
+        rest = remainder.trim_start();
+    }
+}
+
 pub fn new_logical_store_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -206,6 +224,18 @@ pub struct LeaseRow {
     pub owner_instance_id: Option<String>,
 }
 
+/// Inbound attendance published by the daemon that owns an address's epoch lease. It is only
+/// meaningful while `owner_instance_id`/`lease_epoch` still match the live lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StationAttendance {
+    pub address: String,
+    pub owner_instance_id: String,
+    pub lease_epoch: i64,
+    /// Whether the owner has a non-idle member able to receive inbound messages.
+    pub inbound: bool,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DetachTombstone {
     pub session_id: String,
@@ -277,6 +307,14 @@ pub struct EpochClaimed {
     /// True when a daemon-aware claimant converted a legacy/non-epoch row
     /// (`lease_epoch IS NULL`) through the explicit cutover path.
     pub legacy_cutover: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StationHandoff {
+    pub old_instance: String,
+    pub new_instance: String,
+    pub lease_epoch: i64,
+    pub at_ms: i64,
 }
 
 /// Outcome of an epoch lease claim attempt.
@@ -598,6 +636,24 @@ pub struct InboxItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_subject_prefixes_are_case_insensitive_and_whitespace_tolerant() {
+        for (subject, expected) in [
+            ("Re: Re: Status update", "Status update"),
+            (" \tRE :\n re:\tRe : Status update", "Status update"),
+            ("Re:Re:Status update", "Status update"),
+            ("Re: Re:", ""),
+            ("Re: Review: Re: details", "Review: Re: details"),
+            ("Review: details", "Review: details"),
+            ("  Status update  ", "  Status update  "),
+            ("", ""),
+            ("\u{00e9}topic", "\u{00e9}topic"),
+            ("Re: \u{1f600} topic", "\u{1f600} topic"),
+        ] {
+            assert_eq!(subject_without_reply_prefixes(subject), expected);
+        }
+    }
 
     #[test]
     fn attention_roundtrip() {

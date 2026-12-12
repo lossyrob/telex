@@ -1,12 +1,28 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  workflow_call:
   pull_request:
   push:
     branches:
       - main
 
 jobs:
+  macos-coverage:
+    name: Select native macOS coverage
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.plan.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        run: |
+          python3 .github/scripts/test_mac_matrix.py
+          python3 .github/scripts/mac_matrix.py
+
   build-test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -45,7 +61,7 @@ jobs:
       - name: Test release proof isolation and failure reporting
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python tests/release_candidate_test.py
+        run: python tests/release_candidate_test.py && python tests/release_draft_test.py
 
       - name: Test Watcher guardian artifact staging
         env:
@@ -359,7 +375,6 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
           - windows-latest
     steps:
       - name: Checkout exact source head
@@ -387,37 +402,7 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Exercise complete station-intent unit boundary
-        run: >-
-          cargo test --locked --no-default-features --features sqlite
-          --lib station_intent::tests:: -- --nocapture
-
-      - name: Exercise owner-private filesystem validation
-        run: >-
-          cargo test --locked --no-default-features --features sqlite
-          --lib platform_fs::tests:: -- --nocapture
-
-      - name: Exercise real pending seed and proof-write refusal
-        run: >-
-          cargo test --locked --no-default-features --features sqlite
-          --lib daemon::p3_tests::a_register_whose_proof_cannot_be_written_is_refused_and_leaves_no_member
-          -- --exact --nocapture
-
-      - name: Build Watcher management checks (macOS)
-        if: runner.os == 'macOS'
-        timeout-minutes: 10
-        shell: pwsh
-        env:
-          TELEX_CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: .\tests\watcher_macos_management.ps1 -Phase Build -ExpectedSourceHead $env:TELEX_CI_EVENT_HEAD_SHA
-
-      - name: Exercise native Watcher management (macOS)
-        if: runner.os == 'macOS'
-        timeout-minutes: 5
-        shell: pwsh
-        env:
-          TELEX_CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: .\tests\watcher_macos_management.ps1 -Phase Run -ExpectedSourceHead $env:TELEX_CI_EVENT_HEAD_SHA
+      - uses: ./.github/actions/station-intent
 
   copilot-fallback:
     name: Copilot fallback E2E (${{ matrix.os }})
@@ -426,7 +411,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-latest
           - windows-latest
 
     steps:
@@ -439,7 +423,7 @@ jobs:
           toolchain: stable
 
       - name: Exercise generated fallback launcher
-        run: cargo test --no-default-features --features sqlite --test daemon_process_sqlite copilot_fallback
+        run: &fallback-launch cargo test --no-default-features --features sqlite --test daemon_process_sqlite copilot_fallback
 
       - name: Exercise station-intent reconciliation
         # Same macOS/Windows coverage as the fallback E2E: the intent store, the owner-private
@@ -447,70 +431,446 @@ jobs:
         # the *core* station-intent suite, not only in the three process tests, so both run here.
         # `build-test` covers Linux and Windows; without this line macOS never exercises the
         # credential rules, the probe transports, or the scan cursor at all.
-        run: cargo test --no-default-features --features sqlite --test daemon_process_sqlite --test station_intent station_intent_
+        run: &fallback-reconcile cargo test --no-default-features --features sqlite --test daemon_process_sqlite --test station_intent station_intent_
 
-  watcher-diagnostics-macos:
-    name: Watcher runtime diagnostics (macOS)
-    runs-on: macos-latest
+  macos-short-proofs:
+    name: Native macOS short proofs
+    runs-on: macos-26
+    # Step deadlines total 112 minutes. Leave room for teardown and cache saves
+    # even if independent groups exhaust their budgets on the same runner.
+    timeout-minutes: 150
+    outputs:
+      fallback: ${{ steps.reconcile.outcome }}
+      credential: ${{ steps.credential.outcome }}
+      diagnostics: ${{ steps.diagnostics.outcome }}
+      station: ${{ steps.management.outcome }}
+    steps:
+      # Verify using the workflow revision, even when the direct PR head
+      # predates the verifier. Then replace this checkout with the test source.
+      - &checkout-mac-verifier
+        name: Checkout host verifier from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/actions/check-mac
+          persist-credentials: false
+      - id: host
+        uses: ./.github/actions/check-mac
+        with:
+          label: macos-26
+
+      - name: Checkout exact source head
+        id: head
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Checkout provider revision for fallback and credential tests
+        id: provider
+        timeout-minutes: 5
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@v4
+        with:
+          path: provider
+
+      - name: Install Rust stable
+        id: rust
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache-workspaces: |
+            .
+            provider
+
+      - name: Exercise generated fallback launcher
+        id: launcher
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.provider.outcome == 'success' && steps.rust.outcome == 'success' }}
+        working-directory: provider
+        env: &macos-fallback-state
+          TELEX_HOME: ${{ runner.temp }}/fallback/home
+          TELEX_DB: ${{ runner.temp }}/fallback/store.db
+          TELEX_INSTALL_ROOT: ${{ runner.temp }}/fallback/install
+        run: *fallback-launch
+
+      - name: Exercise station-intent reconciliation
+        id: reconcile
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
+        working-directory: provider
+        env: *macos-fallback-state
+        run: *fallback-reconcile
+
+      - name: Run credential owner unit and OS lifecycle tests
+        id: credential
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.provider.outcome == 'success' && steps.rust.outcome == 'success' }}
+        working-directory: provider
+        env:
+          TELEX_HOME: ${{ runner.temp }}/credential/home
+          TELEX_DB: ${{ runner.temp }}/credential/store.db
+          TELEX_INSTALL_ROOT: ${{ runner.temp }}/credential/install
+        run: |
+          cargo test --no-default-features --features postgres --lib profiles::password_command -- --test-threads=1
+          cargo test --no-default-features --features postgres --test credential_command --test credential_command_process -- --test-threads=1
+
+      - name: Test Watcher diagnostics, registry and ownership at the direct head
+        id: diagnostics
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.head.outcome == 'success' && steps.rust.outcome == 'success' }}
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUSTFLAGS: -D warnings
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          root="$RUNNER_TEMP/watcher-registry-${{ github.run_id }}-${{ github.run_attempt }}"
+          export TELEX_HOME="$root/home" TELEX_DB="$root/telex.sqlite" TELEX_INSTALL_ROOT="$root/install" LOCALAPPDATA="$root/local"
+          cargo test -p telex-watcher --no-default-features --features sqlite --bin telex-watcher --test runtime_diagnostics
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib registry_v2::tests:: -- --nocapture
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite --lib ownership::tests:: -- --nocapture
+
+      - name: Verify station source identity and isolate runtime state
+        id: station_env
+        timeout-minutes: 2
+        if: ${{ !cancelled() && steps.head.outcome == 'success' && steps.rust.outcome == 'success' }}
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          root="$RUNNER_TEMP/intent-lock-${{ github.run_id }}-${{ github.run_attempt }}-macos-26"
+          {
+            echo "TELEX_HOME=$root/home"
+            echo "TELEX_DB=$root/store.db"
+            echo "TELEX_INSTALL_ROOT=$root/install"
+          } >> "$GITHUB_ENV"
+
+      - name: Exercise station-intent lock boundary
+        id: station_units
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.station_env.outcome == 'success' }}
+        uses: ./.github/actions/station-intent
+
+      - name: Build Watcher management checks (macOS)
+        id: management_build
+        if: ${{ !cancelled() && steps.station_units.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          TELEX_CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: .\tests\watcher_macos_management.ps1 -Phase Build -ExpectedSourceHead $env:TELEX_CI_EVENT_HEAD_SHA
+
+      - name: Exercise native Watcher management (macOS)
+        id: management
+        if: ${{ !cancelled() && steps.management_build.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          TELEX_CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: .\tests\watcher_macos_management.ps1 -Phase Run -ExpectedSourceHead $env:TELEX_CI_EVENT_HEAD_SHA
+
+  # Retain each native check name/result without another macOS acquisition.
+  macos-proof-results:
+    needs: macos-short-proofs
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - proof: station
+            name: Station-intent lock boundary (macos-latest)
+          - proof: fallback
+            name: Copilot fallback E2E (macos-latest)
+          - proof: diagnostics
+            name: Watcher runtime diagnostics (macOS)
+          - proof: credential
+            name: Credential invocation lifecycle (macOS)
+    name: ${{ matrix.name }}
+    steps:
+      - name: Require successful native proof
+        env:
+          OUTCOME: ${{ needs.macos-short-proofs.outputs[matrix.proof] }}
+        run: |
+          echo "Native proof outcome: ${OUTCOME:-missing}"
+          test "$OUTCOME" = success
+
+  watcher-containment-macos:
+    # Native conformance for the macOS assigned-process-group guard (#172,
+    # ADR 0054 as amended by ADR 0057). Each run is evidence for the image it
+    # ran on only; the set of images here is coverage, never a runtime
+    # allowlist. Admission has no OS-version gate.
+    name: Watcher containment conformance (${{ matrix.os }})
+    needs: macos-coverage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.macos-coverage.outputs.labels) }}
     env:
       RUSTFLAGS: -D warnings
     steps:
+      - *checkout-mac-verifier
+      - uses: ./.github/actions/check-mac
+        with:
+          label: ${{ matrix.os }}
+
       - name: Checkout exact source head
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      - name: Verify source identity and isolate Watcher state
+      - name: Record the actual host this evidence covers
         env:
           EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          actual="$(git rev-parse HEAD)"
-          test "$actual" = "$EXPECTED_SOURCE_HEAD"
-          echo "Direct source head: $actual; provider event SHA: $GITHUB_SHA"
-          root="$RUNNER_TEMP/watcher-registry-${{ github.run_id }}-${{ github.run_attempt }}"
-          {
-            echo "TELEX_HOME=$root/home"
-            echo "TELEX_DB=$root/telex.sqlite"
-            echo "TELEX_INSTALL_ROOT=$root/install"
-            echo "LOCALAPPDATA=$root/local"
-          } >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          echo "source=$EXPECTED_SOURCE_HEAD runner_label=${{ matrix.os }} image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+          sw_vers
+          echo "process_arch=$(uname -m)"
+          sysctl kern.version kern.osversion
+          sysctl hw.optional.arm64 || echo "hw.optional.arm64: absent (Intel hardware)"
+          sysctl sysctl.proc_translated || echo "sysctl.proc_translated: absent (native Intel)"
+          umask 077
+          echo "TELEX_TEST_BASE_DIR=$(mktemp -d /private/tmp/XXXXXX)" >> "$GITHUB_ENV"
+          home_root="$(sudo mktemp -d /Users/XXXXXX)"
+          sudo chown "$(id -u):$(id -g)" "$home_root"
+          chmod 0700 "$home_root"
+          echo "TELEX_TEST_HOME_ROOT=$home_root" >> "$GITHUB_ENV"
 
       - name: Install Rust stable
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
+          target: ${{ runner.arch == 'ARM64' && 'x86_64-apple-darwin' || '' }}
 
-      - name: Test bounded runtime failure diagnostics
-        run: >-
-          cargo test -p telex-watcher --no-default-features --features sqlite
-          --bin telex-watcher --test runtime_diagnostics
-
-      - name: Test registry ownership, persistence and macOS lock interaction
-        run: >-
-          cargo test --locked -p telex-watcher --no-default-features --features sqlite
-          --lib registry_v2::tests:: -- --nocapture
-
-      - name: Test macOS ownership error classification
-        run: >-
-          cargo test --locked -p telex-watcher --no-default-features --features sqlite
-          --lib ownership::tests:: -- --nocapture
-
-  credential-macos:
-    name: Credential invocation lifecycle (macOS)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: Run credential owner unit and OS lifecycle tests
+      - name: Build translated guard and fixture (Apple Silicon with Rosetta)
+        if: runner.arch == 'ARM64'
         run: |
-          cargo test --no-default-features --features postgres --lib profiles::password_command -- --test-threads=1
-          cargo test --no-default-features --features postgres --test credential_command --test credential_command_process -- --test-threads=1
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            cargo build --locked -p telex-watcher --no-default-features --features sqlite \
+              --target x86_64-apple-darwin --bin watcher_process_guard --bin watcher_process_fixture
+            {
+              echo "WATCHER_TEST_X86_64_GUARD=$PWD/target/x86_64-apple-darwin/debug/watcher_process_guard"
+              echo "WATCHER_TEST_X86_64_FIXTURE=$PWD/target/x86_64-apple-darwin/debug/watcher_process_fixture"
+            } >> "$GITHUB_ENV"
+          else
+            echo "NOT COVERED on this image: Rosetta is unavailable, translated cases are skipped"
+          fi
+
+      - name: Admission, census and signal-authority unit checks
+        run: >-
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite
+          --lib process:: -- --nocapture
+
+      - name: Process containment and native conformance
+        run: >-
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite
+          --test process_v2 -- --nocapture
+
+      - name: Bounded PID/PGID reuse after Ended
+        run: >-
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite
+          --test process_v2 -- --nocapture --ignored
+          macos_conformance::reused_pid_and_pgid_are_never_signalled_after_ended
+
+      - name: Start isolated PostgreSQL for native sender parity
+        timeout-minutes: 5
+        run: |
+          # Runner images may have a different server major preinstalled.
+          # Do not install a formula: Intel macOS may not have a bottle.
+          brew_prefix="$(brew --prefix)"
+          pg_bin=
+          for candidate in "$brew_prefix"/opt/postgresql*/bin; do
+            if [[ -x "$candidate/initdb" && -x "$candidate/pg_ctl" && -x "$candidate/postgres" ]] &&
+               "$candidate/initdb" --version &&
+               "$candidate/pg_ctl" --version &&
+               "$candidate/postgres" --version; then
+              pg_bin="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$pg_bin" ]]; then
+            # Postgres.app 2.9.7 ships universal PostgreSQL 17.12 binaries.
+            # Pin the official release asset and its published SHA-256.
+            echo "No usable preinstalled server; provisioning universal PostgreSQL 17.12."
+            pg_dist="$(mktemp -d "$RUNNER_TEMP/watcher-postgres-dist.XXXXXX")"
+            curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 \
+              https://github.com/PostgresApp/PostgresApp/releases/download/v2.9.7/Postgres-2.9.7-17.dmg \
+              --output "$pg_dist/postgres.dmg"
+            echo "e1f45cf63f2dfc4120e9ef3caae7ffe70dade56d54b9f0e00235dce347f847c9  $pg_dist/postgres.dmg" \
+              | shasum -a 256 --check
+            mkdir "$pg_dist/mount"
+            hdiutil attach -nobrowse -readonly -mountpoint "$pg_dist/mount" "$pg_dist/postgres.dmg"
+            trap 'hdiutil detach "$pg_dist/mount"' EXIT
+            ditto "$pg_dist/mount/Postgres.app" "$pg_dist/Postgres.app"
+            hdiutil detach "$pg_dist/mount"
+            trap - EXIT
+            pg_bin="$pg_dist/Postgres.app/Contents/Versions/17/bin"
+            for tool in initdb pg_ctl postgres; do
+              lipo "$pg_bin/$tool" -verify_arch "$(uname -m)"
+              "$pg_bin/$tool" --version
+            done
+          fi
+          echo "Using PostgreSQL: $pg_bin"
+          pg_data="$RUNNER_TEMP/watcher-postgres"
+          "$pg_bin/initdb" -D "$pg_data" -U postgres --auth=trust --no-locale
+          "$pg_bin/pg_ctl" -D "$pg_data" -l "$RUNNER_TEMP/watcher-postgres.log" \
+            -o "-h 127.0.0.1 -p 55472 -k $TELEX_TEST_BASE_DIR" -w start
+          echo "WATCHER_PG_BIN=$pg_bin" >> "$GITHUB_ENV"
+          echo "WATCHER_PG_DATA=$pg_data" >> "$GITHUB_ENV"
+          echo "TELEX_PG_URL=host=127.0.0.1 port=55472 user=postgres dbname=postgres sslmode=disable" >> "$GITHUB_ENV"
+          echo "TELEX_PG_REQUIRE=1" >> "$GITHUB_ENV"
+          echo "TELEX_PG_PASSWORD=watcher-local-test-only" >> "$GITHUB_ENV"
+
+      - name: Build matching native daemon, Watcher and test guardians
+        run: |
+          cargo build --locked -p telex -p telex-watcher --no-default-features \
+            --features sqlite,postgres --bins
+          set -o pipefail
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite,postgres \
+            --no-run --message-format=json | python3 tests/stage_watcher_test_guard.py
+
+      - name: Prove native SQLite and PostgreSQL lifecycle, sender readiness and health
+        run: |
+          cargo test --locked -p telex-watcher --no-default-features --features sqlite,postgres \
+            --lib --test installation --test runtime_diagnostics --test cli_v2 \
+            -- --test-threads=1 --nocapture
+
+      - name: Stop isolated PostgreSQL
+        if: always() && env.WATCHER_PG_DATA != ''
+        run: '"$WATCHER_PG_BIN/pg_ctl" -D "$WATCHER_PG_DATA" -m immediate -w stop'
+
+  daemon-bootstrap-identity-macos:
+    name: Daemon bootstrap image identity (macOS)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      TELEX_BUILD_ID: ${{ github.event.pull_request.head.sha || github.sha }}
+      TELEX_V021_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      TELEX_V021_ARTIFACT_NAME: macos-bootstrap-${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - *checkout-mac-verifier
+      - uses: ./.github/actions/check-mac
+        with:
+          label: macos-26
+
+      - name: Checkout exact source head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Record host and isolate runtime state
+        run: |
+          echo "source: $(git rev-parse HEAD)"
+          echo "arch: $(uname -m)"
+          sw_vers
+          # Keep the canonical base short, unique and owner-private. The
+          # process suite binds the fully composed longest fixture socket.
+          umask 077
+          base="$(mktemp -d /private/tmp/XXXXXX)"
+          echo "TELEX_TEST_BASE_DIR=$base" >> "$GITHUB_ENV"
+          evidence="$RUNNER_TEMP/telex-macos-bootstrap"
+          mkdir -p "$evidence"
+          {
+            git rev-parse HEAD HEAD^{tree}
+            uname -a
+            sw_vers
+            xcrun --show-sdk-version
+          } | tee "$evidence/host.txt"
+          echo "TELEX_V021_PROOF_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          echo "TELEX_V021_PROOF_REPORT=$evidence/report.json" >> "$GITHUB_ENV"
+          echo "TELEX_V021_EXPECTED_TREE=$(git rev-parse HEAD^{tree})" >> "$GITHUB_ENV"
+          echo "TELEX_V021_HOST_OS=macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))" >> "$GITHUB_ENV"
+          echo "TELEX_V021_HOST_ARCH=$(uname -m)" >> "$GITHUB_ENV"
+          echo "TELEX_V021_HOST_SDK=$(xcrun --show-sdk-version)" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Test mapped main-image identity primitive
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features sqlite --lib \
+            platform_fs::tests::macos_main_image -- --nocapture \
+            2>&1 | tee "$TELEX_V021_PROOF_EVIDENCE/image-identity.log"
+
+      - name: Test suspended admission and bounded probe ownership
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features sqlite --lib \
+            daemon_bootstrap:: -- --nocapture \
+            2>&1 | tee "$TELEX_V021_PROOF_EVIDENCE/admission.log"
+
+      - name: Test identity-verified bootstrap selection, spawn and reconnect
+        # Both bootstrap selection modes against real daemons spawned from an
+        # isolated installed layout: matching reuse, spawn, crash/restart,
+        # upgrade/rollback, and the stale-image, replaced-target, foreign-binder
+        # and selector-movement refusals.
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features sqlite \
+            --test installed_current_process -- --test-threads=1 --nocapture \
+            2>&1 | tee "$TELEX_V021_PROOF_EVIDENCE/process.log"
+
+      - name: Test public Application Client and Operator Station behavior
+        # Exercise the external Rust consumer through InstalledCurrent,
+        # including bidirectional Station replies/dispositions and durable
+        # ingest recovery in a fresh consumer process. The same conformance
+        # battery used on Linux/Windows runs against isolated SQLite stores.
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features sqlite \
+            --test application_client_fixture \
+            --test application_client_conformance \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee "$TELEX_V021_PROOF_EVIDENCE/application-client.log"
+
+      - name: Verify the architecture-matching official v0.2.1 archive
+        run: |
+          case "$(uname -m)" in
+            arm64)
+              target=aarch64-apple-darwin
+              expected=07ab2088645363716c1fa826aa877866e7b3195f155ac8463c973cd2c5256f0f ;;
+            x86_64)
+              target=x86_64-apple-darwin
+              expected=220c49cf3924024d733d0429f2ceaa01289ac95b5eb984c30647100c50478d34 ;;
+            *) echo "Unsupported native architecture" >&2; exit 1 ;;
+          esac
+          asset="telex-v0.2.1-$target.tar.gz"
+          archive="$TELEX_V021_PROOF_EVIDENCE/$asset"
+          url="https://github.com/lossyrob/telex/releases/download/v0.2.1/$asset"
+          curl --fail --location "$url" --output "$archive"
+          curl --fail --location "$url.sha256" --output "$archive.sha256"
+          test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$expected"
+          test "$(awk '{print $1}' "$archive.sha256")" = "$expected"
+          mkdir "$TELEX_V021_PROOF_EVIDENCE/released"
+          tar -xzf "$archive" -C "$TELEX_V021_PROOF_EVIDENCE/released"
+          echo "TELEX_RELEASED_V021_EXE=$TELEX_V021_PROOF_EVIDENCE/released/telex" >> "$GITHUB_ENV"
+          echo "TELEX_RELEASED_V021_ARCHIVE_SHA256=$expected" >> "$GITHUB_ENV"
+          echo "TELEX_RELEASED_V021_ARCHIVE_PATH=$archive" >> "$GITHUB_ENV"
+          echo "TELEX_RELEASED_V021_SIDECAR_PATH=$archive.sha256" >> "$GITHUB_ENV"
+
+      - name: Prove genuine old-writer compatibility and public sender readiness
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features sqlite \
+            --test installed_current_process released_v021_writer_installs_exact_candidate \
+            -- --ignored --exact --nocapture \
+            2>&1 | tee "$TELEX_V021_PROOF_EVIDENCE/released-writer.log"
+
+      - name: Retain native bootstrap and consumer receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-bootstrap-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/telex-macos-bootstrap
+          if-no-files-found: error
 
   windows-token-user:
     name: Windows token-user alignment (${{ matrix.profile }})
@@ -893,6 +1253,18 @@ jobs:
             Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TELEX_RELEASED_V021_ARCHIVE_SHA256=$archiveHash" |
             Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TELEX_RELEASED_V021_ARCHIVE_PATH=$archive" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TELEX_RELEASED_V021_SIDECAR_PATH=$sidecar" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TELEX_V021_EXPECTED_TREE=$(git rev-parse 'HEAD^{tree}')" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TELEX_V021_HOST_OS=$([Environment]::OSVersion.VersionString)" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TELEX_V021_HOST_ARCH=$([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TELEX_V021_HOST_SDK=not-applicable-windows" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TELEX_V021_PROOF_REPORT=$(Join-Path $evidence 'report.json')" |
             Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TELEX_V021_PROOF_EVIDENCE=$evidence" |
@@ -903,6 +1275,7 @@ jobs:
         env:
           TELEX_BUILD_ID: ${{ github.event.pull_request.head.sha || github.sha }}
           TELEX_V021_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          TELEX_V021_ARTIFACT_NAME: released-v021-upgrade-proof-${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $log = Join-Path $env:TELEX_V021_PROOF_EVIDENCE "cargo-test.log"
           cargo test --no-default-features --features sqlite `

@@ -1,0 +1,26 @@
+name: Verify native macOS host
+description: Fail if the effective macOS major version or architecture differs from the requested image
+inputs:
+  label:
+    description: Hosted runner label
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        LABEL: ${{ inputs.label }}
+      run: |
+        case "$LABEL" in
+          macos-26) major=26; arch=arm64 ;;
+          macos-15) major=15; arch=arm64 ;;
+          macos-15-intel) major=15; arch=x86_64 ;;
+          *) echo "::error::Unknown native macOS label: $LABEL"; exit 1 ;;
+        esac
+        version=$(sw_vers -productVersion)
+        actual=$(uname -m)
+        echo "$LABEL: macOS $version, $actual, runner $RUNNER_ARCH"
+        test "${version%%.*}" = "$major"
+        test "$actual" = "$arch"
+        translated=$(sysctl -in sysctl.proc_translated)
+        test "$translated" != 1
