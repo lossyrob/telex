@@ -22,6 +22,13 @@ pub(super) fn require_unscheduled(
     }
 }
 
+// Reset and session end leave an idle member for status after revoking the
+// schedule. Only an explicit new enrollment can reuse such a slot. An old
+// tick must never treat an idle member as permission to recover.
+fn ended_schedule(m: &MemberRecord) -> bool {
+    m.idle && m.scheduled_check.is_some()
+}
+
 fn require_no_push_intent(
     state: &DaemonState,
     store: &str,
@@ -127,7 +134,9 @@ pub(super) async fn request(
             }
             return proto::incompatible("this session already has a different scheduled binding");
         }
-        if state.get_member(&store, &session, &address).is_some()
+        if state
+            .get_member(&store, &session, &address)
+            .is_some_and(|m| !ended_schedule(&m))
             || state.has_live_waiter_for(&store, &session, &address)
         {
             return proto::incompatible("stop the existing station before scheduling it");
@@ -172,15 +181,14 @@ pub(super) async fn request(
         return summary(&b);
     }
     if matches!(action, Action::Disable) {
-        if b.phase == Phase::Disabled
-            && state
-                .get_member(&store, &session, &address)
-                .and_then(|m| m.scheduled_check)
-                .is_none()
+        let member = state
+            .get_member(&store, &session, &address)
+            .filter(|m| !ended_schedule(m));
+        if b.phase == Phase::Disabled && member.as_ref().is_none_or(|m| m.scheduled_check.is_none())
         {
             return summary(&b);
         }
-        let release_local = state.get_member(&store, &session, &address).is_some();
+        let release_local = member.is_some();
         b.phase = Phase::Disabled;
         b.reservation = None;
         if let Err(e) = b.save(&state.paths) {
@@ -265,14 +273,16 @@ async fn run(state: &Arc<DaemonState>, b: &mut Binding, action: Action) -> Respo
         Ok(_) => return proto::incompatible("logical store changed; bind explicitly"),
         Err(e) => return proto::internal(e.to_string()),
     }
-    let member = state.get_member(&b.store_key, &b.session, &b.address);
+    let explicit = b.phase == Phase::Pending && matches!(action, Action::Confirm { .. });
+    let member = state
+        .get_member(&b.store_key, &b.session, &b.address)
+        .filter(|m| !(explicit && ended_schedule(m)));
     if member.as_ref().is_some_and(|m| {
         m.idle || m.on_deliver.is_some() || m.capability == StationCapability::SendOnly
     }) {
         return proto::incompatible("station is idle or has conflicting delivery coverage");
     }
     if member.is_none() {
-        let explicit = b.phase == Phase::Pending && matches!(action, Action::Confirm { .. });
         // An intentional detach is sticky. Only the explicit setup/confirm can clear it.
         if !explicit {
             if !matches!(action, Action::Check { .. } | Action::Confirm { .. }) {

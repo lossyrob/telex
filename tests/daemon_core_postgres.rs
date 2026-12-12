@@ -3332,6 +3332,7 @@ impl Drop for PgTempTreeGuard {
 
 /// One isolated telex installation: its own home, run dir, state dir, and daemon.
 struct PgProcessEnv {
+    liveness_secs: u32,
     bin: PathBuf,
     root: PathBuf,
     home: PathBuf,
@@ -3363,7 +3364,7 @@ impl PgCmdOutput {
 }
 
 impl PgProcessEnv {
-    fn new(label: &str, config: &std::path::Path) -> Self {
+    fn new(label: &str, config: &std::path::Path, liveness_secs: u32) -> Self {
         // macOS TMPDIR plus a descriptive fixture name can exceed sockaddr_un.sun_path.
         let base = std::env::var_os("TELEX_TEST_BASE_DIR")
             .map(PathBuf::from)
@@ -3390,6 +3391,7 @@ impl PgProcessEnv {
             .map(PathBuf::from)
             .expect("the telex binary is built for integration tests");
         Self {
+            liveness_secs,
             bin,
             root,
             home,
@@ -3405,7 +3407,7 @@ impl PgProcessEnv {
             .env("TELEX_RUN_DIR", &self.run_dir)
             .env("TELEX_CONFIG", &self.config)
             .env("TELEX_SESSION_ID", session)
-            .env("TELEX_LIVENESS_WINDOW_SECS", "0")
+            .env("TELEX_LIVENESS_WINDOW_SECS", self.liveness_secs.to_string())
             .env_remove("TELEX_DB")
             .env_remove("TELEX_BACKEND")
             .env_remove("TELEX_ADDRESS")
@@ -3970,8 +3972,8 @@ async fn postgres_process_boundary_fences_an_already_active_predecessor_consumer
 
     // Two independent installations: separate homes, separate run dirs, separate daemons. The only
     // thing they share is the Postgres schema.
-    let predecessor = PgProcessEnv::new("predecessor", &config_path);
-    let successor = PgProcessEnv::new("successor", &config_path);
+    let predecessor = PgProcessEnv::new("predecessor", &config_path, 0);
+    let successor = PgProcessEnv::new("successor", &config_path, 0);
     let body = "postgres fencing evidence";
 
     let first_epoch = predecessor.attach(PG_FENCE_PREDECESSOR, PG_FENCE_ADDRESS);
@@ -4250,8 +4252,8 @@ async fn postgres_scheduled_inbox_across_installations() {
         },
     );
     let _config_guard = PgTempTreeGuard::new(config.parent().unwrap().to_owned());
-    let receiver = PgProcessEnv::new("rx", &config);
-    let sender = PgProcessEnv::new("tx", &config);
+    let receiver = PgProcessEnv::new("rx", &config, 30);
+    let sender = PgProcessEnv::new("tx", &config, 30);
     let thread = "abcdabcd-1234-4123-aaaa-123456789abc";
     let limit = Duration::from_secs(30);
     let rx = |args: &[&str]| receiver.run_ok(thread, args, limit).json("receiver");

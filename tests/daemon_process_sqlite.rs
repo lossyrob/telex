@@ -6193,6 +6193,14 @@ fn scheduled_inbox_round_trip_and_revocation() {
     assert_eq!(station["delivery_mode"], "scheduled", "{status}");
     assert_eq!(station["live_waiters_count"], 0, "{status}");
     assert_eq!(station["station_health"], "attended_scheduled");
+    for args in [
+        vec!["--address", "desk:rx", "status"],
+        vec!["--address", "desk:rx", "address", "show"],
+    ] {
+        let projection = run(THREAD, &args, 0);
+        assert_eq!(projection["scheduled_check"], station["scheduled_check"]);
+        assert_eq!(projection["delivery_mode"], "scheduled");
+    }
     let file = env.root.join("body.txt");
     std::fs::write(&file, "synthetic reply").unwrap();
     let reply = [
@@ -6279,6 +6287,27 @@ fn scheduled_inbox_round_trip_and_revocation() {
         0,
     );
     assert_eq!(run(THREAD, &check, 5)["result"], "inactive");
+    // End/reset keep an idle row for diagnostics. They must still fence late
+    // ticks without blocking the next deliberate enrollment in this daemon.
+    for stop in [
+        ["daemon", "session-end", "--session", THREAD],
+        ["daemon", "reset", "--address", "desk:rx"],
+    ] {
+        let pending = run(THREAD, &setup, 0);
+        let id = pending["binding"].as_str().unwrap();
+        let mut start = confirm;
+        start[3] = id;
+        run(THREAD, &start, 0);
+        run(THREAD, &stop, 0);
+        assert_eq!(
+            run(THREAD, &["codex", "check", "--binding", id], 5)["result"],
+            "inactive"
+        );
+        assert_eq!(
+            run(THREAD, &["codex", "unbind", "--binding", id], 0)["phase"],
+            "disabled"
+        );
+    }
     let next = run(THREAD, &setup, 0);
     assert_ne!(next["binding"], binding);
     assert_eq!(run(THREAD, &check, 5)["result"], "inactive");
