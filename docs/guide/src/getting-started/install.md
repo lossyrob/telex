@@ -85,6 +85,12 @@ They do not opt you into `v0.3.0-rc.10`. The following commands require its
 published release assets; preparation/build-only artifacts are not installable
 through this public release path.
 
+**PostgreSQL with runtime-only roles:** RC10 raises the PostgreSQL setup
+revision. Have the schema owner run RC10's `telex init --backend <name>` before
+upgrading or installing RC10 on hosts that use runtime-only roles; until then,
+commands that open that store fail. See the
+[RC10 PostgreSQL warning](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0-rc.10.md).
+
 RC5 was not published. For an existing installation, use `telex upgrade --version v0.3.0-rc.10`.
 **When upgrading from published RC3, run that command twice.** RC3's immutable
 updater installs only the successor Telex on the first invocation. The second
