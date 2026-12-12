@@ -312,7 +312,9 @@ async fn application_client_schema_v3_operation_smoke() {
                 path: None,
                 url: Some(url.clone()),
                 auth: Some("password".into()),
-                password_env: None,
+                password_env: std::env::var_os("TELEX_PG_PASSWORD")
+                    .filter(|pw| !pw.is_empty())
+                    .map(|_| "TELEX_PG_PASSWORD".into()),
                 password_command: None,
                 schema: Some(schema.clone()),
                 entra_cred: None,
@@ -3362,11 +3364,20 @@ impl PgCmdOutput {
 
 impl PgProcessEnv {
     fn new(label: &str, config: &std::path::Path) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "telex-pg-process-{label}-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
+        // macOS TMPDIR plus a descriptive fixture name can exceed sockaddr_un.sun_path.
+        let base = std::env::var_os("TELEX_TEST_BASE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    PathBuf::from("/private/tmp")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    std::env::temp_dir()
+                }
+            });
+        let root = base.join(format!("pg-{label}-{}-{}", std::process::id(), now_ms()));
         let home = root.join("h");
         let run_dir = root.join("r");
         let state_dir = root.join("state");

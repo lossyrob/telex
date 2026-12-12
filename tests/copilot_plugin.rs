@@ -1089,6 +1089,10 @@ fn collect_skill_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             continue;
         }
         if path.is_dir() {
+            // Nested Git worktrees have their own canonical skill and plugin tree.
+            if path.join(".git").exists() || path.is_symlink() {
+                continue;
+            }
             collect_skill_files(&path, out);
         } else if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
             out.push(path);
