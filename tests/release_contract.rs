@@ -1010,28 +1010,42 @@ fn release_workflow_enforces_the_version_and_publish_guards() {
         "version guard must exit non-zero on mismatch"
     );
 
-    // verify-version and publish must both be gated to version tags, so a branch
-    // workflow_dispatch never publishes a branch-named release.
-    let tag_guard = "startsWith(github.ref, 'refs/tags/v')";
-    assert_eq!(
-        release.matches(tag_guard).count(),
-        2,
-        "exactly the verify-version and publish jobs must be gated with {tag_guard:?}"
-    );
-
-    // Both gates must also require a push event, so a workflow_dispatch pointed at a
-    // tag ref stays a build-only dry-run and never publishes.
-    assert_eq!(
-        release.matches("github.event_name == 'push'").count(),
-        2,
-        "verify-version and publish must also require github.event_name == 'push' \
-         so a workflow_dispatch on a tag ref cannot publish"
-    );
-
-    // Publication also depends on genuine old-binary PostgreSQL upgrade proof.
+    // The dispatch policy runs for every ref. Only tag pushes may check the
+    // tag, issue public attestations and upload release assets.
+    let guard = "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+    for (start, end) in [
+        (
+            "      - name: Compare tag to Cargo.toml version",
+            "  compile:",
+        ),
+        ("\n  attest:\n", "\n  publish:\n"),
+        ("\n  publish:\n", "    steps:"),
+    ] {
+        let section = release
+            .split_once(start)
+            .unwrap()
+            .1
+            .split_once(end)
+            .unwrap()
+            .0;
+        assert!(
+            section.contains(guard),
+            "missing tag push guard for {start}"
+        );
+    }
+    let (before, publish) = release.split_once("\n  publish:\n").unwrap();
+    assert!(publish.contains("needs: [verify-version, build, postgres-proof, attest]"));
+    assert!(publish.contains("needs.attest.outputs.inventory"));
+    assert!(!before.contains("contents: write"));
+    assert!(!publish.contains("id-token: write"));
+    assert_eq!(before.matches("id-token: write").count(), 2);
+    assert!(before.contains("environment: windows-signing"));
+    assert!(before.contains("environment: macos-signing"));
+    assert!(before.contains("needs.sign-windows.result =="));
+    assert!(before.contains("needs.sign-macos.result =="));
+    assert!(before.contains("artifact-ids:"));
     assert!(
-        release.contains("needs: [verify-version, build, postgres-proof]"),
-        "publish must depend on version verification, every native build, and PostgreSQL proof"
+        before.find("signing.py stage").unwrap() < before.find("tests/release_bundle.py").unwrap()
     );
 
     assert!(

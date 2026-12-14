@@ -5,27 +5,58 @@ on:
     tags:
       - v*
   workflow_dispatch:
+    inputs:
+      signing:
+        description: "Signing rehearsal on main only (never publishes)"
+        type: choice
+        options: [none, windows, macos, both]
+        default: none
 
-# No workflow-level write permission: only the publish job needs `contents: write`
-# (least privilege). build/verify-version run with the default read-only token.
+permissions:
+  contents: read
 
 jobs:
   verify-version:
-    name: Verify tag matches Cargo.toml version
-    # Guards the #1 predicted release incident: a vX.Y.Z tag shipping a binary that
-    # self-identifies as a different version (breaks upgrade tooling / the downstream
-    # release-upgrade node). Only runs on real tag pushes; a workflow_dispatch (even
-    # if pointed at a tag ref) is a build-only dry-run and never reaches publish.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    name: Select signing policy and check release source
     runs-on: ubuntu-latest
     outputs:
       prerelease: ${{ steps.version.outputs.prerelease }}
+      windows: ${{ steps.policy.outputs.windows }}
+      macos: ${{ steps.policy.outputs.macos }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require reviewed source for production identities
+        id: policy
+        env:
+          REQUEST: ${{ inputs.signing }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+            mode=both
+          else
+            mode="$REQUEST"
+            if [[ "$mode" != none && "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Signing rehearsals require main"
+              exit 1
+            fi
+          fi
+          case "$mode" in
+            both)    windows=true;  macos=true ;;
+            windows) windows=true;  macos=false ;;
+            macos)   windows=false; macos=true ;;
+            none)    windows=false; macos=false ;;
+            *) exit 1 ;;
+          esac
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
 
       - name: Compare tag to Cargo.toml version
         id: version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
@@ -47,15 +78,11 @@ jobs:
             *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
-  build:
-    name: Build ${{ matrix.target }}
-    permissions:
-      contents: read
+  compile:
+    name: Compile ${{ matrix.target }}
+    needs: verify-version
     runs-on: ${{ matrix.os }}
-    # Runs in parallel with verify-version (and on workflow_dispatch, where
-    # verify-version is skipped). A mismatched tag still cannot publish because the
-    # publish job needs verify-version to succeed; the only cost is a wasted build.
-    strategy:
+    strategy: &release-matrix
       fail-fast: false
       matrix:
         include:
@@ -77,12 +104,197 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/check-mac
         if: runner.os == 'macOS'
         with:
           label: ${{ matrix.os }}
+
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: stable
+          cache: false
+          target: ${{ matrix.target }}
+
+      - name: Install Linux TLS dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Build release binary
+        # Batteries-included published binary: all backends + Entra auth.
+        env:
+          TELEX_BUILD_ID: ${{ github.sha }}
+        run: cargo build --release --locked --target ${{ matrix.target }} --features entra
+
+      - name: Build matching Watcher and process guard
+        env:
+          TELEX_BUILD_ID: ${{ github.sha }}
+        run: >-
+          cargo build --release --locked --target ${{ matrix.target }}
+          -p telex-watcher --no-default-features --features sqlite,postgres,entra
+          --bin telex-watcher --bin watcher_process_guard
+
+      - name: Stage only the release executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir unsigned
+          cd "target/${{ matrix.target }}/release"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp telex.exe telex-watcher.exe ../../../unsigned/
+          else
+            cp telex telex-watcher watcher_process_guard ../../../unsigned/
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-windows:
+    needs: [verify-version, compile]
+    if: needs.verify-version.outputs.windows == 'true'
+    runs-on: windows-2025
+    environment: windows-signing
+    env:
+      PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      artifact: ${{ steps.payload.outputs.artifact-id }}
+      hashes: ${{ steps.verified.outputs.hashes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-*-pc-windows-msvc
+          path: inputs
+      - name: Constrain signing to the two shipped programs per architecture
+        run: |
+          if (-not $env:PROFILE_EKU) { throw "Configure the trusted profile EKU before signing" }
+          python .github/scripts/signing.py check windows
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          exclude-environment-credential: true
+          files: |
+            ${{ github.workspace }}\inputs\unsigned-x86_64-pc-windows-msvc\telex.exe
+            ${{ github.workspace }}\inputs\unsigned-x86_64-pc-windows-msvc\telex-watcher.exe
+            ${{ github.workspace }}\inputs\unsigned-aarch64-pc-windows-msvc\telex.exe
+            ${{ github.workspace }}\inputs\unsigned-aarch64-pc-windows-msvc\telex-watcher.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Require timestamped Authenticode signatures from our Public Trust profile
+        run: ./.github/scripts/verify-windows.ps1
+      - id: verified
+        run: python .github/scripts/signing.py record windows
+      - id: payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows
+          path: inputs/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-macos:
+    needs: [verify-version, compile]
+    if: needs.verify-version.outputs.macos == 'true'
+    runs-on: macos-26
+    environment: macos-signing
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.payload.outputs.artifact-id }}
+      hashes: ${{ steps.verified.outputs.hashes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-*-apple-darwin
+          path: inputs
+      - run: python3 .github/scripts/signing.py check macos
+      - name: Sign, verify, and notarize both Mac architectures
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash .github/scripts/sign-macos.sh
+      - id: verified
+        run: python3 .github/scripts/signing.py record macos
+      - id: payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-macos
+          path: inputs/
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Package and prove ${{ matrix.target }}
+    needs: [verify-version, compile, sign-windows, sign-macos]
+    # A skipped signer is only valid for an explicitly unsigned dispatch leg.
+    if: >-
+      !cancelled() && needs.verify-version.result == 'success' && needs.compile.result == 'success' &&
+      needs.sign-windows.result == (needs.verify-version.outputs.windows == 'true' && 'success' || 'skipped') &&
+      needs.sign-macos.result == (needs.verify-version.outputs.macos == 'true' && 'success' || 'skipped')
+    runs-on: ${{ matrix.os }}
+    strategy: *release-matrix
+    env:
+      SIGNED_HASHES: ${{ matrix.archive == 'zip' && needs.sign-windows.outputs.hashes || needs.sign-macos.outputs.hashes }}
+      SIGNED: ${{ (matrix.archive == 'zip' && needs.verify-version.outputs.windows == 'true') || (endsWith(matrix.target, '-apple-darwin') && needs.verify-version.outputs.macos == 'true') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-mac
+        if: runner.os == 'macOS'
+        with:
+          label: ${{ matrix.os }}
+      - name: Install Python for isolated release proof
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.SIGNED == 'true'
+        with:
+          artifact-ids: ${{ matrix.archive == 'zip' && needs.sign-windows.outputs.artifact || needs.sign-macos.outputs.artifact }}
+          merge-multiple: true
+          path: inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.SIGNED != 'true'
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: inputs/unsigned-${{ matrix.target }}
+      - name: Check signing receipts before executing binaries
+        run: python .github/scripts/signing.py stage ${{ matrix.target }}
+      - name: Restore the release toolchain for native proofs
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+          cache: false
 
       - name: Compute asset version
         id: ver
@@ -95,30 +307,6 @@ jobs:
           crate="$(awk '/^\[/{inpkg=0} /^\[package\]/{inpkg=1} inpkg && /^version[[:space:]]*=/{gsub(/["[:space:]]/,"",$0); sub(/^version=/,""); print; exit}' Cargo.toml)"
           test -n "$crate"
           echo "candidate_tag=v${crate}" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          target: ${{ matrix.target }}
-
-      - name: Install Linux TLS dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-
-      - name: Build release binary
-        # Batteries-included published binary: all backends + Entra auth.
-        env:
-          TELEX_BUILD_ID: ${{ github.sha }}
-        run: cargo build --release --target ${{ matrix.target }} --features entra
-
-      - name: Build matching Watcher and process guard
-        env:
-          TELEX_BUILD_ID: ${{ github.sha }}
-        run: >-
-          cargo build --release --locked --target ${{ matrix.target }}
-          -p telex-watcher --no-default-features --features sqlite,postgres,entra
-          --bin telex-watcher --bin watcher_process_guard
 
       - name: Verify release binary build identity
         shell: pwsh
@@ -159,11 +347,6 @@ jobs:
             binary = $metadata
           } | ConvertTo-Json -Depth 20 | Set-Content evidence/build.json -Encoding utf8
 
-      - name: Install Python for isolated release proof
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
       - name: Verify and record the complete same-build bundle
         shell: pwsh
         run: |
@@ -202,7 +385,9 @@ jobs:
           cp "target/${target}/release/watcher_process_guard" package/watcher_process_guard
           cp "target/${target}/release/bundle.json" package/bundle.json
           cp LICENSE package/LICENSE
-          tar -C package -czf "dist/${archive}" telex telex-watcher watcher_process_guard bundle.json LICENSE
+          # macOS tar can add AppleDouble ._ files for inherited extended attributes.
+          # Only the five named members belong in the verified release bundle.
+          COPYFILE_DISABLE=1 tar -C package -czf "dist/${archive}" telex telex-watcher watcher_process_guard bundle.json LICENSE
           ( cd dist && shasum -a 256 "${archive}" > "${archive}.sha256" )
 
       - name: Prove genuine v0.1.2 upgrade and fresh installation
@@ -249,7 +434,7 @@ jobs:
 
       - name: Install Node for Windows bridge proof
         if: runner.os == 'Windows'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -266,7 +451,7 @@ jobs:
 
       - name: Checkout genuine source-built Watcher bootstrap baseline
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 7036e7103aae4416cf0a0e2030175dc901ece893
           path: watcher-baseline-source
@@ -301,14 +486,14 @@ jobs:
 
       - name: Upload native release evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-evidence-${{ matrix.target }}
           path: evidence/
           if-no-files-found: error
 
       - name: Upload archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: telex-${{ steps.ver.outputs.v }}-${{ matrix.target }}
           path: dist/telex-${{ steps.ver.outputs.v }}-${{ matrix.target }}.${{ matrix.archive }}*
@@ -319,6 +504,7 @@ jobs:
     permissions:
       contents: read
     needs: build
+    if: "!cancelled() && needs.build.result == 'success'"
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -333,11 +519,11 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: telex-*-x86_64-unknown-linux-gnu
           path: dist
@@ -356,15 +542,51 @@ jobs:
             --disposable-postgres --report evidence/postgres-release-proof.json
       - name: Upload PostgreSQL release evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-evidence-postgres
           path: evidence/
           if-no-files-found: error
 
+  attest:
+    name: Attest the five verified release archives
+    needs: [verify-version, build, postgres-proof]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      inventory: ${{ steps.check.outputs.inventory }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: telex-*
+          merge-multiple: true
+      - id: check
+        name: Check the exact archive and checksum inventory
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test "$(find . -mindepth 1 | wc -l)" -eq 10
+          for suffix in {x86_64,aarch64}-pc-windows-msvc.zip {x86_64,aarch64}-apple-darwin.tar.gz x86_64-unknown-linux-gnu.tar.gz; do
+            asset="telex-$GITHUB_REF_NAME-$suffix"
+            test -s "$asset"
+            test "$(cat "$asset.sha256")" = "$(sha256sum "$asset")"
+          done
+          echo "inventory=$(sha256sum * | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.tar.gz
+          create-storage-record: false
+
   publish:
     name: Publish GitHub Release
-    needs: [verify-version, build, postgres-proof]
+    needs: [verify-version, build, postgres-proof, attest]
     runs-on: ubuntu-latest
     # Only this job needs write access to create the release (least privilege).
     permissions:
@@ -377,24 +599,33 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout exact release source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: telex-*
           merge-multiple: true
 
+      - name: Require the exact bytes used for attestation
+        working-directory: dist
+        env:
+          INVENTORY: ${{ needs.attest.outputs.inventory }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum * | sha256sum | cut -d' ' -f1)" = "$INVENTORY"
+
       - name: Download native verification receipts
         if: needs.verify-version.outputs.prerelease == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: native-evidence
           pattern: release-evidence-*
@@ -475,7 +706,7 @@ jobs:
 
       - name: Retain the prepublication draft verification
         if: always() && needs.verify-version.outputs.prerelease == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draft-verification-${{ github.ref_name }}
           path: evidence/draft-verification.json
