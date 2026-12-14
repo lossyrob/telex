@@ -148,6 +148,14 @@ class SigningTest(unittest.TestCase):
                 self.assertEqual(archive.extractfile(name).read(), name.encode())
 
     def test_dispatch_policy_and_source_gate(self):
+        bash = "bash"
+        if os.name == "nt":
+            # System32's bash.exe can be the WSL launcher. Use Git for Windows
+            # so the shell receives the same environment as the Python test.
+            git = shutil.which("git")
+            self.assertIsNotNone(git)
+            bash = Path(git).resolve().parents[1] / "bin" / "bash.exe"
+            self.assertTrue(bash.is_file(), bash)
         policy = script("Require reviewed source for production identities")
         output = self.root / "out"
         for event, ref, mode, ancestor, expected in (
@@ -165,14 +173,15 @@ class SigningTest(unittest.TestCase):
                 output.unlink(missing_ok=True)
                 env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=f"refs/{ref}",
                            GITHUB_SHA="deadbeef", REQUEST=mode, ANCESTOR=ancestor,
-                           GITHUB_OUTPUT=output.as_posix())
-                result = subprocess.run(["bash", "-c", 'git() { return "$ANCESTOR"; }\n' + policy],
-                                        cwd=self.root, env=env, capture_output=True)
+                           GITHUB_OUTPUT=output.name)
+                result = subprocess.run([bash, "-s"], cwd=self.root, env=env,
+                                        input=('git() { return "$ANCESTOR"; }\n' + policy).encode(),
+                                        capture_output=True)
                 if expected is None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
                 else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                     self.assertEqual(output.read_text().splitlines(),
                                      ["windows=" + expected[0], "macos=" + expected[1]])
 
