@@ -35,6 +35,10 @@ def unpack(archive, target, source_sha, directory):
                     "duplicate or non-regular archive members")
             contents = {name: package.extractfile(name).read() for name in names}
     record = release_bundle.verify(contents, target, source_sha)
+    if os.environ.get("SIGNED") == "true":
+        signed = json.loads(os.environ["SIGNED_HASHES"])[target]
+        require({row["name"]: row["sha256"] for row in record["members"]} == signed,
+                "packaged bytes differ from verified signing receipt")
     directory.mkdir()
     for name, data in contents.items():
         path = directory / name
@@ -91,6 +95,8 @@ def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted)
     root = Path(env["TELEX_INSTALL_ROOT"])
     entrypoint = root / "bin" / candidate.name
     installed, watcher = verify_installed(fixture, entrypoint, env, bundle)
+    require(digest(entrypoint.read_bytes()) == digest(installed.read_bytes()),
+            "fresh launcher differs from verified installed CLI")
     report["proofs"].append({"scenario": "fresh-bundle-install",
                              "selected": selected(fixture, entrypoint, env)})
     fixture.telex(installed, env, "init")

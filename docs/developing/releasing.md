@@ -13,32 +13,31 @@ page cannot silently drift from them:
 
 Pushing a `v*` tag triggers `release.yml`, which:
 
-1. Verifies the tag matches the `Cargo.toml` version (fails fast on mismatch).
+1. Checks that the commit is on `main` and the tag matches `Cargo.toml`.
 2. Builds batteries-included Telex and Watcher (`entra`) for every target in
    the build matrix, plus the same-source process guard on Unix.
-3. Packages each complete bundle as `telex-<tag>-<target>.{zip,tar.gz}` with
+3. Requires both [signing approvals](release-signing.md). Dedicated jobs sign
+   Windows and Mac executables. Native runners check the signed hashes before
+   running those executables and building manifests.
+4. Packages each complete bundle as `telex-<tag>-<target>.{zip,tar.gz}` with
    `LICENSE`, exact-name/hash/build `bundle.json`, and a sibling `<asset>.sha256`
    checksum. `tests/release_bundle.py` probes the actual executables' build IDs.
-4. After **all** matrix legs succeed, a single `publish` job verifies that every
-   archive has a paired `.sha256` sidecar (so the fail-closed in-binary
-   `telex upgrade` never meets a sidecar-less release), then creates the GitHub
-   draft and uploads every asset. For prereleases it then downloads all uploaded
-   draft bytes through the authenticated asset API, checks them against the exact
-   native archive/payload/source receipts, and retains the verification artifact
-   **before** publishing that draft. The separate Linux/PostgreSQL proof must
-   also pass before publication. The stable publication policy is unchanged.
+5. After all native and PostgreSQL proofs pass, GitHub attests all five final
+   archives. The `publish` job checks the five archives and their five checksum
+   files against the inventory from the attestation job. For prereleases it
+   uploads a draft, downloads the uploaded bytes through the authenticated
+   asset API and checks them against the native archive, payload and source
+   receipts before publishing. Stable releases keep the direct upload policy.
 
 The build matrix (the supported targets), the archive grammar, and the checksum
 format are defined in `release.yml` and asserted by `tests/release_contract.rs` —
 consult those rather than a copy here.
 
-`workflow_dispatch` runs the same build matrix **without publishing** (the
-`verify-version` and `publish` jobs require a `refs/tags/v*` **push**, so a manual
-dispatch never publishes -- even if pointed at a tag ref). Asset names are derived
-from a slash-sanitized ref, so a dispatch works against any pushed branch, including
-`release/vX.Y.Z`. Use it to validate builds before tagging. These branch-named
-archives are not published release assets, even when the binary's package
-version is a release candidate.
+`workflow_dispatch` runs the same build matrix without publishing, even on a
+tag ref. Only a version tag push triggers the tag comparison, attestation and
+publication. Dispatch defaults to unsigned. Use any pushed branch, including
+`release/vX.Y.Z`, to validate an unsigned build. Signed rehearsals require
+`main`. Dispatch artifact names replace slashes in the ref with hyphens.
 
 ## Supported platforms
 
@@ -249,9 +248,8 @@ Run through this before pushing a tag:
       `workflow_dispatch` runs against a **pushed ref**, so push the release commit
       to `main` (or a `release/vX.Y.Z` branch) first, then dispatch against it. A
       dispatch run exercises **build + package + checksum + native/Watcher/PostgreSQL
-      proofs + upload**, without publication — the
-      `verify-version` and `publish` jobs are tag-gated and run only on the real
-      `git push origin vX.Y.Z`, so nothing is published by a dispatch run.
+      proofs + upload**, without publication. Before tagging, also complete a
+      [signed rehearsal](release-signing.md) on the reviewed commit on `main`.
 - [ ] Prepare release notes (see below); skim `git log --oneline` for the range
       since the last tag. If `SCHEMA_SETUP_REVISION` (`src/backend/postgres.rs`)
       changed, say that Postgres owners must run the new `telex init` before
