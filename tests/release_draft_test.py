@@ -25,7 +25,7 @@ class FixtureGitHub:
             for index, (name, row) in enumerate(assets.items(), 1)
         ]
         self.release = {"id": args.release_id, "tag_name": args.tag, "draft": True,
-                        "prerelease": True, "body": "Required cautions\n\nGenerated notes",
+                        "prerelease": True, "body": draft.release_notes.render(args, draft.ROOT) + "\nGenerated notes",
                         "updated_at": "2026-11-30T00:00:00Z", "html_url": "https://example.invalid/release"}
         self.latest = {"id": 21, "tag_name": args.stable_tag, "draft": False, "prerelease": False}
         self.tag_sha = args.source_sha
@@ -115,7 +115,8 @@ class DraftTests(unittest.TestCase):
         name = f"telex-{self.args.tag}-{target}" + (".zip" if "windows" in target else ".tar.gz")
         archive = self.args.dist / name
         members = {"telex.exe" if "windows" in target else "telex": self.binary, "LICENSE": b"license"}
-        members["telex-watcher.exe" if "windows" in target else "telex-watcher"] = b"watcher"
+        watcher = b"watcher " + target.encode()
+        members["telex-watcher.exe" if "windows" in target else "telex-watcher"] = watcher
         if "windows" not in target:
             members["watcher_process_guard"] = b"guard"
         bundle = draft.release_bundle.manifest(members, target, self.args.source_sha)
@@ -163,7 +164,7 @@ class DraftTests(unittest.TestCase):
                         "record": {"configRoot": "fixture/home", "installRoot": "fixture/install",
                                    "telexExecutable": "fixture/install/versions/candidate/telex.exe",
                                    "telexBuildId": self.args.source_sha,
-                                   "watcherSha256": draft.sha(b"watcher"),
+                                   "watcherSha256": draft.sha(watcher),
                                    "verificationToolSha256": draft.sha(b"fixture bootstrap")}}},
         })
         if "windows" in target:
@@ -196,11 +197,77 @@ class DraftTests(unittest.TestCase):
                 "fresh_install": {"event": {"status": "accepted"}},
                 "artifacts": {"archive_sha256": draft.sha(archive.read_bytes()),
                               "archive_telex_sha256": draft.sha(self.binary),
-                              "archive_watcher_sha256": draft.sha(b"watcher")},
+                              "archive_watcher_sha256": draft.sha(watcher)},
             })
 
     def verify(self):
         return draft.verify(self.client, self.args, "b" * 40, self.assets, self.receipts)
+
+    def test_stable_and_prerelease_notes_identify_each_windows_executable(self):
+        targets = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
+        for tag in (self.args.tag, "v0.3.0+build-1"):
+            with self.subTest(tag=tag):
+                self.args.tag = tag
+                for target in targets:
+                    self.native(target)
+                notes = draft.release_notes.render(self.args, self.root)
+                self.assertEqual(notes.startswith("Required cautions\n\n"), "-rc." in tag)
+                self.assertIn(f"`{tag}`", notes)
+                self.assertIn(f"`{self.args.source_sha}`", notes)
+                self.assertEqual([line for line in notes.splitlines() if line.startswith("| `")], [
+                    f"| `{target}` | `{name}` | `{draft.sha(data)}` |"
+                    for target in targets
+                    for name, data in (("telex.exe", self.binary),
+                                       ("telex-watcher.exe", b"watcher " + target.encode()))
+                ])
+
+    def test_notes_refuse_missing_or_mislabelled_windows_archives(self):
+        target = draft.TARGETS[1]
+        path = self.args.dist / f"telex-{self.args.tag}-{target}.zip"
+        receipt = self.args.evidence / f"release-evidence-{target}" / "release-proof.json"
+        self.json(receipt, {**self.proof(target), "target": draft.TARGETS[0]})
+        with self.assertRaisesRegex(RuntimeError, "native proof identity"):
+            draft.release_notes.render(self.args, self.root)
+        self.json(receipt, self.proof(target))
+        path.with_suffix(".zip.sha256").write_text("0" * 64 + "  " + path.name, encoding="ascii")
+        with self.assertRaisesRegex(RuntimeError, "checksum sidecar"):
+            draft.release_notes.render(self.args, self.root)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            draft.release_notes.render(self.args, self.root)
+
+    def test_matching_archive_receipts_cannot_hide_stale_bundle_or_duplicate_member(self):
+        target = draft.TARGETS[0]
+        path = self.args.dist / f"telex-{self.args.tag}-{target}.zip"
+        original = draft.release_notes.windows_contents(path.read_bytes(), target)
+        for change in ("hash", "build", "duplicate"):
+            with self.subTest(change=change):
+                members = original.copy()
+                if change == "hash":
+                    members["telex-watcher.exe"] = b"changed"
+                elif change == "build":
+                    members["bundle.json"] = json.dumps(
+                        draft.release_bundle.manifest(members, target, "c" * 40)).encode()
+                with zipfile.ZipFile(path, "w") as package:
+                    for name, data in members.items():
+                        package.writestr(name, data)
+                    if change == "duplicate":
+                        with self.assertWarns(UserWarning):
+                            package.writestr("telex.exe", self.binary)
+                path.with_suffix(".zip.sha256").write_text(
+                    draft.sha(path.read_bytes()) + "  " + path.name, encoding="ascii")
+                self.json(f"native-evidence/release-evidence-{target}/release-proof.json", self.proof(target))
+                with self.assertRaisesRegex(RuntimeError, "bundle member|duplicate archive"):
+                    draft.release_notes.render(self.args, self.root)
+
+    def test_cautions_alone_or_a_wrong_executable_hash_cannot_pass_draft_verification(self):
+        body = self.client.release["body"]
+        wrong_hash = body.replace(draft.sha(self.binary), "0" * 64)
+        for altered in ("Required cautions\n\nGenerated notes", wrong_hash, wrong_hash + "\n" + body):
+            self.client.release["body"] = altered
+            with self.assertRaisesRegex(RuntimeError, "Windows hashes"):
+                self.verify()
+            self.assertEqual(self.client.patches, [])
 
     def test_downloads_all_ten_then_finalizes_only_the_verified_draft(self):
         report = self.verify()
@@ -269,7 +336,7 @@ class DraftTests(unittest.TestCase):
         self.client.release["body"] += "\nconcurrent edit"
         with self.assertRaisesRegex(RuntimeError, "changed after verification"):
             draft.finalize(self.client, self.args, "b" * 40)
-        self.client.release["body"] = "Required cautions\n\nGenerated notes"
+        self.client.release["body"] = draft.release_notes.render(self.args, self.root) + "\nGenerated notes"
         (self.args.dist / next(iter(self.assets))).write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "local artifact changed"):
             draft.finalize(self.client, self.args, "b" * 40)

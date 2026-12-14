@@ -7,8 +7,8 @@ import re
 import subprocess
 import tarfile
 import tomllib
-import zipfile
 import release_bundle
+import release_notes
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = release_bundle.TARGETS
@@ -137,18 +137,11 @@ def local_manifest(args, tree):
         name = f"telex-{args.tag}-{target}.{extension}"
         archive, sidecar = args.dist / name, args.dist / (name + ".sha256")
         archive_bytes, sidecar_bytes = archive.read_bytes(), sidecar.read_bytes()
-        require(sidecar_bytes.decode("utf-8-sig").split() == [sha(archive_bytes), name],
-                "checksum sidecar does not match archive bytes/name")
-        require(proof["candidate"]["sha256"] == sha(archive_bytes) and
-                proof["candidate"]["sidecar_sha256"] == sha(sidecar_bytes) and
-                proof["candidate"]["served_alias"] == name, "archive/native proof mismatch")
-        members = {*release_bundle.member_names(target), "bundle.json", "LICENSE"}
+        release_notes.verify_archive(name, archive_bytes, sidecar_bytes, proof)
         if extension == "zip":
-            with zipfile.ZipFile(archive) as package:
-                require(len(package.namelist()) == len(members) and set(package.namelist()) == members,
-                        "unexpected or duplicate archive members")
-                contents = {name: package.read(name) for name in members}
+            contents = release_notes.windows_contents(archive_bytes, target)
         else:
+            members = {*release_bundle.member_names(target), "bundle.json", "LICENSE"}
             with tarfile.open(archive, "r:gz") as package:
                 require(len(package.getmembers()) == len(members) and set(package.getnames()) == members
                         and all(row.isfile() for row in package.getmembers()), "unsafe archive members")
@@ -254,7 +247,7 @@ def remote_state(client, args, assets, notes):
     require(release["id"] == args.release_id and release["tag_name"] == args.tag
             and release["draft"] is True and release["prerelease"] is True,
             "release is not the expected unpublished prerelease draft")
-    require(notes.strip() in release["body"], "release cautions absent from draft")
+    require(release["body"].startswith(notes.rstrip()), "release cautions or Windows hashes missing or changed")
     rows = client.request(f"releases/{args.release_id}/assets?per_page=100")
     require(len(rows) == len(assets) and {row["name"] for row in rows} == set(assets),
             "uploaded draft has missing, extra or duplicate assets")
@@ -275,7 +268,7 @@ def remote_state(client, args, assets, notes):
 
 
 def verify(client, args, tree, assets, receipts):
-    notes = (ROOT / "docs/releases" / (args.tag + ".md")).read_text(encoding="utf-8")
+    notes = release_notes.render(args, ROOT)
     state = remote_state(client, args, assets, notes)
     for name, row in state["assets"].items():
         downloaded = client.request(f"releases/assets/{row['id']}", binary=True)
@@ -297,7 +290,7 @@ def finalize(client, args, tree):
     assets = report["state"]["assets"]
     for name, row in assets.items():
         require(sha((args.dist / name).read_bytes()) == row["sha256"], "local artifact changed after verification")
-    notes = (ROOT / "docs/releases" / (args.tag + ".md")).read_text(encoding="utf-8")
+    notes = release_notes.render(args, ROOT)
     require(remote_state(client, args, assets, notes) == report["state"],
             "draft/source/Latest changed after verification; refusing publication")
     published = client.request(f"releases/{args.release_id}", payload={

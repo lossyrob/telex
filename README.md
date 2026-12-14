@@ -47,6 +47,9 @@ curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/main/install.sh | sh
 
 **Windows (PowerShell):**
 
+If Microsoft Defender flags Telex, **keep the file quarantined**. Follow the
+[Defender response guide](SECURITY.md#windows-defender-alerts) instead of reinstalling.
+
 ```powershell
 irm https://raw.githubusercontent.com/lossyrob/telex/main/install.ps1 | iex
 ```
