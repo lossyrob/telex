@@ -385,7 +385,9 @@ jobs:
           cp "target/${target}/release/watcher_process_guard" package/watcher_process_guard
           cp "target/${target}/release/bundle.json" package/bundle.json
           cp LICENSE package/LICENSE
-          tar -C package -czf "dist/${archive}" telex telex-watcher watcher_process_guard bundle.json LICENSE
+          # macOS tar can add AppleDouble ._ files for inherited extended attributes.
+          # Only the five named members belong in the verified release bundle.
+          COPYFILE_DISABLE=1 tar -C package -czf "dist/${archive}" telex telex-watcher watcher_process_guard bundle.json LICENSE
           ( cd dist && shasum -a 256 "${archive}" > "${archive}.sha256" )
 
       - name: Prove genuine v0.1.2 upgrade and fresh installation

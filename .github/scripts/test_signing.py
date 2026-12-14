@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -123,6 +125,27 @@ class SigningTest(unittest.TestCase):
         self.assertNotEqual(run(publish), 0)
         archive.unlink()
         self.assertNotEqual(run(check), 0)
+
+    @unittest.skipIf(os.name == "nt", "Unix packaging")
+    def test_unix_archive_has_only_the_five_release_members(self):
+        target = "aarch64-apple-darwin"
+        release = self.root / "target" / target / "release"
+        release.mkdir(parents=True)
+        names = [*signing.members(target), "bundle.json", "LICENSE"]
+        for name in names:
+            path = (self.root if name == "LICENSE" else release) / name
+            path.write_bytes(name.encode())
+            if sys.platform == "darwin":
+                subprocess.run(["xattr", "-w", "com.telex.test", "metadata", path], check=True)
+        package = script("Package Unix binary").replace("${{ matrix.target }}", target)
+        package = package.replace("${{ steps.ver.outputs.v }}", "v1")
+        env = os.environ.copy()
+        env.pop("COPYFILE_DISABLE", None)
+        subprocess.run(["bash", "-c", package], cwd=self.root, env=env, check=True)
+        with tarfile.open(self.root / "dist" / f"telex-v1-{target}.tar.gz") as archive:
+            self.assertCountEqual(archive.getnames(), names)
+            for name in names:
+                self.assertEqual(archive.extractfile(name).read(), name.encode())
 
     def test_dispatch_policy_and_source_gate(self):
         policy = script("Require reviewed source for production identities")

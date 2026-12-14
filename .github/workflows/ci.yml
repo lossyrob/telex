@@ -766,6 +766,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Test release packaging with macOS extended attributes
+        run: python3 -B .github/scripts/test_signing.py SigningTest.test_unix_archive_has_only_the_five_release_members
+
       - name: Record host and isolate runtime state
         run: |
           echo "source: $(git rev-parse HEAD)"
