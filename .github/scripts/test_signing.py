@@ -1,0 +1,190 @@
+"""Offline signing tests. Do not need GitHub, signing keys, or native signing tools."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+import unittest
+
+import signing
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "release.yml"
+
+
+def script(name):
+    block = WORKFLOW.read_text().split(f"name: {name}\n", 1)[1]
+    lines = block.split("        run: |\n", 1)[1].splitlines()
+    end = next(i for i, line in enumerate(lines) if line.strip() and not line.startswith("          "))
+    return textwrap.dedent("\n".join(lines[:end]))
+
+
+def fixture(root, platform):
+    windows = platform == "windows"
+    for arch in ("x86_64", "aarch64"):
+        target = arch + ("-pc-windows-msvc" if windows else "-apple-darwin")
+        directory = root / f"unsigned-{target}"
+        directory.mkdir(parents=True)
+        if windows:
+            header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0"
+            header += b"\x64\x86" if arch == "x86_64" else b"\x64\xaa"
+        else:
+            header = b"\xcf\xfa\xed\xfe" + (b"\x07" if arch == "x86_64" else b"\x0c") + b"\0\0\x01"
+        for name in signing.members(target):
+            (directory / name).write_bytes(header + name.encode())
+
+
+class SigningTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.inputs = self.root / "inputs"
+        self.dest = self.root / "stage"
+
+    def test_signing_receipts_bind_both_architectures_and_every_program(self):
+        for platform, count in (("windows", 2), ("macos", 3)):
+            root = self.inputs / platform
+            fixture(root, platform)
+            receipt = signing.inspect_inputs(root, platform)
+            self.assertEqual(len(receipt), 2)
+            for target, expected in receipt.items():
+                self.assertEqual(len(expected), count)
+                dest = self.dest / target
+                signing.stage(root, target, dest, "true", json.dumps(receipt), "push")
+                self.assertEqual(signing.payload(dest, target), expected)
+
+    def test_missing_extra_and_mislabelled_inputs(self):
+        fixture(self.inputs, "windows")
+        x64 = self.inputs / "unsigned-x86_64-pc-windows-msvc"
+        guard = x64 / "watcher_process_guard.exe"
+        guard.write_bytes(b"not for distribution")
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            signing.inspect_inputs(self.inputs, "windows")
+        guard.unlink()
+        exe = x64 / "telex.exe"
+        exe.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            signing.inspect_inputs(self.inputs, "windows")
+        exe.write_bytes((self.inputs / "unsigned-aarch64-pc-windows-msvc" / "telex.exe").read_bytes())
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            signing.inspect_inputs(self.inputs, "windows")
+
+    def test_tampering_after_signing_does_not_stage_any_files(self):
+        fixture(self.inputs, "macos")
+        receipt = signing.inspect_inputs(self.inputs, "macos")
+        target = "aarch64-apple-darwin"
+        file = self.inputs / f"unsigned-{target}" / "watcher_process_guard"
+        file.write_bytes(file.read_bytes() + b"tampered")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            signing.stage(self.inputs, target, self.dest, "true", json.dumps(receipt), "push")
+        self.assertFalse(self.dest.exists())
+
+    def test_only_dispatch_can_stage_unsigned_windows_or_mac(self):
+        fixture(self.inputs, "windows")
+        target = "x86_64-pc-windows-msvc"
+        with self.assertRaisesRegex(ValueError, "unsigned production"):
+            signing.stage(self.inputs, target, self.dest, "false", None, "push")
+        with self.assertRaisesRegex(ValueError, "missing signing policy"):
+            signing.stage(self.inputs, target, self.dest, "", None, "push")
+        signing.stage(self.inputs, target, self.dest, "false", None, "workflow_dispatch")
+
+    @unittest.skipUnless(shutil.which("sha256sum") and os.name != "nt", "Linux publication gate")
+    def test_attestation_inventory(self):
+        check = script("Check the exact archive and checksum inventory")
+        publish = script("Require the exact bytes used for attestation")
+        dist = self.root / "dist"
+        dist.mkdir()
+        output = self.root / "out"
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REF_NAME="v0.5.0-rc.1")
+
+        def run(command):
+            return subprocess.run(["bash", "-c", command], cwd=dist, env=env,
+                                  capture_output=True, text=True).returncode
+
+        for suffix in ("x86_64-pc-windows-msvc.zip", "aarch64-pc-windows-msvc.zip",
+                       "x86_64-apple-darwin.tar.gz", "aarch64-apple-darwin.tar.gz",
+                       "x86_64-unknown-linux-gnu.tar.gz"):
+            archive = dist / f"telex-{env['GITHUB_REF_NAME']}-{suffix}"
+            archive.write_bytes(suffix.encode())
+            sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            checksum = dist / (archive.name + ".sha256")
+            checksum.write_text(f"{sha}  {archive.name}")
+        self.assertEqual(run(check), 0)
+        env["INVENTORY"] = output.read_text().strip().split("=")[1]
+        self.assertEqual(run(publish), 0)
+        archive.write_bytes(b"different")
+        self.assertNotEqual(run(check), 0)
+        checksum.write_text(f"{hashlib.sha256(b'different').hexdigest()}  {archive.name}")
+        self.assertNotEqual(run(publish), 0)
+        archive.unlink()
+        self.assertNotEqual(run(check), 0)
+
+    @unittest.skipIf(os.name == "nt", "Unix packaging")
+    def test_unix_archive_has_only_the_five_release_members(self):
+        target = "aarch64-apple-darwin"
+        release = self.root / "target" / target / "release"
+        release.mkdir(parents=True)
+        names = [*signing.members(target), "bundle.json", "LICENSE"]
+        for name in names:
+            path = (self.root if name == "LICENSE" else release) / name
+            path.write_bytes(name.encode())
+            if sys.platform == "darwin":
+                subprocess.run(["xattr", "-w", "com.telex.test", "metadata", path], check=True)
+        package = script("Package Unix binary").replace("${{ matrix.target }}", target)
+        package = package.replace("${{ steps.ver.outputs.v }}", "v1")
+        env = os.environ.copy()
+        env.pop("COPYFILE_DISABLE", None)
+        subprocess.run(["bash", "-c", package], cwd=self.root, env=env, check=True)
+        with tarfile.open(self.root / "dist" / f"telex-v1-{target}.tar.gz") as archive:
+            self.assertCountEqual(archive.getnames(), names)
+            for name in names:
+                self.assertEqual(archive.extractfile(name).read(), name.encode())
+
+    def test_dispatch_policy_and_source_gate(self):
+        bash = "bash"
+        if os.name == "nt":
+            # System32's bash.exe can be the WSL launcher. Use Git for Windows
+            # so the shell receives the same environment as the Python test.
+            git = shutil.which("git")
+            self.assertIsNotNone(git)
+            bash = Path(git).resolve().parents[1] / "bin" / "bash.exe"
+            self.assertTrue(bash.is_file(), bash)
+        policy = script("Require reviewed source for production identities")
+        output = self.root / "out"
+        for event, ref, mode, ancestor, expected in (
+            ("push", "tags/v1", "none", "0", ("true", "true")),
+            ("push", "tags/v1", "both", "1", None),
+            ("workflow_dispatch", "heads/feature", "none", "0", ("false", "false")),
+            ("workflow_dispatch", "heads/feature", "both", "0", None),
+            ("workflow_dispatch", "tags/v1", "windows", "0", None),
+            ("workflow_dispatch", "heads/main", "both", "0", ("true", "true")),
+            ("workflow_dispatch", "heads/main", "windows", "0", ("true", "false")),
+            ("workflow_dispatch", "heads/main", "macos", "0", ("false", "true")),
+            ("workflow_dispatch", "heads/main", "other", "0", None),
+        ):
+            with self.subTest(event=event, ref=ref, mode=mode, ancestor=ancestor):
+                output.unlink(missing_ok=True)
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=f"refs/{ref}",
+                           GITHUB_SHA="deadbeef", REQUEST=mode, ANCESTOR=ancestor,
+                           GITHUB_OUTPUT=output.name)
+                result = subprocess.run([bash, "-s"], cwd=self.root, env=env,
+                                        input=('git() { return "$ANCESTOR"; }\n' + policy).encode(),
+                                        capture_output=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                    self.assertEqual(output.read_text().splitlines(),
+                                     ["windows=" + expected[0], "macos=" + expected[1]])
+
+
+if __name__ == "__main__":
+    unittest.main()

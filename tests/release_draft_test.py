@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -10,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
+
+import bundled_install
 
 spec = importlib.util.spec_from_file_location("release_draft", Path(__file__).with_name("release_draft.py"))
 draft = importlib.util.module_from_spec(spec)
@@ -111,11 +114,11 @@ class DraftTests(unittest.TestCase):
                           "served_alias": name, "binary_sha256": draft.sha(self.binary)},
         }
 
-    def native(self, target):
+    def native(self, target, watcher_signature=b""):
         name = f"telex-{self.args.tag}-{target}" + (".zip" if "windows" in target else ".tar.gz")
         archive = self.args.dist / name
         members = {"telex.exe" if "windows" in target else "telex": self.binary, "LICENSE": b"license"}
-        watcher = b"watcher " + target.encode()
+        watcher = b"watcher " + target.encode() + watcher_signature
         members["telex-watcher.exe" if "windows" in target else "telex-watcher"] = watcher
         if "windows" not in target:
             members["watcher_process_guard"] = b"guard"
@@ -235,6 +238,33 @@ class DraftTests(unittest.TestCase):
         path.unlink()
         with self.assertRaises(FileNotFoundError):
             draft.release_notes.render(self.args, self.root)
+
+    def test_notes_use_only_post_signing_bytes_and_require_the_matching_install_proof(self):
+        # Simulate signing by changing both payloads, without a key or a live provider.
+        signature = b" fixture signature"
+        unsigned_cli = self.binary
+        self.binary += signature
+        for target in draft.TARGETS[:2]:
+            self.native(target, watcher_signature=signature)
+            archive = self.args.dist / f"telex-{self.args.tag}-{target}.zip"
+            receipt = self.args.evidence / f"release-evidence-{target}" / "bundled-install-proof.json"
+            proof = draft.load(receipt)
+            unsigned = {"telex.exe": unsigned_cli, "telex-watcher.exe": b"watcher " + target.encode()}
+            signed = {name: draft.sha(data + signature) for name, data in unsigned.items()}
+            with patch.dict(os.environ, SIGNED="true", SIGNED_HASHES=json.dumps({target: signed})):
+                verified = bundled_install.unpack(archive, target, self.args.source_sha, self.root / target)
+            self.assertEqual(verified, proof["candidate"]["bundle"])
+            notes = draft.release_notes.render(self.args, self.root)
+            for name, checksum in signed.items():
+                self.assertIn(f"| `{target}` | `{name}` | `{checksum}` |", notes)
+                self.assertNotIn(f"| `{target}` | `{name}` | `{draft.sha(unsigned[name])}` |", notes)
+
+            proof["candidate"]["bundle"] = draft.release_bundle.manifest(unsigned, target, self.args.source_sha)
+            self.json(receipt, proof)
+            with self.assertRaisesRegex(RuntimeError, "native install receipt mismatch"):
+                draft.release_notes.render(self.args, self.root)
+            proof["candidate"]["bundle"] = verified
+            self.json(receipt, proof)
 
     def test_matching_archive_receipts_cannot_hide_stale_bundle_or_duplicate_member(self):
         target = draft.TARGETS[0]

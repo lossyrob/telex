@@ -18,6 +18,15 @@ def verify_archive(name, archive, sidecar, proof):
             and candidate["served_alias"] == name, "archive/native proof mismatch")
 
 
+def verify_install_receipt(receipt, target, source_sha, candidate, bundle):
+    # On tagged Windows builds, bundled_install checks the ZIP against the signer receipt.
+    installed = receipt["candidate"]
+    require(receipt["status"] == "passed" and receipt["source_sha"] == source_sha
+            and receipt["target"] == target and installed["sha256"] == candidate["sha256"]
+            and installed["sidecar_sha256"] == candidate["sidecar_sha256"]
+            and installed["bundle"] == bundle, "same-build bundle/native install receipt mismatch")
+
+
 def windows_contents(archive, target):
     members = {*release_bundle.member_names(target), "bundle.json", "LICENSE"}
     with zipfile.ZipFile(io.BytesIO(archive)) as package:
@@ -42,14 +51,16 @@ def render(args, root):
             continue
         path = args.dist / f"telex-{args.tag}-{target}.zip"
         archive = path.read_bytes()
-        receipt = args.evidence / f"release-evidence-{target}" / "release-proof.json"
-        proof = json.loads(receipt.read_text(encoding="utf-8-sig"))
+        directory = args.evidence / f"release-evidence-{target}"
+        proof = json.loads((directory / "release-proof.json").read_text(encoding="utf-8-sig"))
         # bundle.json records the build but not the architecture.
         require(proof["status"] == "passed" and proof["target"] == target
                 and proof["source_sha"] == args.source_sha and proof["candidate_tag"] == args.tag,
                 "Windows native proof identity mismatch")
         verify_archive(path.name, archive, path.with_suffix(".zip.sha256").read_bytes(), proof)
         bundle = release_bundle.verify(windows_contents(archive, target), target, args.source_sha)
+        installed = json.loads((directory / "bundled-install-proof.json").read_text(encoding="utf-8-sig"))
+        verify_install_receipt(installed, target, args.source_sha, proof["candidate"], bundle)
         for member in bundle["members"]:
             lines.append(f"| `{target}` | `{member['name']}` | `{member['sha256']}` |")
     lines.extend([
