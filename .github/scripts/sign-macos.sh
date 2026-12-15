@@ -21,7 +21,11 @@ security import "$scratch/identity.p12" -k "$chain" -P "$DEVELOPER_ID_PASSWORD" 
 rm -f "$scratch/identity.p12"
 unset DEVELOPER_ID_P12 DEVELOPER_ID_PASSWORD
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$chain" >/dev/null
-identity=$(security find-identity -v -p codesigning "$chain" |
+# Even with --keychain, codesign needs the identity and its intermediate on
+# the user's search list. Limit this disposable runner to our temporary chain
+# and check discovery through the same search list before signing.
+security list-keychains -d user -s "$chain"
+identity=$(security find-identity -v -p codesigning |
   awk -v team="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && $NF == team {print $2}')
 [[ "$identity" =~ ^[A-F0-9]{40}$ ]] || { echo 'Expected one matching Developer ID Application identity'; exit 1; }
 requirement="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\""

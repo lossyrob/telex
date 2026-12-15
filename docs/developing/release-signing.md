@@ -57,7 +57,9 @@ the actual launcher separately because an old launcher can remain in place.
 1. Enroll in the [Apple Developer Program](https://developer.apple.com/programs/enroll/).
    Use a [Developer ID Application](https://developer.apple.com/help/account/certificates/create-developer-id-certificates)
    identity with its private key. Export just that identity to a password-protected
-   PKCS#12 file on a trusted Mac.
+   PKCS#12 file on a trusted Mac. Use a Keychain Access export with the Developer ID
+   intermediate and check it with `security import` in a disposable keychain.
+   A package that opens in OpenSSL can still fail the macOS import step.
 2. In `macos-signing` set the variable `APPLE_TEAM_ID`. Set environment **secrets**
    `APPLE_ID`, `APPLE_APP_PASSWORD` (a dedicated [app-specific password](https://support.apple.com/en-us/102654)),
    `DEVELOPER_ID_PASSWORD` (PKCS#12 password) and `DEVELOPER_ID_P12` (base64).
@@ -71,8 +73,10 @@ the actual launcher separately because an old launcher can remain in place.
    gh secret set APPLE_APP_PASSWORD --repo lossyrob/telex --env macos-signing
    ```
 
-The hosted Mac uses a temporary keychain to sign all six programs with secure
-timestamps and hardened runtime. It checks the Apple certificate and Team ID,
+The disposable hosted Mac sets its [keychain search list](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)
+to the temporary signing keychain so `codesign` can find the identity and its
+intermediate. It signs all six programs with secure timestamps and hardened
+runtime, checks the Apple certificate and Team ID,
 then waits for Apple to accept a temporary ZIP containing both architectures.
 The distributed tarballs contain those exact bytes. Gatekeeper may need network
 access because Apple [cannot staple tickets to standalone executables](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
