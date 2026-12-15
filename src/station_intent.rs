@@ -2257,6 +2257,16 @@ impl IntentStore {
         expected_generation: u64,
         commit: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
+        self.with_live_generation(id, expected_generation, |_| commit())
+    }
+
+    /// Also expose the locked record when publication depends on the exact producer and arming.
+    pub(crate) fn with_live_generation<T>(
+        &self,
+        id: &IntentId,
+        expected_generation: u64,
+        commit: impl FnOnce(&StationIntentV1) -> T,
+    ) -> Result<Option<T>> {
         let _lock = self.lock_intent(id)?;
         if !path_present(&self.path_for(id))? {
             return Ok(None);
@@ -2265,7 +2275,7 @@ impl IntentStore {
         if current.generation != expected_generation || current.state != IntentRecoveryState::Live {
             return Ok(None);
         }
-        Ok(Some(commit()))
+        Ok(Some(commit(&current)))
     }
 }
 

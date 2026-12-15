@@ -270,8 +270,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    **Complete Windows Desktop push setup:** once you have verified the live
    binding, launch exactly one bridge watch using **this recipient's PowerShell
    tool**, `mode: "async"`, `detach: true`, subject to normal host approval.
-   Use the same binary, backend and config as attach (omit `--backend` for
-   implicit SQLite). If this binding already has a running watch, keep its
+   Use the same binary, backend, `TELEX_HOME`, `TELEX_CONFIG`, and any run
+   directory or database overrides as attach (omit `--backend` for implicit
+   SQLite). If this binding already has a running watch, keep its
    shell handle; do not repeat attach or launch another.
 
    ```powershell
@@ -279,7 +280,12 @@ recovery; reinstalling is not a drop-in replacement for reload.
    ```
 
    Check for `Watching authenticated push bridge PID ...` before claiming the
-   watch is armed. It does not read the inbox, inject turns or consume messages.
+   watch is armed. Startup verifies the original push lease and finalizes the
+   authenticated bridge's restart recovery record to `Live` if needed, without
+   waiting for a turn hook. `attended_push` alone does not prove recovery. If
+   startup fails, report the error and verify the original binding and environment;
+   do not automatically reattach. The running watch only observes the binding.
+   It does not read the inbox, inject turns or consume messages.
    Keep its shell ID and continue the original task. Do not start a copy on
    each turn, run it from another session, or loop on completion. The default
    watch follows the binding with **no 24-hour expiry or renewal turn**. Use

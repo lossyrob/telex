@@ -4602,6 +4602,90 @@ fn station_intent_store_key(env: &ProcessEnv) -> String {
     format!("sqlite:{}", env.db.display())
 }
 
+#[cfg(windows)]
+#[test]
+fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_restart() {
+    use telex::daemon_ipc::IntentRecoveryState::{Live, Pending};
+    use telex::station_intent::{IntentId, IntentStore, STATION_INTENT_ARMED_PENDING_TTL};
+
+    let env = ProcessEnv::new("watch-bridge-cold");
+    let session = format!("watch-cold-{}", std::process::id());
+    let address = "addr:watch-cold";
+    let copilot = |args: &[&str]| {
+        let mut cmd = env.command_with_session(&session);
+        configure_copilot_home(&mut cmd, &env.home);
+        cmd.env("COPILOT_AGENT_SESSION_ID", &session)
+            .args(["--json", "--address", address, "copilot"])
+            .args(args);
+        run_command_with_capture(cmd, &env.root, Duration::from_secs(12))
+    };
+    copilot(&["attach", "--copilot-bridge", "--wake-on-cc"]).assert_success("cold attach");
+    let cap = env.cap_json();
+    let store = IntentStore::open(&env.run_dir, cap["singleton_hash"].as_str().unwrap()).unwrap();
+    let id = IntentId::derive(&station_intent_store_key(&env), &session, address);
+    let pending = store.load(&id).unwrap();
+    assert_eq!(pending.state, Pending);
+    assert!(pending.armed.is_some());
+    assert_eq!(pending.producer.pid, 0);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let secret = "w".repeat(64);
+    let _bridge = runtime.block_on(
+        telex::intent_test_support::FakeProducer::start_copilot_bridge(&session, &secret),
+    );
+    let publish = |credential: &str| {
+        let registry = serde_json::json!({
+            "sessionId": session, "pid": std::process::id(), "protocol": 2, "secret": credential
+        });
+        telex::platform_fs::write_owner_only_file_atomic(
+            &copilot_bridge_registry_path(&env.home, &session),
+            registry.to_string().as_bytes(),
+        )
+        .unwrap();
+    };
+    let watch = || copilot(&["watch-bridge", "--for-secs", "1"]);
+    publish(&"x".repeat(64));
+    let refused = watch();
+    assert_eq!(refused.code, Some(1), "{refused:?}");
+    assert!(refused.stderr.contains("refused the probe"), "{refused:?}");
+    assert!(!refused.stderr.contains("Watching authenticated"));
+    assert_eq!(store.load(&id).unwrap(), pending);
+
+    publish(&secret);
+    let ready = watch();
+    ready.assert_success("hookless watch");
+    assert!(ready
+        .stderr
+        .contains("Watching authenticated push bridge PID"));
+    assert_eq!(ready.json("watch")["outcome"], "window_ended");
+    let live = store.load(&id).unwrap();
+    assert_eq!(live.state, Live);
+    assert_eq!(live.generation, pending.generation + 1);
+    assert_eq!(live.armed, pending.armed);
+    assert_eq!(live.producer.pid, std::process::id());
+    assert!(live.wake_on_cc && live.cc_watermark_ms.is_some());
+    watch().assert_success("already live watch");
+    assert_eq!(store.load(&id).unwrap().generation, live.generation);
+
+    assert!(env.stop_daemon_best_effort());
+    let after_ttl = pending.armed.unwrap().armed_at_ms
+        + STATION_INTENT_ARMED_PENDING_TTL.as_millis() as i64
+        + 1;
+    let gc = store
+        .gc_complete_local(
+            after_ttl,
+            Some(&live.producer.host_id),
+            Some(&live.producer.boot_id),
+        )
+        .unwrap();
+    assert!(gc.removed.is_empty(), "{:?}", gc.reasons);
+    assert_eq!(store.load(&id).unwrap().state, Live);
+    spawn_daemon_via_side_station(&env, "watch-successor");
+    wait_until_push_restored(&env, &session, address, Duration::from_secs(30))
+        .expect("the successor must restore the watched binding without a hook or reattach");
+    assert_ne!(cap["server_pid"], env.cap_json()["server_pid"]);
+}
+
 /// Seed a `Live` intent for `session`/`address` into the daemon scope that `env` uses.
 ///
 /// The daemon is already running at this point, so its singleton hash is read from the capability

@@ -54,6 +54,19 @@ pub struct FakeProducer {
 }
 
 impl FakeProducer {
+    /// The Windows watch derives the pipe from the session, not from the registry.
+    #[cfg(windows)]
+    pub async fn start_copilot_bridge(session_id: &str, secret: &str) -> Self {
+        let producer = Self {
+            endpoint_path: format!(r"\\.\pipe\telex-bridge-{session_id}"),
+            secret: secret.to_string(),
+            session_id: session_id.to_string(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        producer.spawn_server(ProducerBehavior::Healthy).await;
+        producer
+    }
+
     /// Start a producer for `session_id` at a transport-appropriate endpoint under `dir`.
     pub async fn start(
         dir: &Path,
