@@ -33,6 +33,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+pub mod observer;
+
 const PAYLOAD_FINGERPRINT_DOMAIN: &[u8] = b"telex-application-operation-v1\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1039,6 +1041,11 @@ impl ApplicationClient {
         let (_, profile) =
             crate::profiles::resolve(config.backend.as_deref(), config.db_override.as_deref())
                 .map_err(unavailable)?;
+        if config.db_override.is_some() && profile.kind != "sqlite" {
+            return Err(ApplicationClientError::InvalidRequest(
+                "an explicit SQLite database cannot override a non-SQLite backend".into(),
+            ));
+        }
         let store_key = crate::profiles::store_key(&profile, config.db_override.as_deref());
         let backend = crate::profiles::build(&profile, config.db_override.as_deref())
             .await
@@ -2305,6 +2312,49 @@ impl ApplicationClient {
         after_message_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<HistoryItem>, ApplicationClientError> {
+        self.ordered_history(
+            recipient,
+            unresolved_only,
+            thread_id,
+            since_ms,
+            after_message_id,
+            limit,
+            HistoryOrder::Ascending,
+        )
+        .await
+    }
+
+    /// Return the newest bounded recipient deliveries without walking older history.
+    /// Uses the same membership checks and exact-recipient state as `history`.
+    pub async fn recent_history(
+        &self,
+        recipient: String,
+        thread_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<HistoryItem>, ApplicationClientError> {
+        self.ordered_history(
+            Some(recipient),
+            false,
+            thread_id,
+            None,
+            None,
+            limit,
+            HistoryOrder::Descending,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ordered_history(
+        &self,
+        recipient: Option<String>,
+        unresolved_only: bool,
+        thread_id: Option<i64>,
+        since_ms: Option<i64>,
+        after_message_id: Option<i64>,
+        limit: i64,
+        order: HistoryOrder,
+    ) -> Result<Vec<HistoryItem>, ApplicationClientError> {
         let recipient = recipient.ok_or_else(|| {
             ApplicationClientError::InvalidRequest(
                 "history requires an exact recipient attached by this client".to_string(),
@@ -2330,7 +2380,7 @@ impl ApplicationClient {
                 since_ms,
                 after_message_id,
                 limit,
-                order: HistoryOrder::Ascending,
+                order,
             })
             .await
             .map_err(unavailable)?;
@@ -2350,6 +2400,50 @@ impl ApplicationClient {
         source: &SourceReference,
     ) -> Result<SourceResolution, ApplicationClientError> {
         self.resolve_source_with_capture(source, None).await
+    }
+
+    /// Recent disposition records for one proved delivery. Does not expose a
+    /// different recipient's notes or attribute its disposition to this one.
+    pub async fn disposition_history(
+        &self,
+        key: &ExactDeliveryIdentity,
+        limit: usize,
+    ) -> Result<Vec<crate::model::DispositionRow>, ApplicationClientError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(ApplicationClientError::InvalidRequest(
+                "disposition history limit must be between 1 and 1000".into(),
+            ));
+        }
+        let membership = self.membership(&key.recipient)?;
+        if membership.handle.capability != ApplicationCapability::Bidirectional {
+            return Err(ApplicationClientError::UnsupportedCapability(
+                "disposition history requires bidirectional membership".into(),
+            ));
+        }
+        if key.logical_store_id != self.logical_store_id
+            || !self
+                .backend
+                .delivery_for_recipient(key.message_id, &key.recipient)
+                .await
+                .map_err(unavailable)?
+                .is_some_and(|d| d.id == key.delivery_id)
+        {
+            return Err(ApplicationClientError::DeliveryMismatch {
+                message_id: key.message_id,
+                recipient: key.recipient.clone(),
+                delivery_id: key.delivery_id,
+            });
+        }
+        Ok(self
+            .backend
+            .dispositions_for(key.message_id)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .rev()
+            .filter(|d| d.recipient == key.recipient)
+            .take(limit)
+            .collect())
     }
 
     pub async fn resolve_source_with_capture(

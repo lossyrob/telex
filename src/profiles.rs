@@ -263,9 +263,10 @@ async fn build_with_setup(
     Ok(backend)
 }
 
-/// Build a backend for inspection. SQLite uses a read-only connection with no
-/// journal/synchronous pragmas. Postgres skips `init_schema` but ordinary
-/// profile connection may create a missing schema; use a restricted inspection role.
+/// Build a backend for **read-only** consumers (e.g. the console): no schema creation and, for
+/// SQLite, a read-only connection with no journal/synchronous pragmas. Postgres
+/// never creates the configured schema and makes the query session read-only,
+/// including reconnects. Backend grants remain the access boundary.
 #[allow(unused_variables)]
 pub async fn build_readonly(
     profile: &BackendProfile,
@@ -287,7 +288,7 @@ pub async fn build_readonly(
         }
         #[cfg(feature = "postgres")]
         "postgres" => {
-            let b = crate::backend::postgres::PgBackend::connect_profile(profile.clone()).await?;
+            let b = crate::backend::postgres::PgBackend::connect_readonly(profile.clone()).await?;
             Ok(Arc::new(b))
         }
         other => bail!(

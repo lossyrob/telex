@@ -3456,6 +3456,84 @@ impl Backend for SqliteBackend {
         .await
     }
 
+    async fn observer_messages(
+        &self,
+        q: &super::MessagePage,
+    ) -> Result<Vec<super::MessageSummary>> {
+        let q = q.clone();
+        self.run(move|c|{
+            let cursor=q.cursor.unwrap_or(match q.direction{crate::application_client::observer::Direction::Older=>i64::MAX,_=>0});
+            let sql=super::observer_sql::messages(q.direction);
+            let filter=super::observer_sql::pattern(q.address_filter.as_deref());
+            let mut stmt=c.prepare(&sql)?;
+            let rows=stmt.query_map(rusqlite::named_params!{"$1":cursor,"$2":q.thread_id,"$3":filter,"$4":q.recipient,"$5":q.limit},|r|Ok(super::MessageSummary{id:r.get(0)?,thread_id:r.get(1)?,parent_id:r.get(2)?,from_addr:r.get(3)?,to_addr:r.get(4)?,kind:r.get(5)?,attention:r.get(6)?,requires_disposition:r.get(7)?,subject:r.get(8)?,created_at_ms:r.get(9)?,latest_disposition:r.get(10)?}))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        }).await
+    }
+    async fn observer_threads(
+        &self,
+        before: i64,
+        filter: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<super::ThreadSummary>> {
+        self.run(move |c| {
+            let sql = super::observer_sql::threads();
+            let filter = super::observer_sql::pattern(filter.as_deref());
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::named_params! {"$1":before,"$2":filter,"$3":limit},
+                    |r| {
+                        Ok(super::ThreadSummary {
+                            thread_id: r.get(0)?,
+                            subject: r.get(1)?,
+                            root_from: r.get(2)?,
+                            root_to: r.get(3)?,
+                            root_attention: r.get(4)?,
+                            messages: r.get(5)?,
+                            open: r.get(6)?,
+                            first_ms: r.get(7)?,
+                            last_id: r.get(8)?,
+                            last_ms: r.get(9)?,
+                            last_from: r.get(10)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+    async fn observer_directory(
+        &self,
+        after: Option<String>,
+        filter: Option<String>,
+        limit: i64,
+        window_ms: i64,
+    ) -> Result<Vec<super::DirectoryEntry>> {
+        self.run(move |c| {
+            let sql = super::observer_sql::directory("CAST(unixepoch('subsec')*1000 AS INTEGER)");
+            let filter = super::observer_sql::pattern(filter.as_deref());
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::named_params! {"$1":after,"$2":filter,"$3":window_ms,"$4":limit},
+                    |r| {
+                        Ok(super::DirectoryEntry {
+                            address: r.get(0)?,
+                            description: r.get(1)?,
+                            scope: r.get(2)?,
+                            tags: r.get(3)?,
+                            occupied: r.get(4)?,
+                            queued: r.get(5)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await
+    }
     async fn max_message_id(&self) -> Result<i64> {
         self.run(move |c| {
             Ok(c.query_row("SELECT COALESCE(MAX(id),0) FROM messages", [], |r| r.get(0))?)

@@ -11,8 +11,7 @@ for agents. It works against either backend — local SQLite or networked Postgr
 
 > **Read-only by design.** `telex-console` never sends a message, claims a lease,
 > heartbeats, or writes a disposition — it only reads, polling on a timer (no blocking
-> `telex wait`). It opens the store the same way the `telex` CLI does, which ensures the
-> schema exists; against an existing telex database that is a no-op.
+> `telex wait`). It opens an existing store read-only; it does not initialize schema.
 
 ## Install
 

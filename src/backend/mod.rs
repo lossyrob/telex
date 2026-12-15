@@ -7,7 +7,13 @@ use async_trait::async_trait;
 use std::fmt;
 use std::sync::Mutex;
 
+use crate::application_client::observer::{
+    DirectoryEntry, MessagePage, MessageSummary, ThreadSummary,
+};
 use crate::model::*;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod observer_sql;
 
 #[derive(Debug)]
 pub enum HandoffRefusal {
@@ -503,6 +509,26 @@ pub trait Backend: Send + Sync {
     /// The greatest message id across all addresses (0 if empty). Used by read-only
     /// consumers (e.g. the console) to seed a bounded backfill cursor for the global feed.
     async fn max_message_id(&self) -> Result<i64>;
+    async fn observer_messages(&self, _query: &MessagePage) -> Result<Vec<MessageSummary>> {
+        bail!("bounded store inspection unsupported by backend")
+    }
+    async fn observer_threads(
+        &self,
+        _before: i64,
+        _filter: Option<String>,
+        _limit: i64,
+    ) -> Result<Vec<ThreadSummary>> {
+        bail!("bounded thread inspection unsupported by backend")
+    }
+    async fn observer_directory(
+        &self,
+        _after: Option<String>,
+        _filter: Option<String>,
+        _limit: i64,
+        _window_ms: i64,
+    ) -> Result<Vec<DirectoryEntry>> {
+        bail!("bounded directory inspection unsupported by backend")
+    }
     /// Record that `message_id` was handed to a waiter for `recipient` (the served address), so no
     /// holder redelivers it. Durable: this is the per-recipient delivery fact that makes delivery
     /// state survive holder restarts. `occupant` is optional audit context (which holder).
