@@ -137,7 +137,10 @@ signer and report the approved EKU, a nonsecret value, as a job output. The
 repository-scoped verify job never reads the environment variable. **Verify**
 requires both signing jobs to report the same EKU, then re-checks both
 signatures, the portable contents and the setup's embedded program, and writes
-`SHA256SUMS.txt`. Approve each request only for reviewed `main` and this
+`SHA256SUMS.txt` once over exactly the ZIP and setup. It then reads the
+manifest back, in signed and unsigned runs alike, and requires those two
+entries with matching hashes. Publish re-checks the same manifest with
+`sha256sum -c`. Approve each request only for reviewed `main` and this
 workflow file. The NSIS uninstaller that the setup writes is not separately
 signed.
 

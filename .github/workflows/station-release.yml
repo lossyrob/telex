@@ -356,20 +356,32 @@ jobs:
             $env:PROFILE_EKU = $env:PROGRAM_EKU
             ./.github/scripts/verify-station-windows.ps1 "$check\telex-station.exe" $setup
           }
-          Push-Location dist
-          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
-          } | Set-Content -Encoding ascii SHA256SUMS.txt
-          Pop-Location
+          # One manifest over exactly the two release assets, written with LF
+          # line endings for `sha256sum -c`, then read back and checked.
+          $assets = @((Split-Path -Leaf $setup), (Split-Path -Leaf $zip)) | Sort-Object
+          $present = @(Get-ChildItem dist -Force | ForEach-Object Name | Sort-Object)
+          if (($present -join '|') -cne ($assets -join '|')) { throw "Unexpected release payload: $($present -join ', ')" }
+          $expected = [ordered]@{}
+          foreach ($name in $assets) { $expected[$name] = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $manifest = (($assets | ForEach-Object { "$($expected[$_])  $_" }) -join "`n") + "`n"
+          $sums = Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sums, $manifest, [Text.Encoding]::ASCII)
+          $written = [IO.File]::ReadAllText($sums)
+          if ($written.Contains("`r")) { throw 'SHA256SUMS.txt must use LF line endings' }
+          $entries = @($written.TrimEnd("`n") -split "`n")
+          if ($entries.Count -ne 2) { throw "SHA256SUMS.txt must list exactly the ZIP and setup, found $($entries.Count) entries" }
+          $seen = @()
+          foreach ($entry in $entries) {
+            if ($entry -cnotmatch '^([0-9a-f]{64})  (\S+)$' -or -not $expected.Contains($Matches[2]) -or
+                $expected[$Matches[2]] -cne $Matches[1] -or
+                (Get-FileHash "dist\$($Matches[2])" -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Matches[1]) {
+              throw "SHA256SUMS.txt entry does not match its asset: $entry"
+            }
+            $seen += $Matches[2]
+          }
+          if ((($seen | Sort-Object) -join '|') -cne ($assets -join '|')) { throw 'SHA256SUMS.txt must name each asset once' }
           "program sha256: $((Get-FileHash "$check\telex-station.exe" -Algorithm SHA256).Hash.ToLowerInvariant())" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          Get-Content dist\SHA256SUMS.txt | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          Push-Location dist
-          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
-          } | Set-Content -Encoding ascii SHA256SUMS.txt
-          Pop-Location
-          "program sha256: $((Get-FileHash "$check\telex-station.exe" -Algorithm SHA256).Hash.ToLowerInvariant())" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          Get-Content dist\SHA256SUMS.txt | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          $written | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: telex-station-${{ needs.policy.outputs.version }}${{ needs.policy.outputs.sign != 'true' && '-unsigned' || '' }}
@@ -396,7 +408,9 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum -c SHA256SUMS.txt
+          test "$(find . -mindepth 1 | wc -l)" -eq 3
+          test "$(wc -l < SHA256SUMS.txt)" -eq 2
+          sha256sum -c --strict SHA256SUMS.txt
           {
             echo "Signed Windows x64 preview of Telex Operator Station $VERSION, built from $GITHUB_SHA."
             echo
