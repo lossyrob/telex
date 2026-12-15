@@ -121,17 +121,25 @@ CLI releases. Pull requests and manual `signing=none` runs build and test only.
 With `signing=windows`, allowed only on `main`, it reuses `windows-signing` and
 its approval twice:
 
-1. **Sign Station program** signs `telex-station.exe` after Tauri has stamped its
-   bundle type, so the signed bytes are final.
-2. **Package** bundles NSIS around that exact program and fails if bundling
-   changes it, then builds the portable ZIP from the same bytes.
-3. **Sign Station setup** signs the setup separately.
+1. **Build** runs the suites, builds the unsigned setup and extracts the
+   `telex-station.exe` it embeds. Tauri stamps the NSIS bundle type into the
+   packaged copy only, so this is the exact program the installer carries.
+2. **Sign Station program** signs that program.
+3. **Package** bundles NSIS around the signed bytes, extracts the program back
+   out of the real setup (7-Zip, never running it) and requires it to be
+   byte-identical, then builds the portable ZIP from the same program.
+4. **Sign Station setup** signs the setup separately.
 
-Both signing jobs accept exactly one named x64 PE image from their own run and
-verify the timestamp and profile EKU like the CLI signer. **Verify** checks both
-signatures and the portable contents and writes `SHA256SUMS.txt`. Approve each
-request only for reviewed `main` and this workflow file. The NSIS uninstaller
-that the setup writes is not separately signed.
+Both signing jobs accept exactly one named PE image from their own run: the
+program must be x64 and the setup x86, because the NSIS wrapper is 32-bit even
+for an x64 payload. They verify the timestamp and profile EKU like the CLI
+signer and report the approved EKU, a nonsecret value, as a job output. The
+repository-scoped verify job never reads the environment variable. **Verify**
+requires both signing jobs to report the same EKU, then re-checks both
+signatures, the portable contents and the setup's embedded program, and writes
+`SHA256SUMS.txt`. Approve each request only for reviewed `main` and this
+workflow file. The NSIS uninstaller that the setup writes is not separately
+signed.
 
 ```sh
 gh workflow run station-release.yml --ref main -f signing=windows
@@ -140,5 +148,7 @@ gh workflow run station-release.yml --ref main -f signing=windows -f publish=tru
 
 `publish` creates `station-v<version>` as a GitHub pre-release that is never
 marked Latest, so the CLI installers and `telex upgrade`, which read the latest
-full release, never select it. It refuses an existing tag; bump
+full release, never select it. A failed tag lookup stops the run. Publishing
+creates the tag ref at the reviewed commit through the Git refs API, which
+refuses an existing tag, then attaches assets with `--verify-tag`. Bump
 `telex-station/Cargo.toml`, `package.json` and `tauri.conf.json` together.
