@@ -142,6 +142,12 @@ under `copilot/plugin`). See the
 for CC-observer opt-in (`--wake-on-cc`), the session-env mapping, teardown, and
 compatibility notes.
 
+## Operator Station for Windows
+
+[Set up Telex Station](telex-station/README.md) to attend explicit addresses from a
+desktop inbox. It uses ordinary Telex messages and replies; no operator agent,
+session plugin, or Station-specific sender is needed. Station installs separately.
+
 ## Watcher runtime
 
 `telex-watcher` runs trusted local detectors and sends receipt-gated events.

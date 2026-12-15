@@ -2,8 +2,8 @@
 
 The [release workflow](../../.github/workflows/release.yml) signs the CLI bundle
 on both Windows and Mac architectures. The Linux archive shares the same GitHub
-provenance check as all other archives. Station and its installers are outside
-this workflow.
+provenance check as all other archives. The Windows Operator Station has its
+own workflow; see [Operator Station](#operator-station).
 
 ## Before enabling tagged releases
 
@@ -112,3 +112,33 @@ installer and self-updater still check SHA-256 and do not enforce publisher
 identity locally. Review trust settings before rotating the certificate profile
 or changing publishers. Renew Azure identity validation and Apple membership
 before expiry.
+
+## Operator Station
+
+[`station-release.yml`](../../.github/workflows/station-release.yml) builds the
+Windows x64 Station from `telex-station/` with its own version and never touches
+CLI releases. Pull requests and manual `signing=none` runs build and test only.
+With `signing=windows`, allowed only on `main`, it reuses `windows-signing` and
+its approval twice:
+
+1. **Sign Station program** signs `telex-station.exe` after Tauri has stamped its
+   bundle type, so the signed bytes are final.
+2. **Package** bundles NSIS around that exact program and fails if bundling
+   changes it, then builds the portable ZIP from the same bytes.
+3. **Sign Station setup** signs the setup separately.
+
+Both signing jobs accept exactly one named x64 PE image from their own run and
+verify the timestamp and profile EKU like the CLI signer. **Verify** checks both
+signatures and the portable contents and writes `SHA256SUMS.txt`. Approve each
+request only for reviewed `main` and this workflow file. The NSIS uninstaller
+that the setup writes is not separately signed.
+
+```sh
+gh workflow run station-release.yml --ref main -f signing=windows
+gh workflow run station-release.yml --ref main -f signing=windows -f publish=true
+```
+
+`publish` creates `station-v<version>` as a GitHub pre-release that is never
+marked Latest, so the CLI installers and `telex upgrade`, which read the latest
+full release, never select it. It refuses an existing tag; bump
+`telex-station/Cargo.toml`, `package.json` and `tauri.conf.json` together.

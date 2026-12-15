@@ -447,10 +447,10 @@ behavior.
 
 | Delivery | Attention / disposition | Default human behavior |
 |---|---|---|
-| Primary | `interrupt`, disposition required | Toast eligible; prominent actionable feed |
-| Primary | `next-checkpoint`, disposition required | Actionable feed; toast configurable |
-| Primary | `background` or `fyi`, disposition required | Actionable feed and badge; no toast |
-| Primary | no disposition required | Feed/history; toast configurable only by explicit local policy |
+| Primary | `interrupt`, disposition required | Prominent actionable feed; popup and Reminder sound |
+| Primary | `next-checkpoint`, disposition required | Actionable feed; popup and Instant message sound |
+| Primary | `background` or `fyi`, disposition required | Actionable feed and badge; popup and Windows default or New mail sound |
+| Primary | no disposition required | Feed/history; new direct arrivals use the selected attention-level popup and sound without becoming obligations |
 | CC | any | Feed/history visibility; no toast and no obligation by default |
 | Other non-primary role | any | Feed/history visibility; no workflow obligation; no toast by default unless explicit local policy enables it |
 
@@ -460,6 +460,12 @@ Local policy resolves collisions in this order:
 2. explicit address/source/thread mute;
 3. user quiet schedule or observable OS focus posture;
 4. the default matrix and any explicit local preference.
+
+The Windows direct-arrival profile makes popup and sound independently
+configurable per attention level. An operator-defined exact `kind` override
+may select different local settings, including a locally imported WAV. Message
+content and metadata do not supply a sound file or URL. Backfill, duplicate
+deliveries and read-only Explorer traffic never replay alerts.
 
 `interrupt` does not bypass explicit user or OS suppression. The message
 remains prominent in the feed.
