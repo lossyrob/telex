@@ -1783,7 +1783,7 @@ type SessionIntents = (
 );
 
 /// Deadline for watch-bridge proofs that reach the backend: the initial attendance proof (the
-/// detailed daemon status, which counts mailbox rows per address) and the durable detach record.
+/// detailed daemon status, which counts mailbox rows per address), lease and detach records.
 /// A remote PostgreSQL store routinely needs several seconds for either.
 #[cfg(any(windows, test))]
 const DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1953,7 +1953,34 @@ where
 }
 
 #[cfg(windows)]
-async fn require_watch_member(member: &MemberStatus) -> Result<()> {
+async fn require_watch_ownership(
+    member: &MemberStatus,
+    profile: &crate::profiles::BackendProfile,
+    db_override: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    // A takeover changes the durable epoch before the old daemon's next heartbeat.
+    // Its in-memory member alone cannot authorize promotion or readiness.
+    let current = tokio::time::timeout(
+        timeout,
+        crate::profiles::lease_matches(
+            profile,
+            db_override,
+            &member.address,
+            &member.owner_instance_id,
+            member.lease_epoch,
+        ),
+    )
+    .await
+    .with_context(|| format!(
+        "timed out verifying the durable push lease (set {WATCH_BACKEND_PROOF_TIMEOUT_ENV} for a slower backend)"
+    ))?
+    .context("cannot verify the durable push lease; check the original backend and configuration")?;
+    anyhow::ensure!(
+        current,
+        "the original durable push lease is missing or changed; check for a handoff"
+    );
+
     match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member))
         .await
         .context("timed out confirming the original push lease before watch readiness")??
@@ -2045,25 +2072,30 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         cold || same_process || watch_started_after_reload(&initial, &member, &producer)?,
         "cannot prove the recorded bridge was replaced by this producer"
     );
+    let verify_registry = || -> Result<()> {
+        let (registered, credential) = capture_producer_identity(&session)?;
+        anyhow::ensure!(
+            registered == producer && credential == secret,
+            "the authenticated bridge registry changed before watch readiness"
+        );
+        Ok(())
+    };
     // Never hold the intent lock across daemon IPC. Fence the write with the observed
     // authorization and check the exact member again before publishing readiness.
-    require_watch_member(&member).await?;
+    require_watch_ownership(&member, &profile, db_override, backend_proof_timeout).await?;
+    verify_registry()?;
     let initial = if pending || !same_process || descriptor.protocol != producer.protocol {
         let live = finalize_probed_intent(&store, &id, &producer, Some(&member), Some(&initial))
             .context(
                 "cannot finalize push recovery; verify the original binding and attach environment",
             )?;
-        require_watch_member(&member).await?;
+        require_watch_ownership(&member, &profile, db_override, backend_proof_timeout).await?;
+        verify_registry()?;
         live
     } else {
         initial
     };
-    let (registered, credential) = capture_producer_identity(&session)?;
-    anyhow::ensure!(
-        registered == producer && credential == secret,
-        "the authenticated bridge registry changed before watch readiness"
-    );
-    drop((secret, credential));
+    drop(secret);
     let announced =
         store.with_live_generation(&id, initial.generation, |current| -> Result<()> {
             anyhow::ensure!(

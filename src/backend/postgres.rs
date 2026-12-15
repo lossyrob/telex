@@ -1198,22 +1198,49 @@ fn tombstone_from_row(row: Row) -> DetachTombstone {
 }
 
 impl PgBackend {
-    /// One read-only connection, without the writer's schema setup or reconnection paths.
     pub(crate) async fn read_withdrawal_proof(
         profile: &crate::profiles::BackendProfile,
         session_id: &str,
         address: &str,
     ) -> Result<Option<DetachTombstone>> {
+        let row = Self::read_station_proof(
+            profile,
+            |schema| format!("SELECT session_id, address, reason, at_ms FROM {schema}.detach_tombstones WHERE session_id=$1 AND address=$2"),
+            &[&session_id, &address],
+        ).await?;
+        Ok(row.map(tombstone_from_row))
+    }
+
+    pub(crate) async fn lease_matches(
+        profile: &crate::profiles::BackendProfile,
+        address: &str,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<bool> {
+        let row = Self::read_station_proof(
+            profile,
+            |schema| format!("SELECT 1 FROM {schema}.leases WHERE address=$1 AND owner_instance_id=$2 AND lease_epoch=$3"),
+            &[&address, &owner, &epoch],
+        ).await?;
+        Ok(row.is_some())
+    }
+
+    /// One read-only connection, without the writer's schema setup or reconnection paths.
+    async fn read_station_proof(
+        profile: &crate::profiles::BackendProfile,
+        query: impl FnOnce(&str) -> String,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Option<Row>> {
         let (config, schema) = crate::profiles::pg_connect_config(profile).await?;
         let (mut client, connection) = config.connect(make_tls()?).await?;
         let _driver = ConnectionTaskGuard(Some(tokio::spawn(async move {
             if let Err(error) = connection.await {
-                eprintln!("[telex] postgres withdrawal proof connection ended: {error}");
+                eprintln!("[telex] postgres station proof connection ended: {error}");
             }
         })));
         let tx = client.build_transaction().read_only(true).start().await?;
         // Qualify the relation, not just the search path: even an existing named
-        // schema may lack the table, and a public tombstone proves nothing there.
+        // schema may lack the table, and a public row proves nothing there.
         let schema = match schema {
             Some(schema) => sanitize_ident(&schema)?,
             None => tx
@@ -1223,14 +1250,11 @@ impl PgBackend {
                 )
                 .await?
                 .get::<_, Option<String>>(0)
-                .context("no current PostgreSQL schema for withdrawal proof")?,
+                .context("no current PostgreSQL schema for station proof")?,
         };
-        let row = tx.query_opt(
-            &format!("SELECT session_id, address, reason, at_ms FROM {schema}.detach_tombstones WHERE session_id=$1 AND address=$2"),
-            &[&session_id, &address],
-        ).await?;
+        let row = tx.query_opt(&query(&schema), params).await?;
         tx.commit().await?;
-        Ok(row.map(tombstone_from_row))
+        Ok(row)
     }
 
     /// Connect using a fully-built config (host/user/db/password) and an optional schema

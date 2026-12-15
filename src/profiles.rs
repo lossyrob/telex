@@ -297,6 +297,30 @@ pub async fn build_readonly(
     }
 }
 
+/// Compare the durable owner and epoch without creating, claiming or renewing a lease.
+pub async fn lease_matches(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+    address: &str,
+    owner: &str,
+    epoch: i64,
+) -> Result<bool> {
+    #[cfg(feature = "postgres")]
+    if profile.kind == "postgres" {
+        return crate::backend::postgres::PgBackend::lease_matches(profile, address, owner, epoch)
+            .await;
+    }
+    let lease = build_readonly(profile, db_override)
+        .await?
+        .get_lease(address)
+        .await?;
+    Ok(lease.is_some_and(|lease| {
+        lease.address == address
+            && lease.owner_instance_id.as_deref() == Some(owner)
+            && lease.lease_epoch == Some(epoch)
+    }))
+}
+
 /// Observe only the exact store's detach record; never provision a missing schema or table.
 pub async fn read_withdrawal_proof(
     profile: &BackendProfile,

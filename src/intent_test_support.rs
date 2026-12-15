@@ -56,14 +56,20 @@ pub struct FakeProducer {
 impl FakeProducer {
     /// The Windows watch derives the pipe from the session, not from the registry.
     #[cfg(windows)]
-    pub async fn start_copilot_bridge(session_id: &str, secret: &str) -> Self {
+    pub async fn start_copilot_bridge(
+        session_id: &str,
+        secret: &str,
+        before_reply: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let producer = Self {
             endpoint_path: format!(r"\\.\pipe\telex-bridge-{session_id}"),
             secret: secret.to_string(),
             session_id: session_id.to_string(),
             shutdown: Arc::new(AtomicBool::new(false)),
         };
-        producer.spawn_server(ProducerBehavior::Healthy).await;
+        producer
+            .spawn_pipe_server(ProducerBehavior::Healthy, before_reply)
+            .await;
         producer
     }
 
@@ -213,6 +219,15 @@ impl FakeProducer {
 
     #[cfg(windows)]
     async fn spawn_server(&self, behavior: ProducerBehavior) {
+        self.spawn_pipe_server(behavior, || {}).await;
+    }
+
+    #[cfg(windows)]
+    async fn spawn_pipe_server(
+        &self,
+        behavior: ProducerBehavior,
+        before_reply: impl FnOnce() + Send + 'static,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -232,6 +247,7 @@ impl FakeProducer {
                 shutdown: shutdown.clone(),
             };
             let mut server = first;
+            let mut before_reply = Some(before_reply);
             loop {
                 if shutdown.load(Ordering::SeqCst) {
                     return;
@@ -264,6 +280,9 @@ impl FakeProducer {
                 let request: serde_json::Value =
                     serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
                 let response = responder.answer(behavior, &request);
+                if let Some(callback) = before_reply.take() {
+                    callback();
+                }
                 let _ = write_half
                     .write_all(format!("{response}\n").as_bytes())
                     .await;

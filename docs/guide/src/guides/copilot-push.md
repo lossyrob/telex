@@ -121,7 +121,10 @@ busy. Both modes use the same command.
 
 `attended_push` alone does not guarantee restart recovery. Before announcing
 readiness, the watch authenticates the pipe, pins the producer and confirms the
-original daemon member and lease. It finalizes an armed `Pending` intent left by
+original daemon member. It checks the backend's lease owner and epoch after
+the probe and again after any recovery write, so a handoff cannot hide behind
+the old daemon's next heartbeat. Missing or unavailable proof fails startup.
+It finalizes an armed `Pending` intent left by
 cold attach even if no turn hook runs. If setup reloaded an already-running
 bridge after attach, startup can refresh the producer only when the old process
 is provably gone and the same daemon still owns the binding. Startup verifies
@@ -138,7 +141,7 @@ pipe is busy or broken, or the daemon returns an error response), the watch keep
 retrying and ends with an error after 30 seconds without confirmation. It does not poll the remote mailbox
 or reclaim the lease. This watch requires daemon IPC 1.6 or later with
 `check_push_member_v1`; older daemons can still serve existing operations.
-The initial attendance check and the withdrawal check both reach the backend, so
+The initial attendance, durable lease and withdrawal checks reach the backend, so
 each has a 30-second timeout to accommodate a remote PostgreSQL store. Set
 `TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS` (1 to 600) for a slower backend; a slow
 answer is waited out, but a missing member or anything other than registered,

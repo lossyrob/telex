@@ -4603,6 +4603,110 @@ fn station_intent_store_key(env: &ProcessEnv) -> String {
 }
 
 #[cfg(windows)]
+fn bridge_command(env: &ProcessEnv, session: &str, address: &str, args: &[&str]) -> CmdOutput {
+    let mut cmd = env.command_with_session(session);
+    configure_copilot_home(&mut cmd, &env.home);
+    cmd.env("COPILOT_AGENT_SESSION_ID", session)
+        .args(["--json", "--address", address, "copilot"])
+        .args(args);
+    run_command_with_capture(cmd, &env.root, Duration::from_secs(12))
+}
+
+#[cfg(windows)]
+fn publish_bridge(env: &ProcessEnv, session: &str, secret: &str) {
+    let registry = serde_json::json!({
+        "sessionId": session, "pid": std::process::id(), "protocol": 2, "secret": secret
+    });
+    telex::platform_fs::write_owner_only_file_atomic(
+        &copilot_bridge_registry_path(&env.home, session),
+        registry.to_string().as_bytes(),
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn station_intent_watch_bridge_refuses_handoff_or_unavailable_lease_during_probe() {
+    use telex::station_intent::{IntentId, IntentStore};
+    for handoff in [true, false] {
+        let env = ProcessEnv::new("watch-bridge-lease");
+        let session = format!("watch-lease-{}-{handoff}", std::process::id());
+        let address = "addr:watch-lease";
+        bridge_command(&env, &session, address, &["attach", "--copilot-bridge"])
+            .assert_success("cold attach");
+        let cap = env.cap_json();
+        let store =
+            IntentStore::open(&env.run_dir, cap["singleton_hash"].as_str().unwrap()).unwrap();
+        let id = IntentId::derive(&station_intent_store_key(&env), &session, address);
+        let pending = store.load(&id).unwrap();
+        assert_eq!(
+            pending.state,
+            telex::daemon_ipc::IntentRecoveryState::Pending
+        );
+        let owner = pending.armed.as_ref().unwrap().daemon_instance_id.clone();
+        let db = rusqlite::Connection::open(&env.db).unwrap();
+        let lease = || {
+            db.query_row(
+                "SELECT owner_instance_id, lease_epoch FROM leases WHERE address=?1",
+                [address],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let (original, epoch) = lease();
+        assert_eq!(owner, original);
+        let path = env.db.clone();
+        let secret = "w".repeat(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _bridge = runtime.block_on(
+            telex::intent_test_support::FakeProducer::start_copilot_bridge(
+                &session,
+                &secret,
+                move || {
+                    // The detailed daemon status has returned, but the authenticated probe has not.
+                    let db = rusqlite::Connection::open(path).unwrap();
+                    if handoff {
+                        assert_eq!(
+                            db.execute(
+                                "UPDATE leases SET owner_instance_id='fixture-successor',
+                         lease_epoch=lease_epoch+1, daemon_fence_token=daemon_fence_token+1
+                         WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3",
+                                rusqlite::params![address, owner, epoch],
+                            )
+                            .unwrap(),
+                            1
+                        );
+                    } else {
+                        db.execute_batch("ALTER TABLE leases RENAME TO saved_leases")
+                            .unwrap();
+                    }
+                },
+            ),
+        );
+        publish_bridge(&env, &session, &secret);
+        let refused = bridge_command(
+            &env,
+            &session,
+            address,
+            &["watch-bridge", "--for-secs", "1"],
+        );
+        if !handoff {
+            db.execute_batch("ALTER TABLE saved_leases RENAME TO leases")
+                .unwrap();
+        }
+        assert_eq!(refused.code, Some(1), "{refused:?}");
+        assert!(refused.stderr.contains("durable push lease"), "{refused:?}");
+        assert!(!refused.stderr.contains("Watching authenticated"));
+        assert_eq!(store.load(&id).unwrap(), pending);
+        if handoff {
+            assert_eq!(lease(), ("fixture-successor".into(), epoch + 1));
+        } else {
+            assert_eq!(lease(), (original, epoch));
+        }
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_restart() {
     use telex::daemon_ipc::IntentRecoveryState::{Live, Pending};
@@ -4611,14 +4715,7 @@ fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_
     let env = ProcessEnv::new("watch-bridge-cold");
     let session = format!("watch-cold-{}", std::process::id());
     let address = "addr:watch-cold";
-    let copilot = |args: &[&str]| {
-        let mut cmd = env.command_with_session(&session);
-        configure_copilot_home(&mut cmd, &env.home);
-        cmd.env("COPILOT_AGENT_SESSION_ID", &session)
-            .args(["--json", "--address", address, "copilot"])
-            .args(args);
-        run_command_with_capture(cmd, &env.root, Duration::from_secs(12))
-    };
+    let copilot = |args: &[&str]| bridge_command(&env, &session, address, args);
     copilot(&["attach", "--copilot-bridge", "--wake-on-cc"]).assert_success("cold attach");
     let cap = env.cap_json();
     let store = IntentStore::open(&env.run_dir, cap["singleton_hash"].as_str().unwrap()).unwrap();
@@ -4631,27 +4728,17 @@ fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let secret = "w".repeat(64);
     let _bridge = runtime.block_on(
-        telex::intent_test_support::FakeProducer::start_copilot_bridge(&session, &secret),
+        telex::intent_test_support::FakeProducer::start_copilot_bridge(&session, &secret, || {}),
     );
-    let publish = |credential: &str| {
-        let registry = serde_json::json!({
-            "sessionId": session, "pid": std::process::id(), "protocol": 2, "secret": credential
-        });
-        telex::platform_fs::write_owner_only_file_atomic(
-            &copilot_bridge_registry_path(&env.home, &session),
-            registry.to_string().as_bytes(),
-        )
-        .unwrap();
-    };
     let watch = || copilot(&["watch-bridge", "--for-secs", "1"]);
-    publish(&"x".repeat(64));
+    publish_bridge(&env, &session, &"x".repeat(64));
     let refused = watch();
     assert_eq!(refused.code, Some(1), "{refused:?}");
     assert!(refused.stderr.contains("refused the probe"), "{refused:?}");
     assert!(!refused.stderr.contains("Watching authenticated"));
     assert_eq!(store.load(&id).unwrap(), pending);
 
-    publish(&secret);
+    publish_bridge(&env, &session, &secret);
     let ready = watch();
     ready.assert_success("hookless watch");
     assert!(ready
