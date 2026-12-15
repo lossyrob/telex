@@ -5878,7 +5878,7 @@ mod tests {
             )
             .unwrap();
         assert!(finalize().is_err());
-        assert!(store.load_if_present(&id).unwrap().is_none());
+        assert!(!store.path_for(&id).try_exists().unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
