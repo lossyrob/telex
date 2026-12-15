@@ -22,7 +22,7 @@ use crate::daemon_ipc::{
 };
 use crate::model::{now_ms, subject_without_reply_prefixes, Attention};
 use crate::output::emit;
-use crate::station_intent::{ProducerIdentity, StationIntentV1};
+use crate::station_intent::{IntentLockMode, ProducerIdentity, StationIntentV1};
 
 pub mod session_state;
 pub mod stall_detect;
@@ -1038,8 +1038,13 @@ fn finalize_probed_intent(
     let wake_on_cc = member.map(|member| member.push_wake_on_cc);
     let member = member.cloned();
     let mut refused = None;
+    let lock_mode = if expected.is_some() {
+        IntentLockMode::AfterProof
+    } else {
+        IntentLockMode::Retry
+    };
     let updated = store
-        .update_locked(id, |intent| {
+        .update_with_lock(id, lock_mode, |intent| {
             if expected.is_some_and(|prior| !same_intent_authorization(prior, intent)) {
                 return false;
             }
@@ -1959,8 +1964,22 @@ async fn require_watch_ownership(
     db_override: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
+    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member))
+        .await
+        .context("timed out confirming the original push lease before watch readiness")??
+    {
+        MemberCheck::Answered(true) => {}
+        MemberCheck::Answered(false) => {
+            return Err(anyhow!("the original push lease is no longer current"));
+        }
+        MemberCheck::Unconfirmed(error) => {
+            return Err(
+                error.context("cannot confirm the original push lease before watch readiness")
+            );
+        }
+    }
     // A takeover changes the durable epoch before the old daemon's next heartbeat.
-    // Its in-memory member alone cannot authorize promotion or readiness.
+    // Check the backend last so this proof is not held across daemon IPC.
     let current = tokio::time::timeout(
         timeout,
         crate::profiles::lease_matches(
@@ -1981,18 +2000,7 @@ async fn require_watch_ownership(
         "the original durable push lease is missing or changed; check for a handoff"
     );
 
-    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member))
-        .await
-        .context("timed out confirming the original push lease before watch readiness")??
-    {
-        MemberCheck::Answered(true) => Ok(()),
-        MemberCheck::Answered(false) => {
-            Err(anyhow!("the original push lease is no longer current"))
-        }
-        MemberCheck::Unconfirmed(error) => {
-            Err(error.context("cannot confirm the original push lease before watch readiness"))
-        }
-    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -2096,8 +2104,11 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         initial
     };
     drop(secret);
-    let announced =
-        store.with_live_generation(&id, initial.generation, |current| -> Result<()> {
+    let announced = store.with_live_generation(
+        &id,
+        initial.generation,
+        IntentLockMode::AfterProof,
+        |current| -> Result<()> {
             anyhow::ensure!(
                 same_intent_authorization(&initial, current)
                     && current.producer.names_same_process(&producer)
@@ -2119,7 +2130,8 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                 )
             );
             Ok(())
-        })?;
+        },
+    )?;
     announced.context(
         "push recovery is no longer live at the verified generation; check the original binding",
     )??;

@@ -124,6 +124,8 @@ readiness, the watch authenticates the pipe, pins the producer and confirms the
 original daemon member. It checks the backend's lease owner and epoch after
 the probe and again after any recovery write, so a handoff cannot hide behind
 the old daemon's next heartbeat. Missing or unavailable proof fails startup.
+If another writer holds the recovery record lock, startup refuses to wait
+and use an ownership check that may have gone stale.
 It finalizes an armed `Pending` intent left by
 cold attach even if no turn hook runs. If setup reloaded an already-running
 bridge after attach, startup can refresh the producer only when the old process

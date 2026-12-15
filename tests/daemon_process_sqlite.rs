@@ -4625,6 +4625,21 @@ fn publish_bridge(env: &ProcessEnv, session: &str, secret: &str) {
 }
 
 #[cfg(windows)]
+fn transfer_fixture_lease(db: &Path, address: &str, owner: &str, epoch: i64) {
+    let db = rusqlite::Connection::open(db).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE leases SET owner_instance_id='fixture-successor',
+             lease_epoch=lease_epoch+1, daemon_fence_token=daemon_fence_token+1
+             WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3",
+            rusqlite::params![address, owner, epoch],
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[cfg(windows)]
 #[test]
 fn station_intent_watch_bridge_refuses_handoff_or_unavailable_lease_during_probe() {
     use telex::station_intent::{IntentId, IntentStore};
@@ -4664,19 +4679,10 @@ fn station_intent_watch_bridge_refuses_handoff_or_unavailable_lease_during_probe
                 &secret,
                 move || {
                     // The detailed daemon status has returned, but the authenticated probe has not.
-                    let db = rusqlite::Connection::open(path).unwrap();
                     if handoff {
-                        assert_eq!(
-                            db.execute(
-                                "UPDATE leases SET owner_instance_id='fixture-successor',
-                         lease_epoch=lease_epoch+1, daemon_fence_token=daemon_fence_token+1
-                         WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3",
-                                rusqlite::params![address, owner, epoch],
-                            )
-                            .unwrap(),
-                            1
-                        );
+                        transfer_fixture_lease(&path, address, &owner, epoch);
                     } else {
+                        let db = rusqlite::Connection::open(&path).unwrap();
                         db.execute_batch("ALTER TABLE leases RENAME TO saved_leases")
                             .unwrap();
                     }
@@ -4703,6 +4709,95 @@ fn station_intent_watch_bridge_refuses_handoff_or_unavailable_lease_during_probe
         } else {
             assert_eq!(lease(), (original, epoch));
         }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn station_intent_watch_bridge_never_waits_out_a_handoff_to_promote_or_announce() {
+    use telex::daemon_ipc::IntentRecoveryState::{Live, Pending};
+    use telex::station_intent::{IntentId, IntentStore};
+
+    for state in [Pending, Live] {
+        let env = ProcessEnv::new("watch-contended");
+        let session = format!("watch-lock-{}-{state:?}", std::process::id());
+        let address = "addr:watch-contended";
+        let copilot = |args: &[&str]| bridge_command(&env, &session, address, args);
+        copilot(&["attach", "--copilot-bridge"]).assert_success("cold attach");
+        let cap = env.cap_json();
+        let store =
+            IntentStore::open(&env.run_dir, cap["singleton_hash"].as_str().unwrap()).unwrap();
+        let id = IntentId::derive(&station_intent_store_key(&env), &session, address);
+        let lock_path = store.root().join(format!("{}.lock", id.file_name()));
+        let secret = "w".repeat(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (arm, armed) = std::sync::mpsc::channel();
+        let (locked, holder) = std::sync::mpsc::channel();
+        let _bridge = runtime.block_on(
+            telex::intent_test_support::FakeProducer::start_copilot_bridge(
+                &session,
+                &secret,
+                move || {
+                    if armed.try_recv().is_ok() {
+                        let lock =
+                            telex::platform_fs::try_acquire_owner_private_advisory_lock(&lock_path)
+                                .unwrap();
+                        locked.send(lock).unwrap();
+                    }
+                },
+            ),
+        );
+        publish_bridge(&env, &session, &secret);
+        let watch = || copilot(&["watch-bridge", "--for-secs", "1"]);
+        if state == Live {
+            watch().assert_success("warm up the live binding");
+        }
+        let before = store.load(&id).unwrap();
+        assert_eq!(before.state, state);
+        let owner = &before.armed.as_ref().unwrap().daemon_instance_id;
+        let db = rusqlite::Connection::open(&env.db).unwrap();
+        let epoch: i64 = db
+            .query_row(
+                "SELECT lease_epoch FROM leases WHERE address=?1",
+                [address],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Hold the guard from the probe callback through the handoff. A retrying writer
+        // could still get the lock within its 480 ms budget and use the old lease proof.
+        let refused = std::thread::scope(|scope| {
+            arm.send(()).unwrap();
+            let startup = scope.spawn(watch);
+            let lock = holder
+                .recv_timeout(Duration::from_secs(12))
+                .expect("probe held the intent lock");
+            std::thread::sleep(Duration::from_millis(175));
+            transfer_fixture_lease(&env.db, address, owner, epoch);
+            drop(lock);
+            startup.join().unwrap()
+        });
+        assert_eq!(refused.code, Some(1), "{refused:?}");
+        // A slow backend may see the new owner on the first read instead.
+        assert!(
+            refused.stderr.contains("immediately after lease proof")
+                || refused.stderr.contains("durable push lease"),
+            "{refused:?}"
+        );
+        assert!(!refused.stderr.contains("Watching authenticated"));
+        let after = store.load(&id).unwrap();
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.producer, before.producer);
+        assert_eq!(after.armed, before.armed);
+        let successor: (String, i64) = db
+            .query_row(
+                "SELECT owner_instance_id, lease_epoch FROM leases WHERE address=?1",
+                [address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(successor, ("fixture-successor".into(), epoch + 1));
     }
 }
 
