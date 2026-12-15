@@ -768,6 +768,16 @@ impl SqliteBackend {
     }
 }
 
+/// Start the single read transaction an observer read runs in, after proving
+/// it reads the expected logical store.
+fn observer_snapshot<'c>(c: &'c Connection, expected: &str) -> Result<rusqlite::Transaction<'c>> {
+    let tx = c.unchecked_transaction()?;
+    let current: String = tx.query_row(super::observer_sql::STORE_IDENTITY, [], |r| r.get(0))?;
+    if current != expected {
+        return Err(super::StoreIdentityMismatch { current }.into());
+    }
+    Ok(tx)
+}
 // ---------------------------------------------------------------------------
 // Schema helpers
 // ---------------------------------------------------------------------------
@@ -3458,28 +3468,57 @@ impl Backend for SqliteBackend {
 
     async fn observer_messages(
         &self,
+        expected_store: &str,
         q: &super::MessagePage,
     ) -> Result<Vec<super::MessageSummary>> {
         let q = q.clone();
-        self.run(move|c|{
-            let cursor=q.cursor.unwrap_or(match q.direction{crate::application_client::observer::Direction::Older=>i64::MAX,_=>0});
-            let sql=super::observer_sql::messages(q.direction);
-            let filter=super::observer_sql::pattern(q.address_filter.as_deref());
-            let mut stmt=c.prepare(&sql)?;
-            let rows=stmt.query_map(rusqlite::named_params!{"$1":cursor,"$2":q.thread_id,"$3":filter,"$4":q.recipient,"$5":q.limit},|r|Ok(super::MessageSummary{id:r.get(0)?,thread_id:r.get(1)?,parent_id:r.get(2)?,from_addr:r.get(3)?,to_addr:r.get(4)?,kind:r.get(5)?,attention:r.get(6)?,requires_disposition:r.get(7)?,subject:r.get(8)?,created_at_ms:r.get(9)?,latest_disposition:r.get(10)?}))?.collect::<rusqlite::Result<_>>()?;
+        let expected = expected_store.to_string();
+        self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
+            let cursor = q.cursor.unwrap_or(match q.direction {
+                crate::application_client::observer::Direction::Older => i64::MAX,
+                _ => 0,
+            });
+            let sql = super::observer_sql::messages(q.direction);
+            let filter = super::observer_sql::pattern(q.address_filter.as_deref());
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::named_params! {"$1":cursor,"$2":q.thread_id,"$3":filter,"$4":q.recipient,"$5":q.limit},
+                    |r| {
+                        Ok(super::MessageSummary {
+                            id: r.get(0)?,
+                            thread_id: r.get(1)?,
+                            parent_id: r.get(2)?,
+                            from_addr: r.get(3)?,
+                            to_addr: r.get(4)?,
+                            kind: r.get(5)?,
+                            attention: r.get(6)?,
+                            requires_disposition: r.get(7)?,
+                            subject: r.get(8)?,
+                            created_at_ms: r.get(9)?,
+                            latest_disposition: r.get(10)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
-        }).await
+        })
+        .await
     }
     async fn observer_threads(
         &self,
+        expected_store: &str,
         before: i64,
         filter: Option<String>,
         limit: i64,
     ) -> Result<Vec<super::ThreadSummary>> {
+        let expected = expected_store.to_string();
         self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
             let sql = super::observer_sql::threads();
             let filter = super::observer_sql::pattern(filter.as_deref());
-            let mut stmt = c.prepare(&sql)?;
+            let mut stmt = tx.prepare(&sql)?;
             let rows = stmt
                 .query_map(
                     rusqlite::named_params! {"$1":before,"$2":filter,"$3":limit},
@@ -3506,15 +3545,18 @@ impl Backend for SqliteBackend {
     }
     async fn observer_directory(
         &self,
+        expected_store: &str,
         after: Option<String>,
         filter: Option<String>,
         limit: i64,
         window_ms: i64,
     ) -> Result<Vec<super::DirectoryEntry>> {
+        let expected = expected_store.to_string();
         self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
             let sql = super::observer_sql::directory("CAST(unixepoch('subsec')*1000 AS INTEGER)");
             let filter = super::observer_sql::pattern(filter.as_deref());
-            let mut stmt = c.prepare(&sql)?;
+            let mut stmt = tx.prepare(&sql)?;
             let rows = stmt
                 .query_map(
                     rusqlite::named_params! {"$1":after,"$2":filter,"$3":window_ms,"$4":limit},
@@ -3531,6 +3573,66 @@ impl Backend for SqliteBackend {
                 )?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
+        })
+        .await
+    }
+    async fn observer_detail(
+        &self,
+        expected_store: &str,
+        id: i64,
+    ) -> Result<Option<super::ObserverDetail>> {
+        let expected = expected_store.to_string();
+        self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
+            let Some(message) = tx
+                .query_row(
+                    &format!("SELECT {MSG_COLS} FROM messages WHERE id=?1"),
+                    params![id],
+                    map_message,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let deliveries = tx
+                .prepare(
+                    "SELECT id, message_id, recipient, occupant, delivered_at_ms, consumed_at_ms \
+                     FROM deliveries WHERE message_id=?1 ORDER BY id",
+                )?
+                .query_map(params![id], |r| {
+                    Ok(DeliveryRow {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        recipient: r.get(2)?,
+                        occupant: r.get(3)?,
+                        delivered_at_ms: r.get(4)?,
+                        consumed_at_ms: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let dispositions = tx
+                .prepare(
+                    "SELECT id, message_id, recipient, state, note, by_principal, origin, at_ms \
+                     FROM dispositions WHERE message_id=?1 ORDER BY id",
+                )?
+                .query_map(params![id], |r| {
+                    Ok(DispositionRow {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        recipient: r.get(2)?,
+                        state: r.get(3)?,
+                        note: r.get(4)?,
+                        by_principal: r.get(5)?,
+                        origin: r.get(6)?,
+                        at_ms: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(super::ObserverDetail {
+                message,
+                deliveries,
+                dispositions,
+            }))
         })
         .await
     }
@@ -4274,7 +4376,8 @@ impl Backend for SqliteBackend {
                                       WHERE disp.message_id=m.id AND disp.recipient=?1
                                       ORDER BY disp.id DESC LIMIT 1), '') NOT IN ({})
                    ))
-                   AND (?3 IS NULL OR m.thread_id=?3 OR m.id=?3)
+                   AND (?3 IS NULL OR CASE WHEN ?7 THEN COALESCE(m.thread_id, m.id)=?3
+                        ELSE (m.thread_id=?3 OR m.id=?3) END)
                    AND (?4 IS NULL OR m.created_at_ms>=?4)
                    AND (?5 IS NULL OR m.id>?5)
                  ORDER BY m.id {order}
@@ -4291,7 +4394,8 @@ impl Backend for SqliteBackend {
                         query.thread_id,
                         query.since_ms,
                         query.after_message_id,
-                        query.limit.max(1)
+                        query.limit.max(1),
+                        query.exact_thread
                     ],
                     |r| {
                         let message = map_message(r)?;

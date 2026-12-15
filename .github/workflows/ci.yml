@@ -1115,6 +1115,7 @@ jobs:
           cargo test --all-features \
             --test application_client_conformance \
             --test application_client_fixture \
+            --test application_client_observer \
             -- --test-threads=1
 
       - name: Run Watcher runtime matrix on live Postgres

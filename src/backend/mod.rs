@@ -15,6 +15,28 @@ use crate::model::*;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod observer_sql;
 
+/// A read-only observer found a different logical store than it was bound to.
+#[derive(Debug)]
+pub struct StoreIdentityMismatch {
+    pub current: String,
+}
+
+impl fmt::Display for StoreIdentityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "logical store changed to {}", self.current)
+    }
+}
+
+impl std::error::Error for StoreIdentityMismatch {}
+
+/// Message detail read by an observer in one snapshot.
+#[derive(Debug)]
+pub struct ObserverDetail {
+    pub message: MessageRow,
+    pub deliveries: Vec<DeliveryRow>,
+    pub dispositions: Vec<DispositionRow>,
+}
+
 #[derive(Debug)]
 pub enum HandoffRefusal {
     NotOwnerRole,
@@ -509,11 +531,20 @@ pub trait Backend: Send + Sync {
     /// The greatest message id across all addresses (0 if empty). Used by read-only
     /// consumers (e.g. the console) to seed a bounded backfill cursor for the global feed.
     async fn max_message_id(&self) -> Result<i64>;
-    async fn observer_messages(&self, _query: &MessagePage) -> Result<Vec<MessageSummary>> {
+    /// Read-only inspection. Each observer read checks `expected_store` and
+    /// reads its rows in the same read-only transaction on one connection, so
+    /// a reconnect can never return another store's rows; a different store
+    /// fails with [`StoreIdentityMismatch`].
+    async fn observer_messages(
+        &self,
+        _expected_store: &str,
+        _query: &MessagePage,
+    ) -> Result<Vec<MessageSummary>> {
         bail!("bounded store inspection unsupported by backend")
     }
     async fn observer_threads(
         &self,
+        _expected_store: &str,
         _before: i64,
         _filter: Option<String>,
         _limit: i64,
@@ -522,12 +553,22 @@ pub trait Backend: Send + Sync {
     }
     async fn observer_directory(
         &self,
+        _expected_store: &str,
         _after: Option<String>,
         _filter: Option<String>,
         _limit: i64,
         _window_ms: i64,
     ) -> Result<Vec<DirectoryEntry>> {
         bail!("bounded directory inspection unsupported by backend")
+    }
+    /// One message with its recipient deliveries and dispositions, read in a
+    /// single snapshot of `expected_store`.
+    async fn observer_detail(
+        &self,
+        _expected_store: &str,
+        _id: i64,
+    ) -> Result<Option<ObserverDetail>> {
+        bail!("bounded message inspection unsupported by backend")
     }
     /// Record that `message_id` was handed to a waiter for `recipient` (the served address), so no
     /// holder redelivers it. Durable: this is the per-recipient delivery fact that makes delivery

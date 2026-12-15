@@ -12,6 +12,7 @@ pub(super) fn pattern(value: Option<&str>) -> String {
     )
 }
 
+/// Exact thread membership: a reply id never selects its own thread.
 pub(super) fn messages(direction: Direction) -> String {
     let (cmp, order) = match direction {
         Direction::Older => ("<", "DESC"),
@@ -21,7 +22,7 @@ pub(super) fn messages(direction: Direction) -> String {
         substr(m.subject,1,200),m.created_at_ms,
         (SELECT state FROM dispositions WHERE message_id=m.id AND recipient=COALESCE(CAST($4 AS TEXT),m.to_addr) ORDER BY id DESC LIMIT 1)
         FROM messages m WHERE m.id {cmp} $1
-        AND (CAST($2 AS BIGINT) IS NULL OR m.thread_id=$2 OR m.id=$2)
+        AND (CAST($2 AS BIGINT) IS NULL OR COALESCE(m.thread_id,m.id)=$2)
         AND (lower(m.to_addr) LIKE $3 ESCAPE '\\' OR lower(m.from_addr) LIKE $3 ESCAPE '\\')
         AND (CAST($4 AS TEXT) IS NULL OR m.to_addr=$4 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.recipient=$4))
         ORDER BY m.id {order} LIMIT $5")
@@ -52,3 +53,6 @@ pub(super) fn directory(now: &str) -> String {
         WHERE a.status='active' AND (CAST($1 AS TEXT) IS NULL OR a.address>$1)
         AND lower(a.address) LIKE $2 ESCAPE '\\' ORDER BY a.address LIMIT $4",crate::model::terminal_dispositions_sql_list())
 }
+
+pub(super) const STORE_IDENTITY: &str =
+    "SELECT logical_store_id FROM application_store_identity WHERE singleton=1";

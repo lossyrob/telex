@@ -2316,6 +2316,7 @@ impl ApplicationClient {
             recipient,
             unresolved_only,
             thread_id,
+            false,
             since_ms,
             after_message_id,
             limit,
@@ -2325,7 +2326,8 @@ impl ApplicationClient {
     }
 
     /// Return the newest bounded recipient deliveries without walking older history.
-    /// Uses the same membership checks and exact-recipient state as `history`.
+    /// Uses the same membership checks and exact-recipient state as `history`;
+    /// `thread_id` selects exactly that thread.
     pub async fn recent_history(
         &self,
         recipient: String,
@@ -2336,6 +2338,7 @@ impl ApplicationClient {
             Some(recipient),
             false,
             thread_id,
+            true,
             None,
             None,
             limit,
@@ -2350,6 +2353,7 @@ impl ApplicationClient {
         recipient: Option<String>,
         unresolved_only: bool,
         thread_id: Option<i64>,
+        exact_thread: bool,
         since_ms: Option<i64>,
         after_message_id: Option<i64>,
         limit: i64,
@@ -2377,6 +2381,7 @@ impl ApplicationClient {
                 recipient: Some(recipient),
                 unresolved_only,
                 thread_id,
+                exact_thread,
                 since_ms,
                 after_message_id,
                 limit,
@@ -5743,7 +5748,37 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn attach_rejects_duplicates_and_defines_empty_as_noop() {
+        // Never resolve the developer's own profiles: an ambient non-SQLite
+        // default must not meet this SQLite override.
+        struct ConfigScope(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for ConfigScope {
+            fn drop(&mut self) {
+                for (name, value) in [
+                    ("TELEX_CONFIG", self.0.take()),
+                    ("TELEX_BACKEND", self.1.take()),
+                ] {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _env = crate::ipc::test_support::env_guard();
+        let _scope = ConfigScope(
+            std::env::var_os("TELEX_CONFIG"),
+            std::env::var_os("TELEX_BACKEND"),
+        );
+        let config = std::env::temp_dir().join(format!(
+            "telex-application-attach-validation-{}-{}.toml",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::write(&config, "").unwrap();
+        std::env::set_var("TELEX_CONFIG", &config);
+        std::env::remove_var("TELEX_BACKEND");
         let path = std::env::temp_dir()
             .join(format!(
                 "telex-application-attach-validation-{}-{}.db",

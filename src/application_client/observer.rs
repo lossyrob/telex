@@ -129,11 +129,10 @@ impl StoreObserver {
         {
             return Err(invalid("invalid explorer cursor, thread or page size"));
         }
-        self.check_store().await?;
         self.backend
-            .observer_messages(&q)
+            .observer_messages(&self.expected.0, &q)
             .await
-            .map_err(unavailable)
+            .map_err(|e| self.read_error(e))
     }
     /// Threads newest activity first. `before` is the previous page's last
     /// `last_id`; the filter keeps threads with any matching sender or primary
@@ -147,11 +146,10 @@ impl StoreObserver {
         if !(1..=100).contains(&limit) || before.is_some_and(|id| id < 0) {
             return Err(invalid("invalid thread cursor or page size"));
         }
-        self.check_store().await?;
         self.backend
-            .observer_threads(before.unwrap_or(i64::MAX), filter, limit)
+            .observer_threads(&self.expected.0, before.unwrap_or(i64::MAX), filter, limit)
             .await
-            .map_err(unavailable)
+            .map_err(|e| self.read_error(e))
     }
     pub async fn directory(
         &self,
@@ -172,30 +170,40 @@ impl StoreObserver {
         if secs < 0 {
             return Err(invalid("negative liveness window"));
         }
-        self.check_store().await?;
         self.backend
-            .observer_directory(after, filter, limit, secs.saturating_mul(1000))
+            .observer_directory(
+                &self.expected.0,
+                after,
+                filter,
+                limit,
+                secs.saturating_mul(1000),
+            )
             .await
-            .map_err(unavailable)
+            .map_err(|e| self.read_error(e))
     }
     pub async fn detail(&self, id: i64) -> Result<MessageDetail> {
-        self.check_store().await?;
-        let message = self
+        let detail = self
             .backend
-            .get_message(id)
+            .observer_detail(&self.expected.0, id)
             .await
-            .map_err(unavailable)?
+            .map_err(|e| self.read_error(e))?
             .ok_or_else(|| invalid("message not available on selected backend"))?;
-        let deliveries = self.backend.deliveries_for(id).await.map_err(unavailable)?;
-        let dispositions = self
-            .backend
-            .dispositions_for(id)
-            .await
-            .map_err(unavailable)?;
         Ok(MessageDetail {
-            message,
-            deliveries,
-            dispositions,
+            message: detail.message,
+            deliveries: detail.deliveries,
+            dispositions: detail.dispositions,
         })
+    }
+
+    /// A read that found another store reports the binding mismatch, not an
+    /// outage; anything else is unavailable.
+    fn read_error(&self, e: anyhow::Error) -> ApplicationClientError {
+        match e.downcast_ref::<crate::backend::StoreIdentityMismatch>() {
+            Some(m) => ApplicationClientError::StoreBindingMismatch {
+                staged: self.expected.clone(),
+                current: LogicalStoreId(m.current.clone()),
+            },
+            None => unavailable(e),
+        }
     }
 }
