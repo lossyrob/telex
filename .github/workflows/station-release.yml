@@ -1,0 +1,432 @@
+name: Station release
+
+# Windows Operator Station preview builds. Independent of the Telex CLI
+# release: its own version (telex-station/Cargo.toml) and `station-v*`
+# pre-release tags, never marked Latest. Pull requests and `signing=none`
+# only build and test. Signing reuses the protected `windows-signing`
+# environment and is limited to reviewed `main`.
+
+on:
+  pull_request:
+    paths:
+      - telex-station/**
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - tests/support/**
+      - tests/fixtures/pg_latency_proxy.rs
+      - .github/workflows/station-release.yml
+      - .github/scripts/station-payload.ps1
+      - .github/scripts/station-setup-payload.ps1
+      - .github/scripts/verify-station-windows.ps1
+  workflow_dispatch:
+    inputs:
+      signing:
+        description: "windows = sign through windows-signing (main only)"
+        type: choice
+        options: [none, windows]
+        default: none
+      publish:
+        description: "Create the station-v<version> pre-release (requires signing=windows)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: station-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    name: Select Station signing policy
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.policy.outputs.version }}
+      sign: ${{ steps.policy.outputs.sign }}
+      publish: ${{ steps.policy.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: telex-station
+      - id: policy
+        env:
+          SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.signing || 'none' }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || false }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' telex-station/Cargo.toml | head -n1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected Station version '$version'"; exit 1; }
+          test "$(jq -r .version telex-station/package.json)" = "$version"
+          test "$(jq -r .version telex-station/tauri.conf.json)" = "$version"
+          if [[ "$SIGNING" == windows && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Station signing runs only on reviewed main"; exit 1
+          fi
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$SIGNING" == windows ]] || { echo "publishing requires signing=windows"; exit 1; }
+            # Exit 2 is a verified absence; any other failure must not read as "free".
+            set +e
+            git ls-remote --exit-code --tags "https://github.com/$REPO" "refs/tags/station-v$version" >/dev/null
+            lookup=$?
+            set -e
+            case "$lookup" in
+              2) ;;
+              0) echo "station-v$version already exists; bump the Station version"; exit 1 ;;
+              *) echo "could not check whether station-v$version exists (exit $lookup)"; exit 1 ;;
+            esac
+          fi
+          {
+            echo "version=$version"
+            echo "sign=$([[ "$SIGNING" == windows ]] && echo true || echo false)"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and test Station
+    needs: policy
+    runs-on: windows-2025
+    env:
+      TELEX_BUILD_ID: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: stable
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Build the CLI used by the live suite
+        run: cargo build --locked -p telex --bin telex --no-default-features --features sqlite,postgres,entra
+      - name: Build the UI
+        working-directory: telex-station
+        run: |
+          npm ci
+          npm run build
+      - name: Test Station against an isolated SQLite store
+        working-directory: telex-station
+        run: |
+          $env:CARGO_BIN_EXE_telex = (Resolve-Path ..\target\debug\telex.exe).Path
+          $env:TELEX_CONFIG = Join-Path $env:RUNNER_TEMP 'no-profiles.toml'
+          cargo test --locked --bins
+          cargo test --locked --test station_live
+      - name: Build the release program and unsigned setup
+        working-directory: telex-station
+        run: npx tauri build --bundles nsis
+      - name: Stage the NSIS-stamped program from the actual setup
+        # Tauri stamps the bundle type into the copy it packages, not into
+        # target/release. Sign exactly the program the installer will carry.
+        run: |
+          $setup = "telex-station\target\release\bundle\nsis\Telex Station_${env:VERSION}_x64-setup.exe"
+          ./.github/scripts/station-payload.ps1 -Machine x86 (Split-Path $setup) (Split-Path -Leaf $setup)
+          ./.github/scripts/station-setup-payload.ps1 $setup -Destination unsigned
+          ./.github/scripts/station-payload.ps1 unsigned telex-station.exe
+        env:
+          VERSION: ${{ needs.policy.outputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: station-unsigned-program
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-program:
+    name: Sign Station program
+    needs: [policy, build]
+    if: needs.policy.outputs.sign == 'true'
+    runs-on: windows-2025
+    environment: windows-signing
+    env:
+      PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      # Nonsecret approved profile EKU, carried to final verification outside
+      # the protected environment.
+      profile-eku: ${{ steps.verified.outputs.profile-eku }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: station-unsigned-program
+          path: inputs
+      - name: Constrain signing to the Station program
+        run: |
+          if (-not $env:PROFILE_EKU) { throw "Configure the trusted profile EKU before signing" }
+          ./.github/scripts/station-payload.ps1 inputs telex-station.exe
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          exclude-environment-credential: true
+          files: ${{ github.workspace }}\inputs\telex-station.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Require a timestamped signature from our Public Trust profile
+        id: verified
+        run: |
+          ./.github/scripts/verify-station-windows.ps1 inputs\telex-station.exe
+          "profile-eku=$env:PROFILE_EKU" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: station-signed-program
+          path: inputs/
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package Station around the final program
+    needs: [policy, build, sign-program]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign-program.result == 'success' ||
+       (needs.policy.outputs.sign != 'true' && needs.sign-program.result == 'skipped'))
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.policy.outputs.version }}
+      SIGNED: ${{ needs.policy.outputs.sign }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: stable
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.policy.outputs.sign == 'true' && 'station-signed-program' || 'station-unsigned-program' }}
+          path: program
+      - name: Bundle NSIS around the exact program
+        working-directory: telex-station
+        run: |
+          ../.github/scripts/station-payload.ps1 ../program telex-station.exe
+          New-Item -ItemType Directory target\release -Force | Out-Null
+          Copy-Item ..\program\telex-station.exe target\release\telex-station.exe
+          npm ci
+          npx tauri bundle --bundles nsis
+      - name: Assemble the portable ZIP and unsigned setup
+        run: |
+          $out = New-Item -ItemType Directory staged -Force
+          $portable = New-Item -ItemType Directory portable -Force
+          Copy-Item program\telex-station.exe, telex-station\README.md, telex-station\Initialize-Station.ps1 $portable
+          Compress-Archive -Path "$portable\*" -DestinationPath "$out\Telex-Station-$env:VERSION-windows-x64.zip"
+          New-Item -ItemType Directory setup -Force | Out-Null
+          $setup = "setup\Telex-Station-$env:VERSION-x64-setup.exe"
+          Copy-Item "telex-station\target\release\bundle\nsis\Telex Station_${env:VERSION}_x64-setup.exe" $setup
+          # The NSIS wrapper is x86; the x64 suffix names the payload.
+          ./.github/scripts/station-payload.ps1 -Machine x86 setup "Telex-Station-$env:VERSION-x64-setup.exe"
+          # The installer must carry exactly the final (signed) program bytes.
+          ./.github/scripts/station-setup-payload.ps1 $setup -Expected program\telex-station.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: station-portable
+          path: staged/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: station-unsigned-setup
+          path: setup/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-setup:
+    name: Sign Station setup
+    needs: [policy, package]
+    if: needs.policy.outputs.sign == 'true'
+    runs-on: windows-2025
+    environment: windows-signing
+    env:
+      PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+      VERSION: ${{ needs.policy.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      profile-eku: ${{ steps.verified.outputs.profile-eku }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: station-unsigned-setup
+          path: inputs
+      - name: Constrain signing to the Station setup
+        run: |
+          if (-not $env:PROFILE_EKU) { throw "Configure the trusted profile EKU before signing" }
+          ./.github/scripts/station-payload.ps1 -Machine x86 inputs "Telex-Station-$env:VERSION-x64-setup.exe"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          exclude-environment-credential: true
+          files: ${{ github.workspace }}\inputs\Telex-Station-${{ needs.policy.outputs.version }}-x64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Require a timestamped signature from our Public Trust profile
+        id: verified
+        run: |
+          ./.github/scripts/verify-station-windows.ps1 "inputs\Telex-Station-$env:VERSION-x64-setup.exe"
+          "profile-eku=$env:PROFILE_EKU" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: station-signed-setup
+          path: inputs/
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    name: Verify and checksum the Station payload
+    needs: [policy, package, sign-program, sign-setup]
+    if: >-
+      !cancelled() && needs.package.result == 'success' &&
+      (needs.sign-setup.result == 'success' ||
+       (needs.policy.outputs.sign != 'true' && needs.sign-setup.result == 'skipped'))
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.policy.outputs.version }}
+      SIGNED: ${{ needs.policy.outputs.sign }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: station-portable
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.policy.outputs.sign == 'true' && 'station-signed-setup' || 'station-unsigned-setup' }}
+          path: dist
+      - name: Check signatures and record checksums
+        env:
+          # The approved EKU as both protected signing jobs read it; repository
+          # scope never supplies it.
+          PROGRAM_EKU: ${{ needs.sign-program.outputs.profile-eku }}
+          SETUP_EKU: ${{ needs.sign-setup.outputs.profile-eku }}
+        run: |
+          $zip = "dist\Telex-Station-$env:VERSION-windows-x64.zip"
+          $setup = "dist\Telex-Station-$env:VERSION-x64-setup.exe"
+          $check = New-Item -ItemType Directory "$env:RUNNER_TEMP\portable" -Force
+          Expand-Archive $zip $check
+          $names = @(Get-ChildItem $check | ForEach-Object Name | Sort-Object) -join ','
+          if ($names -cne 'Initialize-Station.ps1,README.md,telex-station.exe') { throw "Unexpected portable contents: $names" }
+          $p = New-Item -ItemType Directory "$env:RUNNER_TEMP\program" -Force
+          Copy-Item "$check\telex-station.exe" $p
+          ./.github/scripts/station-payload.ps1 $p telex-station.exe
+          $s = New-Item -ItemType Directory "$env:RUNNER_TEMP\setup" -Force
+          Copy-Item $setup $s
+          ./.github/scripts/station-payload.ps1 -Machine x86 $s (Split-Path -Leaf $setup)
+          ./.github/scripts/station-setup-payload.ps1 $setup -Expected "$check\telex-station.exe"
+          if ($env:SIGNED -eq 'true') {
+            if (-not $env:PROGRAM_EKU -or $env:PROGRAM_EKU -cne $env:SETUP_EKU) {
+              throw 'Both signing jobs must report the same approved profile EKU'
+            }
+            $env:PROFILE_EKU = $env:PROGRAM_EKU
+            ./.github/scripts/verify-station-windows.ps1 "$check\telex-station.exe" $setup
+          }
+          # One manifest over exactly the two release assets, written with LF
+          # line endings for `sha256sum -c`, then read back and checked.
+          $assets = @((Split-Path -Leaf $setup), (Split-Path -Leaf $zip)) | Sort-Object
+          $present = @(Get-ChildItem dist -Force | ForEach-Object Name | Sort-Object)
+          if (($present -join '|') -cne ($assets -join '|')) { throw "Unexpected release payload: $($present -join ', ')" }
+          $expected = [ordered]@{}
+          foreach ($name in $assets) { $expected[$name] = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $manifest = (($assets | ForEach-Object { "$($expected[$_])  $_" }) -join "`n") + "`n"
+          $sums = Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sums, $manifest, [Text.Encoding]::ASCII)
+          $written = [IO.File]::ReadAllText($sums)
+          if ($written.Contains("`r")) { throw 'SHA256SUMS.txt must use LF line endings' }
+          $entries = @($written.TrimEnd("`n") -split "`n")
+          if ($entries.Count -ne 2) { throw "SHA256SUMS.txt must list exactly the ZIP and setup, found $($entries.Count) entries" }
+          $seen = @()
+          foreach ($entry in $entries) {
+            if ($entry -cnotmatch '^([0-9a-f]{64})  (\S+)$' -or -not $expected.Contains($Matches[2]) -or
+                $expected[$Matches[2]] -cne $Matches[1] -or
+                (Get-FileHash "dist\$($Matches[2])" -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Matches[1]) {
+              throw "SHA256SUMS.txt entry does not match its asset: $entry"
+            }
+            $seen += $Matches[2]
+          }
+          if ((($seen | Sort-Object) -join '|') -cne ($assets -join '|')) { throw 'SHA256SUMS.txt must name each asset once' }
+          "program sha256: $((Get-FileHash "$check\telex-station.exe" -Algorithm SHA256).Hash.ToLowerInvariant())" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          $written | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telex-station-${{ needs.policy.outputs.version }}${{ needs.policy.outputs.sign != 'true' && '-unsigned' || '' }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish Station pre-release
+    needs: [policy, assemble]
+    if: needs.policy.outputs.publish == 'true' && needs.policy.outputs.sign == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.policy.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: telex-station-${{ needs.policy.outputs.version }}
+          path: dist
+      - name: Create the pre-release (never Latest)
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(find . -mindepth 1 | wc -l)" -eq 3
+          test "$(wc -l < SHA256SUMS.txt)" -eq 2
+          sha256sum -c --strict SHA256SUMS.txt
+          {
+            echo "Signed Windows x64 preview of Telex Operator Station $VERSION, built from $GITHUB_SHA."
+            echo
+            echo "Independent of the Telex CLI releases; install Telex separately. Verify downloads against SHA256SUMS.txt and check that \`Get-AuthenticodeSignature\` reports Valid before running."
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > ../notes.md
+          # Create the tag ref atomically at the reviewed commit. The API refuses
+          # an existing ref, so assets can never attach to somebody else's tag.
+          tag="station-v$VERSION"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release create "$tag" * \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Telex Station $VERSION (preview)" --notes-file ../notes.md \
+            --prerelease --latest=false
