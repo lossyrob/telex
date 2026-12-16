@@ -138,10 +138,12 @@ async function timeReplies() {
   )) {
     const row = page.locator(".thread-row").filter({ hasText: item.subject });
     await row.click();
-    const submit = page.getByRole("button", { name: "Send", exact: true });
+    const submit = page.getByRole("button", { name: /^Send( & mark done)?$/ });
     await replyBox().fill("Measured reply");
     await page
-      .getByRole("checkbox", { name: "Resolves their request" })
+      .getByRole("checkbox", {
+        name: /Resolves their request|Also mark this request done/,
+      })
       .waitFor();
     await submit.waitFor();
     await page.waitForFunction(
@@ -161,9 +163,9 @@ async function timeReplies() {
           b.feedback = Date.now();
         if (
           !b.done &&
-          Array.from(document.querySelectorAll("[role=status]")).some((e) =>
-            e.textContent.includes("Reply sent / handled"),
-          )
+          document
+            .querySelector(".cm-focus .receipt")
+            ?.textContent.includes("Reply sent / handled")
         )
           b.done = Date.now();
         if (
@@ -217,7 +219,8 @@ async function timeReplies() {
       "BENCH_UI",
       JSON.stringify({ parent: item.message, ...timing }),
     );
-    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+    const dismiss = page.getByRole("button", { name: "Dismiss", exact: true });
+    if (await dismiss.isVisible()) await dismiss.click();
   }
 }
 
@@ -337,6 +340,13 @@ async function exerciseDesktop() {
     "Plan review is ready.",
     ["--requires-disposition"],
   );
+  // Enter through Chats so the first target is suggested, not explicitly chosen.
+  await rail("Chats");
+  await page.getByRole("button", { name: `Chat with ${addr}` }).click();
+  const resolves = () =>
+    page.getByRole("checkbox", { name: "Also mark this request done" });
+  await replyBox().fill("Draft for the plan");
+  await resolves().uncheck();
   await sleep(1100);
   const markdown = [
     "## CI report",
@@ -372,6 +382,20 @@ async function exerciseDesktop() {
     markdown,
     ["--cc", "desk:copy", "--requires-disposition"],
   );
+  await page.getByText(/2 requests need your decision/).waitFor();
+  const assertPlanDraft = async () => {
+    assert.equal(await replyBox().inputValue(), "Draft for the plan");
+    assert.match(await replyBox().getAttribute("aria-label"), /as desk:copy$/);
+    assert.match(
+      await page.locator(".compose-context").innerText(),
+      /receive-loop plan/,
+    );
+    assert(!(await resolves().isChecked()));
+    await page
+      .getByRole("button", { name: "Send reply", exact: true })
+      .waitFor();
+  };
+  await assertPlanDraft();
   await activity();
   const critical = page
     .locator(".thread-row")
@@ -409,8 +433,21 @@ async function exerciseDesktop() {
     await arrival(critical).innerText(),
   );
   await critical.click();
+  assert.equal(await replyBox().inputValue(), "");
+  assert(await resolves().isChecked());
+  await replyBox().fill("Draft for CI");
+  await page.getByRole("button", { name: "Show", exact: true }).click();
+  assert.equal(await replyBox().inputValue(), "Draft for CI");
+  assert.match(await replyBox().getAttribute("aria-label"), /as desk:primary$/);
+  await earlier().click();
+  await assertPlanDraft();
+  await critical.click();
+  assert.equal(await replyBox().inputValue(), "Draft for CI");
   const body = page.locator(".cm-focus .msg-body");
   await body.getByRole("heading", { name: "CI report" }).waitFor();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await checkContrast(body, ".cm-focus");
+  await page.emulateMedia({ colorScheme: "light" });
   assert.equal(await body.locator("strong").innerText(), "credentials");
   assert.equal(await body.locator("li").count(), 2);
   assert.equal(await body.locator("li code").innerText(), "pg-ci");
@@ -492,17 +529,37 @@ async function exerciseDesktop() {
     await page.screenshot({ path: process.env.STATION_TEST_SCREENSHOT });
   const replyMarkdown = "Rotated **test credentials**; re-run `pg-ci`.";
   await replyBox().fill(replyMarkdown);
-  assert(
-    await page
-      .getByRole("checkbox", { name: "Resolves their request" })
-      .isChecked(),
-    "replying to an open request resolves it by default",
-  );
-  await page.getByRole("button", { name: "Send", exact: true }).click();
+  assert(await resolves().isChecked(), "a fresh request defaults to handling");
+  await page.getByRole("button", { name: "Send & mark done" }).waitFor();
+  await replyBox().press("Control+Enter");
   await page
-    .getByRole("status")
+    .locator(".msg-mine .receipt summary")
     .filter({ hasText: "Reply sent / handled" })
     .waitFor();
+  await activity("Sent");
+  await page
+    .locator(".op-row .st")
+    .filter({ hasText: "Reply sent / handled" })
+    .waitFor();
+  assert.equal(await page.locator(".toast").count(), 0);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await checkContrast(page.locator(".msg-mine .msg-body"), ".cm-main");
+  await page.emulateMedia({ colorScheme: "light" });
+  await activity();
+  await earlier().click();
+  await assertPlanDraft();
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  const sender = page.getByLabel("Send as", { exact: true });
+  const sendButton = page.getByRole("button", { name: "Send", exact: true });
+  await page.getByLabel("To", { exact: true }).fill(addr);
+  await page.getByLabel("Message CI Bot", { exact: true }).fill("New message");
+  assert(await sender.isVisible());
+  assert(await sendButton.isDisabled());
+  await page.getByLabel("Message CI Bot", { exact: true }).press("Control+Enter");
+  assert(await sender.isVisible());
+  await sender.selectOption("desk:primary");
+  assert(await sendButton.isEnabled());
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
   const reply = cli(
     "wait",
     "--address",
@@ -660,9 +717,48 @@ async function exerciseDesktop() {
     .getByRole("status")
     .filter({ hasText: "Override removed" })
     .waitFor();
+  await activity();
+  await earlier().click();
+  await replyBox().fill("Still deciding");
+  await replyBox().press("End");
+  await replyBox().press("Enter");
+  assert.equal(await replyBox().inputValue(), "Still deciding\n");
+  await resolves().uncheck();
+  await page.getByRole("button", { name: "Send reply", exact: true }).click();
+  await earlier().waitFor();
+  await page
+    .locator(".msg-mine .receipt summary")
+    .filter({ hasText: "Reply accepted · still open" })
+    .waitFor();
+  const plain = cli("read", "--id", String(plan.id), "--full");
+  assert(
+    plain.thread.some(
+      ({ message }) =>
+        message.parent_id === plan.id &&
+        message.from_addr === "desk:copy" &&
+        message.body === "Still deciding\n",
+    ),
+  );
+  assert(!plain.dispositions.some((d) => d.state === "handled"));
   console.log(
     "Windows WebView2: personal alerts and WAV selection persist; ordinary CLI -> Station reply/handle, tray receive and restart verified.",
   );
+}
+
+async function checkContrast(body, surface) {
+  const ratio = await body.evaluate((el, selector) => {
+    function luminance(rgb) {
+      const [r, g, b] = rgb.match(/\d+/g).map((v) => {
+        const c = Number(v) / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    const fg = luminance(getComputedStyle(el).color);
+    const bg = luminance(getComputedStyle(el.closest(selector)).backgroundColor);
+    return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+  }, surface);
+  assert(ratio >= 4.5, `${surface} text contrast was ${ratio.toFixed(2)}:1`);
 }
 
 async function exerciseExplorer(personalRow, personalId) {

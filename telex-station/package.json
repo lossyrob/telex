@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test tests/outcome.test.mjs",
     "package": "tauri build"
   },
   "dependencies": {

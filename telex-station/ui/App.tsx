@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { Explorer } from "./Explorer";
 import { Notifications } from "./Notifications";
-import { ChatView, Composer } from "./Chat";
+import { ChatView, Composer, type ComposerDraft } from "./Chat";
 import {
   type Chat,
   type Feed,
@@ -13,6 +13,7 @@ import {
   chats,
   isDecision,
   needsYou,
+  outcome,
   preview,
   receipt,
   receiveState,
@@ -323,6 +324,7 @@ function ActivityList({
             {s.operations.map((op) => {
               const w = who(s, op.draft.to);
               const key = `o${op.draft.id}`;
+              const result = outcome(op, s.feed);
               return (
                 <button
                   key={key}
@@ -336,10 +338,8 @@ function ActivityList({
                   <span className="received-time">{stamp(op.at)}</span>
                   <span className="act-snippet">{preview(op.draft.body)}</span>
                   <span className="act-meta">
-                    <span
-                      className={`st ${op.finished ? "st-done" : "st-needs"}`}
-                    >
-                      {op.finished ? "Accepted" : "Needs attention"}
+                    <span className={`st st-${result.tone}`}>
+                      {result.label}
                     </span>
                     <span className="muted small">{receipt(op)}</span>
                   </span>
@@ -701,17 +701,17 @@ function ProjectEditor({
 
 function App() {
   const [s, setS] = useState<Snapshot | null>(null),
-    [error, setError] = useState(""),
-    [notice, setNotice] = useState("");
+    [error, setError] = useState("");
   const [workspace, setWorkspaceState] = useState<Workspace>("activity"),
     [settingsPage, setSettingsPage] = useState<SettingsPage>("Notifications"),
     [filter, setFilter] = useState<Filter>("needs");
   const [peer, setPeer] = useState<string | null>(null),
     [focus, setFocus] = useState<string | null>(null),
-    [newTopic, setNewTopic] = useState(false),
+    [pinned, setPinned] = useState<Feed | null | undefined>(undefined),
     [newChat, setNewChat] = useState(false),
     [newPeer, setNewPeer] = useState(""),
     [details, setDetails] = useState(false);
+  const drafts = useRef(new Map<string, ComposerDraft>());
   const [id, setId] = useState<number | null>(null),
     [detail, setDetail] = useState<Thread | null>(null),
     [busy, setBusy] = useState(false);
@@ -741,7 +741,12 @@ function App() {
     setNewChat(false);
     setPeer(p);
     setFocus(f);
-    setNewTopic(false);
+    const last = f
+      ? drafts.current.get(f)
+      : Array.from(drafts.current.values())
+          .reverse()
+          .find((d) => d.peer === p);
+    setPinned(last?.target);
   };
   const invalidateThread = () => {
     generation.current++;
@@ -859,7 +864,6 @@ function App() {
     };
     setS(updated);
     latest.current = updated;
-    setNotice(receipt(op));
     if (current.current !== "activity") setWorkspace("chats");
     openChat(op.draft.to, `o${op.draft.id}`);
     if (op.draft.source === selection.current) {
@@ -892,16 +896,27 @@ function App() {
   const incoming = (chat?.items ?? []).flatMap((i) =>
     i.kind === "in" && i.row.role === "to" && i.row.from ? [i.row] : [],
   );
-  // Reply target: what you clicked, else their most urgent open request,
-  // else the latest message they sent you.
-  const target: Feed | null = newTopic
-    ? null
-    : focusRow && focusRow.role === "to" && focusRow.from === peer
-      ? focusRow
-      : ((s && needsYou(s).find((r) => r.from === peer)) ??
-        incoming[incoming.length - 1] ??
-        null);
+  // Focus is for reading. Only an untouched composer follows the suggested reply.
+  // A pinned null is a new topic, never an implicit reply to a later arrival.
+  const target =
+    pinned !== undefined
+      ? pinned
+      : focus?.startsWith("d")
+        ? focusRow?.role === "to" && focusRow.from === peer
+          ? focusRow
+          : null
+        : ((s && needsYou(s).find((r) => r.from === peer)) ??
+          incoming[incoming.length - 1] ??
+          null);
   const targetId = target?.key.delivery_id ?? null;
+  const currentTarget = incoming.find((r) => r.key.delivery_id === targetId);
+  const sourceCurrent =
+    !target ||
+    (!!currentTarget &&
+      currentTarget.key.logical_store_id === target.key.logical_store_id &&
+      currentTarget.key.message_id === target.key.message_id &&
+      currentTarget.key.recipient === target.key.recipient &&
+      currentTarget.open === target.open);
   const viewing = workspace === "chats" || workspace === "activity";
   reading.current = viewing && !!peer && targetId !== null;
   useEffect(() => {
@@ -1004,7 +1019,16 @@ function App() {
           </div>
         </div>
         <span className="spacer" />
-        <Button onClick={() => setNewChat(false)}>Discard</Button>
+        <Button
+          disabled={busy}
+          onClick={() => {
+            drafts.current.delete("new-chat");
+            setNewPeer("");
+            setNewChat(false);
+          }}
+        >
+          Discard
+        </Button>
       </header>
       <div className="chat-stream" />
       <Composer
@@ -1012,7 +1036,8 @@ function App() {
         peer={newPeer}
         setPeer={setNewPeer}
         target={null}
-        clearTarget={() => {}}
+        drafts={drafts.current}
+        draftKey="new-chat"
         allowed
         busy={busy}
         run={run}
@@ -1028,17 +1053,17 @@ function App() {
       chat={chat}
       peer={peer}
       focus={focus}
-      target={target}
-      newTopic={newTopic}
+      target={currentTarget ?? target}
+      sourceCurrent={sourceCurrent}
+      drafts={drafts.current}
       setFocus={setFocus}
-      setNewTopic={setNewTopic}
-      detail={detail}
+      setPinned={setPinned}
+      detail={targetId === id ? detail : null}
       details={details}
       setDetails={setDetails}
       busy={busy}
       run={run}
       done={done}
-      notify={setNotice}
     />
   ) : (
     <div className="empty">
@@ -1251,16 +1276,10 @@ function App() {
           </div>
         )}
       </div>
-      {(error || notice) && (
-        <div role="status" className={`toast ${error ? "toast-error" : ""}`}>
-          <span>{error || notice}</span>
-          <button
-            className="link"
-            onClick={() => {
-              setError("");
-              setNotice("");
-            }}
-          >
+      {error && (
+        <div role="alert" className="strip strip-trouble">
+          <span>{error}</span>
+          <button className="link" onClick={() => setError("")}>
             Dismiss
           </button>
         </div>

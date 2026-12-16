@@ -9,11 +9,11 @@ import {
   type Snapshot,
   type Thread,
   isDecision,
+  outcome,
   receipt,
   stamp,
   status,
   text,
-  tier,
   tiers,
   urgency,
   who,
@@ -55,12 +55,14 @@ function RequestCard({
   busy,
   run,
   reply,
+  replying,
 }: {
   row: Feed;
   s: Snapshot;
   busy: boolean;
   run: Run;
   reply: () => void;
+  replying: boolean;
 }) {
   const st = status(row, s.operations);
   const id = row.key.delivery_id;
@@ -92,15 +94,19 @@ function RequestCard({
             : "◷ Later · still yours to decide"}
       </div>
       <div className="dcard-actions">
-        <Button primary={st === "needs"} onClick={reply}>
-          Reply…
-        </Button>
+        {replying ? (
+          <span className="small">Reply below</span>
+        ) : (
+          <Button primary={st === "needs"} onClick={reply}>
+            Reply…
+          </Button>
+        )}
         <Button
           disabled={!ready || busy}
           onClick={() => dispose("handled")}
           title="Record that you've dealt with it, without replying"
         >
-          ✓ Mark done
+          ✓ Mark done without replying
         </Button>
         {st !== "later" && (
           <Button
@@ -139,6 +145,7 @@ function Incoming({
   busy,
   run,
   reply,
+  replying,
   multiple,
 }: {
   row: Feed;
@@ -147,6 +154,7 @@ function Incoming({
   busy: boolean;
   run: Run;
   reply: () => void;
+  replying: boolean;
   multiple: boolean;
 }) {
   const w = who(s, row.from ?? "Unknown source");
@@ -173,7 +181,7 @@ function Incoming({
           {st === "update" && <span className="st st-update">Update</span>}
           <span className="spacer" />
           <span className="cm-tools">
-            {row.role === "to" && row.from && (
+            {row.role === "to" && row.from && !row.open && !replying && (
               <button className="link" onClick={reply}>
                 Reply
               </button>
@@ -209,7 +217,14 @@ function Incoming({
         </div>
         <MessageBody body={row.body} />
         {isDecision(row) && (
-          <RequestCard row={row} s={s} busy={busy} run={run} reply={reply} />
+          <RequestCard
+            row={row}
+            s={s}
+            busy={busy}
+            run={run}
+            reply={reply}
+            replying={replying}
+          />
         )}
         <details className="msg-meta">
           <summary>
@@ -243,17 +258,16 @@ function Outgoing({
   focused,
   busy,
   run,
-  notify,
 }: {
   op: Operation;
   s: Snapshot;
   focused: boolean;
   busy: boolean;
   run: Run;
-  notify: (m: string) => void;
 }) {
   const source = s.feed.find((r) => r.key.delivery_id === op.draft.source);
   const retry = op.state.startsWith("Authoritatively not recorded");
+  const result = outcome(op, s.feed);
   return (
     <article
       id={`o${op.draft.id}`}
@@ -274,10 +288,15 @@ function Outgoing({
           <span className="received-time">{clock(op.at)}</span>
         </div>
         <MessageBody body={op.draft.body} />
-        <p className="receipt">
-          {op.draft.handle ? "Sent and resolved their request · " : ""}
+        <details className="receipt" open={!op.finished || !op.receipt}>
+          <summary>
+            <span className={`st st-${result.tone}`} role="status">
+              {result.label}
+            </span>{" "}
+            Receipt details
+          </summary>
           {receipt(op)}
-        </p>
+        </details>
         {(op.receipt || !op.finished) && (
           <div className="cm-ops">
             {op.receipt && (
@@ -299,11 +318,10 @@ function Outgoing({
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
-                    const r = await call<Operation>("reconcile", {
+                    await call<Operation>("reconcile", {
                       id: op.draft.id,
                       retry,
                     });
-                    notify(receipt(r));
                   })
                 }
               >
@@ -319,12 +337,28 @@ function Outgoing({
   );
 }
 
+export type ComposerDraft = {
+  peer: string | null;
+  target: Feed | null;
+  id: string;
+  from: string;
+  subject: string;
+  body: string;
+  attention: string;
+  confirm: boolean;
+  metadata: string;
+  resolves: boolean;
+};
+
 export function Composer({
   s,
   peer,
   setPeer,
   target,
-  clearTarget,
+  drafts,
+  draftKey,
+  setPinned,
+  sourceCurrent = true,
   allowed,
   busy,
   run,
@@ -334,7 +368,10 @@ export function Composer({
   peer: string;
   setPeer?: (p: string) => void;
   target: Feed | null;
-  clearTarget: () => void;
+  drafts: Map<string, ComposerDraft>;
+  draftKey: string;
+  setPinned?: (target: Feed | null) => void;
+  sourceCurrent?: boolean;
   allowed: boolean;
   busy: boolean;
   run: Run;
@@ -343,25 +380,65 @@ export function Composer({
   const senders = Object.entries(s.addresses)
     .filter(([, v]) => v.ready)
     .map(([k]) => k);
-  const [from, setFrom] = useState(senders.length === 1 ? senders[0] : "");
-  const [subject, setSubject] = useState(""),
-    [body, setBody] = useState("");
-  const [attention, setAttention] = useState("next-checkpoint"),
-    [confirm, setConfirm] = useState<boolean | null>(null),
-    [metadata, setMetadata] = useState(""),
-    [resolves, setResolves] = useState(true),
-    [uncertain, setUncertain] = useState(false);
-  const id = useRef(crypto.randomUUID());
+  const fresh = (): ComposerDraft => ({
+    peer: setPeer ? null : peer,
+    target,
+    id: crypto.randomUUID(),
+    from: target?.key.recipient ?? (senders.length === 1 ? senders[0] : ""),
+    subject: "",
+    body: "",
+    attention: "next-checkpoint",
+    confirm: !target,
+    metadata: "",
+    resolves: true,
+  });
+  const [fields, setFields] = useState(() => drafts.get(draftKey) ?? fresh());
+  const [uncertain, setUncertain] = useState(false);
+  const edit = (change: Partial<ComposerDraft>) => {
+    const next = {
+      ...fields,
+      ...change,
+      target: sourceCurrent ? target : fields.target,
+    };
+    // Keep separate drafts in this window only. Moving to a different delivery
+    // must not move text, options or an operation identity along with it.
+    drafts.delete(draftKey);
+    drafts.set(draftKey, next);
+    setFields(next);
+    if (sourceCurrent) setPinned?.(target);
+  };
+  const {
+    from: sender,
+    body,
+    subject,
+    metadata,
+    attention,
+    confirm: required,
+    resolves,
+  } = fields;
   const targetId = target?.key.delivery_id ?? null;
-  useEffect(() => setResolves(true), [targetId]);
-  const sender = target ? target.key.recipient : from;
-  // Replies don't ask for a formal answer by default; new topics do.
-  const required = confirm ?? !target;
   const canResolve = !!target?.open;
   const name = peer ? who(s, peer).name : "";
+  const senderReady = senders.includes(sender);
+  function guidance() {
+    if (uncertain) return "Sending; checking acceptance. Do not resend.";
+    if (!sourceCurrent)
+      return "This request changed. Select Reply again to confirm the target.";
+    if (!senders.length) return "No sender is ready. Check Connection.";
+    if (!senderReady)
+      return target
+        ? "The reply address is not ready. Check Connection."
+        : "Choose a sender above.";
+    if (target && !allowed)
+      return "Checking this conversation before you can reply…";
+    return canResolve && !resolves
+      ? "Their request stays open after you reply."
+      : "";
+  }
   const active =
     !!peer.trim() &&
-    senders.includes(sender) &&
+    senderReady &&
+    sourceCurrent &&
     !!body.trim() &&
     !busy &&
     !uncertain &&
@@ -369,7 +446,7 @@ export function Composer({
   const submit = () =>
     run(async () => {
       const draft: Draft = {
-        id: id.current,
+        id: fields.id,
         source: targetId,
         sender,
         to: peer.trim(),
@@ -381,25 +458,22 @@ export function Composer({
         handle: canResolve && resolves,
         follow_up: !!target && terminal(target.disposition),
       };
+      const finish = ({ operation, snapshot }: Authored) => {
+        drafts.delete(draftKey);
+        done(operation, snapshot);
+        setFields(fresh());
+        setUncertain(false);
+      };
       setUncertain(true);
       try {
-        const result = await call<Authored>("author", { draft });
-        done(result.operation, result.snapshot);
-        setBody("");
-        setSubject("");
-        id.current = crypto.randomUUID();
-        setUncertain(false);
+        finish(await call<Authored>("author", { draft }));
       } catch (e) {
         // The response may have been lost after the durable write. A fresh
         // operation id must not silently replace this submission.
         const latest = await call<Authored["snapshot"]>("snapshot");
         const saved = latest.operations.find((o) => o.draft.id === draft.id);
-        if (saved) {
-          done(saved, latest);
-          setBody("");
-          id.current = crypto.randomUUID();
-        }
-        setUncertain(false);
+        if (saved) finish({ operation: saved, snapshot: latest });
+        else setUncertain(false);
         throw e;
       }
     }, false);
@@ -416,6 +490,7 @@ export function Composer({
         <label className="compose-to">
           <span>To</span>
           <input
+            autoFocus
             value={peer}
             list="known-agents"
             onChange={(e) => setPeer(e.target.value)}
@@ -431,19 +506,42 @@ export function Composer({
           </datalist>
         </label>
       )}
+      {!target && (Object.keys(s.addresses).length > 1 || !senderReady) && (
+        <label className="compose-to">
+          <span>From</span>
+          <select
+            aria-label="Send as"
+            value={sender}
+            onChange={(e) => edit({ from: e.target.value })}
+          >
+            <option value="">Choose a sender</option>
+            {sender && !senderReady && (
+              <option disabled value={sender}>
+                {text(sender)} (not ready)
+              </option>
+            )}
+            {senders.map((a) => (
+              <option key={a} value={a}>
+                {text(a)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <div className="compose-context">
         {target ? (
           <>
             <span>
               Replying to{" "}
-              <b>{text(target.subject ?? `#${target.key.message_id}`)}</b>
+              <b>{text(target.subject ?? `#${target.key.message_id}`)}</b> as{" "}
+              <code>{text(sender)}</code>
               {terminal(target.disposition) &&
                 " · done, so this starts a follow-up"}
             </span>
             <button
               className="link"
               aria-label="Start a new topic instead"
-              onClick={clearTarget}
+              onClick={() => setPinned?.(null)}
             >
               New topic ✕
             </button>
@@ -452,7 +550,7 @@ export function Composer({
           <input
             className="compose-subject"
             value={subject}
-            onChange={(e) => setSubject(e.target.value)}
+            onChange={(e) => edit({ subject: e.target.value })}
             placeholder="New topic subject (optional)"
             aria-label="Subject"
           />
@@ -460,44 +558,45 @@ export function Composer({
       </div>
       <textarea
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        readOnly={uncertain}
+        onChange={(e) => edit({ body: e.target.value })}
+        onKeyDown={(e) => {
+          if (
+            e.key !== "Enter" ||
+            !e.ctrlKey ||
+            e.altKey ||
+            e.shiftKey ||
+            e.metaKey ||
+            e.nativeEvent.isComposing
+          )
+            return;
+          e.preventDefault();
+          if (active && !e.repeat) void submit();
+        }}
         aria-label={
           target
             ? `Reply to ${text(name)} as ${text(sender)}`
             : `Message ${text(name || "recipient")}`
         }
         placeholder={
-          target ? `Reply to ${text(name)}…` : `Message ${text(name || "…")}`
+          target ? "Write a reply…" : `Message ${text(name || "…")}`
         }
       />
       <details className="composer-options">
         <summary>
           Options{" "}
           <span className="muted">
-            · {tier(attention).name.toLowerCase()} ·{" "}
+            · {attention === "next-checkpoint" ? "next checkpoint" : attention} ·{" "}
             {required ? "asks them to confirm" : "no confirmation asked"}
           </span>
         </summary>
         <div className="composer-bar">
-          {!target && senders.length > 1 && (
-            <label>
-              Send as{" "}
-              <select value={from} onChange={(e) => setFrom(e.target.value)}>
-                <option value="">Select your address</option>
-                {senders.map((a) => (
-                  <option key={a} value={a}>
-                    {text(a)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
           <label>
             How soon should they see it?{" "}
             <select
               aria-label="Attention"
               value={attention}
-              onChange={(e) => setAttention(e.target.value)}
+              onChange={(e) => edit({ attention: e.target.value })}
             >
               {tiers.map((t) => (
                 <option key={t.attention} value={t.attention}>
@@ -516,7 +615,7 @@ export function Composer({
             <input
               type="checkbox"
               checked={required}
-              onChange={(e) => setConfirm(e.target.checked)}
+              onChange={(e) => edit({ confirm: e.target.checked })}
             />{" "}
             Ask them to confirm when they've acted on it
           </label>
@@ -526,7 +625,7 @@ export function Composer({
           <textarea
             className="metadata-input"
             value={metadata}
-            onChange={(e) => setMetadata(e.target.value)}
+            onChange={(e) => edit({ metadata: e.target.value })}
             aria-label="Opaque metadata"
           />
         </label>
@@ -540,23 +639,22 @@ export function Composer({
             <input
               type="checkbox"
               checked={resolves}
-              onChange={(e) => setResolves(e.target.checked)}
+              onChange={(e) => edit({ resolves: e.target.checked })}
             />
-            Resolves their request
+            Also mark this request done
           </label>
         )}
         <span className="muted small" role="status">
-          {uncertain
-            ? "Sending; checking acceptance. Do not resend."
-            : target && !allowed
-              ? "Checking this conversation before you can reply…"
-              : canResolve && !resolves
-                ? "Their request stays open after you reply."
-                : ""}
+          {guidance()}
         </span>
         <span className="spacer" />
+        <span className="muted small">Ctrl+Enter</span>
         <Button primary disabled={!active} onClick={() => void submit()}>
-          Send
+          {!target
+            ? "Send"
+            : canResolve && resolves
+              ? "Send & mark done"
+              : "Send reply"}
         </Button>
       </div>
     </section>
@@ -727,38 +825,39 @@ export function ChatView({
   peer,
   focus,
   target,
-  newTopic,
+  sourceCurrent,
+  drafts,
   setFocus,
-  setNewTopic,
+  setPinned,
   detail,
   details,
   setDetails,
   busy,
   run,
   done,
-  notify,
 }: {
   s: Snapshot;
   chat: Chat | null;
   peer: string;
   focus: string | null;
   target: Feed | null;
-  newTopic: boolean;
+  sourceCurrent: boolean;
+  drafts: Map<string, ComposerDraft>;
   setFocus: (f: string | null) => void;
-  setNewTopic: (v: boolean) => void;
+  setPinned: (target: Feed | null) => void;
   detail: Thread | null;
   details: boolean;
   setDetails: (v: boolean) => void;
   busy: boolean;
   run: Run;
   done: Done;
-  notify: (m: string) => void;
 }) {
   const w = who(s, peer);
   const scroller = useRef<HTMLDivElement>(null);
   const items: ChatItem[] = chat?.items ?? [];
   const open = chat?.open ?? [];
   const multiple = Object.keys(s.addresses).length > 1;
+  const draftKey = target ? `d${target.key.delivery_id}` : `topic:${peer}`;
   const note = s.notes.find(([a]) => a === peer)?.[1];
   useEffect(() => {
     const el = scroller.current;
@@ -775,7 +874,7 @@ export function ChatView({
       (op) => !op.finished && op.draft.source === target.key.delivery_id,
     );
   const reply = (row: Feed) => {
-    setNewTopic(false);
+    setPinned(row);
     setFocus(`d${row.key.delivery_id}`);
     requestAnimationFrame(() =>
       document
@@ -875,6 +974,10 @@ export function ChatView({
                     busy={busy}
                     run={run}
                     multiple={multiple}
+                    replying={
+                      sourceCurrent &&
+                      target?.key.delivery_id === i.row.key.delivery_id
+                    }
                     reply={() => reply(i.row)}
                   />
                 ) : (
@@ -884,7 +987,6 @@ export function ChatView({
                     focused={focus === `o${i.op.draft.id}`}
                     busy={busy}
                     run={run}
-                    notify={notify}
                   />
                 )}
               </div>
@@ -906,11 +1008,14 @@ export function ChatView({
       </div>
       {peer !== "Unknown source" && (
         <Composer
-          key={peer}
+          key={draftKey}
+          draftKey={draftKey}
+          drafts={drafts}
           s={s}
           peer={peer}
-          target={newTopic ? null : target}
-          clearTarget={() => setNewTopic(true)}
+          target={target}
+          sourceCurrent={sourceCurrent}
+          setPinned={setPinned}
           allowed={canAct}
           busy={busy}
           run={run}

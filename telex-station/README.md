@@ -146,20 +146,26 @@ lets you set a display name, icon, project and a private note about how to
 reach that session, and shows the recorded delivery and disposition history.
 An address or opaque metadata is not authenticated authorship.
 
-Type an answer and choose **Send**. While their request is open, **Resolves
-their request** is on, so Send replies and then marks it handled, in that
-order. Turn it off to reply and keep the request open (**Replied · still
-open**). The reply goes to the message shown under **Replying to**; use
-**Reply** on another message to change it, or **New topic** to start a new
-thread with the same agent. **Options** sets how soon they should see it
+Type directly in the composer. **Replying to** shows the message and the
+address you'll reply from. For an open request, **Send & mark done** replies
+and then marks only that recipient's delivery handled, in that order. Turn
+off **Also mark this request done** to **Send reply** and keep the request open
+(**Replied · still open**). **Enter** inserts a new line. **Ctrl+Enter** in
+the message box performs the primary send action shown beside it.
+
+Once you start editing, a new arrival or **Show** won't redirect your draft.
+Use **Reply** on a different message or **New topic** to switch drafts.
+Return to the same message to resume its text and options in this window;
+unsent edits aren't saved across restarts. **Options** sets how soon they should see it
 (interrupt, next checkpoint, whenever, FYI) and whether to ask them to confirm
 when they've acted on it (off by default for replies, on for new topics).
 
-The decision card also offers **Mark done** (no message), **Later** (keeps it
+The decision card also offers **Mark done without replying**, **Later** (keeps it
 open) and, under **⋯**, **Decline** and **Close** (terminal). Mark
 read/unread and mute (per topic) are in each message's **⋯** menu and affect
 only Station. Opening a chat marks what it shows as read. **New chat** (top
-bar) messages any address.
+bar) messages any address. When more than one sender is ready, choose
+**From** above the subject.
 
 Each incoming list row shows its received time at the top right, in your local time. Today’s rows
 include seconds; older rows show their date. Hover the time or open the thread
@@ -176,7 +182,9 @@ separates durable acceptance, occupancy at acceptance, delivery consumption
 and target disposition. Refresh a receipt for current evidence. If a reply
 was accepted but Handle failed, **Reconcile / finish pending step** verifies
 the existing send and attempts only the missing disposition. Do not compose a
-replacement for an unknown acceptance.
+replacement for an unknown acceptance. In chat, expand **Receipt details**
+for the full evidence. Rejections and unfinished operations show their details
+without a success popup over the composer.
 
 The composer shows pending feedback immediately, but only reports completion
 after durable Telex evidence. Thread details refresh separately from authoring:
@@ -288,6 +296,7 @@ Node/npm, WebView2 and the Windows SDK installed:
 
 ```powershell
 npm ci
+npm test  # receipt labels, Node 22.13+
 npm run build
 cargo build --locked --release
 .\target\release\telex-station.exe
