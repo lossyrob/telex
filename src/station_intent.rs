@@ -114,8 +114,16 @@ const INTENT_LOCK_ATTEMPTS: u32 = 25;
 const INTENT_LOCK_RETRY: Duration = Duration::from_millis(20);
 const INTENT_LOCK_TIMEOUT: Duration = INTENT_LOCK_RETRY.saturating_mul(INTENT_LOCK_ATTEMPTS - 1);
 
+#[derive(Clone, Copy)]
+pub(crate) enum IntentLockMode {
+    Retry,
+    /// The caller holds a point-in-time backend proof. Waiting would invalidate it.
+    AfterProof,
+}
+
 fn acquire_intent_lock<T>(
     id: &IntentId,
+    mode: IntentLockMode,
     mut try_acquire: impl FnMut() -> platform_fs::Result<T>,
     mut now: impl FnMut() -> Instant,
     mut sleep: impl FnMut(Duration),
@@ -147,7 +155,14 @@ fn acquire_intent_lock<T>(
                 )));
             }
             Err(platform_fs::FsError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::WouldBlock => {}
+                if source.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if matches!(mode, IntentLockMode::AfterProof) {
+                    return Err(refused(
+                        "contention immediately after lease proof; verify ownership again".into(),
+                    ));
+                }
+            }
             Err(error) => return Err(IntentError::from(error)),
         }
         if attempt + 1 < INTENT_LOCK_ATTEMPTS {
@@ -1798,7 +1813,16 @@ impl IntentStore {
     where
         F: FnOnce(&mut StationIntentV1) -> bool,
     {
-        let _lock = self.lock_intent(id)?;
+        self.update_with_lock(id, IntentLockMode::Retry, mutate)
+    }
+
+    pub(crate) fn update_with_lock(
+        &self,
+        id: &IntentId,
+        mode: IntentLockMode,
+        mutate: impl FnOnce(&mut StationIntentV1) -> bool,
+    ) -> Result<Option<StationIntentV1>> {
+        let _lock = self.lock_intent_for(id, mode)?;
         let mut intent = self.load(id)?;
         if !mutate(&mut intent) {
             return Ok(None);
@@ -1873,6 +1897,7 @@ impl IntentStore {
         let admitted_at = Instant::now();
         acquire_intent_lock(
             id,
+            IntentLockMode::Retry,
             || platform_fs::try_acquire_owner_private_advisory_lock(&self.lock_path_for(id)),
             || admitted_at,
             std::thread::sleep,
@@ -2013,9 +2038,18 @@ impl IntentStore {
     /// removed, renamed, replaced, or stolen. A live hung holder therefore produces a bounded
     /// failure/degradation rather than permitting a stale writer to overlap a newer generation.
     fn lock_intent(&self, id: &IntentId) -> Result<platform_fs::OwnerPrivateAdvisoryLock> {
+        self.lock_intent_for(id, IntentLockMode::Retry)
+    }
+
+    fn lock_intent_for(
+        &self,
+        id: &IntentId,
+        mode: IntentLockMode,
+    ) -> Result<platform_fs::OwnerPrivateAdvisoryLock> {
         let path = self.lock_path_for(id);
         acquire_intent_lock(
             id,
+            mode,
             || platform_fs::try_acquire_owner_private_advisory_lock(&path),
             Instant::now,
             std::thread::sleep,
@@ -2257,7 +2291,18 @@ impl IntentStore {
         expected_generation: u64,
         commit: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
-        let _lock = self.lock_intent(id)?;
+        self.with_live_generation(id, expected_generation, IntentLockMode::Retry, |_| commit())
+    }
+
+    /// Also expose the locked record when publication depends on the exact producer and arming.
+    pub(crate) fn with_live_generation<T>(
+        &self,
+        id: &IntentId,
+        expected_generation: u64,
+        mode: IntentLockMode,
+        commit: impl FnOnce(&StationIntentV1) -> T,
+    ) -> Result<Option<T>> {
+        let _lock = self.lock_intent_for(id, mode)?;
         if !path_present(&self.path_for(id))? {
             return Ok(None);
         }
@@ -2265,7 +2310,7 @@ impl IntentStore {
         if current.generation != expected_generation || current.state != IntentRecoveryState::Live {
             return Ok(None);
         }
-        Ok(Some(commit()))
+        Ok(Some(commit(&current)))
     }
 }
 
@@ -5108,6 +5153,27 @@ mod tests {
     }
 
     #[test]
+    fn lock_after_lease_proof_refuses_first_contention_without_retry() {
+        let now = Instant::now();
+        let mut attempts = 0;
+        let result: Result<()> = acquire_intent_lock(
+            &sample_intent("sqlite:/a", "sess", "addr").id(),
+            IntentLockMode::AfterProof,
+            || {
+                attempts += 1;
+                assert_eq!(attempts, 1, "must not reuse the proof after contention");
+                Err(platform_fs::io_err(
+                    "contending test lock",
+                    std::io::ErrorKind::WouldBlock.into(),
+                ))
+            },
+            || now,
+            |_| panic!("must not wait on a point-in-time lease proof"),
+        );
+        assert!(matches!(result, Err(IntentError::Io(detail)) if detail.contains("lease proof")));
+    }
+
+    #[test]
     fn lock_retry_budget_refuses_before_first_attempt() {
         let start = Instant::now();
         let mut times = [start, start + INTENT_LOCK_TIMEOUT].into_iter();
@@ -5115,6 +5181,7 @@ mod tests {
         assert_eq!(INTENT_LOCK_ATTEMPTS, 25);
         let result: Result<()> = acquire_intent_lock(
             &sample_intent("sqlite:/a", "sess", "addr").id(),
+            IntentLockMode::Retry,
             || panic!("an expired budget must not start a native attempt"),
             || {
                 times
@@ -5163,6 +5230,7 @@ mod tests {
             let sleeps = RefCell::new(Vec::new());
             let result: Result<()> = acquire_intent_lock(
                 &sample_intent("sqlite:/a", "sess", "addr").id(),
+                IntentLockMode::Retry,
                 || {
                     assert!(elapsed.get() < INTENT_LOCK_TIMEOUT);
                     attempts.set(attempts.get() + 1);
@@ -5197,6 +5265,7 @@ mod tests {
         let sleeps = Cell::new(0);
         let result: Result<()> = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 attempts.set(attempts.get() + 1);
                 Err(platform_fs::io_err(
@@ -5217,6 +5286,7 @@ mod tests {
 
         let result: Result<()> = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 Err(platform_fs::io_err(
                     "test lock privacy refusal",
@@ -5232,6 +5302,7 @@ mod tests {
 
         let result: Result<()> = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 Err(platform_fs::FsError::Unsupported {
                     capability: "test lock filesystem",
@@ -5263,6 +5334,7 @@ mod tests {
         let dropped = Cell::new(false);
         let result = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 elapsed.set(INTENT_LOCK_TIMEOUT);
                 Ok(Guard(&dropped))
@@ -5279,6 +5351,7 @@ mod tests {
         let attempts = Cell::new(0);
         let result = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 attempts.set(attempts.get() + 1);
                 if attempts.get() == 1 {
@@ -5312,6 +5385,7 @@ mod tests {
         let elapsed = Cell::new(Duration::ZERO);
         let result = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 let lock = platform_fs::try_acquire_owner_private_advisory_lock(&path)?;
                 elapsed.set(INTENT_LOCK_TIMEOUT);
@@ -5338,6 +5412,7 @@ mod tests {
         let mut attempts = 0;
         let result = acquire_intent_lock(
             &id,
+            IntentLockMode::Retry,
             || {
                 attempts += 1;
                 std::thread::sleep(Duration::from_millis(480));

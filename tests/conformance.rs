@@ -1712,16 +1712,27 @@ mod postgres_fixture {
         let mut scratch = cfg.clone();
         scratch.dbname(&db);
         let outcome = async {
-            use telex::profiles::read_withdrawal_proof;
+            use telex::profiles::{lease_matches, read_withdrawal_proof};
             admin_exec(&scratch, "CREATE TABLE public.detach_tombstones(session_id text, address text, reason text, at_ms bigint);
-                INSERT INTO public.detach_tombstones VALUES ('s','a','other store',123);").await?;
+                INSERT INTO public.detach_tombstones VALUES ('s','a','other store',123);
+                CREATE TABLE public.leases(address text, owner_instance_id text, lease_epoch bigint);
+                INSERT INTO public.leases VALUES ('a','decoy',1);").await?;
             let missing = read_withdrawal_proof(&profile, None, "s", "a").await;
+            anyhow::ensure!(lease_matches(&profile, None, "a", "decoy", 1).await.is_err(),
+                "missing schema must not resolve a public lease");
             let absent = admin_row(&scratch, "SELECT to_regnamespace('requested') IS NULL").await?.get::<_,bool>(0);
             admin_exec(&scratch, "CREATE SCHEMA requested").await?;
             let empty = read_withdrawal_proof(&profile, None, "s", "a").await;
+            anyhow::ensure!(lease_matches(&profile, None, "a", "decoy", 1).await.is_err(),
+                "missing leases table must not resolve through public");
             admin_exec(&scratch, "CREATE TABLE requested.detach_tombstones (LIKE public.detach_tombstones);
-                INSERT INTO requested.detach_tombstones VALUES ('s','a','intended store',456);").await?;
+                INSERT INTO requested.detach_tombstones VALUES ('s','a','intended store',456);
+                CREATE TABLE requested.leases (LIKE public.leases);
+                INSERT INTO requested.leases VALUES ('a','owner',2);").await?;
             let intended = read_withdrawal_proof(&profile, None, "s", "a").await?;
+            anyhow::ensure!(lease_matches(&profile, None, "a", "owner", 2).await?);
+            anyhow::ensure!(!lease_matches(&profile, None, "a", "owner", 1).await?);
+            anyhow::ensure!(!lease_matches(&profile, None, "a", "decoy", 2).await?);
             profile.schema = Some("public".into());
             let decoy = read_withdrawal_proof(&profile, None, "s", "a").await?;
             anyhow::Ok((missing, absent, empty, intended, decoy))

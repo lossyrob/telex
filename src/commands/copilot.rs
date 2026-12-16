@@ -22,7 +22,7 @@ use crate::daemon_ipc::{
 };
 use crate::model::{now_ms, subject_without_reply_prefixes, Attention};
 use crate::output::emit;
-use crate::station_intent::ProducerIdentity;
+use crate::station_intent::{IntentLockMode, ProducerIdentity, StationIntentV1};
 
 pub mod session_state;
 pub mod stall_detect;
@@ -843,7 +843,7 @@ async fn probe_local_bridge(
     session: &str,
     identity: &ProducerIdentity,
     secret: &str,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let endpoint = bridge_endpoint_path(session)?;
     let nonce: String = {
         let mut bytes = [0u8; 16];
@@ -884,7 +884,7 @@ async fn probe_local_bridge(
     if parsed.get("sessionId").and_then(|v| v.as_str()) != Some(session) {
         return Err(anyhow!("the bridge answered for a different session"));
     }
-    Ok(())
+    Ok(parsed.get("protocol").and_then(|v| v.as_u64()))
 }
 
 /// Outcome of the pre-`Register` intent write, so rollback only removes what this invocation
@@ -1007,7 +1007,20 @@ async fn finalize_intent(
     // the bridge may have reloaded between provisioning and arming.
     let (identity, secret) = capture_producer_identity(session)?;
     probe_local_bridge(session, &identity, &secret).await?;
-    finalize_probed_intent(&store, &id, &identity, member)
+    finalize_probed_intent(&store, &id, &identity, member, None).map(|_| ())
+}
+
+// Daemon evidence and the CC watermark can move without changing authorization.
+fn same_intent_authorization(a: &StationIntentV1, b: &StationIntentV1) -> bool {
+    a.generation == b.generation
+        && a.created_at_ms == b.created_at_ms
+        && a.store_key == b.store_key
+        && a.session_id == b.session_id
+        && a.address == b.address
+        && a.state == b.state
+        && a.handler == b.handler
+        && a.armed == b.armed
+        && a.producer == b.producer
 }
 
 fn finalize_probed_intent(
@@ -1015,7 +1028,8 @@ fn finalize_probed_intent(
     id: &crate::station_intent::IntentId,
     identity: &ProducerIdentity,
     member: Option<&MemberStatus>,
-) -> Result<()> {
+    expected: Option<&StationIntentV1>,
+) -> Result<StationIntentV1> {
     let armed_now = member.is_some();
     // Under the per-intent write lock: a turn-boundary finalize and a daemon reconcile pass are
     // genuinely concurrent writers, and the loser of an unserialized read-modify-write would
@@ -1024,8 +1038,16 @@ fn finalize_probed_intent(
     let wake_on_cc = member.map(|member| member.push_wake_on_cc);
     let member = member.cloned();
     let mut refused = None;
+    let lock_mode = if expected.is_some() {
+        IntentLockMode::AfterProof
+    } else {
+        IntentLockMode::Retry
+    };
     let updated = store
-        .update_locked(id, |intent| {
+        .update_with_lock(id, lock_mode, |intent| {
+            if expected.is_some_and(|prior| !same_intent_authorization(prior, intent)) {
+                return false;
+            }
             // Re-decided here, not only above: between the check and the lock a detach, a session
             // end, or an operator reset can revoke this binding, and a finalize that overwrote a
             // revocation would auto-return a station the user explicitly gave up.
@@ -1081,16 +1103,15 @@ fn finalize_probed_intent(
             true
         })
         .map_err(|e| anyhow!("finalizing the station intent: {e}"))?;
-    if updated.is_none() {
-        return Err(anyhow!(
+    updated.ok_or_else(|| {
+        anyhow!(
             "finalizing the station intent: {}",
             refused.map_or(
-                "the record was withdrawn concurrently",
+                "the binding changed or was withdrawn concurrently",
                 crate::station_intent::FinalizeAdmission::reason
             )
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Whether the attach-rollback path may delete this record.
@@ -1767,7 +1788,7 @@ type SessionIntents = (
 );
 
 /// Deadline for watch-bridge proofs that reach the backend: the initial attendance proof (the
-/// detailed daemon status, which counts mailbox rows per address) and the durable detach record.
+/// detailed daemon status, which counts mailbox rows per address), lease and detach records.
 /// A remote PostgreSQL store routinely needs several seconds for either.
 #[cfg(any(windows, test))]
 const DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1937,7 +1958,54 @@ where
 }
 
 #[cfg(windows)]
+async fn require_watch_ownership(
+    member: &MemberStatus,
+    profile: &crate::profiles::BackendProfile,
+    db_override: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member))
+        .await
+        .context("timed out confirming the original push lease before watch readiness")??
+    {
+        MemberCheck::Answered(true) => {}
+        MemberCheck::Answered(false) => {
+            return Err(anyhow!("the original push lease is no longer current"));
+        }
+        MemberCheck::Unconfirmed(error) => {
+            return Err(
+                error.context("cannot confirm the original push lease before watch readiness")
+            );
+        }
+    }
+    // A takeover changes the durable epoch before the old daemon's next heartbeat.
+    // Check the backend last so this proof is not held across daemon IPC.
+    let current = tokio::time::timeout(
+        timeout,
+        crate::profiles::lease_matches(
+            profile,
+            db_override,
+            &member.address,
+            &member.owner_instance_id,
+            member.lease_epoch,
+        ),
+    )
+    .await
+    .with_context(|| format!(
+        "timed out verifying the durable push lease (set {WATCH_BACKEND_PROOF_TIMEOUT_ENV} for a slower backend)"
+    ))?
+    .context("cannot verify the durable push lease; check the original backend and configuration")?;
+    anyhow::ensure!(
+        current,
+        "the original durable push lease is missing or changed; check for a handoff"
+    );
+
+    Ok(())
+}
+
+#[cfg(windows)]
 async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
+    use crate::daemon_ipc::IntentRecoveryState::{Live, Pending};
     use crate::station_intent::{IntentId, IntentStore};
     use std::time::Instant;
 
@@ -1961,16 +2029,21 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     let initial = store
         .load_if_present(&id)?
         .context("binding is not armed for push")?;
-    let authorized = |i: &crate::station_intent::StationIntentV1| {
-        i.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
-            && i.is_armed()
-            && matches!(
-                i.state,
-                crate::daemon_ipc::IntentRecoveryState::Live
-                    | crate::daemon_ipc::IntentRecoveryState::Pending
-            )
-    };
-    anyhow::ensure!(authorized(&initial), "binding is not armed for push");
+    anyhow::ensure!(
+        initial.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
+            && initial.is_armed()
+            && matches!(initial.state, Live | Pending),
+        "binding is not armed for push"
+    );
+    let descriptor = &initial.producer;
+    anyhow::ensure!(
+        descriptor.transport == crate::station_intent::ProducerTransport::NamedPipe
+            && descriptor.endpoint_path == bridge_endpoint_path(&session)?
+            && descriptor.credential.root_id == crate::handler_kinds::COPILOT_BRIDGE_ROOT_ID
+            && descriptor.credential.path == bridge_registry_path(&session)?
+            && descriptor.credential.pointer == "/secret",
+        "recovery descriptor does not match this Copilot bridge; check the original attach environment"
+    );
     let _lock = crate::platform_fs::try_acquire_owner_private_advisory_lock(
         &store.root().join(format!("{id}.bridge-watch.lock")),
     )
@@ -1981,24 +2054,96 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     )
     .await?;
     let (producer, secret) = capture_producer_identity(&session)?;
-    probe_local_bridge(&session, &producer, &secret).await?;
-    drop(secret);
+    let protocol = probe_local_bridge(&session, &producer, &secret)
+        .await?
+        .context("bridge probe did not report a recovery protocol")?;
+    anyhow::ensure!(
+        protocol >= u64::from(crate::daemon_reconcile::BRIDGE_PROBE_MIN_PROTOCOL)
+            && protocol == u64::from(producer.protocol.max),
+        "bridge probe and registry must agree on a recovery-capable protocol"
+    );
     let watch = crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
         .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))?;
 
-    // Reload can replace a warm bridge between attach and the first watch, before
-    // the turn hook records its identity. Never follow replacements after arming.
-    let awaiting_refresh = watch_started_after_reload(&initial, &member, &producer)?;
+    let pending = initial.state == Pending;
+    anyhow::ensure!(
+        !pending
+            || initial
+                .armed
+                .as_ref()
+                .is_some_and(|proof| proof.daemon_instance_id == member.owner_instance_id),
+        "pending recovery was not armed by the current daemon; verify the original push binding"
+    );
+    let same_process = descriptor.names_same_process(&producer);
+    let cold = pending && descriptor.names_same_process(&placeholder_producer_identity());
+    anyhow::ensure!(
+        cold || same_process || watch_started_after_reload(&initial, &member, &producer)?,
+        "cannot prove the recorded bridge was replaced by this producer"
+    );
+    let verify_registry = || -> Result<()> {
+        let (registered, credential) = capture_producer_identity(&session)?;
+        anyhow::ensure!(
+            registered == producer && credential == secret,
+            "the authenticated bridge registry changed before watch readiness"
+        );
+        Ok(())
+    };
+    // Never hold the intent lock across daemon IPC. Fence the write with the observed
+    // authorization and check the exact member again before publishing readiness.
+    require_watch_ownership(&member, &profile, db_override, backend_proof_timeout).await?;
+    verify_registry()?;
+    let initial = if pending || !same_process || descriptor.protocol != producer.protocol {
+        let live = finalize_probed_intent(&store, &id, &producer, Some(&member), Some(&initial))
+            .context(
+                "cannot finalize push recovery; verify the original binding and attach environment",
+            )?;
+        require_watch_ownership(&member, &profile, db_override, backend_proof_timeout).await?;
+        verify_registry()?;
+        live
+    } else {
+        initial
+    };
+    drop(secret);
+    let announced = store.with_live_generation(
+        &id,
+        initial.generation,
+        IntentLockMode::AfterProof,
+        |current| -> Result<()> {
+            anyhow::ensure!(
+                same_intent_authorization(&initial, current)
+                    && current.producer.names_same_process(&producer)
+                    && current.producer.protocol == producer.protocol,
+                "push recovery changed before watch readiness"
+            );
+            anyhow::ensure!(
+                !watch
+                    .wait_until(Instant::now())
+                    .map_err(anyhow::Error::msg)?,
+                "the authenticated bridge exited before watch readiness"
+            );
+            eprintln!(
+                "Watching authenticated push bridge PID {} for {address} ({})",
+                producer.pid,
+                window.map_or_else(
+                    || "binding lifetime".to_string(),
+                    |d| format!("{} seconds", d.as_secs())
+                )
+            );
+            Ok(())
+        },
+    )?;
+    announced.context(
+        "push recovery is no longer live at the verified generation; check the original binding",
+    )??;
+
     let deadline = window.map(|duration| Instant::now() + duration);
-    let mut announced = false;
     let mut generation = initial.generation;
-    let mut check_member_at = Instant::now();
     let mut member_confirmed_at = Instant::now();
+    let mut check_member_at = member_confirmed_at + Duration::from_secs(5);
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
         let Some(current) = store.load_if_present(&id)? else {
-            // Explicit detach deletes a pending record rather than tombstoning it locally.
             // A missing file by itself is not evidence that the binding was withdrawn.
             break await_withdrawal_proof(
                 crate::profiles::read_withdrawal_proof(&profile, db_override, &session, address),
@@ -2016,29 +2161,17 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         };
         // Reconciliation rewrites evidence and the CC watermark without changing
         // the generation. Neither withdraws the original producer authorization.
-        let still_awaiting_refresh = awaiting_refresh
-            && current.generation == initial.generation
-            && current.state == initial.state
-            && current.handler == initial.handler
-            && current.producer == initial.producer;
-        if !authorized(&current)
+        if current.state != Live
+            || current.handler != initial.handler
             || current.created_at_ms != initial.created_at_ms
             || current.armed != initial.armed
-            || (current.producer.pid != 0
-                && !current.producer.names_same_process(&producer)
-                && !still_awaiting_refresh)
+            || current.producer != initial.producer
         {
             break "binding_changed";
         }
         let generation_changed = current.generation != generation;
         if generation_changed {
-            // A normal turn can finalize the armed pending intent. Stay only for
-            // the same proven producer, arming proof and active daemon lease.
-            if current.generation < generation
-                || current.armed.is_none()
-                || current.state != crate::daemon_ipc::IntentRecoveryState::Live
-                || !current.producer.names_same_process(&producer)
-            {
+            if current.generation < generation || current.armed.is_none() {
                 break "binding_changed";
             }
             generation = current.generation;
@@ -2065,17 +2198,6 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                 break "binding_changed";
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
-        }
-        if !announced {
-            eprintln!(
-                "Watching authenticated push bridge PID {} for {address} ({})",
-                producer.pid,
-                window.map_or_else(
-                    || "binding lifetime".to_string(),
-                    |d| format!("{} seconds", d.as_secs())
-                )
-            );
-            announced = true;
         }
         let now = Instant::now();
         if deadline.is_some_and(|end| now >= end) {
@@ -2111,8 +2233,6 @@ fn watch_started_after_reload(
         || old.host_id != successor.host_id
         || old.boot_id != successor.boot_id
         || old.exe_path != successor.exe_path
-        || old.endpoint_path != bridge_endpoint_path(&member.session_id)?
-        || old.credential.path != bridge_registry_path(&member.session_id)?
         || !intent
             .armed
             .as_ref()
@@ -2306,8 +2426,8 @@ async fn recover_session(session: &str) -> Result<()> {
     let mut bootstrap_store = None;
     let mut failures = Vec::new();
     for intent in &mine {
-        match finalize_probed_intent(&store, &intent.id(), &identity, None) {
-            Ok(()) => {
+        match finalize_probed_intent(&store, &intent.id(), &identity, None, None) {
+            Ok(_) => {
                 bootstrap_store.get_or_insert(&intent.store_key);
             }
             Err(error) => failures.push(format!("{}: {error}", intent.address)),
@@ -5750,6 +5870,97 @@ mod tests {
         member.delivery_mode = DeliveryMode::Push;
         member.station_health = StationHealth::AttendedPush;
         member
+    }
+
+    #[test]
+    fn watch_finalize_cannot_promote_a_replacement_or_undo_withdrawal() {
+        use crate::station_intent::{ArmedProofV1, IntentStore, ProtocolRange};
+        let dir = std::env::temp_dir().join(unique_endpoint_name("watch-race"));
+        let store = IntentStore::open(&dir, "watch-scope").unwrap();
+        let member = attended_push_member();
+        let mut observed = crate::intent_test_support::pending_intent(
+            &member.store_key,
+            &member.session_id,
+            &member.address,
+            store.singleton_hash(),
+        );
+        observed.armed = Some(ArmedProofV1 {
+            armed_at_ms: observed.created_at_ms,
+            daemon_instance_id: member.owner_instance_id.clone(),
+        });
+        let id = observed.id();
+        let (pid, start_time, exe_path) = own_identity();
+        let identity = ProducerIdentity {
+            pid,
+            start_time,
+            exe_path,
+            host_id: "host".into(),
+            boot_id: "boot".into(),
+            protocol: ProtocolRange { min: 2, max: 2 },
+        };
+        let finalize =
+            || finalize_probed_intent(&store, &id, &identity, Some(&member), Some(&observed));
+
+        // A fresh attach can reuse a deleted Pending record's generation.
+        let mut newer = observed.clone();
+        newer.generation += 1;
+        let mut rearmed = observed.clone();
+        rearmed.armed.as_mut().unwrap().armed_at_ms += 1;
+        let mut replaced = observed.clone();
+        replaced.producer.endpoint_path.push_str("-replacement");
+        for current in [newer, rearmed, replaced] {
+            store.write_atomic(&current).unwrap();
+            assert!(finalize().is_err());
+            assert_eq!(store.load(&id).unwrap(), current);
+        }
+        store
+            .withdraw_binding(
+                &member.store_key,
+                &member.session_id,
+                &member.address,
+                now_ms(),
+            )
+            .unwrap();
+        assert!(finalize().is_err());
+        assert!(!store.path_for(&id).try_exists().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_warm_refresh_requires_exit_and_the_arming_daemon() {
+        let member = attended_push_member();
+        let old = ForeignProcess::spawn().unwrap();
+        let mut intent = crate::intent_test_support::pending_intent(
+            &member.store_key,
+            &member.session_id,
+            &member.address,
+            "scope",
+        );
+        intent.state = IntentRecoveryState::Live;
+        intent.armed = Some(crate::station_intent::ArmedProofV1 {
+            armed_at_ms: intent.created_at_ms,
+            daemon_instance_id: member.owner_instance_id.clone(),
+        });
+        intent.producer.pid = old.pid;
+        intent.producer.start_time = old.start_time;
+        intent.producer.exe_path = old.exe.clone();
+        intent.producer.host_id = "host".into();
+        intent.producer.boot_id = "boot".into();
+        let next = ForeignProcess::spawn().unwrap();
+        let successor = ProducerIdentity {
+            pid: next.pid,
+            start_time: next.start_time,
+            exe_path: next.exe.clone(),
+            host_id: intent.producer.host_id.clone(),
+            boot_id: intent.producer.boot_id.clone(),
+            protocol: intent.producer.protocol,
+        };
+        assert!(!watch_started_after_reload(&intent, &member, &successor).unwrap());
+        drop(old);
+        assert!(watch_started_after_reload(&intent, &member, &successor).unwrap());
+        intent.armed.as_mut().unwrap().daemon_instance_id = "other".into();
+        assert!(!watch_started_after_reload(&intent, &member, &successor).unwrap());
     }
 
     /// A remote PostgreSQL status proof takes ~10s from a laptop; the watch must wait it out

@@ -109,20 +109,32 @@ telex --backend <profile> --address <station> copilot watch-bridge
 
 The installed Copilot skill makes this part of ordinary Windows Desktop push
 setup; users do not need to request it separately. Use the same binary and
-profile/configuration as attach. The default has no time limit or renewal:
+profile/configuration as attach, including `TELEX_HOME`, `TELEX_CONFIG`,
+`TELEX_RUN_DIR` and any database override. The default has no time limit or renewal:
 the original process watches the same authorized binding until it changes,
 the producer exits, or the watch is stopped. Only an explicitly limited window
 uses `--for-secs` (1 to 86400 seconds). Wait for `Watching authenticated push bridge
 PID ...`. This is a monitor for the existing producer, not a second receiver:
 the App tracks the detached task while showing the conversation as idle. An
 attached task (`detach: false`) also retains the session, but can show it as
-busy. Both modes use the same command. The monitor verifies the session, binding and
-authenticated pipe, pins the producer's process identity, and exits on producer
-loss, a changed binding or timeout. If setup reloaded an already-running bridge
-after attach, the watch can start on the authenticated replacement before the
-turn hook updates the intent. The old process must be provably gone and the same
-daemon must still own the binding. The watch does not rewrite the intent or
-switch producers once armed. Every five seconds it checks the original
+busy. Both modes use the same command.
+
+`attended_push` alone does not guarantee restart recovery. Before announcing
+readiness, the watch authenticates the pipe, pins the producer and confirms the
+original daemon member. It checks the backend's lease owner and epoch after
+the probe and again after any recovery write, so a handoff cannot hide behind
+the old daemon's next heartbeat. Missing or unavailable proof fails startup.
+If another writer holds the recovery record lock, startup refuses to wait
+and use an ownership check that may have gone stale.
+It finalizes an armed `Pending` intent left by
+cold attach even if no turn hook runs. If setup reloaded an already-running
+bridge after attach, startup can refresh the producer only when the old process
+is provably gone and the same daemon still owns the binding. Startup verifies
+the matching `Live` record on disk. If it cannot, report the error and check
+the original session, binding and configuration; do not automatically reattach.
+
+Once armed, the watch does not rewrite the intent or switch producers.
+It exits on producer loss, a changed binding or timeout. Every five seconds it checks the original
 member and lease epoch in daemon memory. If the daemon demotes the receiver,
 answers that the member is no longer current, has stopped (its pipe or capability
 file is gone), or returns an unexpected response, the watch ends immediately. If
@@ -131,13 +143,13 @@ pipe is busy or broken, or the daemon returns an error response), the watch keep
 retrying and ends with an error after 30 seconds without confirmation. It does not poll the remote mailbox
 or reclaim the lease. This watch requires daemon IPC 1.6 or later with
 `check_push_member_v1`; older daemons can still serve existing operations.
-The initial attendance check and the withdrawal check both reach the backend, so
+The initial attendance, durable lease and withdrawal checks reach the backend, so
 each has a 30-second timeout to accommodate a remote PostgreSQL store. Set
 `TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS` (1 to 600) for a slower backend; a slow
 answer is waited out, but a missing member or anything other than registered,
 `attended_push` coverage still refuses to arm. If
-the pending intent disappears, the watch checks the existing backend read-only
-for the matching detach record, still ending on producer exit or the `--window`
+the local intent disappears, the watch checks the existing backend read-only
+for the matching detach record, still ending on producer exit or the `--for-secs`
 deadline while it waits. On PostgreSQL it uses one read-only transaction
 against the selected schema; it never creates the schema or retries against
 `public`. Missing or timed-out proof ends the task with
@@ -421,8 +433,8 @@ only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
 
 Pass `--watch-bridge` as the final argument to exercise the Windows attendance
-command instead: an explicitly timed watch expires; the ordinary watch
-continues past that interval and across finalization of the same binding.
+command instead: startup finalizes recovery without a hook, an explicitly timed
+watch expires, and the ordinary watch continues past that interval.
 It must reject a concurrent watch, release its lock on a stalled withdrawal
 read, and stop on explicit detach or lease loss without rearming. This short
 SDK check does not exercise desktop idle retirement.

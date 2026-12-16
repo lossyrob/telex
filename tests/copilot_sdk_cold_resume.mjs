@@ -159,21 +159,24 @@ try {
           assert.equal(result.outcome, "window_ended");
           assert.equal(result.pid, secondPid);
           assert.equal(status().lease.lease_epoch, epoch);
-          assert.deepEqual(await intent(), before, "attendance must not rewrite the old producer or reauthorize the station");
+          const live = await intent();
+          assert.equal(live.state, "live");
+          assert.equal(live.producer.pid, secondPid);
+          assert.deepEqual(live.armed, before.armed);
+          assert.equal(live.generation, before.generation + 1);
           const watch = await startWatch(["--backend", backend, "--address", address, "copilot", "watch-bridge"], 110000);
           if (process.env.TELEX_PG_URL) {
             const owner = status().lease.owner_instance_id;
-            // Keep the old descriptor on disk through a real periodic evidence
-            // write, then through the watch's next membership check.
+            // Keep the refreshed descriptor through a real periodic evidence write.
             const evidenceRefresh = until(async () => {
               const current = await intent();
-              return current.evidence.last_success_ms > before.evidence.last_success_ms && current;
+              return current.evidence.last_success_ms > live.evidence.last_success_ms && current;
             }, "Daemon never refreshed live intent evidence", 80000);
             await Promise.race([watch.stopped.then(out => { throw Error(`Watch ended across evidence refresh: ${out}`); }),
               (async () => {
                 const refreshed = await evidenceRefresh;
-                assert.equal(refreshed.generation, before.generation);
-                assert.deepEqual(refreshed.producer, before.producer);
+                assert.equal(refreshed.generation, live.generation);
+                assert.deepEqual(refreshed.producer, live.producer);
                 await sleep(6000);
               })()]);
             const dest = (...argv) => JSON.parse(execFileSync(telexExe, ["--json", "--backend", backend, ...argv], {
@@ -211,7 +214,9 @@ try {
           const manifests = (await readdir(intents, { recursive: true })).filter(name => name.endsWith(".intent.json"));
           assert.equal(manifests.length, 1);
           const manifest = join(intents, manifests[0]);
-          assert.equal(JSON.parse(await readFile(manifest)).state, "pending");
+          const recovered = JSON.parse(await readFile(manifest));
+          assert.equal(recovered.state, "live");
+          assert.equal(recovered.producer.pid, firstPid);
           const interrupted = await startWatch(args);
           await rename(manifest, `${manifest}.parked`);
           try { await assert.rejects(interrupted.stopped, /without a durable withdrawal/); }
@@ -219,7 +224,9 @@ try {
           // Delay the read itself, not the daemon or the watch process. The
           // private fixture view returns no proof until its aggregate finishes.
           const { DatabaseSync } = await import("node:sqlite");
+          env.TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS = "3";
           const stalled = await startWatch(args);
+          delete env.TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS;
           const slowDb = new DatabaseSync(database);
           try {
             slowDb.exec(`PRAGMA busy_timeout = 3000;
@@ -234,7 +241,7 @@ try {
               await assert.rejects(stalled.stopped, error => {
                 assert.equal(error.code, 1);
                 assert.equal(error.killed, false);
-                assert.match(error.message, /timed out verifying durable bridge-watch withdrawal/);
+                assert.match(error.message, /timed out after 3s verifying durable bridge-watch withdrawal/);
                 return true;
               });
             }
@@ -248,30 +255,31 @@ try {
           assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
           telex("--address", address, "copilot", "detach", "--session", sessionId);
           assert.equal(JSON.parse(await stopped).outcome, "binding_changed");
-          await assert.rejects(readFile(manifest), { code: "ENOENT" });
+          assert.equal(JSON.parse(await readFile(manifest)).state, "revoked");
           assert.throws(() => cmd(...args), /not armed/);
-          // Provision before reload to exercise a normal turn finalizing the
-          // same pending binding while the default watch is already running.
+          // A later turn hook is no longer needed to finalize this binding.
           await session.rpc.extensions.reload();
           telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
           await session.rpc.extensions.reload();
           await until(pid, "Reprovisioned bridge never registered");
           const promoted = await startWatch(args);
+          assert.equal(JSON.parse(await readFile(manifest)).state, "live");
           cmd("copilot", "session-start");
           assert.equal(JSON.parse(await readFile(manifest)).state, "live");
           await sleep(2400);
           assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
           telex("--address", address, "copilot", "detach", "--session", sessionId);
           assert.equal(JSON.parse(await promoted.stopped).outcome, "binding_changed");
-          // Keep the original producer and its pending manifest live while another
+          // Keep the original producer and its live manifest while another
           // owner takes the durable epoch. Only the daemon heartbeat sees the loss.
           await session.rpc.extensions.reload();
           telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
           await session.rpc.extensions.reload();
           const originalPid = await until(pid, "Handoff fixture bridge never registered");
-          const beforeHandoff = await readFile(manifest, "utf8");
-          assert.equal(JSON.parse(beforeHandoff).state, "pending");
+          assert.equal(JSON.parse(await readFile(manifest)).state, "pending");
           const original = await startWatch(args);
+          const beforeHandoff = JSON.parse(await readFile(manifest));
+          assert.equal(beforeHandoff.state, "live");
           const owner = telex("--address", address, "status").lease;
           // SQLite is single-daemon. Model only the successor's fenced CAS;
           // heartbeat demotion, IPC checks and the producer watch are real.
@@ -286,7 +294,10 @@ try {
             assert.equal(lease.owner_instance_id, "fixture-successor");
             assert.equal(lease.lease_epoch, owner.lease_epoch + 1);
           } finally { db.close(); }
-          assert.equal(await readFile(manifest, "utf8"), beforeHandoff);
+          const afterHandoff = JSON.parse(await readFile(manifest));
+          assert.equal(afterHandoff.generation, beforeHandoff.generation);
+          assert.deepEqual(afterHandoff.producer, beforeHandoff.producer);
+          assert.deepEqual(afterHandoff.armed, beforeHandoff.armed);
           assert.equal(await pid(), originalPid);
           process.kill(originalPid, 0);
           assert(!telex("daemon", "status").members.some(m => m.session_id === sessionId && m.address === address));

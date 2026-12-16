@@ -54,6 +54,25 @@ pub struct FakeProducer {
 }
 
 impl FakeProducer {
+    /// The Windows watch derives the pipe from the session, not from the registry.
+    #[cfg(windows)]
+    pub async fn start_copilot_bridge(
+        session_id: &str,
+        secret: &str,
+        before_reply: impl FnMut() + Send + 'static,
+    ) -> Self {
+        let producer = Self {
+            endpoint_path: format!(r"\\.\pipe\telex-bridge-{session_id}"),
+            secret: secret.to_string(),
+            session_id: session_id.to_string(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        producer
+            .spawn_pipe_server(ProducerBehavior::Healthy, before_reply)
+            .await;
+        producer
+    }
+
     /// Start a producer for `session_id` at a transport-appropriate endpoint under `dir`.
     pub async fn start(
         dir: &Path,
@@ -200,6 +219,15 @@ impl FakeProducer {
 
     #[cfg(windows)]
     async fn spawn_server(&self, behavior: ProducerBehavior) {
+        self.spawn_pipe_server(behavior, || {}).await;
+    }
+
+    #[cfg(windows)]
+    async fn spawn_pipe_server(
+        &self,
+        behavior: ProducerBehavior,
+        mut before_reply: impl FnMut() + Send + 'static,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -251,6 +279,7 @@ impl FakeProducer {
                 let request: serde_json::Value =
                     serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
                 let response = responder.answer(behavior, &request);
+                before_reply();
                 let _ = write_half
                     .write_all(format!("{response}\n").as_bytes())
                     .await;
