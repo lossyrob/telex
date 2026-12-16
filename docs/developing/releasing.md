@@ -24,14 +24,43 @@ Pushing a `v*` tag triggers `release.yml`, which:
    checksum. `tests/release_bundle.py` probes the actual executables' build IDs.
 5. After all native and PostgreSQL proofs pass, GitHub attests all five final
    archives. The `publish` job checks the five archives and their five checksum
-   files against the inventory from the attestation job. For prereleases it
-   uploads a draft, downloads the uploaded bytes through the authenticated
-   asset API and checks them against the native archive, payload and source
-   receipts before publishing. Stable releases keep the direct upload policy.
+   files against the inventory from the attestation job.
+6. Before upload, `tests/release_notes.py` hashes both executables in each
+   final Windows ZIP. It checks the post-signing `bundle.json`, source commit,
+   sidecar and native receipts, including the install proof that checked the
+   signing hashes. The release body lists the target, build ID and executable
+   hashes after any prerelease cautions and before GitHub's generated notes.
+   This adds no assets.
+7. For prereleases, the job verifies the draft body against the regenerated
+   notes, downloads the uploaded bytes through the authenticated asset API
+   and checks them against the native archive, payload and source receipts
+   before publishing. Stable releases keep the direct upload policy.
 
 The build matrix (the supported targets), the archive grammar, and the checksum
 format are defined in `release.yml` and asserted by `tests/release_contract.rs` —
 consult those rather than a copy here.
+
+### Responding to a Windows Defender alert
+
+Ask the reporter to [keep the file quarantined](../../SECURITY.md#windows-defender-alerts).
+Check each reported hash separately against the exact tag, target and build ID
+from the tagged Release run. [Verify the archive attestation](release-signing.md#rehearse-and-verify)
+where available. For older releases without a table, verify the ZIP
+against GitHub's asset digest and the sidecar, then compare the archived member
+hashes with `bundle.json` and the native receipts where available, without
+running the files. Keep unknowns explicit. Investigate discrepancies privately
+as potential integrity incidents.
+
+Coordinate with endpoint security on a Microsoft determination. If a developer
+submission is needed, an authorized maintainer can use [Microsoft's submission
+portal](https://www.microsoft.com/en-us/wdsi/filesubmission) with the exact
+verified public release sample, not a rebuilt binary or a user's quarantined
+copy. Track the submission ID and verdict privately. Post sanitized status,
+affected builds, Microsoft's determination and any applicable intelligence
+version on the incident. Confirm recovery with the reporter or IT before
+closing; a matching hash or newer release is not a resolution.
+
+### Build-only validation
 
 `workflow_dispatch` runs the same build matrix without publishing, even on a
 tag ref. Only a version tag push triggers the tag comparison, attestation and
@@ -185,8 +214,8 @@ returns; the daemon exit watch must recognize its exact exited child without
 extending the deadline or relying on later fixture cleanup.
 
 Download and retain `release-evidence-*` and all five `telex-*` archive artifacts
-from the exact workflow run. Evidence artifacts are separate from public assets;
-the publish job downloads only `telex-*`. Assemble one immutable readiness packet:
+from the exact workflow run. The publish job downloads both sets, but only the
+archives and sidecars become public assets. Assemble one immutable readiness packet:
 
 - PR base/head, review coverage and findings dispositions, design inspection,
   required CI, build-only Release run/attempt and artifact IDs.

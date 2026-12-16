@@ -624,7 +624,6 @@ jobs:
           test "$(sha256sum * | sha256sum | cut -d' ' -f1)" = "$INVENTORY"
 
       - name: Download native verification receipts
-        if: needs.verify-version.outputs.prerelease == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: native-evidence
@@ -665,6 +664,11 @@ jobs:
           fi
           echo "ok: every release archive and its .sha256 sidecar are paired"
 
+      - name: Generate release notes from verified Windows archives
+        run: |
+          python tests/release_notes.py --tag "$GITHUB_REF_NAME" --source-sha "$GITHUB_SHA" \
+            --output release-notes.md
+
       - name: Refuse changing an already published prerelease
         if: needs.verify-version.outputs.prerelease == 'true'
         env:
@@ -689,7 +693,7 @@ jobs:
           prerelease: ${{ needs.verify-version.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.verify-version.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
-          body_path: ${{ needs.verify-version.outputs.prerelease == 'true' && format('docs/releases/{0}.md', github.ref_name) || '' }}
+          body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
             dist/telex-${{ github.ref_name }}-*
