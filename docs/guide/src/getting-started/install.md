@@ -89,7 +89,8 @@ until then, commands that open that store fail. See the
 **Run `telex upgrade` twice.** The v0.2.1 updater installs only the v0.3.0
 Telex executable on the first invocation. The second invocation through the
 ordinary installed launcher runs v0.3.0, verifies the matching archive again
-and completes its Watcher bundle (`bundle_completed`). Then confirm that
+and completes its Watcher bundle: it prints `completed bundle <tag>`, or reports
+the status `bundle_completed` with `telex --json upgrade`. Then confirm that
 `telex --json version` reports `version.install.current_watcher`. Do not run
 the retained v0.2.1 executable directly with `--force`; it reinstalls the
 Telex-only version. Upgrading from published RC3 also takes two invocations;
