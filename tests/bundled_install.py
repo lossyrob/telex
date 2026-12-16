@@ -1,4 +1,4 @@
-"""Native same-build bundle installation and genuine RC3 first-hop evidence."""
+"""Native same-build bundle installation and genuine public first-hop evidence."""
 
 import argparse
 import json
@@ -20,6 +20,14 @@ from watcher_release_archive import WatcherArchiveProof, EVENT_WATCH
 RC3_TAG = "v0.3.0-rc.3"
 RC3_SHA = "63caf6bb1339e4066886982554af2c2103f09854"
 RC3_RELEASE_ID = 463923890
+# Published Telex-only updaters. Each first hop installs the successor without Watcher;
+# only RC3 refuses old-image force reinstalls, so v0.2.1 omits those controls.
+PUBLIC_BASELINES = (
+    {"key": "rc3", "label": "RC3", "tag": RC3_TAG, "sha": RC3_SHA, "release_id": RC3_RELEASE_ID,
+     "prerelease": True, "force_controls": True},
+    {"key": "v021", "label": "v0.2.1", "tag": "v0.2.1", "sha": "212b76a4c586101bdc2a53264e2a4c3e2326671a",
+     "release_id": 400301560, "prerelease": False, "force_controls": False},
+)
 
 
 def unpack(archive, target, source_sha, directory):
@@ -180,61 +188,67 @@ def public_download(url, metadata=False):
         return response.read()
 
 
-def rc3_first_hop(fixture, args, candidate, bundle, server, report):
-    require(args.tag != RC3_TAG, "RC3 first-hop proof needs a successor package version")
+def public_first_hop(fixture, args, candidate, bundle, server, report, baseline):
+    key, label, tag, sha = baseline["key"], baseline["label"], baseline["tag"], baseline["sha"]
+    require(args.tag != tag, f"{label} first-hop proof needs a successor package version")
     release = json.loads(public_download(
-        f"https://api.github.com/repos/lossyrob/telex/releases/tags/{RC3_TAG}", metadata=True))
+        f"https://api.github.com/repos/lossyrob/telex/releases/tags/{tag}", metadata=True))
     reference = json.loads(public_download(
-        f"https://api.github.com/repos/lossyrob/telex/git/ref/tags/{RC3_TAG}", metadata=True))
+        f"https://api.github.com/repos/lossyrob/telex/git/ref/tags/{tag}", metadata=True))
     obj, tag_objects = reference["object"], []
     for _ in range(4):
         if obj["type"] == "commit":
             break
         require(obj["type"] == "tag" and len(obj["sha"]) == 40
                 and all(char in "0123456789abcdef" for char in obj["sha"]),
-                "unsupported public RC3 tag object")
+                f"unsupported public {label} tag object")
         tag_objects.append(obj["sha"])
         obj = json.loads(public_download(
             f"https://api.github.com/repos/lossyrob/telex/git/tags/{obj['sha']}",
             metadata=True))["object"]
-    require(obj["type"] == "commit" and obj["sha"] == RC3_SHA, "public RC3 source identity changed")
-    require(release["id"] == RC3_RELEASE_ID and release["prerelease"] and not release["draft"],
-            "public RC3 release identity changed")
-    name = f"telex-{RC3_TAG}-{args.target}.zip"
+    require(obj["type"] == "commit" and obj["sha"] == sha, f"public {label} source identity changed")
+    require(release["id"] == baseline["release_id"] and release["prerelease"] is baseline["prerelease"]
+            and not release["draft"], f"public {label} release identity changed")
+    name = f"telex-{tag}-{args.target}.zip"
     assets = {asset["name"]: asset for asset in release["assets"]}
     archive = public_download(assets[name]["browser_download_url"])
     sidecar = public_download(assets[name + ".sha256"]["browser_download_url"])
-    require(sidecar.decode("utf-8-sig").split() == [digest(archive), name], "RC3 checksum mismatch")
+    require(sidecar.decode("utf-8-sig").split() == [digest(archive), name], f"{label} checksum mismatch")
     require(assets[name]["digest"] == "sha256:" + digest(archive)
             and assets[name + ".sha256"]["digest"] == "sha256:" + digest(sidecar),
-            "GitHub RC3 payload digest mismatch")
+            f"GitHub {label} payload digest mismatch")
     downloaded = fixture.root / name
     downloaded.write_bytes(archive)
-    old = unpack_binary(downloaded, fixture.root / "public-rc3", True)
-    env = fixture.environment("rc3-first-hop")
-    fixture.telex(old, env, "upgrade", "--from", old, "--version", RC3_TAG, "--skip-drain")
+    old = unpack_binary(downloaded, fixture.root / f"public-{key}", True)
+    env = fixture.environment(f"{key}-first-hop")
+    fixture.telex(old, env, "upgrade", "--from", old, "--version", tag, "--skip-drain")
     root = Path(env["TELEX_INSTALL_ROOT"])
     entrypoint = root / "bin" / "telex.exe"
     launcher_env = {key: value for key, value in env.items() if key != "TELEX_LAUNCHER_ACTIVE"}
     before = selected(fixture, entrypoint, launcher_env)
-    require(before["build_id"] == RC3_SHA, "installed entrypoint did not select public RC3")
+    require(before["build_id"] == sha, f"installed entrypoint did not select public {label}")
     launcher_env.update(TELEX_UPGRADE_API_BASE=server.url, TELEX_UPGRADE_DOWNLOAD_BASE=server.url)
     first = json.loads(fixture.telex(entrypoint, launcher_env, *server.upgrade_args).stdout)
     require(first["release"]["verified"] and first["switch"]["switched_to"] == args.tag,
-            "public RC3 did not perform the genuine verified first hop")
+            f"public {label} did not perform the genuine verified first hop")
     destination = root / "versions" / args.tag
     require(not (destination / "watcher").exists()
             and not (destination / "telex-watcher.exe").exists(),
-            "RC3 unexpectedly installed Watcher")
+            f"{label} unexpectedly installed Watcher")
     control_env = {**launcher_env, "TELEX_LAUNCHER_ACTIVE": "1"}
     old_repeat = json.loads(fixture.telex(old, control_env, *server.upgrade_args).stdout)
-    require(old_repeat["status"] == "already_current", "old RC3 control did not remain a no-op")
-    old_force = fixture.cli.telex(old, control_env, *server.upgrade_args, "--force", expected=1)
-    require("caller does not match" in old_force.stderr,
-            "old RC3 ordinary force control did not refuse selected-image admission")
-    old_immutable = fixture.cli.telex(
-        old, control_env, *server.upgrade_args, "--force", "--skip-drain", expected=1)
-    require("immutable" in old_immutable.stderr, "old RC3 skip-drain force control bypassed immutability")
+    require(old_repeat["status"] == "already_current", f"old {label} control did not remain a no-op")
+    force_controls = {}
+    if baseline["force_controls"]:
+        old_force = fixture.cli.telex(old, control_env, *server.upgrade_args, "--force", expected=1)
+        require("caller does not match" in old_force.stderr,
+                f"old {label} ordinary force control did not refuse selected-image admission")
+        old_immutable = fixture.cli.telex(
+            old, control_env, *server.upgrade_args, "--force", "--skip-drain", expected=1)
+        require("immutable" in old_immutable.stderr,
+                f"old {label} skip-drain force control bypassed immutability")
+        force_controls = {"forced_old_force_stderr": old_force.stderr,
+                          "forced_old_skip_drain_immutable_stderr": old_immutable.stderr}
     successor = selected(fixture, entrypoint, launcher_env)
     require(successor["build_id"] == args.source_sha
             and os.path.samefile(successor["current_exe"], destination / "telex.exe"),
@@ -254,19 +268,18 @@ def rc3_first_hop(fixture, args, candidate, bundle, server, report):
                  "record_sha256": digest(record.read_bytes()),
                  "companion_sha256": digest(record.with_name("installation.ps1").read_bytes()),
                  "verified": True, "preflight": True}
-    report["rc3"] = {
-        "release_url": release["html_url"], "release_id": RC3_RELEASE_ID, "source_sha": RC3_SHA,
+    report[key] = {
+        "release_url": release["html_url"], "release_id": baseline["release_id"], "source_sha": sha,
         "annotated_tag_objects": tag_objects,
         "archive_sha256": digest(archive), "sidecar_sha256": digest(sidecar),
         "fixture_bindings": {key: env[key] for key in ("TELEX_HOME", "TELEX_DB", "TELEX_INSTALL_ROOT", "LOCALAPPDATA")},
         "mirror": server.url, "entrypoint_before": before, "selected_successor": successor,
         "first_hop": {"result": first, "watcher_absent": True},
-        "forced_old_same_tag": old_repeat, "forced_old_force_stderr": old_force.stderr,
-        "forced_old_skip_drain_immutable_stderr": old_immutable.stderr,
+        "forced_old_same_tag": old_repeat, **force_controls,
         "completion": completion, "repeat": repeat, "selected_files": unchanged,
         "entrypoint_selected_successor": True, "completion_preserved_selected_files": True,
         "same_root_bootstrap": bootstrap,
-        "qualification": "Genuine public RC3; exact-source release-packaged candidate served on loopback. "
+        "qualification": f"Genuine public {label}; exact-source release-packaged candidate served on loopback. "
                          "Two invocations, not one-command or real-agent uptake proof.",
     }
 
@@ -301,7 +314,8 @@ def main():
             legacy_completion(fixture, args, candidate, bundle, server, report)
             fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted)
             if args.target == release_bundle.TARGETS[0]:
-                rc3_first_hop(fixture, args, candidate, bundle, server, report)
+                for baseline in PUBLIC_BASELINES:
+                    public_first_hop(fixture, args, candidate, bundle, server, report, baseline)
             report["requests"] = server.requests
         report["status"] = "passed"
     except Exception as error:
