@@ -58,9 +58,10 @@ async fn commit_ack(tx: Transaction<'_>) -> Result<()> {
 }
 
 pub struct PgBackend {
+    readonly: bool,
     connector: PgConnector,
     client: AsyncMutex<tokio_postgres::Client>,
-    wait_client: AsyncMutex<Arc<ManagedPgClient>>,
+    wait_client: Option<AsyncMutex<Arc<ManagedPgClient>>>,
     release: Arc<PgReleaseClient>,
     notify_channel: String,
 }
@@ -593,6 +594,27 @@ async fn pg_tx_now_ms(tx: &Transaction<'_>) -> Result<i64> {
         .get(0))
 }
 
+/// Begin the read-only snapshot an observer read runs in, after proving this
+/// connection reads the expected logical store.
+async fn pg_observer_snapshot<'c>(
+    client: &'c mut tokio_postgres::Client,
+    expected: &str,
+) -> Result<Transaction<'c>> {
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .start()
+        .await?;
+    let current: String = tx
+        .query_one(super::observer_sql::STORE_IDENTITY, &[])
+        .await?
+        .get(0);
+    if current != expected {
+        return Err(super::StoreIdentityMismatch { current }.into());
+    }
+    Ok(tx)
+}
 async fn pg_advance_clock_hwm(client: &tokio_postgres::Client) -> Result<i64> {
     let now = pg_now_ms(client).await?;
     Ok(client
@@ -1239,7 +1261,7 @@ impl PgBackend {
         config: tokio_postgres::Config,
         schema: Option<&str>,
     ) -> Result<Self> {
-        let client = Self::open_client(&config, schema).await?;
+        let client = Self::open_client(&config, schema, false).await?;
         let wait_client = Self::open_wait_client(&config, schema).await?;
         let release_config = Self::release_config(&config);
         let notify_channel = notify_channel_for_schema(schema)?;
@@ -1248,8 +1270,9 @@ impl PgBackend {
                 config,
                 schema: schema.map(str::to_string),
             },
+            readonly: false,
             client: AsyncMutex::new(client),
-            wait_client: AsyncMutex::new(Arc::new(wait_client)),
+            wait_client: Some(AsyncMutex::new(Arc::new(wait_client))),
             release: Arc::new(PgReleaseClient {
                 client: AsyncMutex::new(None),
                 connection: AsyncMutex::new((release_config, schema.map(str::to_string))),
@@ -1262,22 +1285,32 @@ impl PgBackend {
     }
 
     pub async fn connect_profile(profile: crate::profiles::BackendProfile) -> Result<Self> {
-        Self::connect_profile_inner(profile, false).await
+        Self::connect_profile_inner(profile, false, false).await
+    }
+    pub(crate) async fn connect_readonly(profile: crate::profiles::BackendProfile) -> Result<Self> {
+        Self::connect_profile_inner(profile, false, true).await
     }
 
     pub(crate) async fn connect_profile_for_daemon(
         profile: crate::profiles::BackendProfile,
     ) -> Result<Self> {
-        Self::connect_profile_inner(profile, true).await
+        Self::connect_profile_inner(profile, true, false).await
     }
 
     async fn connect_profile_inner(
         profile: crate::profiles::BackendProfile,
         prepare_release: bool,
+        readonly: bool,
     ) -> Result<Self> {
         let (config, schema) = crate::profiles::pg_connect_config(&profile).await?;
-        let client = Self::open_client(&config, schema.as_deref()).await?;
-        let wait_client = Self::open_wait_client(&config, schema.as_deref()).await?;
+        let client = Self::open_client(&config, schema.as_deref(), readonly).await?;
+        let wait_client = if readonly {
+            None
+        } else {
+            Some(AsyncMutex::new(Arc::new(
+                Self::open_wait_client(&config, schema.as_deref()).await?,
+            )))
+        };
         let release_config = Self::release_config(&config);
         let release_client = if prepare_release {
             Some(Self::open_release_client(&release_config, schema.as_deref()).await?)
@@ -1288,8 +1321,9 @@ impl PgBackend {
         let release_profile = profile.clone();
         Ok(Self {
             connector: PgConnector::Profile(profile),
+            readonly,
             client: AsyncMutex::new(client),
-            wait_client: AsyncMutex::new(Arc::new(wait_client)),
+            wait_client,
             release: Arc::new(PgReleaseClient {
                 client: AsyncMutex::new(release_client),
                 connection: AsyncMutex::new((release_config, schema)),
@@ -1310,6 +1344,7 @@ impl PgBackend {
     async fn open_client(
         config: &tokio_postgres::Config,
         schema: Option<&str>,
+        readonly: bool,
     ) -> Result<tokio_postgres::Client> {
         let (client, connection) = config
             .connect(make_tls()?)
@@ -1334,7 +1369,17 @@ impl PgBackend {
             )
             .await
             .context("pinning READ COMMITTED isolation")?;
-        if let Some(s) = schema {
+        if readonly {
+            client
+                .batch_execute("SET default_transaction_read_only TO on")
+                .await?;
+            // Read-only inspection never creates a schema.
+            if let Some(s) = schema {
+                select_schema(&client, s)
+                    .await
+                    .context("setting schema search_path")?;
+            }
+        } else if let Some(s) = schema {
             enter_schema(&client, s)
                 .await
                 .context("setting schema search_path")?;
@@ -1412,7 +1457,12 @@ impl PgBackend {
 
     async fn candidate_client(&self, progress: &WaitFetchProgress) -> Result<Arc<ManagedPgClient>> {
         progress.set(WaitFetchPhase::Acquisition);
-        let mut client = self.wait_client.lock().await;
+        let mut client = self
+            .wait_client
+            .as_ref()
+            .context("read-only backend has no receive connection")?
+            .lock()
+            .await;
         if client.client.is_closed() {
             let replacement = match &self.connector {
                 PgConnector::Static { config, schema } => {
@@ -1503,14 +1553,16 @@ impl PgBackend {
         Option<(tokio_postgres::Config, Option<String>)>,
     )> {
         match &self.connector {
-            PgConnector::Static { config, schema } => Self::open_client(config, schema.as_deref())
-                .await
-                .map(|client| (client, None)),
+            PgConnector::Static { config, schema } => {
+                Self::open_client(config, schema.as_deref(), self.readonly)
+                    .await
+                    .map(|client| (client, None))
+            }
             PgConnector::Profile(profile) => {
                 let (config, schema) = crate::profiles::pg_connect_config(profile)
                     .await
                     .context("resolving postgres reconnect profile")?;
-                Self::open_client(&config, schema.as_deref())
+                Self::open_client(&config, schema.as_deref(), self.readonly)
                     .await
                     .map(|client| (client, Some((config, schema))))
             }
@@ -2056,6 +2108,11 @@ impl Backend for PgBackend {
         owner_instance_id: &str,
         lease_epoch: i64,
     ) -> Result<bool> {
+        // The release connection is a separate, writable session. A read-only
+        // inspection backend must never open or repair it.
+        if self.readonly {
+            bail!("a read-only backend cannot release leases");
+        }
         // Drain must not queue behind unrelated work holding the ordinary
         // client mutex or perform credential discovery. Lazily open one
         // release connection from the cached resolved config, then reuse it
@@ -3211,6 +3268,166 @@ impl Backend for PgBackend {
             .collect())
     }
 
+    async fn observer_messages(
+        &self,
+        expected_store: &str,
+        q: &super::MessagePage,
+    ) -> Result<Vec<super::MessageSummary>> {
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let cursor = q.cursor.unwrap_or(match q.direction {
+            crate::application_client::observer::Direction::Older => i64::MAX,
+            _ => 0,
+        });
+        let sql = super::observer_sql::messages(q.direction);
+        let filter = super::observer_sql::pattern(q.address_filter.as_deref());
+        let rows = tx
+            .query(
+                &sql,
+                &[&cursor, &q.thread_id, &filter, &q.recipient, &q.limit],
+            )
+            .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(super::MessageSummary {
+                    id: r.try_get(0)?,
+                    thread_id: r.try_get(1)?,
+                    parent_id: r.try_get(2)?,
+                    from_addr: r.try_get(3)?,
+                    to_addr: r.try_get(4)?,
+                    kind: r.try_get(5)?,
+                    attention: r.try_get(6)?,
+                    requires_disposition: r.try_get(7)?,
+                    subject: r.try_get(8)?,
+                    created_at_ms: r.try_get(9)?,
+                    latest_disposition: r.try_get(10)?,
+                })
+            })
+            .collect()
+    }
+    async fn observer_threads(
+        &self,
+        expected_store: &str,
+        before: i64,
+        filter: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<super::ThreadSummary>> {
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let sql = super::observer_sql::threads();
+        let filter = super::observer_sql::pattern(filter.as_deref());
+        let rows = tx.query(&sql, &[&before, &filter, &limit]).await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(super::ThreadSummary {
+                    thread_id: r.try_get(0)?,
+                    subject: r.try_get(1)?,
+                    root_from: r.try_get(2)?,
+                    root_to: r.try_get(3)?,
+                    root_attention: r.try_get(4)?,
+                    messages: r.try_get(5)?,
+                    open: r.try_get(6)?,
+                    first_ms: r.try_get(7)?,
+                    last_id: r.try_get(8)?,
+                    last_ms: r.try_get(9)?,
+                    last_from: r.try_get(10)?,
+                })
+            })
+            .collect()
+    }
+    async fn observer_directory(
+        &self,
+        expected_store: &str,
+        after: Option<String>,
+        filter: Option<String>,
+        limit: i64,
+        window_ms: i64,
+    ) -> Result<Vec<super::DirectoryEntry>> {
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let sql = super::observer_sql::directory(
+            "floor(extract(epoch from statement_timestamp())*1000)::bigint",
+        );
+        let filter = super::observer_sql::pattern(filter.as_deref());
+        let rows = tx
+            .query(&sql, &[&after, &filter, &window_ms, &limit])
+            .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(super::DirectoryEntry {
+                    address: r.try_get(0)?,
+                    description: r.try_get(1)?,
+                    scope: r.try_get(2)?,
+                    tags: r.try_get(3)?,
+                    occupied: r.try_get(4)?,
+                    queued: r.try_get(5)?,
+                })
+            })
+            .collect()
+    }
+    async fn observer_detail(
+        &self,
+        expected_store: &str,
+        id: i64,
+    ) -> Result<Option<super::ObserverDetail>> {
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let Some(message) = tx
+            .query_opt(
+                &format!("SELECT {MSG_COLS} FROM messages WHERE id=$1"),
+                &[&id],
+            )
+            .await?
+            .map(|r| map_message(&r))
+        else {
+            return Ok(None);
+        };
+        let deliveries = tx
+            .query(
+                "SELECT id, message_id, recipient, occupant, delivered_at_ms, consumed_at_ms \
+                 FROM deliveries WHERE message_id=$1 ORDER BY id",
+                &[&id],
+            )
+            .await?
+            .iter()
+            .map(|r| DeliveryRow {
+                id: r.get("id"),
+                message_id: r.get("message_id"),
+                recipient: r.get("recipient"),
+                occupant: r.get("occupant"),
+                delivered_at_ms: r.get("delivered_at_ms"),
+                consumed_at_ms: r.get("consumed_at_ms"),
+            })
+            .collect();
+        let dispositions = tx
+            .query(
+                "SELECT id, message_id, recipient, state, note, by_principal, origin, at_ms \
+                 FROM dispositions WHERE message_id=$1 ORDER BY id",
+                &[&id],
+            )
+            .await?
+            .iter()
+            .map(|r| DispositionRow {
+                id: r.get("id"),
+                message_id: r.get("message_id"),
+                recipient: r.get("recipient"),
+                state: r.get("state"),
+                note: r.get("note"),
+                by_principal: r.get("by_principal"),
+                origin: r.get("origin"),
+                at_ms: r.get("at_ms"),
+            })
+            .collect();
+        tx.commit().await?;
+        Ok(Some(super::ObserverDetail {
+            message,
+            deliveries,
+            dispositions,
+        }))
+    }
     async fn max_message_id(&self) -> Result<i64> {
         let client = self.client.lock().await;
         let row = client
@@ -3907,7 +4124,8 @@ impl Backend for PgBackend {
                                   WHERE disp.message_id=m.id AND disp.recipient=$1
                                   ORDER BY disp.id DESC LIMIT 1), '') NOT IN ({})
                ))
-               AND ($3::bigint IS NULL OR m.thread_id=$3 OR m.id=$3)
+               AND ($3::bigint IS NULL OR CASE WHEN $7 THEN COALESCE(m.thread_id, m.id)=$3
+                    ELSE (m.thread_id=$3 OR m.id=$3) END)
                AND ($4::bigint IS NULL OR m.created_at_ms >= $4)
                AND ($5::bigint IS NULL OR m.id > $5)
              ORDER BY m.id {order}
@@ -3926,6 +4144,7 @@ impl Backend for PgBackend {
                     &query.since_ms,
                     &query.after_message_id,
                     &query.limit.max(1),
+                    &query.exact_thread,
                 ],
             )
             .await?;

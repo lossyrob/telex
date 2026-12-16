@@ -1,0 +1,58 @@
+use crate::application_client::observer::Direction;
+
+pub(super) fn pattern(value: Option<&str>) -> String {
+    format!(
+        "%{}%",
+        value
+            .unwrap_or("")
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+            .to_lowercase()
+    )
+}
+
+/// Exact thread membership: a reply id never selects its own thread.
+pub(super) fn messages(direction: Direction) -> String {
+    let (cmp, order) = match direction {
+        Direction::Older => ("<", "DESC"),
+        Direction::Newer => (">", "ASC"),
+    };
+    format!("SELECT m.id,COALESCE(m.thread_id,m.id),m.parent_id,m.from_addr,m.to_addr,m.kind,m.attention,m.requires_disposition,
+        substr(m.subject,1,200),m.created_at_ms,
+        (SELECT state FROM dispositions WHERE message_id=m.id AND recipient=COALESCE(CAST($4 AS TEXT),m.to_addr) ORDER BY id DESC LIMIT 1)
+        FROM messages m WHERE m.id {cmp} $1
+        AND (CAST($2 AS BIGINT) IS NULL OR COALESCE(m.thread_id,m.id)=$2)
+        AND (lower(m.to_addr) LIKE $3 ESCAPE '\\' OR lower(m.from_addr) LIKE $3 ESCAPE '\\')
+        AND (CAST($4 AS TEXT) IS NULL OR m.to_addr=$4 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.recipient=$4))
+        ORDER BY m.id {order} LIMIT $5")
+}
+
+pub(super) fn threads() -> String {
+    format!("SELECT t.tid,substr(r.subject,1,200),r.from_addr,r.to_addr,r.attention,t.n,
+        (SELECT COUNT(*) FROM messages o WHERE COALESCE(o.thread_id,o.id)=t.tid AND o.requires_disposition
+            AND COALESCE((SELECT state FROM dispositions WHERE message_id=o.id AND recipient=o.to_addr ORDER BY id DESC LIMIT 1),'') NOT IN ({})),
+        t.first_ms,t.last_id,t.last_ms,l.from_addr
+        FROM (SELECT COALESCE(m.thread_id,m.id) AS tid,COUNT(*) AS n,MAX(m.id) AS last_id,
+                MIN(m.created_at_ms) AS first_ms,MAX(m.created_at_ms) AS last_ms
+              FROM messages m GROUP BY COALESCE(m.thread_id,m.id)
+              HAVING MAX(m.id)<$1
+                AND MAX(CASE WHEN lower(m.to_addr) LIKE $2 ESCAPE '\\' OR lower(m.from_addr) LIKE $2 ESCAPE '\\' THEN 1 ELSE 0 END)=1) t
+        LEFT JOIN messages r ON r.id=t.tid
+        LEFT JOIN messages l ON l.id=t.last_id
+        ORDER BY t.last_id DESC LIMIT $3",crate::model::terminal_dispositions_sql_list())
+}
+
+pub(super) fn directory(now: &str) -> String {
+    format!("SELECT a.address,a.description,a.scope,a.tags,
+        CASE WHEN l.owner_instance_id IS NOT NULL AND ({now}-l.heartbeat_at_ms)<$3 THEN TRUE ELSE FALSE END,
+        (SELECT COUNT(*) FROM messages m WHERE m.to_addr=a.address AND NOT EXISTS
+            (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.recipient=a.address AND d.consumed_at_ms IS NOT NULL)
+            AND COALESCE((SELECT state FROM dispositions WHERE message_id=m.id AND recipient=a.address ORDER BY id DESC LIMIT 1),'') NOT IN ({}))
+        FROM addresses a LEFT JOIN leases l ON a.address=l.address
+        WHERE a.status='active' AND (CAST($1 AS TEXT) IS NULL OR a.address>$1)
+        AND lower(a.address) LIKE $2 ESCAPE '\\' ORDER BY a.address LIMIT $4",crate::model::terminal_dispositions_sql_list())
+}
+
+pub(super) const STORE_IDENTITY: &str =
+    "SELECT logical_store_id FROM application_store_identity WHERE singleton=1";

@@ -78,6 +78,31 @@ authorized; source consumers must pin the exact reviewed 0.3.0 head.
 
 ## Runtime and cancellation
 
+`history` pages forward from an exact recipient cursor. `recent_history` returns
+the newest bounded deliveries for the same attached recipient, optionally in
+exactly one thread: a reply's id selects nothing, because it is not a thread.
+`history` keeps its existing thread filter, which also matches the message whose
+id equals the thread. `disposition_history` checks the store and exact delivery
+and returns only that recipient's newest disposition records. A SQLite
+`db_override` cannot select a Postgres profile; the client rejects that
+configuration before opening the backend.
+
+For explicitly backend-wide, read-only inspection (not attendance), use
+`telex::application_client::observer::StoreObserver`. Open it with the selected
+backend and expected logical store identity. `messages`, `threads` and
+`directory` use bounded, exclusive keyset cursors; `threads` orders threads by
+their newest message and reports whole-thread message and open-obligation
+counts (it aggregates the messages table per page, so very large stores pay a
+scan per page). `detail` reads one full message with its
+recipient deliveries and dispositions. Filters and limits are applied by the
+backend, not by loading all history. `messages` thread filters select exactly one
+thread. Each read checks the expected store and reads its rows in one read-only
+transaction on one connection, so a reconnect to another store reports
+`StoreBindingMismatch` instead of returning its rows. The observer has no
+lifecycle or mutation capability, and its read-only Postgres backend refuses to
+open the writable connection used to release leases. It uses existing backend
+permissions; it grants no new access.
+
 The caller creates and configures the Tokio runtime. Application Client futures
 run in that runtime, SQLite blocking operations use its blocking pool, and
 Postgres connection drivers use tasks on that runtime. The binding creates no

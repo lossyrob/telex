@@ -562,6 +562,9 @@ pub struct HistoryQuery {
     pub recipient: Option<String>,
     pub unresolved_only: bool,
     pub thread_id: Option<i64>,
+    /// Match `thread_id` exactly. Legacy history also matches the message
+    /// whose id equals `thread_id`, even when that message is a reply.
+    pub exact_thread: bool,
     pub since_ms: Option<i64>,
     pub after_message_id: Option<i64>,
     pub limit: i64,
