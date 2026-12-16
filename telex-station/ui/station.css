@@ -778,33 +778,15 @@ details summary {
   border-bottom: 1px solid var(--line-soft);
 }
 
-/* Banners and transient results */
+/* Banners */
 .strip {
   flex-wrap: wrap;
   overflow-wrap: anywhere;
 }
-.toast {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 50;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  max-width: min(560px, 70vw);
-  padding: 10px 14px;
-  background: var(--bg-raised);
-  border: 1px solid var(--line);
-  border-inline-start: 4px solid var(--ok);
-  border-radius: 8px;
-  box-shadow: var(--shadow);
-  overflow-wrap: anywhere;
-}
-.toast-error {
-  border-inline-start-color: var(--blocked);
-}
-.toast > span {
-  flex: 1;
+.app > .strip[role="alert"] {
+  max-height: 25%;
+  overflow: auto;
+  color: var(--text);
 }
 .setup {
   max-width: 620px;
@@ -1221,6 +1203,10 @@ button.twisty:hover {
   background: var(--ok-bg);
   color: var(--ok);
 }
+.st-failed {
+  background: var(--blocked-bg);
+  color: var(--blocked);
+}
 .st-update {
   background: var(--bg-inset);
   color: var(--text-2);
@@ -1307,6 +1293,11 @@ button.twisty:hover {
   gap: 6px;
   align-items: center;
   margin-top: 3px;
+}
+.op-row .act-meta,
+.cm-out .receipt .st {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 /* Chat list */
@@ -1464,7 +1455,7 @@ button.twisty:hover {
   background: var(--bg-hover);
 }
 .cm-focus {
-  background: #fff8e6;
+  background: var(--needs-bg);
   box-shadow: inset 3px 0 0 var(--needs);
 }
 .cm-main {
@@ -1516,14 +1507,16 @@ button.twisty:hover {
   max-width: min(78%, 760px);
   padding: 7px 12px;
   border-radius: 12px 12px 3px 12px;
-  background: #e3ecfb;
+  background: var(--bg-select);
 }
 .cm-out.cm-focus .cm-main {
   box-shadow: 0 0 0 2px var(--needs);
 }
 .cm-out .receipt {
+  display: block;
   margin: 4px 0 0;
   font-size: 11.5px;
+  overflow-wrap: anywhere;
 }
 .cm-ops {
   display: flex;
@@ -1593,8 +1586,10 @@ button.twisty:hover {
   margin-bottom: 6px;
 }
 .compose-to input,
+.compose-to select,
 .compose-subject {
   flex: 1;
+  min-width: 0;
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 6px;

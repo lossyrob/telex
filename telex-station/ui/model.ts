@@ -86,6 +86,40 @@ export type Operation = {
   at: number;
   receipt: { message_id: number; thread_id: number; axes: Axes } | null;
 };
+
+function handlePending(op: Operation) {
+  return op.state.startsWith(
+    "Reply/message accepted; completion pending: reply sent / handle pending",
+  );
+}
+
+// A finished operation can be a rejection. A receipt can precede verification
+// and handling. Never infer either outcome from the requested action.
+export function outcome(op: Operation, feed: Feed[]) {
+  if (!op.finished) {
+    if (op.state.startsWith("Authoritatively not recorded"))
+      return { label: "Not sent · retry available", tone: "needs" };
+    if (!op.receipt) return { label: "Acceptance unknown", tone: "needs" };
+    return {
+      label: handlePending(op)
+        ? "Reply accepted · mark done pending"
+        : "Receipt recorded · verification pending",
+      tone: "needs",
+    };
+  }
+  if (!op.receipt) return { label: "Not sent", tone: "failed" };
+  if (op.state === "Reply sent / handled")
+    return { label: "Reply sent / handled", tone: "done" };
+  if (op.state.startsWith("Reply sent / source already terminal"))
+    return { label: "Reply sent · request already settled", tone: "done" };
+  if (feed.some((r) => r.key.delivery_id === op.draft.source && r.open))
+    return { label: "Reply accepted · still open", tone: "replied" };
+  return {
+    label: op.draft.source == null ? "Accepted" : "Reply accepted",
+    tone: "done",
+  };
+}
+
 export type AgentProfile = {
   address: string;
   name: string;
@@ -248,7 +282,14 @@ export function status(r: Row, ops: Operation[]): Status {
   if (!isDecision(r)) return "update";
   if (r.disposition && terminal.includes(r.disposition)) return "done";
   if (r.disposition === "deferred") return "later";
-  if (ops.some((o) => o.draft.source === r.key.delivery_id && o.receipt))
+  if (
+    ops.some(
+      (o) =>
+        o.draft.source === r.key.delivery_id &&
+        o.receipt &&
+        (o.finished || handlePending(o)),
+    )
+  )
     return "replied";
   return "needs";
 }
