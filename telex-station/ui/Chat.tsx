@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { MessageBody } from "./MessageBody";
 import {
   type Chat,
@@ -337,10 +337,11 @@ function Outgoing({
   );
 }
 
-export type ComposerDraft = {
+type ComposerDraft = {
   peer: string | null;
   target: Feed | null;
   id: string;
+  pending: boolean;
   from: string;
   subject: string;
   body: string;
@@ -349,6 +350,34 @@ export type ComposerDraft = {
   metadata: string;
   resolves: boolean;
 };
+
+// Authoring can finish after the originating composer unmounts. Keep a single
+// snapshot per draft, and notify the editor currently displaying it.
+export class ComposerDrafts {
+  private entries = new Map<string, ComposerDraft>();
+  private listeners = new Set<() => void>();
+
+  subscribe = (notify: () => void) => {
+    this.listeners.add(notify);
+    return () => this.listeners.delete(notify);
+  };
+
+  get(key: string) {
+    return this.entries.get(key);
+  }
+
+  lastFor(peer: string) {
+    return Array.from(this.entries.values())
+      .reverse()
+      .find((d) => d.peer === peer);
+  }
+
+  update(key: string, draft: ComposerDraft | null) {
+    this.entries.delete(key);
+    if (draft) this.entries.set(key, draft);
+    for (const notify of this.listeners) notify();
+  }
+}
 
 export function Composer({
   s,
@@ -368,7 +397,7 @@ export function Composer({
   peer: string;
   setPeer?: (p: string) => void;
   target: Feed | null;
-  drafts: Map<string, ComposerDraft>;
+  drafts: ComposerDrafts;
   draftKey: string;
   setPinned?: (target: Feed | null) => void;
   sourceCurrent?: boolean;
@@ -380,10 +409,13 @@ export function Composer({
   const senders = Object.entries(s.addresses)
     .filter(([, v]) => v.ready)
     .map(([k]) => k);
-  const fresh = (): ComposerDraft => ({
+  const fields = useSyncExternalStore(drafts.subscribe, () =>
+    drafts.get(draftKey),
+  ) ?? {
     peer: setPeer ? null : peer,
     target,
     id: crypto.randomUUID(),
+    pending: false,
     from: target?.key.recipient ?? (senders.length === 1 ? senders[0] : ""),
     subject: "",
     body: "",
@@ -391,23 +423,18 @@ export function Composer({
     confirm: !target,
     metadata: "",
     resolves: true,
-  });
-  const [fields, setFields] = useState(() => drafts.get(draftKey) ?? fresh());
-  const [uncertain, setUncertain] = useState(false);
+  };
   const edit = (change: Partial<ComposerDraft>) => {
-    const next = {
+    if (fields.pending) return;
+    drafts.update(draftKey, {
       ...fields,
       ...change,
       target: sourceCurrent ? target : fields.target,
-    };
-    // Keep separate drafts in this window only. Moving to a different delivery
-    // must not move text, options or an operation identity along with it.
-    drafts.delete(draftKey);
-    drafts.set(draftKey, next);
-    setFields(next);
+    });
     if (sourceCurrent) setPinned?.(target);
   };
   const {
+    pending,
     from: sender,
     body,
     subject,
@@ -421,7 +448,7 @@ export function Composer({
   const name = peer ? who(s, peer).name : "";
   const senderReady = senders.includes(sender);
   function guidance() {
-    if (uncertain) return "Sending; checking acceptance. Do not resend.";
+    if (pending) return "Sending; checking acceptance. Do not resend.";
     if (!sourceCurrent)
       return "This request changed. Select Reply again to confirm the target.";
     if (!senders.length) return "No sender is ready. Check Connection.";
@@ -441,7 +468,7 @@ export function Composer({
     sourceCurrent &&
     !!body.trim() &&
     !busy &&
-    !uncertain &&
+    !pending &&
     (!target || allowed);
   const submit = () =>
     run(async () => {
@@ -459,12 +486,10 @@ export function Composer({
         follow_up: !!target && terminal(target.disposition),
       };
       const finish = ({ operation, snapshot }: Authored) => {
-        drafts.delete(draftKey);
+        if (drafts.get(draftKey)?.id === draft.id) drafts.update(draftKey, null);
         done(operation, snapshot);
-        setFields(fresh());
-        setUncertain(false);
       };
-      setUncertain(true);
+      drafts.update(draftKey, { ...fields, pending: true });
       try {
         finish(await call<Authored>("author", { draft }));
       } catch (e) {
@@ -473,7 +498,8 @@ export function Composer({
         const latest = await call<Authored["snapshot"]>("snapshot");
         const saved = latest.operations.find((o) => o.draft.id === draft.id);
         if (saved) finish({ operation: saved, snapshot: latest });
-        else setUncertain(false);
+        else if (drafts.get(draftKey)?.id === draft.id)
+          drafts.update(draftKey, fields);
         throw e;
       }
     }, false);
@@ -491,6 +517,7 @@ export function Composer({
           <span>To</span>
           <input
             autoFocus
+            readOnly={pending}
             value={peer}
             list="known-agents"
             onChange={(e) => setPeer(e.target.value)}
@@ -511,6 +538,7 @@ export function Composer({
           <span>From</span>
           <select
             aria-label="Send as"
+            disabled={pending}
             value={sender}
             onChange={(e) => edit({ from: e.target.value })}
           >
@@ -549,6 +577,7 @@ export function Composer({
         ) : (
           <input
             className="compose-subject"
+            readOnly={pending}
             value={subject}
             onChange={(e) => edit({ subject: e.target.value })}
             placeholder="New topic subject (optional)"
@@ -558,7 +587,7 @@ export function Composer({
       </div>
       <textarea
         value={body}
-        readOnly={uncertain}
+        readOnly={pending}
         onChange={(e) => edit({ body: e.target.value })}
         onKeyDown={(e) => {
           if (
@@ -595,6 +624,7 @@ export function Composer({
             How soon should they see it?{" "}
             <select
               aria-label="Attention"
+              disabled={pending}
               value={attention}
               onChange={(e) => edit({ attention: e.target.value })}
             >
@@ -615,6 +645,7 @@ export function Composer({
             <input
               type="checkbox"
               checked={required}
+              disabled={pending}
               onChange={(e) => edit({ confirm: e.target.checked })}
             />{" "}
             Ask them to confirm when they've acted on it
@@ -624,6 +655,7 @@ export function Composer({
           <span>Opaque metadata (optional JSON)</span>
           <textarea
             className="metadata-input"
+            readOnly={pending}
             value={metadata}
             onChange={(e) => edit({ metadata: e.target.value })}
             aria-label="Opaque metadata"
@@ -639,6 +671,7 @@ export function Composer({
             <input
               type="checkbox"
               checked={resolves}
+              disabled={pending}
               onChange={(e) => edit({ resolves: e.target.checked })}
             />
             Also mark this request done
@@ -842,7 +875,7 @@ export function ChatView({
   focus: string | null;
   target: Feed | null;
   sourceCurrent: boolean;
-  drafts: Map<string, ComposerDraft>;
+  drafts: ComposerDrafts;
   setFocus: (f: string | null) => void;
   setPinned: (target: Feed | null) => void;
   detail: Thread | null;

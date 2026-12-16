@@ -740,9 +740,77 @@ async function exerciseDesktop() {
     ),
   );
   assert(!plain.dispositions.some((d) => d.state === "handled"));
+  await exerciseDraftLifecycle(DatabaseSync);
   console.log(
     "Windows WebView2: personal alerts and WAV selection persist; ordinary CLI -> Station reply/handle, tray receive and restart verified.",
   );
+}
+
+async function exerciseDraftLifecycle(DatabaseSync) {
+  const peer = "session:drafts";
+  cli(
+    "attach",
+    "--session",
+    peer,
+    "--address",
+    peer,
+    "--session-pid",
+    String(process.pid),
+  );
+  cli(
+    "send",
+    "--session",
+    peer,
+    "--from",
+    peer,
+    "--to",
+    "desk:primary",
+    "--subject",
+    "Review draft",
+    "--body",
+    "Can you review this?",
+    "--requires-disposition",
+  );
+  await rail("Chats");
+  const chat = page.getByRole("button", { name: `Chat with ${peer}` });
+  await chat.click();
+  const editor = replyBox();
+  const resolve = page.getByRole("checkbox", {
+    name: "Also mark this request done",
+  });
+  const sendOnly = page.getByRole("button", { name: "Send reply", exact: true });
+  await editor.fill("First submission");
+  await resolve.uncheck();
+  await page.locator(".chat-composer .btn-primary:enabled").waitFor();
+
+  // Hold only the disposable projection's writer until the editor has remounted.
+  const db = new DatabaseSync(
+    join(dirname(TELEX_STATION_CONFIG), "station.sqlite3"),
+    { timeout: 3000 },
+  );
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    await sendOnly.click();
+    await page.getByText(/Sending; checking acceptance/).waitFor();
+    await page.getByRole("button", { name: "Chat with CI Bot" }).click();
+    await chat.click();
+    assert.equal(await editor.inputValue(), "First submission");
+    assert(!(await editor.isEditable()), "submitted text is locked on return");
+    assert(await resolve.isDisabled(), "pending resolution choice is locked");
+  } finally {
+    db.exec("ROLLBACK");
+    db.close();
+  }
+  const sent = page.locator(".msg-mine");
+  await sent.filter({ hasText: "First submission" }).waitFor();
+  assert.equal(await editor.inputValue(), "");
+  assert(await editor.isEditable());
+  await editor.fill("Second submission");
+  await resolve.uncheck();
+  await sendOnly.click();
+  await sent.filter({ hasText: "Second submission" }).waitFor();
+  const ids = await sent.evaluateAll((rows) => rows.map((r) => r.id));
+  assert.equal(new Set(ids).size, 2, "the second reply has a new operation ID");
 }
 
 async function checkContrast(body, surface) {

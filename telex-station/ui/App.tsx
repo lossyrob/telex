@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { Explorer } from "./Explorer";
 import { Notifications } from "./Notifications";
-import { ChatView, Composer, type ComposerDraft } from "./Chat";
+import { ChatView, Composer, ComposerDrafts } from "./Chat";
 import {
   type Chat,
   type Feed,
@@ -711,7 +711,7 @@ function App() {
     [newChat, setNewChat] = useState(false),
     [newPeer, setNewPeer] = useState(""),
     [details, setDetails] = useState(false);
-  const drafts = useRef(new Map<string, ComposerDraft>());
+  const [drafts] = useState(() => new ComposerDrafts());
   const [id, setId] = useState<number | null>(null),
     [detail, setDetail] = useState<Thread | null>(null),
     [busy, setBusy] = useState(false);
@@ -741,11 +741,7 @@ function App() {
     setNewChat(false);
     setPeer(p);
     setFocus(f);
-    const last = f
-      ? drafts.current.get(f)
-      : Array.from(drafts.current.values())
-          .reverse()
-          .find((d) => d.peer === p);
+    const last = f ? drafts.get(f) : drafts.lastFor(p);
     setPinned(last?.target);
   };
   const invalidateThread = () => {
@@ -1020,9 +1016,9 @@ function App() {
         </div>
         <span className="spacer" />
         <Button
-          disabled={busy}
+          disabled={busy || drafts.get("new-chat")?.pending}
           onClick={() => {
-            drafts.current.delete("new-chat");
+            drafts.update("new-chat", null);
             setNewPeer("");
             setNewChat(false);
           }}
@@ -1036,7 +1032,7 @@ function App() {
         peer={newPeer}
         setPeer={setNewPeer}
         target={null}
-        drafts={drafts.current}
+        drafts={drafts}
         draftKey="new-chat"
         allowed
         busy={busy}
@@ -1055,7 +1051,7 @@ function App() {
       focus={focus}
       target={currentTarget ?? target}
       sourceCurrent={sourceCurrent}
-      drafts={drafts.current}
+      drafts={drafts}
       setFocus={setFocus}
       setPinned={setPinned}
       detail={targetId === id ? detail : null}
