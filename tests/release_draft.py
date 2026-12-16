@@ -155,26 +155,29 @@ def local_manifest(args, tree):
         require({"fresh-bundle-install", "legacy-completion", "bundled-upgrade-pinned-runtime",
                  "bundle-retention-and-rollback"} <= {row["scenario"] for row in bundled["proofs"]},
                 "native bundle proof lacks required scenarios")
-        if target == TARGETS[0]:
-            rc3 = bundled["rc3"]
-            require(rc3["source_sha"] == "63caf6bb1339e4066886982554af2c2103f09854"
-                    and rc3["first_hop"]["watcher_absent"]
-                    and rc3["forced_old_same_tag"]["status"] == "already_current"
-                    and rc3["completion"]["status"] == "bundle_completed"
-                    and rc3["entrypoint_selected_successor"]
-                    and rc3["completion_preserved_selected_files"],
-                    "genuine public RC3 installed-entrypoint completion proof missing")
-            bootstrap = rc3["same_root_bootstrap"]
+        for key, label, source in (("rc3", "RC3", "63caf6bb1339e4066886982554af2c2103f09854"),
+                                   ("v021", "v0.2.1", "212b76a4c586101bdc2a53264e2a4c3e2326671a")):
+            if target != TARGETS[0]:
+                break
+            hop = bundled.get(key)
+            require(hop is not None and hop["source_sha"] == source
+                    and hop["first_hop"]["watcher_absent"]
+                    and hop["forced_old_same_tag"]["status"] == "already_current"
+                    and hop["completion"]["status"] == "bundle_completed"
+                    and hop["entrypoint_selected_successor"]
+                    and hop["completion_preserved_selected_files"],
+                    f"genuine public {label} installed-entrypoint completion proof missing")
+            bootstrap = hop["same_root_bootstrap"]
             record = bootstrap["record"]
             require(bootstrap["verified"] and bootstrap["preflight"]
                     and record["telexBuildId"] == args.source_sha
                     and record["watcherSha256"] == watcher_hash
-                    and record["configRoot"] == rc3["fixture_bindings"]["TELEX_HOME"]
-                    and record["installRoot"] == rc3["fixture_bindings"]["TELEX_INSTALL_ROOT"]
-                    and record["telexExecutable"] == rc3["selected_successor"]["current_binary"]
+                    and record["configRoot"] == hop["fixture_bindings"]["TELEX_HOME"]
+                    and record["installRoot"] == hop["fixture_bindings"]["TELEX_INSTALL_ROOT"]
+                    and record["telexExecutable"] == hop["selected_successor"]["current_binary"]
                     and record["verificationToolSha256"] == bootstrap["companion_sha256"]
                     == sha((ROOT / "telex-watcher/installation.ps1").read_bytes()),
-                    "RC3 same-root documented bootstrap proof mismatch")
+                    f"{label} same-root documented bootstrap proof mismatch")
         require(sha(binary) == proof["candidate"]["binary_sha256"], "archive binary/native proof mismatch")
         require(all((ROOT / "copilot/bridge" / module).read_bytes() in binary for module in MODULES),
                 "embedded bridge differs from tagged source")

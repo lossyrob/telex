@@ -29,7 +29,8 @@ Pushing a `v*` tag triggers `release.yml`, which:
    final Windows ZIP. It checks the post-signing `bundle.json`, source commit,
    sidecar and native receipts, including the install proof that checked the
    signing hashes. The release body lists the target, build ID and executable
-   hashes after any prerelease cautions and before GitHub's generated notes.
+   hashes after the curated `docs/releases/<tag>.md` notes, which every tag
+   requires, and before GitHub's generated notes.
    This adds no assets.
 7. For prereleases, the job verifies the draft body against the regenerated
    notes, downloads the uploaded bytes through the authenticated asset API
@@ -169,13 +170,16 @@ Every native leg also runs `tests/bundled_install.py` against the actual package
 archive. Its receipt binds the bundle hashes to fresh installation, matching
 Telex-only completion, a running pinned Watcher and retained receipt, and
 gc/rollback. The Windows x64 leg downloads genuine published RC3 (release
-463923890, source `63caf6bb1339e4066886982554af2c2103f09854`), verifies its tag,
-GitHub digests and sidecar, and runs its real installed launcher on one disposable
-root. The receipt distinguishes its missing-Watcher first hop, forced-original
-RC3 controls, successor-selected normal completion, repeat and unchanged selected
-files. Candidate bytes are release-packaged but served on loopback; this is not
-public RC4 or already-open/fresh-agent acceptance. The draft validator requires
-this receipt on every target, preserving all prior archive/source/native gates.
+463923890, source `63caf6bb1339e4066886982554af2c2103f09854`) and stable v0.2.1
+(release 400301560, source `212b76a4c586101bdc2a53264e2a4c3e2326671a`). For
+each it verifies the tag, prerelease flag, GitHub digests and sidecar, and runs
+its real installed launcher on its own disposable root. The receipts distinguish
+the missing-Watcher first hop, successor-selected normal completion, repeat and
+unchanged selected files; only RC3 adds forced-original refusal controls, since
+v0.2.1 `--force` reinstalls. Candidate bytes are release-packaged but served on
+loopback; this is not a public release or already-open/fresh-agent acceptance.
+The draft validator requires both receipts on Windows x64, preserving all prior
+archive/source/native gates.
 
 Build-only archives retain the slash-sanitized branch/ref name. The loopback
 server serves those *identical bytes* under the candidate version's asset name;

@@ -36,11 +36,12 @@ def windows_contents(archive, target):
 
 
 def render(args, root):
-    lines = []
-    if "-" in args.tag.split("+", 1)[0]:
-        cautions = (root / "docs/releases" / (args.tag + ".md")).read_text(encoding="utf-8").rstrip()
-        require(cautions, "missing prerelease cautions")
-        lines.extend([cautions, ""])
+    # Every tag, stable or prerelease, publishes its curated notes ahead of the hash table.
+    curated = root / "docs/releases" / (args.tag + ".md")
+    require(curated.is_file(), f"missing curated release notes {curated.name}")
+    notes = curated.read_text(encoding="utf-8").rstrip()
+    require(notes, "missing curated release notes")
+    lines = [notes, ""]
     lines.extend([
         "## Windows executable SHA-256", "",
         f"Release `{args.tag}`. Build ID (source commit): `{args.source_sha}`.", "",

@@ -70,6 +70,7 @@ class DraftTests(unittest.TestCase):
         self.json(".github/plugin/marketplace.json", {"metadata": {"version": "0.3.0-rc.3"},
                   "plugins": [{"name": "telex", "version": "0.3.0-rc.3"}]})
         self.write("docs/releases/v0.3.0-rc.3.md", "Required cautions\n")
+        self.write("docs/releases/v0.3.0+build-1.md", "Stable notes\n")
         self.write("telex-watcher/installation.ps1", "fixture bootstrap")
         for module in draft.MODULES:
             self.write("copilot/bridge/" + module, "source for " + module)
@@ -153,7 +154,7 @@ class DraftTests(unittest.TestCase):
             "proofs": [{"scenario": value} for value in (
                 "fresh-bundle-install", "legacy-completion", "bundled-upgrade-pinned-runtime",
                 "bundle-retention-and-rollback")],
-            "rc3": {"source_sha": "63caf6bb1339e4066886982554af2c2103f09854",
+            **{key: {"source_sha": source,
                     "first_hop": {"watcher_absent": True},
                     "forced_old_same_tag": {"status": "already_current"},
                     "completion": {"status": "bundle_completed"},
@@ -168,7 +169,9 @@ class DraftTests(unittest.TestCase):
                                    "telexExecutable": "fixture/install/versions/candidate/telex.exe",
                                    "telexBuildId": self.args.source_sha,
                                    "watcherSha256": draft.sha(watcher),
-                                   "verificationToolSha256": draft.sha(b"fixture bootstrap")}}},
+                                   "verificationToolSha256": draft.sha(b"fixture bootstrap")}}}
+               for key, source in (("rc3", "63caf6bb1339e4066886982554af2c2103f09854"),
+                                   ("v021", "212b76a4c586101bdc2a53264e2a4c3e2326671a"))},
         })
         if "windows" in target:
             self.json(base + "native-file-observer.json", {"status": "passed", "tests_run": 4, "skipped": 0})
@@ -214,7 +217,8 @@ class DraftTests(unittest.TestCase):
                 for target in targets:
                     self.native(target)
                 notes = draft.release_notes.render(self.args, self.root)
-                self.assertEqual(notes.startswith("Required cautions\n\n"), "-rc." in tag)
+                self.assertTrue(notes.startswith(
+                    "Required cautions\n\n" if "-rc." in tag else "Stable notes\n\n"))
                 self.assertIn(f"`{tag}`", notes)
                 self.assertIn(f"`{self.args.source_sha}`", notes)
                 self.assertEqual([line for line in notes.splitlines() if line.startswith("| `")], [
@@ -223,6 +227,16 @@ class DraftTests(unittest.TestCase):
                     for name, data in (("telex.exe", self.binary),
                                        ("telex-watcher.exe", b"watcher " + target.encode()))
                 ])
+
+    def test_stable_and_prerelease_notes_require_curated_notes(self):
+        for tag in (self.args.tag, "v0.3.0+build-1"):
+            with self.subTest(tag=tag):
+                self.args.tag = tag
+                for target in draft.TARGETS[:2]:
+                    self.native(target)
+                (self.root / "docs/releases" / (tag + ".md")).unlink()
+                with self.assertRaisesRegex(RuntimeError, "missing curated release notes"):
+                    draft.release_notes.render(self.args, self.root)
 
     def test_notes_refuse_missing_or_mislabelled_windows_archives(self):
         target = draft.TARGETS[1]
@@ -308,19 +322,26 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(result["release_id"], 42)
         self.assertEqual(self.client.patches, [{"draft": False, "prerelease": True, "make_latest": "false"}])
 
-    def test_rc3_bootstrap_must_verify_the_same_root_build_payload_and_tool(self):
+    def test_public_first_hop_bootstrap_must_verify_the_same_root_build_payload_and_tool(self):
         path = self.args.evidence / f"release-evidence-{draft.TARGETS[0]}" / "bundled-install-proof.json"
         original = json.loads(path.read_text(encoding="utf-8"))
-        for field in ("verified", "configRoot", "telexBuildId", "watcherSha256", "verificationToolSha256"):
-            with self.subTest(field=field):
+        for key, label in (("rc3", "RC3"), ("v021", "v0.2.1")):
+            for field in ("verified", "configRoot", "telexBuildId", "watcherSha256", "verificationToolSha256"):
+                with self.subTest(key=key, field=field):
+                    proof = copy.deepcopy(original)
+                    bootstrap = proof[key]["same_root_bootstrap"]
+                    if field == "verified":
+                        bootstrap[field] = False
+                    else:
+                        bootstrap["record"][field] = "different"
+                    path.write_text(json.dumps(proof), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, f"{label} same-root"):
+                        draft.local_manifest(self.args, "b" * 40)
+            with self.subTest(key=key, field="missing"):
                 proof = copy.deepcopy(original)
-                bootstrap = proof["rc3"]["same_root_bootstrap"]
-                if field == "verified":
-                    bootstrap[field] = False
-                else:
-                    bootstrap["record"][field] = "different"
+                del proof[key]
                 path.write_text(json.dumps(proof), encoding="utf-8")
-                with self.assertRaisesRegex(RuntimeError, "RC3 same-root"):
+                with self.assertRaisesRegex(RuntimeError, f"public {label} installed-entrypoint"):
                     draft.local_manifest(self.args, "b" * 40)
 
     def test_missing_extra_duplicate_incomplete_and_tampered_assets_never_publish(self):
