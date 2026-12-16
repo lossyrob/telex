@@ -906,13 +906,16 @@ function App() {
           null);
   const targetId = target?.key.delivery_id ?? null;
   const currentTarget = incoming.find((r) => r.key.delivery_id === targetId);
+  // Sent focuses an outgoing message, but the suggested reply may restore an
+  // older draft. Compare with the delivery the operator actually drafted against.
+  const expected = target && (drafts.get(`d${targetId}`)?.target ?? target);
   const sourceCurrent =
-    !target ||
+    !expected ||
     (!!currentTarget &&
-      currentTarget.key.logical_store_id === target.key.logical_store_id &&
-      currentTarget.key.message_id === target.key.message_id &&
-      currentTarget.key.recipient === target.key.recipient &&
-      currentTarget.open === target.open);
+      currentTarget.key.logical_store_id === expected.key.logical_store_id &&
+      currentTarget.key.message_id === expected.key.message_id &&
+      currentTarget.key.recipient === expected.key.recipient &&
+      currentTarget.open === expected.open);
   const viewing = workspace === "chats" || workspace === "activity";
   reading.current = viewing && !!peer && targetId !== null;
   useEffect(() => {

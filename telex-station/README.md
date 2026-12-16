@@ -155,8 +155,13 @@ the message box performs the primary send action shown beside it.
 
 Once you start editing, a new arrival or **Show** won't redirect your draft.
 Use **Reply** on a different message or **New topic** to switch drafts.
-Return to the same message to resume its text and options in this window;
-unsent edits aren't saved across restarts. **Options** sets how soon they should see it
+Return to the same message to resume its text and options in this window.
+While sending, that draft stays locked even if you switch chats. If the request
+closes while you're drafting, select **Reply** on the original message to
+confirm a follow-up. Opening **Sent** doesn't confirm it. Unsent edits aren't
+saved across restarts.
+
+**Options** sets how soon they should see it
 (interrupt, next checkpoint, whenever, FYI) and whether to ask them to confirm
 when they've acted on it (off by default for replies, on for new topics).
 

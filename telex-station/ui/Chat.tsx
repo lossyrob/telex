@@ -563,7 +563,7 @@ export function Composer({
               Replying to{" "}
               <b>{text(target.subject ?? `#${target.key.message_id}`)}</b> as{" "}
               <code>{text(sender)}</code>
-              {terminal(target.disposition) &&
+              {sourceCurrent && terminal(target.disposition) &&
                 " · done, so this starts a follow-up"}
             </span>
             <button
@@ -907,8 +907,11 @@ export function ChatView({
       (op) => !op.finished && op.draft.source === target.key.delivery_id,
     );
   const reply = (row: Feed) => {
+    const key = `d${row.key.delivery_id}`;
+    const draft = drafts.get(key);
+    if (draft && !draft.pending) drafts.update(key, { ...draft, target: row });
     setPinned(row);
-    setFocus(`d${row.key.delivery_id}`);
+    setFocus(key);
     requestAnimationFrame(() =>
       document
         .querySelector<HTMLTextAreaElement>(".chat-composer textarea")

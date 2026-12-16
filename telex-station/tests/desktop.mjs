@@ -811,6 +811,30 @@ async function exerciseDraftLifecycle(DatabaseSync) {
   await sent.filter({ hasText: "Second submission" }).waitFor();
   const ids = await sent.evaluateAll((rows) => rows.map((r) => r.id));
   assert.equal(new Set(ids).size, 2, "the second reply has a new operation ID");
+
+  await editor.fill("Needs explicit follow-up");
+  const question = page.getByRole("article", { name: `${peer}: Review draft` });
+  await question
+    .getByRole("button", { name: /Mark done without replying/ })
+    .click();
+  const changed = page.getByText(/This request changed/);
+  await changed.waitFor();
+  await activity("Sent");
+  await page.locator(".op-row").filter({ hasText: "First submission" }).click();
+  assert(await changed.isVisible(), "viewing Sent cannot confirm a follow-up");
+  assert(await sendOnly.isDisabled());
+  await editor.press("Control+Enter");
+  assert.equal(await editor.inputValue(), "Needs explicit follow-up");
+  assert.equal(await sent.count(), 2);
+
+  await question.hover();
+  await question.getByRole("button", { name: "Reply", exact: true }).click();
+  await page.locator(".chat-composer .btn-primary:enabled").waitFor();
+  assert.equal(await editor.inputValue(), "Needs explicit follow-up");
+  await editor.press("Control+Enter");
+  await sent.filter({ hasText: "Needs explicit follow-up" }).waitFor();
+  assert.equal(await sent.count(), 3);
+  assert(await question.getByText(/Done · handled/).isVisible());
 }
 
 async function checkContrast(body, surface) {
