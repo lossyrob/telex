@@ -169,9 +169,12 @@ nor `attended_push` means the App is tracking a retention task. The prompt
 hook checks for a missing pipe, not a missing watch. Do not relaunch on exit,
 poll for a successor or change the binding. Report the gap if none is live.
 
-1. On independent evidence of a new PID in the same recipient session (a fresh
-   ready event or `telex_bridge_info`), check `telex --backend <profile> --json
-   daemon status` and `telex --backend <profile> --address <station> --json status`.
+1. A fresh ready event shows the session and endpoint, not the PID. Compare
+   `telex_bridge_info` with the old watch result. Require the same recipient
+   session (`sessionId` matches `session_id`) and a different `pid`. If either
+   is unverified, report the gap and stop. Then check
+   `telex --backend <profile> --json daemon status` and
+   `telex --backend <profile> --address <station> --json status`.
    Compare `instance_id`, live lease owner and epoch with the original watch.
    Confirm `attended_push` and `push_registered: true` on **that session's**
    `daemon_members` entry, not just the address summary.

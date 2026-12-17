@@ -297,10 +297,13 @@ recovery; reinstalling is not a drop-in replacement for reload.
    **`producer_exited` while the App stays open:** the watch ends with its PID.
    A replacement can receive push without inheriting the Windows retention task.
    If no successor is live, report the gap; do not poll or restart anything.
-   If a fresh ready event or `telex_bridge_info` later confirms a new PID for
-   **this session**, recheck both statuses above on the original backend. Verify
-   the same daemon instance, live lease owner and epoch, and matching address
-   and session member with `attended_push` and `push_registered: true`.
+   A fresh ready event is a cue to check, not PID evidence. Compare
+   `telex_bridge_info` with the old watch result: require the same session
+   (`sessionId` matches `session_id`) and a different `pid`. If you cannot
+   verify both, report the gap and stop. Recheck both statuses above on the
+   original backend. Verify the same daemon instance, live lease owner and
+   epoch. Require `attended_push` and `push_registered: true` on the member
+   matching this address and session.
    Only for the original, still-authorized and wanted unlimited watch, with
    no other watch running, use the recipient's PowerShell step above **once**
    without reload, attach or resume. Check readiness names the new PID and
