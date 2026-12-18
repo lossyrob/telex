@@ -2068,6 +2068,61 @@ fn verify_watch_registry(
 #[cfg(windows)]
 const WATCH_SUCCESSOR_GRACE: Duration = Duration::from_secs(30);
 
+#[cfg(windows)]
+fn same_watch_binding(previous: &StationIntentV1, current: &StationIntentV1) -> bool {
+    let mut expected = previous.clone();
+    expected.generation = current.generation;
+    expected.updated_at_ms = current.updated_at_ms;
+    expected.evidence = current.evidence.clone();
+    expected.cc_watermark_ms = current.cc_watermark_ms;
+    expected.producer = current.producer.clone();
+    current.state == crate::daemon_ipc::IntentRecoveryState::Live
+        && current.generation >= previous.generation
+        && expected == *current
+}
+
+#[cfg(windows)]
+fn same_watch_successor(
+    previous: &StationIntentV1,
+    current: &StationIntentV1,
+    producer: &ProducerIdentity,
+) -> bool {
+    let mut expected = previous.clone();
+    expected.apply_producer_identity(producer);
+    current.generation > previous.generation
+        && current.producer == expected.producer
+        && same_watch_binding(previous, current)
+}
+
+/// A drain hook may have already refreshed this exact producer. Adopt that
+/// write under the same lock, without incrementing its generation again.
+#[cfg(windows)]
+fn refresh_watch_producer(
+    store: &crate::station_intent::IntentStore,
+    previous: &StationIntentV1,
+    producer: &ProducerIdentity,
+) -> Result<StationIntentV1> {
+    let mut converged = None;
+    let refreshed =
+        store.update_with_lock(&previous.id(), IntentLockMode::AfterProof, |current| {
+            if same_watch_successor(previous, current, producer) {
+                converged = Some(current.clone());
+                return false;
+            }
+            if !same_intent_authorization(previous, current)
+                || !same_watch_binding(previous, current)
+            {
+                return false;
+            }
+            current.apply_producer_identity(producer);
+            current.updated_at_ms = now_ms();
+            true
+        })?;
+    refreshed
+        .or(converged)
+        .context("push binding changed during rotation")
+}
+
 /// Only an absent registry or the exited PID is a discovery gap. A new
 /// registration gets one proof attempt, never a reload, resume or new watch.
 #[cfg(windows)]
@@ -2099,7 +2154,7 @@ async fn follow_watch_successor(
         previous.producer.pid, member.address
     );
     let mut check_at = Instant::now();
-    let registry = loop {
+    let (registry, observed) = loop {
         check_host()?;
         let Some(current) = store.load_if_present(&id)? else {
             await_withdrawal_proof(
@@ -2118,7 +2173,7 @@ async fn follow_watch_successor(
             .await?;
             return Ok(None);
         };
-        if !same_intent_authorization(previous, &current) {
+        if !same_watch_binding(previous, &current) {
             return Ok(None);
         }
         if Instant::now() >= check_at {
@@ -2133,8 +2188,11 @@ async fn follow_watch_successor(
         );
         if let Some(registry) = read_bridge_registry(session)? {
             if registry.pid != Some(previous.producer.pid) {
-                break registry;
+                break (registry, current);
             }
+        }
+        if current.producer != previous.producer {
+            return Ok(None);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
@@ -2143,9 +2201,17 @@ async fn follow_watch_successor(
         "bridge host changed"
     );
     let (producer, secret) = registered_producer_identity(registry)?;
+    if !same_intent_authorization(previous, &observed)
+        && !same_watch_successor(previous, &observed, &producer)
+    {
+        return Ok(None);
+    }
+    // The pinned process handle already signalled exit. A restored Live
+    // intent can carry an older daemon's arming stamp; this watch's authority
+    // is the member and epoch proven at readiness, not that historical stamp.
     anyhow::ensure!(
-        watch_started_after_reload(previous, member, &producer)?,
-        "cannot prove a newer bridge for the original daemon and host"
+        previous.armed.is_some() && newer_watch_process(previous, &producer),
+        "cannot prove a newer bridge on the original host"
     );
     let watch = authenticate_watch_producer(session, &producer, &secret).await?;
     let attended = verify_initial_attendance(
@@ -2196,16 +2262,16 @@ async fn follow_watch_successor(
     // metadata from the startup snapshot or wait on a lock after a proof.
     prove_ownership().await?;
     verify()?;
-    let live = finalize_probed_intent(store, &id, &producer, None, Some(previous))?;
+    let live = refresh_watch_producer(store, previous, &producer)?;
     prove_ownership().await?;
-    store
-        .with_live_generation(
+    let committed = store
+        .with_live_intent(
             &id,
-            live.generation,
             IntentLockMode::AfterProof,
-            |current| -> Result<()> {
+            |current| -> Result<StationIntentV1> {
                 anyhow::ensure!(
-                    same_intent_authorization(&live, current),
+                    current.generation >= live.generation
+                        && same_watch_successor(previous, current, &producer),
                     "push binding changed during rotation"
                 );
                 verify()?;
@@ -2213,11 +2279,11 @@ async fn follow_watch_successor(
                     "Continuing authenticated push bridge watch from PID {} to PID {} for {}",
                     previous.producer.pid, producer.pid, member.address
                 );
-                Ok(())
+                Ok(current.clone())
             },
         )?
         .context("push recovery changed during rotation")??;
-    Ok(Some((live, watch)))
+    Ok(Some((committed, watch)))
 }
 
 #[cfg(windows)]
@@ -2376,17 +2442,23 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         };
         // Reconciliation rewrites evidence and the CC watermark without changing
         // the generation. Neither withdraws the original producer authorization.
-        if current.state != Live
-            || current.handler != armed.handler
-            || current.created_at_ms != armed.created_at_ms
-            || current.armed != armed.armed
-            || current.producer != armed.producer
-        {
+        if !same_watch_binding(&armed, &current) {
             break "binding_changed";
         }
         let generation_changed = current.generation != armed.generation;
-        if generation_changed {
-            if current.generation < armed.generation || current.armed.is_none() {
+        if current.producer != armed.producer {
+            // Never follow a changed descriptor alone. Only the original
+            // pinned process's exit can initiate independent authentication.
+            if window.is_some()
+                || !generation_changed
+                || !watch
+                    .wait_until(Instant::now())
+                    .map_err(anyhow::Error::msg)?
+            {
+                break "binding_changed";
+            }
+        } else if generation_changed {
+            if current.armed.is_none() {
                 break "binding_changed";
             }
             armed = current;
@@ -2473,6 +2545,17 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
 }
 
 #[cfg(windows)]
+fn newer_watch_process(intent: &StationIntentV1, successor: &ProducerIdentity) -> bool {
+    let old = &intent.producer;
+    old.pid != 0
+        && old.start_time != 0
+        && old.start_time < successor.start_time
+        && old.host_id == successor.host_id
+        && old.boot_id == successor.boot_id
+        && old.exe_path == successor.exe_path
+}
+
+#[cfg(windows)]
 fn watch_started_after_reload(
     intent: &crate::station_intent::StationIntentV1,
     member: &MemberStatus,
@@ -2480,12 +2563,7 @@ fn watch_started_after_reload(
 ) -> Result<bool> {
     use crate::session_watch::{ExitWatchError, ProcessExitWatch};
     let old = &intent.producer;
-    if old.pid == 0
-        || old.start_time == 0
-        || old.start_time >= successor.start_time
-        || old.host_id != successor.host_id
-        || old.boot_id != successor.boot_id
-        || old.exe_path != successor.exe_path
+    if !newer_watch_process(intent, successor)
         || !intent
             .armed
             .as_ref()
@@ -6177,6 +6255,61 @@ mod tests {
             .unwrap();
         assert!(finalize().is_err());
         assert!(!store.path_for(&id).try_exists().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_adopts_only_the_exact_successor_already_written_by_a_hook() {
+        use crate::station_intent::{ArmedProofV1, IntentStore, ProtocolRange};
+        let dir = std::env::temp_dir().join(unique_endpoint_name("watch-converge"));
+        let store = IntentStore::open(&dir, "watch-scope").unwrap();
+        let mut previous = crate::intent_test_support::pending_intent(
+            "store",
+            "session",
+            "addr",
+            store.singleton_hash(),
+        );
+        let (pid, start_time, exe_path) = own_identity();
+        let mut producer = ProducerIdentity {
+            pid,
+            start_time,
+            exe_path,
+            host_id: "host".into(),
+            boot_id: "boot".into(),
+            protocol: ProtocolRange { min: 2, max: 2 },
+        };
+        previous.state = IntentRecoveryState::Live;
+        previous.armed = Some(ArmedProofV1 {
+            armed_at_ms: previous.created_at_ms,
+            daemon_instance_id: "original".into(),
+        });
+        previous.apply_producer_identity(&producer);
+        store.write_atomic(&previous).unwrap();
+        producer.pid += 1;
+        producer.start_time += 1;
+
+        // Force the turn-boundary writer to win before the watch's locked refresh.
+        let hook = finalize_probed_intent(&store, &previous.id(), &producer, None, None).unwrap();
+        assert_eq!(
+            refresh_watch_producer(&store, &previous, &producer).unwrap(),
+            hook
+        );
+        assert_eq!(store.load(&previous.id()).unwrap(), hook);
+
+        let mut unrelated = hook.clone();
+        unrelated.producer.pid += 1;
+        let mut redirected = hook.clone();
+        redirected.producer.credential.path.push("other");
+        let mut rearmed = hook.clone();
+        rearmed.armed.as_mut().unwrap().armed_at_ms += 1;
+        let mut stale = hook.clone();
+        stale.generation = previous.generation;
+        for changed in [unrelated, redirected, rearmed, stale] {
+            store.write_atomic(&changed).unwrap();
+            assert!(refresh_watch_producer(&store, &previous, &producer).is_err());
+            assert_eq!(store.load(&previous.id()).unwrap(), changed);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

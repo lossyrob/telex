@@ -2302,12 +2302,27 @@ impl IntentStore {
         mode: IntentLockMode,
         commit: impl FnOnce(&StationIntentV1) -> T,
     ) -> Result<Option<T>> {
+        Ok(self
+            .with_live_intent(id, mode, |current| {
+                (current.generation == expected_generation).then(|| commit(current))
+            })?
+            .flatten())
+    }
+
+    /// The caller must fence the generation inside `commit` when accepting
+    /// a concurrent writer's equivalent update.
+    pub(crate) fn with_live_intent<T>(
+        &self,
+        id: &IntentId,
+        mode: IntentLockMode,
+        commit: impl FnOnce(&StationIntentV1) -> T,
+    ) -> Result<Option<T>> {
         let _lock = self.lock_intent_for(id, mode)?;
         if !path_present(&self.path_for(id))? {
             return Ok(None);
         }
         let current = self.load(id)?;
-        if current.generation != expected_generation || current.state != IntentRecoveryState::Live {
+        if current.state != IntentRecoveryState::Live {
             return Ok(None);
         }
         Ok(Some(commit(&current)))

@@ -173,6 +173,9 @@ the same executable, machine, boot, session and still-running bridge host.
 It checks registered `attended_push` coverage, the original daemon and epoch,
 a fresh durable lease and no withdrawal. It checks ownership before and after
 refreshing just the producer identity on the same authorized `Live` intent.
+If a turn hook records the same successor first, the watch still authenticates
+it independently. A fresh watch started after daemon recovery pins the daemon
+and epoch verified at startup, not the historical daemon in the arming record.
 Backend proofs have the separate timeouts above. A changed binding, missing
 proof or failed authentication ends the watch. On success, the original shell
 prints `Continuing authenticated push bridge watch from PID ... to PID ...`.
@@ -485,12 +488,15 @@ SDK check does not exercise desktop idle retirement.
 
 `--watch-after-reload` exercises a warm attach followed by a host reload on a
 `telex://` address. It withholds the module until the original watch is waiting,
-loads a successor and rotates again. It checks the same watch PID, exclusive
+loads a successor, rotates again and races another reload with `copilot drain`.
+It checks the same watch PID, exclusive
 lock, daemon and epoch, then a separate pushed turn and acknowledgment after
 six idle seconds. SQLite exercises detach during the next gap. With
 `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable PostgreSQL database,
 it checks periodic evidence refresh and transfers the lease to a second
 isolated daemon during the gap. The original watch must stop without reclaiming it.
+`--watch-after-restore` first drains and replaces the daemon. The old watch
+must end; a fresh watch on the restored member then runs the rotation cases.
 `--watch-rotation-refusals` uses SQLite to check a timed watch, no successor,
 a foreign session, stale lease, supersession and session end. These tests keep
 the SDK open; they do not measure Desktop idle retirement or explain why the

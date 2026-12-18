@@ -16,7 +16,8 @@ const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdk
 const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
 const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
-const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation;
+const restoredWatch = process.argv[5] === "--watch-after-restore";
+const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
@@ -40,12 +41,12 @@ const pid = async () => {
   try { return JSON.parse(await readFile(registry, "utf8")).pid; }
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
 };
-async function until(read, reason, timeout = 60000) {
+async function until(read, reason, timeout = 60000, interval = 250) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const result = await read();
     if (result) return result;
-    await sleep(250);
+    await sleep(interval);
   }
   throw Error(reason);
 }
@@ -170,7 +171,7 @@ try {
           assert.equal(before.producer.pid, firstPid);
           assert.equal(before.state, "live");
           const status = () => telex("--address", address, "status");
-          const epoch = status().lease.lease_epoch;
+          let { lease_epoch: epoch, owner_instance_id: owner } = status().lease;
           await session.rpc.extensions.reload();
           const secondPid = await until(async () => { const p = await pid(); return p && p !== firstPid && p; }, "Reload did not replace producer");
           assert.equal((await intent()).producer.pid, firstPid);
@@ -186,10 +187,28 @@ try {
           assert.deepEqual(live.armed, before.armed);
           assert.equal(live.generation, before.generation + 1);
           const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge"];
+          if (restoredWatch) {
+            const outgoing = await startWatch(args);
+            cmd("daemon", "stop", "--drain");
+            cmd("daemon", "reconcile");
+            const restored = await until(() => {
+              const state = status();
+              return state.station_health === "attended_push" && state.lease;
+            }, "New daemon did not restore the existing push member");
+            const stopped = await outgoing.stopped.then(out => JSON.parse(out).outcome,
+              error => { assert.match(error.stderr, /daemon can no longer confirm/); return "daemon_gone"; });
+            assert(["binding_changed", "daemon_gone"].includes(stopped));
+            assert.notEqual(restored.owner_instance_id, owner);
+            assert(restored.lease_epoch > epoch);
+            assert.deepEqual((await intent()).armed, live.armed);
+            owner = restored.owner_instance_id;
+            epoch = restored.lease_epoch;
+            console.log("Original watch ended; starting a fresh watch after daemon recovery");
+          }
           const checkMember = () => {
             const current = status();
             assert.equal(current.lease.lease_epoch, epoch);
-            assert.equal(current.lease.owner_instance_id, live.armed.daemon_instance_id);
+            assert.equal(current.lease.owner_instance_id, owner);
             const member = current.daemon_members.find(m => m.session_id === sessionId);
             assert.equal(member.station_health, "attended_push");
             assert.equal(member.push_registered, true);
@@ -200,12 +219,17 @@ try {
             await guard.expect(`Waiting up to 30s for a replacement of bridge PID ${oldPid}`);
             assert.throws(() => process.kill(oldPid, 0), { code: "ESRCH" });
           };
-          const reload = async oldPid => {
-            await session.rpc.extensions.reload();
-            return until(async () => {
+          const reload = async (oldPid, drain = false) => {
+            const [successor] = await Promise.all([until(async () => {
               const p = await pid();
-              return p && p !== oldPid && p;
-            }, "Replacement never registered");
+              if (!p || p === oldPid) return false;
+              if (drain) {
+                telex("copilot", "drain", "--session", sessionId);
+                assert.equal((await intent()).producer.pid, p);
+              }
+              return p;
+            }, "Replacement never registered", 60000, drain ? 10 : 250), session.rpc.extensions.reload()]);
+            return successor;
           };
           if (refuseRotation) {
             const expectExit = async (guard, oldPid, reason) => {
@@ -276,16 +300,21 @@ try {
           await sleep(2200);
           assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
           await rename(join(root, "parked-extension"), extension);
-          let previous = live;
-          for (const rotation of ["delayed", "immediate"]) {
+          let previous = await intent();
+          for (const rotation of ["delayed", "immediate", "drain"]) {
             const oldPid = previous.producer.pid;
-            const successor = await reload(oldPid);
+            if (rotation === "drain") {
+              await unload(watch, oldPid);
+              await rename(join(root, "parked-extension"), extension);
+            }
+            const successor = await reload(oldPid, rotation === "drain");
             await watch.expect(`Continuing authenticated push bridge watch from PID ${oldPid} to PID ${successor}`);
             process.kill(watch.pid, 0);
             const current = await intent();
             assert.equal(current.state, "live");
             assert.equal(current.producer.pid, successor);
-            assert.equal(current.generation, previous.generation + 1);
+            assert(current.generation === previous.generation + 1 ||
+              (rotation === "drain" && current.generation === previous.generation + 2));
             assert.deepEqual(current.armed, live.armed);
             assert.equal(current.created_at_ms, live.created_at_ms);
             checkMember();
@@ -307,7 +336,6 @@ try {
           process.kill(watch.pid, 0);
           console.log(JSON.stringify({watchPid: watch.pid, successor, epoch, ...receipt}));
           if (process.env.TELEX_PG_URL) {
-            const owner = status().lease.owner_instance_id;
             // Keep the refreshed descriptor through a real periodic evidence write.
             const evidenceRefresh = until(async () => {
               const current = await intent();
