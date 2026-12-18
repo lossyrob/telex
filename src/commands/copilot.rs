@@ -2208,6 +2208,16 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
             .wait_until(deadline.map_or(next_check, |end| end.min(next_check)))
             .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))?
         {
+            // An exit during withdrawal proof or a limited window is not a renewal cue.
+            if window.is_none() {
+                eprintln!(
+                    "Windows Desktop watch ended; a replacement bridge is not watched. \
+                     Do not automatically relaunch or reattach. If a new producer appears in this \
+                     session, follow `telex copilot skill` for a one-time watch only after verifying \
+                     continued authorization and the same push binding (daemon {}, lease epoch {}).",
+                    member.owner_instance_id, member.lease_epoch
+                );
+            }
             break "producer_exited";
         }
     };
@@ -5340,6 +5350,7 @@ mod tests {
             .any(|line| line.trim()
                 == "telex --backend <backend> --address <addr> copilot watch-bridge"));
         assert!(doc.contains("`mode: \"async\"`, `detach: true`"));
+        assert!(doc.contains("`producer_exited`"));
         assert!(doc.contains("extensions_reload"));
         assert!(doc.contains("install_extension"));
         assert!(doc.contains(&render_bridge_installer(crate::install::BUILD_ID)));

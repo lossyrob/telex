@@ -161,6 +161,33 @@ does not wake an already unloaded session. After an App restart, manually
 resume the original conversation, verify its binding and live push, and re-arm
 only if you still want it attended.
 
+#### A new bridge PID without an App restart
+
+`producer_exited` (exit 1) ends the watch, not necessarily push delivery.
+A successor can register even after the old watch exits. Neither a live pipe
+nor `attended_push` means the App is tracking a retention task. The prompt
+hook checks for a missing pipe, not a missing watch. Do not relaunch on exit,
+poll for a successor or change the binding. Report the gap if none is live.
+
+1. A fresh ready event shows the session and endpoint, not the PID. Compare
+   `telex_bridge_info` with the old watch result. Require the same recipient
+   session (`sessionId` matches `session_id`) and a different `pid`. If either
+   is unverified, report the gap and stop. Then check
+   `telex --backend <profile> --json daemon status` and
+   `telex --backend <profile> --address <station> --json status`.
+   Compare `instance_id`, live lease owner and epoch with the original watch.
+   Confirm `attended_push` and `push_registered: true` on **that session's**
+   `daemon_members` entry, not just the address summary.
+2. Only if the original unlimited watch is still wanted and authorized, the
+   binding is unchanged and no watch is running, start **one** new watch as
+   above. No reload, attach or resume is needed. Never override a stop, denial,
+   detach, handoff, superseded binding or time limit. If any check is uncertain
+   or startup refuses, report the gap and stop.
+3. Check the authenticated readiness line names the successor PID and retain
+   the new shell handle. Verify delivery separately: after idle, send a new
+   message from another station and acknowledge it on the original backend
+   only after it arrives as its own pushed turn.
+
 ### Windows inherited permissions and RC1 upgrades
 
 RC2 uses the existing three-module Node bridge without a persistent helper.
@@ -440,7 +467,11 @@ read, and stop on explicit detach or lease loss without rearming. This short
 SDK check does not exercise desktop idle retirement.
 
 `--watch-after-reload` exercises a warm attach followed by a host reload on a
-`telex://` address. With `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable
+`telex://` address. On SQLite it also unloads the watched producer, waits for
+`producer_exited` before loading its successor in the same SDK session, and
+checks a fresh watch, exclusive ownership, a pushed turn after six idle seconds,
+acknowledgment and detach. The SDK stays open; this does not test desktop idle
+retirement. With `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable
 PostgreSQL database, it also transfers the lease to a second isolated daemon
 and checks that the original watch stops without reclaiming it.
 

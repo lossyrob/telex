@@ -53,12 +53,24 @@ async function startWatch(args, timeout = 35000) {
   let diagnostics = "";
   const stopped = new Promise((ok, fail) => {
     const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout },
-      (error, stdout) => error ? fail(Object.assign(error, {stdout})) : ok(stdout));
+      (error, stdout, stderr) => error ? fail(Object.assign(error, {stdout, stderr})) : ok(stdout));
     child.stderr.on("data", chunk => { diagnostics += chunk; });
   });
   await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
     stopped.then(() => { throw Error("Watch ended before teardown"); })]);
-  return { stopped };
+  return { stopped, diagnostics };
+}
+
+async function acknowledgePushedTurn(session, messageId) {
+  assert(Number.isSafeInteger(messageId));
+  const turn = await until(async () => (await session.getEvents()).find(e =>
+    e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(nonce)),
+  "Message did not become a separate pushed user turn");
+  const ack = telex("--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
+  assert.equal(ack.message_id, messageId);
+  assert.equal(ack.state, "acknowledged");
+  assert.equal(ack.recipient, address);
+  return { backend, messageId, turn: turn.id, state: ack.state };
 }
 
 // Keep inference local. The assertion is against a real SDK user.message, not
@@ -120,7 +132,9 @@ try {
       inference: { providers: [{ name: "fixture", baseUrl: `http://127.0.0.1:${model.address().port}/v1` }],
         models: [{ provider: "fixture", id: "offline", modelId: "gpt-4o", maxContextWindowTokens: 128000 }],
         defaultProvider: "fixture" },
-      permissions: { onRequest: async r => !denyReload && r.kind === "extension-management" && r.operation === "reload"
+      permissions: { onRequest: async r =>
+        (r.kind === "extension-launch" && r.extensionName === `session:${sessionId}:telex-bridge` && !r.capabilities?.length) ||
+        (!denyReload && r.kind === "extension-management" && r.operation === "reload")
         ? { kind: "approve-once" } : { kind: "denied-interactively-by-user" } },
       plugins: { directories: [resolve("copilot", "plugin")] },
       extensions: phase === "without-controller" ? { sdkPath: sdkDir } : { enabled: true, sdkPath: sdkDir },
@@ -197,13 +211,58 @@ try {
             assert.equal((await intent()).producer.pid, secondPid);
             await sleep(2200);
             assert.throws(() => telex("--address", address, "copilot", "watch-bridge", "--for-secs", "1"), /exclusive bridge watch/);
-            const exited = assert.rejects(watch.stopped, error => {
-              assert.equal(error.code, 1);
-              assert.equal(JSON.parse(error.stdout).outcome, "producer_exited");
-              return true;
-            });
+            // Keep the SDK session and daemon running, but withhold the module
+            // until the pinned watch has exited and released its lock.
+            await rename(extension, join(root, "parked-extension"));
+            await Promise.all([
+              assert.rejects(watch.stopped, error => {
+                assert.equal(error.code, 1);
+                const result = JSON.parse(error.stdout);
+                assert.equal(result.outcome, "producer_exited");
+                assert.equal(result.pid, secondPid);
+                assert.match(error.stderr, /Do not automatically relaunch or reattach/);
+                assert(error.stderr.includes(`daemon ${live.armed.daemon_instance_id}, lease epoch ${epoch}`));
+                return true;
+              }),
+              session.rpc.extensions.reload(),
+            ]);
+            assert.throws(() => process.kill(secondPid, 0), { code: "ESRCH" });
+            await rename(join(root, "parked-extension"), extension);
             await session.rpc.extensions.reload();
-            await exited;
+            const successor = await until(async () => {
+              const p = await pid();
+              return p && p !== secondPid && p;
+            }, "Delayed replacement never registered");
+            const checkMember = () => {
+              const current = status();
+              assert.equal(current.lease.lease_epoch, epoch);
+              assert.equal(current.lease.owner_instance_id, live.armed.daemon_instance_id);
+              const member = current.daemon_members.find(m => m.session_id === sessionId);
+              assert.equal(member.station_health, "attended_push");
+              assert.equal(member.push_registered, true);
+            };
+            checkMember();
+            assert.deepEqual(cmd("copilot", "prompt-start"), {});
+            assert.deepEqual(cmd("copilot", "turn-guard"), { decision: "allow" });
+            const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge"];
+            const renewed = await startWatch(args, 90000);
+            assert(renewed.diagnostics.includes(`Watching authenticated push bridge PID ${successor} for ${address}`));
+            assert.equal((await intent()).producer.pid, successor);
+            assert.deepEqual((await intent()).armed, live.armed);
+            telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+            await sleep(6000);
+            checkMember();
+            assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
+            messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
+              "--body", nonce, "--attention", "interrupt", "--subject", "delayed replacement").id;
+            const receipt = await acknowledgePushedTurn(session, messageId);
+            checkMember();
+            telex("--address", address, "copilot", "detach", "--session", sessionId);
+            const stopped = JSON.parse(await renewed.stopped);
+            assert.equal(stopped.pid, successor);
+            assert.equal(stopped.outcome, "binding_changed");
+            assert.throws(() => cmd(...args), /not armed/);
+            console.log(JSON.stringify({secondPid, successor, epoch, ...receipt}));
           }
           continue;
         }
@@ -347,14 +406,8 @@ try {
           const current = await pid();
           return current && current !== firstPid && current;
         }, "Cold resume did not replace the producer");
-        const turn = await until(async () => (await session.getEvents()).find(e =>
-          e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(nonce)),
-        "Queued message did not become a separate pushed user turn");
-        const ack = telex("--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
-        assert.equal(ack.message_id, messageId);
-        assert.equal(ack.state, "acknowledged");
-        assert.equal(ack.recipient, address);
-        console.log(JSON.stringify({ backend, messageId, turn: turn.id, firstPid, replacement, state: ack.state }));
+        const receipt = await acknowledgePushedTurn(session, messageId);
+        console.log(JSON.stringify({ firstPid, replacement, ...receipt }));
       }
     } finally {
       assert.deepEqual(await client.stop(), []);

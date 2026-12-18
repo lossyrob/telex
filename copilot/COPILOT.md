@@ -291,8 +291,27 @@ recovery; reinstalling is not a drop-in replacement for reload.
    watch follows the binding with **no 24-hour expiry or renewal turn**. Use
    `--for-secs` only if a limited window was explicitly requested.
    If the producer exits, the binding changes, or the task is denied, stopped,
-   or fails to arm, report that attendance ended or was not established.
-   Do not relaunch on task completion or override a refusal, detach or handoff.
+   or fails to arm, report that watch coverage ended or was not established.
+   Task completion alone never authorizes a relaunch.
+
+   **`producer_exited` while the App stays open:** the watch ends with its PID.
+   A replacement can receive push without inheriting the Windows retention task.
+   If no successor is live, report the gap; do not poll or restart anything.
+   A fresh ready event is a cue to check, not PID evidence. Compare
+   `telex_bridge_info` with the old watch result: require the same session
+   (`sessionId` matches `session_id`) and a different `pid`. If you cannot
+   verify both, report the gap and stop. Recheck both statuses above on the
+   original backend. Verify the same daemon instance, live lease owner and
+   epoch. Require `attended_push` and `push_registered: true` on the member
+   matching this address and session.
+   Only for the original, still-authorized and wanted unlimited watch, with
+   no other watch running, use the recipient's PowerShell step above **once**
+   without reload, attach or resume. Check readiness names the new PID and
+   keep the new shell ID. Never override a stop, refusal, detach, handoff,
+   superseded binding or time limit. If uncertain or startup fails, report
+   the gap and stop. Confirm delivery separately after idle from a new pushed
+   turn, then acknowledge it on the original backend.
+
    Stop the shell if coverage is no longer wanted, and use `copilot detach` when
    leaving the station. Respect denied shell permissions; do not start a detached
    process through a different tool. The watch cannot wake an already unloaded
