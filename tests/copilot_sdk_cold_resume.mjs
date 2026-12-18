@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -15,7 +15,8 @@ assert(process.platform === "win32" && telexExe, "Expected Windows and arguments
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
 const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
-const reloadWatch = process.argv[5] === "--watch-after-reload";
+const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
+const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation;
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
@@ -51,14 +52,20 @@ async function until(read, reason, timeout = 60000) {
 
 async function startWatch(args, timeout = 35000) {
   let diagnostics = "";
+  let child;
   const stopped = new Promise((ok, fail) => {
-    const child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout },
+    child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout },
       (error, stdout, stderr) => error ? fail(Object.assign(error, {stdout, stderr})) : ok(stdout));
     child.stderr.on("data", chunk => { diagnostics += chunk; });
   });
-  await Promise.race([until(() => diagnostics.includes("Watching authenticated"), "Watch never armed"),
-    stopped.then(() => { throw Error("Watch ended before teardown"); })]);
-  return { stopped, diagnostics };
+  let earlyExit;
+  stopped.then(out => { earlyExit = Error(`Watch ended early: ${out}`); }, error => { earlyExit = error; });
+  const expect = text => until(() => {
+    if (earlyExit) throw earlyExit;
+    return diagnostics.includes(text);
+  }, `Missing watch diagnostic: ${text}`, timeout);
+  await expect("Watching authenticated");
+  return { stopped, expect, pid: child.pid, get diagnostics() { return diagnostics; } };
 }
 
 async function acknowledgePushedTurn(session, messageId) {
@@ -106,7 +113,7 @@ let bound = false;
 try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
-  if (reloadWatch && process.env.TELEX_PG_URL) {
+  if (reloadWatch && !refuseRotation && process.env.TELEX_PG_URL) {
     assert(process.env.TELEX_PG_PASSWORD, "Set TELEX_PG_PASSWORD for the disposable PostgreSQL fixture");
     env.TELEX_PG_PASSWORD = process.env.TELEX_PG_PASSWORD;
     cmd("backend", "add", backend, "--postgres", process.env.TELEX_PG_URL,
@@ -178,19 +185,139 @@ try {
           assert.equal(live.producer.pid, secondPid);
           assert.deepEqual(live.armed, before.armed);
           assert.equal(live.generation, before.generation + 1);
-          const watch = await startWatch(["--backend", backend, "--address", address, "copilot", "watch-bridge"], 110000);
+          const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge"];
+          const checkMember = () => {
+            const current = status();
+            assert.equal(current.lease.lease_epoch, epoch);
+            assert.equal(current.lease.owner_instance_id, live.armed.daemon_instance_id);
+            const member = current.daemon_members.find(m => m.session_id === sessionId);
+            assert.equal(member.station_health, "attended_push");
+            assert.equal(member.push_registered, true);
+          };
+          const unload = async (guard, oldPid) => {
+            await rename(extension, join(root, "parked-extension"));
+            await session.rpc.extensions.reload();
+            await guard.expect(`Waiting up to 30s for a replacement of bridge PID ${oldPid}`);
+            assert.throws(() => process.kill(oldPid, 0), { code: "ESRCH" });
+          };
+          const reload = async oldPid => {
+            await session.rpc.extensions.reload();
+            return until(async () => {
+              const p = await pid();
+              return p && p !== oldPid && p;
+            }, "Replacement never registered");
+          };
+          if (refuseRotation) {
+            const expectExit = async (guard, oldPid, reason) => {
+              await assert.rejects(guard.stopped, error => {
+                assert.equal(error.code, 1);
+                assert.equal(error.killed, false);
+                const result = JSON.parse(error.stdout);
+                assert.equal(result.outcome, "producer_exited");
+                assert.equal(result.pid, oldPid);
+                assert.doesNotMatch(error.stderr, /Continuing authenticated/);
+                if (reason) {
+                  assert.match(error.stderr, reason);
+                  assert.match(error.stderr, /Do not automatically relaunch or reattach/);
+                  assert(error.stderr.includes(`daemon ${live.armed.daemon_instance_id}, lease epoch ${epoch}`));
+                } else assert.doesNotMatch(error.stderr, /Waiting up to|relaunch/);
+                return true;
+              });
+              assert.equal((await intent()).producer.pid, oldPid);
+            };
+            const limited = await startWatch([...args, "--for-secs", "20"]);
+            let currentPid = await reload(secondPid);
+            await expectExit(limited, secondPid);
+            const expired = await startWatch(args, 50000);
+            await unload(expired, currentPid);
+            await expectExit(expired, currentPid, /no successor registered within 30s/);
+            await rename(join(root, "parked-extension"), extension);
+            currentPid = await reload(currentPid);
+            const foreign = await startWatch(args);
+            const original = JSON.parse(await readFile(registry, "utf8"));
+            await unload(foreign, currentPid);
+            await writeFile(registry, JSON.stringify({...original, sessionId: randomUUID(), pid: process.pid}));
+            await expectExit(foreign, currentPid, /different session/);
+            await rm(registry);
+            await rename(join(root, "parked-extension"), extension);
+            currentPid = await reload(currentPid);
+            env.TELEX_LIVENESS_WINDOW_SECS = "0";
+            const stale = await startWatch(args);
+            delete env.TELEX_LIVENESS_WINDOW_SECS;
+            const newer = await reload(currentPid);
+            await expectExit(stale, currentPid, /lease expired/);
+            const superseded = await startWatch(args);
+            await unload(superseded, newer);
+            const manifest = join(intentRoot, files[0]);
+            const replaced = await intent();
+            replaced.generation++;
+            replaced.armed.armed_at_ms++;
+            await writeFile(`${manifest}.replacement`, JSON.stringify(replaced));
+            await rename(`${manifest}.replacement`, manifest);
+            assert.equal(JSON.parse(await superseded.stopped).outcome, "binding_changed");
+            assert.doesNotMatch(superseded.diagnostics, /Continuing authenticated/);
+            assert.deepEqual((await intent()).armed, replaced.armed);
+            await rename(join(root, "parked-extension"), extension);
+            const lastPid = await reload(newer);
+            const ending = await startWatch(args);
+            await unload(ending, lastPid);
+            const ended = JSON.parse(execFileSync(telexExe, ["--json", "--backend", backend, "copilot", "session-end"],
+              { env, cwd: work, encoding: "utf8", input: '{"reason":"user_exit"}', timeout: 20000 }));
+            assert.equal(ended.session_end, true);
+            assert.equal(JSON.parse(await ending.stopped).outcome, "binding_changed");
+            assert.doesNotMatch(ending.diagnostics, /Continuing authenticated/);
+            console.log("Verified limited exit, bounded absence, foreign session, expired lease, supersession and session end during rotation");
+            continue;
+          }
+          const watch = await startWatch(args, 155000);
+          cmd("copilot", "session-start");
+          assert.equal((await intent()).producer.pid, secondPid);
+          await unload(watch, secondPid);
+          await sleep(2200);
+          assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
+          await rename(join(root, "parked-extension"), extension);
+          let previous = live;
+          for (const rotation of ["delayed", "immediate"]) {
+            const oldPid = previous.producer.pid;
+            const successor = await reload(oldPid);
+            await watch.expect(`Continuing authenticated push bridge watch from PID ${oldPid} to PID ${successor}`);
+            process.kill(watch.pid, 0);
+            const current = await intent();
+            assert.equal(current.state, "live");
+            assert.equal(current.producer.pid, successor);
+            assert.equal(current.generation, previous.generation + 1);
+            assert.deepEqual(current.armed, live.armed);
+            assert.equal(current.created_at_ms, live.created_at_ms);
+            checkMember();
+            assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
+            previous = current;
+            console.log(JSON.stringify({rotation, watchPid: watch.pid, oldPid, successor, epoch}));
+          }
+          const successor = previous.producer.pid;
+          assert.deepEqual(cmd("copilot", "prompt-start"), {});
+          assert.deepEqual(cmd("copilot", "turn-guard"), { decision: "allow" });
+          assert.equal((await session.getEvents()).filter(e => e.type === "user.message").length, 0);
+          telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+          await sleep(6000);
+          checkMember();
+          messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
+            "--body", nonce, "--attention", "interrupt", "--subject", "delayed replacement").id;
+          const receipt = await acknowledgePushedTurn(session, messageId);
+          checkMember();
+          process.kill(watch.pid, 0);
+          console.log(JSON.stringify({watchPid: watch.pid, successor, epoch, ...receipt}));
           if (process.env.TELEX_PG_URL) {
             const owner = status().lease.owner_instance_id;
             // Keep the refreshed descriptor through a real periodic evidence write.
             const evidenceRefresh = until(async () => {
               const current = await intent();
-              return current.evidence.last_success_ms > live.evidence.last_success_ms && current;
+              return current.evidence.last_success_ms > previous.evidence.last_success_ms && current;
             }, "Daemon never refreshed live intent evidence", 80000);
             await Promise.race([watch.stopped.then(out => { throw Error(`Watch ended across evidence refresh: ${out}`); }),
               (async () => {
                 const refreshed = await evidenceRefresh;
-                assert.equal(refreshed.generation, live.generation);
-                assert.deepEqual(refreshed.producer, live.producer);
+                assert.equal(refreshed.generation, previous.generation);
+                assert.deepEqual(refreshed.producer, previous.producer);
                 await sleep(6000);
               })()]);
             const dest = (...argv) => JSON.parse(execFileSync(telexExe, ["--json", "--backend", backend, ...argv], {
@@ -198,71 +325,22 @@ try {
               cwd: work, encoding: "utf8", timeout: 20000,
             }));
             try {
+              await unload(watch, successor);
               dest("--address", address, "station", "takeover", "--from-instance", owner, "--from-epoch", String(epoch),
                 "--session", "fixture-successor");
               assert.equal(JSON.parse(await watch.stopped).outcome, "binding_changed");
               const lease = dest("--address", address, "status").lease;
               assert.equal(lease.lease_epoch, epoch + 1);
               assert.notEqual(lease.owner_instance_id, owner);
-              assert.equal(await pid(), secondPid);
+              assert.equal((await intent()).producer.pid, successor);
             } finally { dest("daemon", "stop", "--drain"); }
           } else {
-            cmd("copilot", "session-start");
-            assert.equal((await intent()).producer.pid, secondPid);
-            await sleep(2200);
-            assert.throws(() => telex("--address", address, "copilot", "watch-bridge", "--for-secs", "1"), /exclusive bridge watch/);
-            // Keep the SDK session and daemon running, but withhold the module
-            // until the pinned watch has exited and released its lock.
-            await rename(extension, join(root, "parked-extension"));
-            await Promise.all([
-              assert.rejects(watch.stopped, error => {
-                assert.equal(error.code, 1);
-                const result = JSON.parse(error.stdout);
-                assert.equal(result.outcome, "producer_exited");
-                assert.equal(result.pid, secondPid);
-                assert.match(error.stderr, /Do not automatically relaunch or reattach/);
-                assert(error.stderr.includes(`daemon ${live.armed.daemon_instance_id}, lease epoch ${epoch}`));
-                return true;
-              }),
-              session.rpc.extensions.reload(),
-            ]);
-            assert.throws(() => process.kill(secondPid, 0), { code: "ESRCH" });
-            await rename(join(root, "parked-extension"), extension);
-            await session.rpc.extensions.reload();
-            const successor = await until(async () => {
-              const p = await pid();
-              return p && p !== secondPid && p;
-            }, "Delayed replacement never registered");
-            const checkMember = () => {
-              const current = status();
-              assert.equal(current.lease.lease_epoch, epoch);
-              assert.equal(current.lease.owner_instance_id, live.armed.daemon_instance_id);
-              const member = current.daemon_members.find(m => m.session_id === sessionId);
-              assert.equal(member.station_health, "attended_push");
-              assert.equal(member.push_registered, true);
-            };
-            checkMember();
-            assert.deepEqual(cmd("copilot", "prompt-start"), {});
-            assert.deepEqual(cmd("copilot", "turn-guard"), { decision: "allow" });
-            const args = ["--backend", backend, "--address", address, "copilot", "watch-bridge"];
-            const renewed = await startWatch(args, 90000);
-            assert(renewed.diagnostics.includes(`Watching authenticated push bridge PID ${successor} for ${address}`));
-            assert.equal((await intent()).producer.pid, successor);
-            assert.deepEqual((await intent()).armed, live.armed);
-            telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
-            await sleep(6000);
-            checkMember();
-            assert.throws(() => cmd(...args, "--for-secs", "1"), /exclusive bridge watch/);
-            messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
-              "--body", nonce, "--attention", "interrupt", "--subject", "delayed replacement").id;
-            const receipt = await acknowledgePushedTurn(session, messageId);
-            checkMember();
+            await unload(watch, successor);
             telex("--address", address, "copilot", "detach", "--session", sessionId);
-            const stopped = JSON.parse(await renewed.stopped);
+            const stopped = JSON.parse(await watch.stopped);
             assert.equal(stopped.pid, successor);
             assert.equal(stopped.outcome, "binding_changed");
             assert.throws(() => cmd(...args), /not armed/);
-            console.log(JSON.stringify({secondPid, successor, epoch, ...receipt}));
           }
           continue;
         }

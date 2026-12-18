@@ -754,6 +754,31 @@ impl SqliteBackend {
         Ok(conn)
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn watch_binding_current(
+        &self,
+        session: String,
+        address: String,
+        owner: String,
+        epoch: i64,
+        window_ms: i64,
+    ) -> Result<bool> {
+        self.run(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let cutoff = durable_clock_read(&tx)?.saturating_sub(window_ms);
+            let current = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM leases
+                 WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3
+                   AND heartbeat_at_ms > ?4
+                   AND NOT EXISTS (SELECT 1 FROM detach_tombstones WHERE session_id=?5 AND address=?1))",
+                params![address, owner, epoch, cutoff, session],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            Ok(current)
+        }).await
+    }
+
     async fn run<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
