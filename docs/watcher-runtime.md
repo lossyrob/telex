@@ -16,16 +16,16 @@ Omitting `run` preserves the original runtime-host invocation. In another
 process, use the same `--registry` with the management commands below. Only
 runtime startup requires `--install-root`; management never connects a sender.
 Service installation, supervision, and automatic upgrades remain separate work.
-For the Windows-first installation record, required authentication
+For the installation record, required authentication
 features and launch/rollback procedure, start with
 [Watcher installation and launch](guide/src/guides/watcher-installation.md).
 The experimental v1 CLI adapter is retired; v1 example detectors and schemas
 remain historical evidence and are not accepted by this runtime.
 
-Windows x86_64 is the initial supported Watcher distribution. Linux is covered
-by the automated SQLite/PostgreSQL tests described below, with the same-build
-process guard; that evidence does not substitute for a clean-host production
-soak. This runtime delivery requires process containment on every host that
+Release bundles include Watcher on Windows x64/ARM64, Linux x64 and macOS
+Apple Silicon/Intel. The automated SQLite and PostgreSQL tests exercise
+the runtime on each operating system. Long-running field behavior still
+needs separate validation. This runtime delivery requires process containment on every host that
 runs detectors. Windows and Linux contain the whole detector process tree.
 macOS contains the assigned process group of a trusted non-detaching detector
 (see [macOS detector containment](#macos-detector-containment),
@@ -35,8 +35,7 @@ client establishes send-only membership before detectors can launch. The same
 SQLite/PostgreSQL lifecycle, recovery and health checks run on macOS, alongside
 native containment conformance. Source builds require a matching
 `watcher_process_guard` beside the runtime; the installation tool pins its
-hash and verifies the pair. Release-archive packaging and distribution remain
-separate from this source-build support.
+hash and verifies the pair. Linux and macOS bundles include this matching guard.
 
 ## macOS detector containment
 
