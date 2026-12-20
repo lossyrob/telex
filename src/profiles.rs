@@ -263,6 +263,19 @@ async fn build_with_setup(
     Ok(backend)
 }
 
+#[cfg(feature = "sqlite")]
+async fn readonly_sqlite(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+) -> Result<crate::backend::sqlite::SqliteBackend> {
+    let path = db_override
+        .or(profile.path.as_deref())
+        .map(expand_tilde)
+        .unwrap_or_else(default_sqlite_path);
+    tokio::task::spawn_blocking(move || crate::backend::sqlite::SqliteBackend::open_readonly(&path))
+        .await?
+}
+
 /// Build a backend for **read-only** consumers (e.g. the console): no schema creation and, for
 /// SQLite, a read-only connection with no journal/synchronous pragmas. Postgres
 /// never creates the configured schema and makes the query session read-only,
@@ -274,18 +287,7 @@ pub async fn build_readonly(
 ) -> Result<Arc<dyn Backend>> {
     match profile.kind.as_str() {
         #[cfg(feature = "sqlite")]
-        "sqlite" => {
-            let path = db_override
-                .map(str::to_string)
-                .or_else(|| profile.path.clone())
-                .map(|p| expand_tilde(&p))
-                .unwrap_or_else(default_sqlite_path);
-            let b = tokio::task::spawn_blocking(move || {
-                crate::backend::sqlite::SqliteBackend::open_readonly(&path)
-            })
-            .await??;
-            Ok(Arc::new(b))
-        }
+        "sqlite" => Ok(Arc::new(readonly_sqlite(profile, db_override).await?)),
         #[cfg(feature = "postgres")]
         "postgres" => {
             let b = crate::backend::postgres::PgBackend::connect_readonly(profile.clone()).await?;
@@ -320,6 +322,42 @@ pub async fn lease_matches(
             && lease.owner_instance_id.as_deref() == Some(owner)
             && lease.lease_epoch == Some(epoch)
     }))
+}
+
+/// A running Windows watch may only follow a successor while its original lease
+/// is still live and this session has not withdrawn, even before daemon demotion.
+#[allow(unused_variables)]
+pub async fn watch_binding_current(
+    profile: &BackendProfile,
+    db_override: Option<&str>,
+    session: &str,
+    address: &str,
+    owner: &str,
+    epoch: i64,
+    liveness_window_secs: i64,
+) -> Result<bool> {
+    let window_ms = liveness_window_secs.max(0).saturating_mul(1000);
+    #[cfg(feature = "postgres")]
+    if profile.kind == "postgres" {
+        return crate::backend::postgres::PgBackend::watch_binding_current(
+            profile, session, address, owner, epoch, window_ms,
+        )
+        .await;
+    }
+    #[cfg(feature = "sqlite")]
+    if profile.kind == "sqlite" {
+        return readonly_sqlite(profile, db_override)
+            .await?
+            .watch_binding_current(
+                session.to_owned(),
+                address.to_owned(),
+                owner.to_owned(),
+                epoch,
+                window_ms,
+            )
+            .await;
+    }
+    bail!("cannot verify bridge watch for backend '{}'", profile.kind)
 }
 
 /// Observe only the exact store's detach record; never provision a missing schema or table.

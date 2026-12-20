@@ -1247,6 +1247,27 @@ impl PgBackend {
         Ok(row.is_some())
     }
 
+    pub(crate) async fn watch_binding_current(
+        profile: &crate::profiles::BackendProfile,
+        session: &str,
+        address: &str,
+        owner: &str,
+        epoch: i64,
+        window_ms: i64,
+    ) -> Result<bool> {
+        let row = Self::read_station_proof(
+            profile,
+            |schema| format!(
+                "SELECT 1 FROM {schema}.leases
+                 WHERE address=$1 AND owner_instance_id=$2 AND lease_epoch=$3
+                   AND heartbeat_at_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint - $4::bigint
+                   AND NOT EXISTS (SELECT 1 FROM {schema}.detach_tombstones WHERE session_id=$5 AND address=$1)"
+            ),
+            &[&address, &owner, &epoch, &window_ms, &session],
+        ).await?;
+        Ok(row.is_some())
+    }
+
     /// One read-only connection, without the writer's schema setup or reconnection paths.
     async fn read_station_proof(
         profile: &crate::profiles::BackendProfile,

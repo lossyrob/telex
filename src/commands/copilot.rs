@@ -649,6 +649,9 @@ struct BridgeRegistryFull {
     session_id: Option<String>,
     #[serde(default)]
     pid: Option<u32>,
+    #[cfg(windows)]
+    #[serde(rename = "lifecyclePid", default)]
+    lifecycle_pid: Option<u32>,
     #[serde(default)]
     secret: Option<String>,
     #[serde(default)]
@@ -681,17 +684,29 @@ fn capture_producer_peer(pid: u32) -> Result<(u64, PathBuf)> {
 /// descriptor refresh that records it, and the peer authentication that proves a connected bridge
 /// really *is* it all read the same fields from the same struct.
 fn capture_producer_identity(session: &str) -> Result<(ProducerIdentity, String)> {
+    let registry = read_bridge_registry(session)?.context("bridge registry is missing")?;
+    registered_producer_identity(registry)
+}
+
+fn read_bridge_registry(session: &str) -> Result<Option<BridgeRegistryFull>> {
     let registry_path = bridge_registry_path(session)?;
-    let raw = crate::platform_fs::read_producer_file(
+    let raw = match crate::platform_fs::read_producer_file(
         &registry_path,
         crate::daemon_reconcile::CREDENTIAL_MAX_BYTES,
-    )
-    .map_err(|e| {
-        anyhow!(
-            "reading the bridge registry {}: {e}",
-            registry_path.display()
-        )
-    })?;
+    ) {
+        Ok(raw) => raw,
+        Err(crate::platform_fs::FsError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None)
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "reading the bridge registry {}: {e}",
+                registry_path.display()
+            ))
+        }
+    };
     let registry: BridgeRegistryFull = serde_json::from_slice(&raw)
         .map_err(|e| anyhow!("parsing {}: {e}", registry_path.display()))?;
     if registry.session_id.as_deref() != Some(session) {
@@ -700,6 +715,12 @@ fn capture_producer_identity(session: &str) -> Result<(ProducerIdentity, String)
             registry_path.display()
         ));
     }
+    Ok(Some(registry))
+}
+
+fn registered_producer_identity(
+    registry: BridgeRegistryFull,
+) -> Result<(ProducerIdentity, String)> {
     let pid = registry
         .pid
         .ok_or_else(|| anyhow!("the bridge registry does not record a pid"))?;
@@ -1010,17 +1031,19 @@ async fn finalize_intent(
     finalize_probed_intent(&store, &id, &identity, member, None).map(|_| ())
 }
 
-// Daemon evidence and the CC watermark can move without changing authorization.
-fn same_intent_authorization(a: &StationIntentV1, b: &StationIntentV1) -> bool {
-    a.generation == b.generation
-        && a.created_at_ms == b.created_at_ms
+// A resume can edit address metadata without changing the armed binding.
+fn same_intent_binding(a: &StationIntentV1, b: &StationIntentV1) -> bool {
+    a.created_at_ms == b.created_at_ms
         && a.store_key == b.store_key
         && a.session_id == b.session_id
         && a.address == b.address
         && a.state == b.state
         && a.handler == b.handler
         && a.armed == b.armed
-        && a.producer == b.producer
+}
+
+fn same_intent_authorization(a: &StationIntentV1, b: &StationIntentV1) -> bool {
+    a.generation == b.generation && a.producer == b.producer && same_intent_binding(a, b)
 }
 
 fn finalize_probed_intent(
@@ -1958,26 +1981,55 @@ where
 }
 
 #[cfg(windows)]
+async fn watch_member_check(member: &MemberStatus) -> Result<MemberCheck> {
+    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member)).await {
+        Ok(check) => check,
+        Err(_) => Ok(MemberCheck::Unconfirmed(anyhow!(
+            "timed out after {}s",
+            WATCH_MEMBER_CHECK_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+#[cfg(windows)]
+struct WatchMember<'a> {
+    original: &'a MemberStatus,
+    confirmed_at: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl WatchMember<'_> {
+    async fn still_current(&mut self) -> Result<bool> {
+        member_check_verdict(
+            watch_member_check(self.original).await?,
+            std::time::Instant::now(),
+            &mut self.confirmed_at,
+            WATCH_MEMBER_UNCONFIRMED_GRACE,
+        )
+    }
+}
+
+#[cfg(windows)]
+async fn original_watch_member_current(member: &MemberStatus) -> Result<bool> {
+    match watch_member_check(member).await? {
+        MemberCheck::Answered(current) => Ok(current),
+        MemberCheck::Unconfirmed(error) => {
+            Err(error.context("cannot confirm the original push lease"))
+        }
+    }
+}
+
+#[cfg(windows)]
 async fn require_watch_ownership(
     member: &MemberStatus,
     profile: &crate::profiles::BackendProfile,
     db_override: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
-    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member))
-        .await
-        .context("timed out confirming the original push lease before watch readiness")??
-    {
-        MemberCheck::Answered(true) => {}
-        MemberCheck::Answered(false) => {
-            return Err(anyhow!("the original push lease is no longer current"));
-        }
-        MemberCheck::Unconfirmed(error) => {
-            return Err(
-                error.context("cannot confirm the original push lease before watch readiness")
-            );
-        }
-    }
+    anyhow::ensure!(
+        original_watch_member_current(member).await?,
+        "the original push lease is no longer current"
+    );
     // A takeover changes the durable epoch before the old daemon's next heartbeat.
     // Check the backend last so this proof is not held across daemon IPC.
     let current = tokio::time::timeout(
@@ -2001,6 +2053,335 @@ async fn require_watch_ownership(
     );
 
     Ok(())
+}
+
+#[cfg(windows)]
+async fn authenticate_watch_producer(
+    session: &str,
+    producer: &ProducerIdentity,
+    secret: &str,
+) -> Result<crate::session_watch::ProcessExitWatch> {
+    let protocol = probe_local_bridge(session, producer, secret)
+        .await?
+        .context("bridge probe did not report a recovery protocol")?;
+    anyhow::ensure!(
+        protocol >= u64::from(crate::daemon_reconcile::BRIDGE_PROBE_MIN_PROTOCOL)
+            && protocol == u64::from(producer.protocol.max),
+        "bridge probe and registry must agree on a recovery-capable protocol"
+    );
+    crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
+        .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))
+}
+
+#[cfg(windows)]
+fn verify_watch_registry(
+    session: &str,
+    producer: &ProducerIdentity,
+    secret: &str,
+    lifecycle_pid: Option<u32>,
+) -> Result<()> {
+    let registry = read_bridge_registry(session)?.context("bridge registry disappeared")?;
+    anyhow::ensure!(
+        registry.lifecycle_pid == lifecycle_pid,
+        "bridge host changed"
+    );
+    let (registered, credential) = registered_producer_identity(registry)?;
+    anyhow::ensure!(
+        &registered == producer && credential == secret,
+        "the authenticated bridge registry changed"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+const WATCH_SUCCESSOR_GRACE: Duration = Duration::from_secs(30);
+
+#[cfg(windows)]
+fn same_watch_binding(previous: &StationIntentV1, current: &StationIntentV1) -> bool {
+    current.state == crate::daemon_ipc::IntentRecoveryState::Live
+        && current.generation >= previous.generation
+        && current.delivery_mode == previous.delivery_mode
+        && current.singleton_hash == previous.singleton_hash
+        && current.daemon_compat == previous.daemon_compat
+        && same_intent_binding(previous, current)
+}
+
+#[cfg(windows)]
+fn same_watch_successor(
+    previous: &StationIntentV1,
+    current: &StationIntentV1,
+    producer: &ProducerIdentity,
+) -> bool {
+    let mut expected = previous.clone();
+    expected.apply_producer_identity(producer);
+    current.generation > previous.generation
+        && current.producer == expected.producer
+        && same_watch_binding(previous, current)
+}
+
+/// A drain hook may have already refreshed this exact producer. Adopt that
+/// write under the same lock, without incrementing its generation again.
+#[cfg(windows)]
+fn refresh_watch_producer(
+    store: &crate::station_intent::IntentStore,
+    previous: &StationIntentV1,
+    producer: &ProducerIdentity,
+) -> Result<StationIntentV1> {
+    let mut converged = None;
+    let refreshed =
+        store.update_with_lock(&previous.id(), IntentLockMode::AfterProof, |current| {
+            if same_watch_successor(previous, current, producer) {
+                converged = Some(current.clone());
+                return false;
+            }
+            if current.producer != previous.producer || !same_watch_binding(previous, current) {
+                return false;
+            }
+            current.apply_producer_identity(producer);
+            current.updated_at_ms = now_ms();
+            true
+        })?;
+    refreshed
+        .or(converged)
+        .context("push binding changed during rotation")
+}
+
+/// Never wait holding a proof. A busy writer invalidates only the current
+/// proof, not the authenticated process handle or a completed descriptor write.
+#[cfg(windows)]
+async fn commit_watch_successor<F>(
+    store: &crate::station_intent::IntentStore,
+    previous: &StationIntentV1,
+    producer: &ProducerIdentity,
+    deadline: tokio::time::Instant,
+    mut prove_ownership: impl FnMut() -> F,
+    verify: impl Fn() -> Result<()>,
+) -> Result<StationIntentV1>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    use crate::station_intent::IntentError;
+    use tokio::time::{sleep_until, timeout_at, Instant};
+    let mut refreshed_generation = None;
+    let mut retries = 0;
+    loop {
+        if retries == 0 {
+            prove_ownership().await?;
+        } else {
+            anyhow::ensure!(Instant::now() < deadline, "rotation lock deadline expired");
+            timeout_at(deadline, prove_ownership())
+                .await
+                .context("rotation lock deadline expired while renewing ownership proof")??;
+        }
+        let verify_current = || -> Result<()> {
+            verify()?;
+            anyhow::ensure!(
+                retries == 0 || Instant::now() < deadline,
+                "rotation lock deadline expired"
+            );
+            Ok(())
+        };
+        let result = if let Some(generation) = refreshed_generation {
+            store
+                .with_live_intent(&previous.id(), IntentLockMode::AfterProof, |current| {
+                    anyhow::ensure!(
+                        current.generation >= generation
+                            && same_watch_successor(previous, current, producer),
+                        "push binding changed during rotation"
+                    );
+                    verify_current()?;
+                    eprintln!(
+                        "Continuing authenticated push bridge watch from PID {} to PID {} for {}",
+                        previous.producer.pid, producer.pid, previous.address
+                    );
+                    Ok(current.clone())
+                })
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result.context("push recovery changed during rotation")?)
+        } else {
+            verify_current()?;
+            match refresh_watch_producer(store, previous, producer) {
+                Ok(live) => {
+                    refreshed_generation = Some(live.generation);
+                    continue;
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Err(error)
+                if retries < 5
+                    && matches!(
+                        error.downcast_ref::<IntentError>(),
+                        Some(IntentError::ContendedAfterProof(_))
+                    ) =>
+            {
+                retries += 1;
+                sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Only an absent registry or the exited PID is a discovery gap. A new
+/// registration gets one proof attempt, never a reload, resume or new watch.
+#[cfg(windows)]
+async fn follow_watch_successor(
+    ctx: &Ctx,
+    profile: &crate::profiles::BackendProfile,
+    store: &crate::station_intent::IntentStore,
+    previous: &StationIntentV1,
+    membership: &mut WatchMember<'_>,
+    host: &crate::session_watch::ProcessExitWatch,
+    timeout: Duration,
+) -> Result<Option<(StationIntentV1, crate::session_watch::ProcessExitWatch)>> {
+    use std::time::Instant;
+    let member = membership.original;
+    let session = &member.session_id;
+    let id = previous.id();
+    let db_override = ctx.cfg.db_override.as_deref();
+    let check_host = || -> Result<()> {
+        anyhow::ensure!(
+            !host
+                .wait_until(Instant::now())
+                .map_err(anyhow::Error::msg)?,
+            "the original bridge host exited"
+        );
+        Ok(())
+    };
+    let deadline = Instant::now() + WATCH_SUCCESSOR_GRACE;
+    eprintln!(
+        "Waiting up to 30s for a replacement of bridge PID {} for {}",
+        previous.producer.pid, member.address
+    );
+    let mut check_at = Instant::now();
+    let (registry, observed) = loop {
+        check_host()?;
+        let Some(current) = store.load_if_present(&id)? else {
+            await_withdrawal_proof(
+                crate::profiles::read_withdrawal_proof(
+                    profile,
+                    db_override,
+                    session,
+                    &member.address,
+                ),
+                timeout,
+                None,
+                previous.created_at_ms,
+                &member.address,
+                || Ok(false),
+            )
+            .await?;
+            eprintln!("Bridge watch ended during rotation: binding was withdrawn");
+            return Ok(None);
+        };
+        if !same_watch_binding(previous, &current) {
+            eprintln!("Bridge watch ended during rotation: live binding changed or was revoked");
+            return Ok(None);
+        }
+        if Instant::now() >= check_at {
+            if !membership.still_current().await? {
+                eprintln!(
+                    "Bridge watch ended during rotation: original push member is no longer current"
+                );
+                return Ok(None);
+            }
+            check_at = Instant::now() + Duration::from_secs(5);
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no successor registered within 30s"
+        );
+        if let Some(registry) = read_bridge_registry(session)? {
+            if registry.pid != Some(previous.producer.pid) {
+                break (registry, current);
+            }
+        }
+        if current.producer != previous.producer {
+            eprintln!("Bridge watch ended during rotation: producer changed without a matching registration");
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    anyhow::ensure!(
+        registry.lifecycle_pid == Some(host.pid()),
+        "bridge host changed"
+    );
+    let (producer, secret) = registered_producer_identity(registry)?;
+    if observed.producer != previous.producer
+        && !same_watch_successor(previous, &observed, &producer)
+    {
+        eprintln!(
+            "Bridge watch ended during rotation: recorded producer does not match the replacement"
+        );
+        return Ok(None);
+    }
+    // The pinned process handle already signalled exit. A restored Live
+    // intent can carry an older daemon's arming stamp; this watch's authority
+    // is the member and epoch proven at readiness, not that historical stamp.
+    anyhow::ensure!(
+        previous.armed.is_some() && newer_watch_process(previous, &producer),
+        "cannot prove a newer bridge on the original host"
+    );
+    let watch = authenticate_watch_producer(session, &producer, &secret).await?;
+    let attended = verify_initial_attendance(
+        daemon_member_status(&member.store_key, session, &member.address),
+        timeout,
+    )
+    .await?;
+    anyhow::ensure!(
+        attended.owner_instance_id == member.owner_instance_id
+            && attended.lease_epoch == member.lease_epoch,
+        "push attendance moved to a different daemon or epoch"
+    );
+    let verify = || -> Result<()> {
+        verify_watch_registry(session, &producer, &secret, Some(host.pid()))?;
+        check_host()?;
+        anyhow::ensure!(
+            !watch
+                .wait_until(Instant::now())
+                .map_err(anyhow::Error::msg)?,
+            "the authenticated successor exited"
+        );
+        Ok(())
+    };
+    let prove_ownership = || async {
+        anyhow::ensure!(
+            original_watch_member_current(member).await?,
+            "the original push lease is no longer current"
+        );
+        let current = tokio::time::timeout(
+            timeout,
+            crate::profiles::watch_binding_current(
+                profile,
+                db_override,
+                session,
+                &member.address,
+                &member.owner_instance_id,
+                member.lease_epoch,
+                ctx.cfg.liveness_window_secs,
+            ),
+        )
+        .await
+        .context("timed out verifying the original lease and withdrawal state")??;
+        anyhow::ensure!(
+            current,
+            "the original lease expired, changed or was withdrawn"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let committed = commit_watch_successor(
+        store,
+        previous,
+        &producer,
+        deadline.into(),
+        prove_ownership,
+        verify,
+    )
+    .await?;
+    Ok(Some((committed, watch)))
 }
 
 #[cfg(windows)]
@@ -2053,17 +2434,22 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         backend_proof_timeout,
     )
     .await?;
-    let (producer, secret) = capture_producer_identity(&session)?;
-    let protocol = probe_local_bridge(&session, &producer, &secret)
-        .await?
-        .context("bridge probe did not report a recovery protocol")?;
-    anyhow::ensure!(
-        protocol >= u64::from(crate::daemon_reconcile::BRIDGE_PROBE_MIN_PROTOCOL)
-            && protocol == u64::from(producer.protocol.max),
-        "bridge probe and registry must agree on a recovery-capable protocol"
-    );
-    let watch = crate::session_watch::ProcessExitWatch::open(producer.pid, producer.start_time)
-        .map_err(|e| anyhow!("cannot watch the verified producer: {e}"))?;
+    let registry = read_bridge_registry(&session)?.context("bridge registry is missing")?;
+    let lifecycle_pid = registry.lifecycle_pid;
+    let (producer, secret) = registered_producer_identity(registry)?;
+    let mut watch = authenticate_watch_producer(&session, &producer, &secret).await?;
+    // A durable session id alone does not distinguish a host restart. Keep
+    // the original host handle across every rotation, not just its PID.
+    let host = if let (None, Some(pid)) = (window, lifecycle_pid) {
+        let start = crate::session_watch::capture_process_start_time(pid)
+            .context("cannot identify the bridge host")?;
+        Some(
+            crate::session_watch::ProcessExitWatch::open(pid, start)
+                .map_err(|e| anyhow!("cannot pin the bridge host: {e}"))?,
+        )
+    } else {
+        None
+    };
 
     let pending = initial.state == Pending;
     anyhow::ensure!(
@@ -2080,14 +2466,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         cold || same_process || watch_started_after_reload(&initial, &member, &producer)?,
         "cannot prove the recorded bridge was replaced by this producer"
     );
-    let verify_registry = || -> Result<()> {
-        let (registered, credential) = capture_producer_identity(&session)?;
-        anyhow::ensure!(
-            registered == producer && credential == secret,
-            "the authenticated bridge registry changed before watch readiness"
-        );
-        Ok(())
-    };
+    let verify_registry = || verify_watch_registry(&session, &producer, &secret, lifecycle_pid);
     // Never hold the intent lock across daemon IPC. Fence the write with the observed
     // authorization and check the exact member again before publishing readiness.
     require_watch_ownership(&member, &profile, db_override, backend_proof_timeout).await?;
@@ -2137,9 +2516,12 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     )??;
 
     let deadline = window.map(|duration| Instant::now() + duration);
-    let mut generation = initial.generation;
-    let mut member_confirmed_at = Instant::now();
-    let mut check_member_at = member_confirmed_at + Duration::from_secs(5);
+    let mut armed = initial;
+    let mut membership = WatchMember {
+        original: &member,
+        confirmed_at: Instant::now(),
+    };
+    let mut check_member_at = membership.confirmed_at + Duration::from_secs(5);
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
@@ -2149,7 +2531,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                 crate::profiles::read_withdrawal_proof(&profile, db_override, &session, address),
                 backend_proof_timeout,
                 deadline.map(tokio::time::Instant::from_std),
-                initial.created_at_ms,
+                armed.created_at_ms,
                 address,
                 || {
                     watch
@@ -2161,40 +2543,36 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         };
         // Reconciliation rewrites evidence and the CC watermark without changing
         // the generation. Neither withdraws the original producer authorization.
-        if current.state != Live
-            || current.handler != initial.handler
-            || current.created_at_ms != initial.created_at_ms
-            || current.armed != initial.armed
-            || current.producer != initial.producer
-        {
+        if !same_watch_binding(&armed, &current) {
+            eprintln!("Bridge watch ended: live binding changed or was revoked");
             break "binding_changed";
         }
-        let generation_changed = current.generation != generation;
-        if generation_changed {
-            if current.generation < generation || current.armed.is_none() {
+        let generation_changed = current.generation != armed.generation;
+        if current.producer != armed.producer {
+            // Never follow a changed descriptor alone. Only the original
+            // pinned process's exit can initiate independent authentication.
+            if window.is_some() || !generation_changed {
+                eprintln!("Bridge watch ended: producer changed during a timed watch or without a new generation");
                 break "binding_changed";
             }
-            generation = current.generation;
+            if !watch
+                .wait_until(Instant::now())
+                .map_err(anyhow::Error::msg)?
+            {
+                eprintln!("Bridge watch ended: producer descriptor changed before the original process exited");
+                break "binding_changed";
+            }
+        } else if generation_changed {
+            if current.armed.is_none() {
+                break "binding_changed";
+            }
+            armed = current;
         }
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            let check =
-                match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(&member))
-                    .await
-                {
-                    Ok(check) => check?,
-                    Err(_) => MemberCheck::Unconfirmed(anyhow!(
-                        "timed out after {}s",
-                        WATCH_MEMBER_CHECK_TIMEOUT.as_secs()
-                    )),
-                };
-            if !member_check_verdict(
-                check,
-                Instant::now(),
-                &mut member_confirmed_at,
-                WATCH_MEMBER_UNCONFIRMED_GRACE,
-            )? {
+            if !membership.still_current().await? {
+                eprintln!("Bridge watch ended: original push member is no longer current");
                 break "binding_changed";
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
@@ -2210,6 +2588,34 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         {
             // An exit during withdrawal proof or a limited window is not a renewal cue.
             if window.is_none() {
+                let rotation = match &host {
+                    Some(host) => {
+                        follow_watch_successor(
+                            ctx,
+                            &profile,
+                            &store,
+                            &armed,
+                            &mut membership,
+                            host,
+                            backend_proof_timeout,
+                        )
+                        .await
+                    }
+                    None => Err(anyhow!(
+                        "the original registry did not identify a bridge host"
+                    )),
+                };
+                match rotation {
+                    Ok(Some((live, successor))) => {
+                        armed = live;
+                        watch = successor;
+                        membership.confirmed_at = Instant::now();
+                        check_member_at = membership.confirmed_at + Duration::from_secs(5);
+                        continue;
+                    }
+                    Ok(None) => break "binding_changed",
+                    Err(error) => eprintln!("Cannot continue the original bridge watch: {error:#}"),
+                }
                 eprintln!(
                     "Windows Desktop watch ended; a replacement bridge is not watched. \
                      Do not automatically relaunch or reattach. If a new producer appears in this \
@@ -2223,10 +2629,21 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     };
     emit(
         ctx.fmt,
-        &serde_json::json!({"outcome":outcome,"session_id":session,"address":address,"pid":producer.pid}),
-        || println!("{outcome}: push bridge {} for {address}", producer.pid),
+        &serde_json::json!({"outcome":outcome,"session_id":session,"address":address,"pid":watch.pid()}),
+        || println!("{outcome}: push bridge {} for {address}", watch.pid()),
     );
     Ok(i32::from(outcome == "producer_exited"))
+}
+
+#[cfg(windows)]
+fn newer_watch_process(intent: &StationIntentV1, successor: &ProducerIdentity) -> bool {
+    let old = &intent.producer;
+    old.pid != 0
+        && old.start_time != 0
+        && old.start_time < successor.start_time
+        && old.host_id == successor.host_id
+        && old.boot_id == successor.boot_id
+        && old.exe_path == successor.exe_path
 }
 
 #[cfg(windows)]
@@ -2237,12 +2654,7 @@ fn watch_started_after_reload(
 ) -> Result<bool> {
     use crate::session_watch::{ExitWatchError, ProcessExitWatch};
     let old = &intent.producer;
-    if old.pid == 0
-        || old.start_time == 0
-        || old.start_time >= successor.start_time
-        || old.host_id != successor.host_id
-        || old.boot_id != successor.boot_id
-        || old.exe_path != successor.exe_path
+    if !newer_watch_process(intent, successor)
         || !intent
             .armed
             .as_ref()
@@ -5934,6 +6346,218 @@ mod tests {
             .unwrap();
         assert!(finalize().is_err());
         assert!(!store.path_for(&id).try_exists().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn watch_rotation_fixture() -> (
+        PathBuf,
+        crate::station_intent::IntentStore,
+        StationIntentV1,
+        ProducerIdentity,
+    ) {
+        use crate::station_intent::{ArmedProofV1, IntentStore, ProtocolRange};
+        let dir = std::env::temp_dir().join(unique_endpoint_name("watch-converge"));
+        let store = IntentStore::open(&dir, "watch-scope").unwrap();
+        let mut previous = crate::intent_test_support::pending_intent(
+            "store",
+            "session",
+            "addr",
+            store.singleton_hash(),
+        );
+        let (pid, start_time, exe_path) = own_identity();
+        let mut producer = ProducerIdentity {
+            pid,
+            start_time,
+            exe_path,
+            host_id: "host".into(),
+            boot_id: "boot".into(),
+            protocol: ProtocolRange { min: 2, max: 2 },
+        };
+        previous.state = IntentRecoveryState::Live;
+        previous.armed = Some(ArmedProofV1 {
+            armed_at_ms: previous.created_at_ms,
+            daemon_instance_id: "original".into(),
+        });
+        previous.apply_producer_identity(&producer);
+        store.write_atomic(&previous).unwrap();
+        producer.pid += 1;
+        producer.start_time += 1;
+        (dir, store, previous, producer)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_adopts_only_the_exact_successor_already_written_by_a_hook() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        // Force the turn-boundary writer to win before the watch's locked refresh.
+        let hook = finalize_probed_intent(&store, &previous.id(), &producer, None, None).unwrap();
+        assert_eq!(
+            refresh_watch_producer(&store, &previous, &producer).unwrap(),
+            hook
+        );
+        assert_eq!(store.load(&previous.id()).unwrap(), hook);
+
+        let mut unrelated = hook.clone();
+        unrelated.producer.pid += 1;
+        let mut redirected = hook.clone();
+        redirected.producer.credential.path.push("other");
+        let mut rearmed = hook.clone();
+        rearmed.armed.as_mut().unwrap().armed_at_ms += 1;
+        let mut stale = hook.clone();
+        stale.generation = previous.generation;
+        for changed in [unrelated, redirected, rearmed, stale] {
+            store.write_atomic(&changed).unwrap();
+            assert!(refresh_watch_producer(&store, &previous, &producer).is_err());
+            assert_eq!(store.load(&previous.id()).unwrap(), changed);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_rotation_renews_proof_at_both_contended_locks() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        let path = store
+            .root()
+            .join(format!("{}.lock", previous.id().file_name()));
+        let mut holder = None;
+        let mut proofs = 0;
+        let committed = commit_watch_successor(
+            &store,
+            &previous,
+            &producer,
+            tokio::time::Instant::now() + WATCH_SUCCESSOR_GRACE,
+            || {
+                proofs += 1;
+                // Hold the real write lock across three waits at refresh and one at commit.
+                match proofs {
+                    1 | 5 => {
+                        holder = Some(
+                            crate::platform_fs::try_acquire_owner_private_advisory_lock(&path)
+                                .unwrap(),
+                        )
+                    }
+                    4 | 6 => drop(holder.take()),
+                    _ => {}
+                }
+                std::future::ready(Ok(()))
+            },
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proofs, 6);
+        assert_eq!(committed.generation, previous.generation + 1);
+        assert!(same_watch_successor(&previous, &committed, &producer));
+        assert_eq!(store.load(&previous.id()).unwrap(), committed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_rotation_never_reuses_a_contended_proof_or_extends_discovery() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        let path = store
+            .root()
+            .join(format!("{}.lock", previous.id().file_name()));
+        for (budget, expected) in [
+            (Duration::from_millis(10), "deadline expired"),
+            (WATCH_SUCCESSOR_GRACE, "ownership lost"),
+        ] {
+            let mut holder =
+                Some(crate::platform_fs::try_acquire_owner_private_advisory_lock(&path).unwrap());
+            let mut proofs = 0;
+            let error = commit_watch_successor(
+                &store,
+                &previous,
+                &producer,
+                tokio::time::Instant::now() + budget,
+                || {
+                    proofs += 1;
+                    std::future::ready(if proofs == 1 {
+                        Ok(())
+                    } else {
+                        drop(holder.take());
+                        Err(anyhow!("ownership lost"))
+                    })
+                },
+                || Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert_eq!(store.load(&previous.id()).unwrap(), previous);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn watch_rotation_preserves_resume_metadata_before_and_after_refresh() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        let mut member = attended_push_member();
+        member.description = Some("edited".into());
+        member.occupant = "new occupant".into();
+        member.tags = Some("updated".into());
+        member.scope = Some("local".into());
+        member.push_wake_on_cc = !previous.wake_on_cc;
+        let mut original = producer.clone();
+        original.pid = previous.producer.pid;
+        original.start_time = previous.producer.start_time;
+        let edited =
+            finalize_probed_intent(&store, &previous.id(), &original, Some(&member), None).unwrap();
+        assert!(same_watch_binding(&previous, &edited));
+        assert_eq!(edited.producer, previous.producer);
+        let mut proofs = 0;
+        let committed = commit_watch_successor(
+            &store,
+            &previous,
+            &producer,
+            tokio::time::Instant::now() + WATCH_SUCCESSOR_GRACE,
+            || {
+                proofs += 1;
+                if proofs == 2 {
+                    store
+                        .update_locked(&previous.id(), |current| {
+                            current.description = Some("later edit".into());
+                            true
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+                std::future::ready(Ok(()))
+            },
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(committed.description.as_deref(), Some("later edit"));
+        assert_eq!(committed.occupant, edited.occupant);
+        assert_eq!(committed.tags, edited.tags);
+        assert_eq!(committed.scope, edited.scope);
+        assert_eq!(committed.wake_on_cc, edited.wake_on_cc);
+        assert_eq!(committed.generation, edited.generation + 2);
+        assert_eq!(committed, store.load(&previous.id()).unwrap());
+        assert!(same_watch_successor(&previous, &committed, &producer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_rotation_requires_later_process_on_original_machine_boot_and_executable() {
+        let (dir, _store, previous, producer) = watch_rotation_fixture();
+        assert!(newer_watch_process(&previous, &producer));
+        for change in [
+            |p: &mut ProducerIdentity| p.start_time -= 1,
+            |p: &mut ProducerIdentity| p.host_id.push('x'),
+            |p: &mut ProducerIdentity| p.boot_id.push('x'),
+            |p: &mut ProducerIdentity| p.exe_path.push("other"),
+        ] {
+            let mut changed = producer.clone();
+            change(&mut changed);
+            assert!(!newer_watch_process(&previous, &changed));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

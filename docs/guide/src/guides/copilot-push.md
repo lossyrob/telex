@@ -110,10 +110,11 @@ telex --backend <profile> --address <station> copilot watch-bridge
 The installed Copilot skill makes this part of ordinary Windows Desktop push
 setup; users do not need to request it separately. Use the same binary and
 profile/configuration as attach, including `TELEX_HOME`, `TELEX_CONFIG`,
-`TELEX_RUN_DIR` and any database override. The default has no time limit or renewal:
+`TELEX_RUN_DIR`, `TELEX_LIVENESS_WINDOW_SECS` and any database override.
+The default has no time limit or renewal:
 the original process watches the same authorized binding until it changes,
-the producer exits, or the watch is stopped. Only an explicitly limited window
-uses `--for-secs` (1 to 86400 seconds). Wait for `Watching authenticated push bridge
+the watch cannot verify a replacement, or the watch is stopped. Only an explicitly
+limited window uses `--for-secs` (1 to 86400 seconds). Wait for `Watching authenticated push bridge
 PID ...`. This is a monitor for the existing producer, not a second receiver:
 the App tracks the detached task while showing the conversation as idle. An
 attached task (`detach: false`) also retains the session, but can show it as
@@ -133,9 +134,8 @@ is provably gone and the same daemon still owns the binding. Startup verifies
 the matching `Live` record on disk. If it cannot, report the error and check
 the original session, binding and configuration; do not automatically reattach.
 
-Once armed, the watch does not rewrite the intent or switch producers.
-It exits on producer loss, a changed binding or timeout. Every five seconds it checks the original
-member and lease epoch in daemon memory. If the daemon demotes the receiver,
+While the producer runs, the watch checks the original
+member and lease epoch in daemon memory every five seconds. If the daemon demotes the receiver,
 answers that the member is no longer current, has stopped (its pipe or capability
 file is gone), or returns an unexpected response, the watch ends immediately. If
 the daemon cannot confirm the member (a check times out after three seconds, the
@@ -162,6 +162,38 @@ resume the original conversation, verify its binding and live push, and re-arm
 only if you still want it attended.
 
 #### A new bridge PID without an App restart
+
+Keep the original task. When the pinned process exits, an unlimited watch
+keeps its exclusive lock and waits up to 30 seconds for the host to publish
+a replacement. The wait itself does not prove push is available. The watch
+never loads an extension, starts another shell, or attaches or resumes a station.
+A `--for-secs` watch ends on producer exit instead of following a replacement.
+
+The watch authenticates the new pipe peer and requires a later process with
+the same executable, machine, boot, session and still-running bridge host.
+It checks registered `attended_push` coverage, the original daemon and epoch,
+a fresh durable lease and no withdrawal. It checks ownership before and after
+refreshing just the producer identity on the same authorized `Live` intent.
+An unanswered member check during discovery uses the same 30-second grace
+since the last confirmation, but neither a write nor continuation is allowed
+without positive proof. The watch reads `TELEX_LIVENESS_WINDOW_SECS` from its
+own environment. Match the daemon's setting (default 15 seconds). A heartbeat
+at or beyond that age ends the rotation even if the owner and epoch still match.
+
+If a turn hook records the same successor first, the watch still authenticates
+it independently. Brief lock contention allows a bounded retry within the
+original discovery deadline, with fresh ownership and registry checks, not
+another authentication. Same-binding edits to occupant, description, scope,
+tags or CC preferences survive the refresh. A changed producer descriptor
+before the original process exits ends the watch with `binding_changed`;
+the diagnostic names the reason. A fresh watch started after daemon recovery pins the daemon
+and epoch verified at startup, not the historical daemon in the arming record.
+Backend proofs have the separate timeouts above. A changed binding, missing
+proof or failed authentication ends the watch. On success, the original shell
+prints `Continuing authenticated push bridge watch from PID ... to PID ...`.
+The same checks apply on every rotation; no agent turn or new approval is
+needed. An already running 0.3.0 watch does not gain this behavior on upgrade.
+Draining or replacing the daemon is not a bridge rotation.
 
 `producer_exited` (exit 1) ends the watch, not necessarily push delivery.
 A successor can register even after the old watch exits. Neither a live pipe
@@ -467,13 +499,23 @@ read, and stop on explicit detach or lease loss without rearming. This short
 SDK check does not exercise desktop idle retirement.
 
 `--watch-after-reload` exercises a warm attach followed by a host reload on a
-`telex://` address. On SQLite it also unloads the watched producer, waits for
-`producer_exited` before loading its successor in the same SDK session, and
-checks a fresh watch, exclusive ownership, a pushed turn after six idle seconds,
-acknowledgment and detach. The SDK stays open; this does not test desktop idle
-retirement. With `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable
-PostgreSQL database, it also transfers the lease to a second isolated daemon
-and checks that the original watch stops without reclaiming it.
+`telex://` address. It withholds the module until the original watch is waiting,
+loads a successor, rotates again and races another reload with `copilot drain`.
+It checks the same watch PID, exclusive
+lock, daemon and epoch, then a separate pushed turn and acknowledgment after
+six idle seconds. SQLite exercises detach during the next gap. With
+`TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a disposable PostgreSQL database,
+it checks periodic evidence refresh and transfers the lease to a second
+isolated daemon during the gap. The original watch must stop without reclaiming it.
+`--watch-after-restore` first drains and replaces the daemon. The old watch
+must end; a fresh watch on the restored member then runs the rotation cases.
+`--watch-rotation-refusals` checks a descriptor change before process exit, a
+timed watch, no successor, a foreign session, stale lease, supersession and
+session end on SQLite or the configured disposable PostgreSQL database.
+The SDK runs are manual, not CI jobs. CI exercises the Windows rotation helpers
+and the read-only lease and withdrawal proofs on both backends. The SDK tests keep
+the SDK open; they do not measure Desktop idle retirement or explain why the
+host reloaded an extension.
 
 `daemon_host_contained: true` in authenticated status means Windows reports
 that the daemon itself is in a kill-on-close job. When the host unloads, other

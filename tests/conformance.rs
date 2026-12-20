@@ -1127,6 +1127,30 @@ where
     }
 }
 
+async fn watch_binding_proofs(profile: &telex::profiles::BackendProfile) -> anyhow::Result<()> {
+    use telex::profiles::{build, watch_binding_current};
+    let backend = build(profile, None).await?;
+    let address = "watch:receiver";
+    let EpochClaimResult::Claimed(lease) = backend.claim_epoch_lease(address, "owner", 60).await?
+    else {
+        anyhow::bail!("expected a fresh watch lease");
+    };
+    let epoch = lease.lease_epoch;
+    let current = |session, owner, epoch, window| {
+        watch_binding_current(profile, None, session, address, owner, epoch, window)
+    };
+    anyhow::ensure!(current("session", "owner", epoch, 60).await?);
+    anyhow::ensure!(!current("session", "owner", epoch, 0).await?);
+    anyhow::ensure!(!current("session", "other", epoch, 60).await?);
+    anyhow::ensure!(!current("session", "owner", epoch + 1, 60).await?);
+    backend
+        .record_detach_tombstone("session", address, "Detach")
+        .await?;
+    anyhow::ensure!(!current("session", "owner", epoch, 60).await?);
+    anyhow::ensure!(current("other", "owner", epoch, 60).await?);
+    Ok(())
+}
+
 // ----------------------------------------------------------------------------------------
 // SQLite fixture (always runs)
 // ----------------------------------------------------------------------------------------
@@ -1164,6 +1188,16 @@ mod sqlite_fixture {
                 })
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_watch_binding_proofs() {
+        let root = unique_temp_root().with_extension("watch");
+        let path = root.join("watch.db");
+        let profile = telex::profiles::implicit_sqlite(Some(path.to_str().unwrap()));
+        let result = watch_binding_proofs(&profile).await;
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1683,6 +1717,24 @@ mod postgres_fixture {
         assert_eq!(counts.get::<_, i64>(0), 1);
         assert_eq!(counts.get::<_, i64>(1), 1);
         assert_eq!(counts.get::<_, i64>(2), 2, "each message is stored once");
+    }
+
+    #[tokio::test]
+    async fn postgres_watch_binding_proofs() {
+        let Some(cfg) = pg_test_config("watch binding proofs") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_watch_{}", unique_suffix())).unwrap();
+        let profile = serde_json::from_value(serde_json::json!({
+            "kind": "postgres", "url": std::env::var("TELEX_PG_URL").unwrap(),
+            "password_env": std::env::var("TELEX_PG_PASSWORD").ok().filter(|s| !s.is_empty()).map(|_| "TELEX_PG_PASSWORD"),
+            "schema": schema
+        })).unwrap();
+        let result = watch_binding_proofs(&profile).await;
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]
