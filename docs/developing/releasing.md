@@ -178,8 +178,18 @@ the missing-Watcher first hop, successor-selected normal completion, repeat and
 unchanged selected files; only RC3 adds forced-original refusal controls, since
 v0.2.1 `--force` reinstalls. Candidate bytes are release-packaged but served on
 loopback; this is not a public release or already-open/fresh-agent acceptance.
-The draft validator requires both receipts on Windows x64, preserving all prior
-archive/source/native gates.
+The draft validator requires both receipts on Windows x64.
+
+Windows x64 also verifies published v0.3.0 (release 485225426, source
+`5a936921202d2f0cead0ec1510650c7b552d9cf7`) against the tag, GitHub digests,
+sidecar and bundle manifest. Its own updater installs both old members in a
+disposable root. With the old Watcher running and a committed event paused,
+the installed launcher must drain the daemon and select the complete candidate
+in one upgrade. A normal repeat reports `already_current`; the proof repeats
+with `--force` to reverify the archive and require `already_bundled`. Neither
+repeat may change selected files. The old Watcher process, pinned files,
+installation record and operation receipts must survive until explicit cutover.
+Both stable notes generation and draft verification require this receipt.
 
 Build-only archives retain the slash-sanitized branch/ref name. The loopback
 server serves those *identical bytes* under the candidate version's asset name;

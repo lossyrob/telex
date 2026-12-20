@@ -18,13 +18,31 @@ def verify_archive(name, archive, sidecar, proof):
             and candidate["served_alias"] == name, "archive/native proof mismatch")
 
 
-def verify_install_receipt(receipt, target, source_sha, candidate, bundle):
+def verify_install_receipt(receipt, target, source_sha, tag, candidate, bundle):
     # On tagged Windows builds, bundled_install checks the ZIP against the signer receipt.
     installed = receipt["candidate"]
     require(receipt["status"] == "passed" and receipt["source_sha"] == source_sha
             and receipt["target"] == target and installed["sha256"] == candidate["sha256"]
             and installed["sidecar_sha256"] == candidate["sidecar_sha256"]
             and installed["bundle"] == bundle, "same-build bundle/native install receipt mismatch")
+    if target == release_bundle.TARGETS[0]:
+        hop = receipt.get("v030")
+        require(hop and hop["release_id"] == 485225426
+                and hop["source_sha"] == hop["entrypoint_before"]["build_id"]
+                == "5a936921202d2f0cead0ec1510650c7b552d9cf7"
+                and hop["entrypoint_before"]["current_tag"] == "v0.3.0"
+                and hop["pinned_hashes"].get(hop["entrypoint_before"]["current_watcher"])
+                == "24574205fd22ef6364d4294abd7a9cd8e347590621d200dd5ba5bbb45f6d9d22"
+                and hop["upgrade"]["release"]["verified"] and hop["upgrade"]["drain"]["drained"]
+                and hop["upgrade"]["switch"]["switched_to"] == hop["selected_successor"]["current_tag"] == tag
+                and hop["selected_successor"]["build_id"] == source_sha
+                and hop["selected_successor"]["current_watcher"]
+                and hop["repeat"]["status"] == "already_current"
+                and hop["forced_repeat"]["status"] == "already_bundled"
+                and hop["forced_repeat"]["release"]["verified"] and not hop["forced_repeat"]["runtime_changed"]
+                and hop["preserved_operation_and_receipts"]["receipts"]
+                and hop["installation_record_cutover_required"],
+                "missing or inconsistent public v0.3.0 bundled upgrade proof")
 
 
 def windows_contents(archive, target):
@@ -61,7 +79,7 @@ def render(args, root):
         verify_archive(path.name, archive, path.with_suffix(".zip.sha256").read_bytes(), proof)
         bundle = release_bundle.verify(windows_contents(archive, target), target, args.source_sha)
         installed = json.loads((directory / "bundled-install-proof.json").read_text(encoding="utf-8-sig"))
-        verify_install_receipt(installed, target, args.source_sha, proof["candidate"], bundle)
+        verify_install_receipt(installed, target, args.source_sha, args.tag, proof["candidate"], bundle)
         for member in bundle["members"]:
             lines.append(f"| `{target}` | `{member['name']}` | `{member['sha256']}` |")
     lines.extend([

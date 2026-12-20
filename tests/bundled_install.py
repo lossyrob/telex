@@ -1,4 +1,4 @@
-"""Native same-build bundle installation and genuine public first-hop evidence."""
+"""Native same-build bundle installation and genuine public upgrade evidence."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ import urllib.request
 import zipfile
 
 import release_bundle
+import release_notes
 from release_candidate import (
     CandidateServer, ROOT, create_fixture_root, digest, read_fixture_identity, require, unpack_binary,
 )
@@ -28,6 +29,9 @@ PUBLIC_BASELINES = (
     {"key": "v021", "label": "v0.2.1", "tag": "v0.2.1", "sha": "212b76a4c586101bdc2a53264e2a4c3e2326671a",
      "release_id": 400301560, "prerelease": False, "force_controls": False},
 )
+V030 = {"key": "v030", "label": "v0.3.0", "tag": "v0.3.0",
+        "sha": "5a936921202d2f0cead0ec1510650c7b552d9cf7", "release_id": 485225426,
+        "prerelease": False}
 
 
 def unpack(archive, target, source_sha, directory):
@@ -90,23 +94,7 @@ def verify_installed(fixture, binary, env, bundle):
     return current, watcher
 
 
-def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted):
-    env = fixture.environment("fresh-bundle")
-    if os.name != "nt":
-        # Management rejects writable ancestors and needs room for its 64-byte socket key.
-        env["HOME"] = env["USERPROFILE"] = str(fixture.root)
-    env.update(TELEX_VERSION=args.tag, TELEX_UPGRADE_API_BASE=server.url,
-               TELEX_UPGRADE_DOWNLOAD_BASE=server.url)
-    command = ([fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", ROOT / "install.ps1"]
-               if os.name == "nt" else ["sh", ROOT / "install.sh"])
-    fixture.cli.run(command, env)
-    root = Path(env["TELEX_INSTALL_ROOT"])
-    entrypoint = root / "bin" / candidate.name
-    installed, watcher = verify_installed(fixture, entrypoint, env, bundle)
-    require(digest(entrypoint.read_bytes()) == digest(installed.read_bytes()),
-            "fresh launcher differs from verified installed CLI")
-    report["proofs"].append({"scenario": "fresh-bundle-install",
-                             "selected": selected(fixture, entrypoint, env)})
+def start_pinned(fixture, installed, watcher, env, report, admitted):
     fixture.telex(installed, env, "init")
     require(read_fixture_identity(Path(env["TELEX_RUN_DIR"])) is None,
             "isolated bundle fixture already has a daemon publication")
@@ -130,19 +118,45 @@ def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted)
     if os.name != "nt":
         guard = watcher.with_name("watcher_process_guard")
         pinned[str(guard)] = digest(guard.read_bytes())
-    # Different local labels exercise immutable promotion without publishing a tag.
-    for tag in ("bundle-next", "bundle-current"):
-        fixture.telex(candidate, env, "upgrade", "--from", candidate.parent,
-                      "--version", tag, "--skip-drain")
+    return host, pinned, evidence
+
+
+def verify_pinned(fixture, host, watcher, env, pinned, evidence):
     require(host.poll() is None, "file installation stopped the pinned Watcher")
     require(all(digest(Path(path).read_bytes()) == value for path, value in pinned.items()),
             "file installation changed a pinned file or record")
     require(fixture.evidence(watcher, env) == evidence, "installation changed operation/receipt evidence")
+    companion = Path(env["TELEX_HOME"]) / "watcher" / "installation.ps1"
     stale = fixture.cli.run(
         [fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", companion, "-Action", "verify"],
         env, expected=1)
     require("exact selected versioned binary" in stale.stderr,
             "changed selector did not produce the explicit record cutover signal")
+
+
+def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted):
+    env = fixture.environment("fresh-bundle")
+    if os.name != "nt":
+        # Management rejects writable ancestors and needs room for its 64-byte socket key.
+        env["HOME"] = env["USERPROFILE"] = str(fixture.root)
+    env.update(TELEX_VERSION=args.tag, TELEX_UPGRADE_API_BASE=server.url,
+               TELEX_UPGRADE_DOWNLOAD_BASE=server.url)
+    command = ([fixture.pwsh, "-NoProfile", "-NonInteractive", "-File", ROOT / "install.ps1"]
+               if os.name == "nt" else ["sh", ROOT / "install.sh"])
+    fixture.cli.run(command, env)
+    root = Path(env["TELEX_INSTALL_ROOT"])
+    entrypoint = root / "bin" / candidate.name
+    installed, watcher = verify_installed(fixture, entrypoint, env, bundle)
+    require(digest(entrypoint.read_bytes()) == digest(installed.read_bytes()),
+            "fresh launcher differs from verified installed CLI")
+    report["proofs"].append({"scenario": "fresh-bundle-install",
+                             "selected": selected(fixture, entrypoint, env)})
+    host, pinned, evidence = start_pinned(fixture, installed, watcher, env, report, admitted)
+    # Different local labels exercise immutable promotion without publishing a tag.
+    for tag in ("bundle-next", "bundle-current"):
+        fixture.telex(candidate, env, "upgrade", "--from", candidate.parent,
+                      "--version", tag, "--skip-drain")
+    verify_pinned(fixture, host, watcher, env, pinned, evidence)
     report["proofs"].append({
         "scenario": "bundled-upgrade-pinned-runtime", "watcher_pid": host.pid,
         "pinned_hashes": pinned, "preserved_operation_and_receipts": evidence,
@@ -188,8 +202,8 @@ def public_download(url, metadata=False):
         return response.read()
 
 
-def public_first_hop(fixture, args, candidate, bundle, server, report, baseline):
-    key, label, tag, sha = baseline["key"], baseline["label"], baseline["tag"], baseline["sha"]
+def public_archive(fixture, args, baseline):
+    label, tag, sha = baseline["label"], baseline["tag"], baseline["sha"]
     require(args.tag != tag, f"{label} first-hop proof needs a successor package version")
     release = json.loads(public_download(
         f"https://api.github.com/repos/lossyrob/telex/releases/tags/{tag}", metadata=True))
@@ -207,7 +221,8 @@ def public_first_hop(fixture, args, candidate, bundle, server, report, baseline)
             f"https://api.github.com/repos/lossyrob/telex/git/tags/{obj['sha']}",
             metadata=True))["object"]
     require(obj["type"] == "commit" and obj["sha"] == sha, f"public {label} source identity changed")
-    require(release["id"] == baseline["release_id"] and release["prerelease"] is baseline["prerelease"]
+    require(release["id"] == baseline["release_id"] and release["tag_name"] == tag
+            and release["prerelease"] is baseline["prerelease"]
             and not release["draft"], f"public {label} release identity changed")
     name = f"telex-{tag}-{args.target}.zip"
     assets = {asset["name"]: asset for asset in release["assets"]}
@@ -219,6 +234,16 @@ def public_first_hop(fixture, args, candidate, bundle, server, report, baseline)
             f"GitHub {label} payload digest mismatch")
     downloaded = fixture.root / name
     downloaded.write_bytes(archive)
+    return downloaded, {
+        "release_url": release["html_url"], "release_id": baseline["release_id"], "source_sha": sha,
+        "annotated_tag_objects": tag_objects,
+        "archive_sha256": digest(archive), "sidecar_sha256": digest(sidecar),
+    }
+
+
+def public_first_hop(fixture, args, candidate, bundle, server, report, baseline):
+    key, label, tag, sha = baseline["key"], baseline["label"], baseline["tag"], baseline["sha"]
+    downloaded, provenance = public_archive(fixture, args, baseline)
     old = unpack_binary(downloaded, fixture.root / f"public-{key}", True)
     env = fixture.environment(f"{key}-first-hop")
     fixture.telex(old, env, "upgrade", "--from", old, "--version", tag, "--skip-drain")
@@ -269,9 +294,7 @@ def public_first_hop(fixture, args, candidate, bundle, server, report, baseline)
                  "companion_sha256": digest(record.with_name("installation.ps1").read_bytes()),
                  "verified": True, "preflight": True}
     report[key] = {
-        "release_url": release["html_url"], "release_id": baseline["release_id"], "source_sha": sha,
-        "annotated_tag_objects": tag_objects,
-        "archive_sha256": digest(archive), "sidecar_sha256": digest(sidecar),
+        **provenance,
         "fixture_bindings": {key: env[key] for key in ("TELEX_HOME", "TELEX_DB", "TELEX_INSTALL_ROOT", "LOCALAPPDATA")},
         "mirror": server.url, "entrypoint_before": before, "selected_successor": successor,
         "first_hop": {"result": first, "watcher_absent": True},
@@ -281,6 +304,55 @@ def public_first_hop(fixture, args, candidate, bundle, server, report, baseline)
         "same_root_bootstrap": bootstrap,
         "qualification": f"Genuine public {label}; exact-source release-packaged candidate served on loopback. "
                          "Two invocations, not one-command or real-agent uptake proof.",
+    }
+
+
+def public_bundled_upgrade(fixture, args, bundle, server, report, admitted):
+    archive, provenance = public_archive(fixture, args, V030)
+    require(provenance["archive_sha256"] == "8840fdd775a2704e97ebc08817094d5f0161863ada2c4f86e1c83501d4184ce0",
+            "published v0.3.0 Windows x64 archive changed")
+    contents = release_notes.windows_contents(archive.read_bytes(), args.target)
+    previous = release_bundle.verify(contents, args.target, V030["sha"])
+    old = unpack_binary(archive, fixture.root / "public-v030", True)
+    env = fixture.environment("v030-bundled")
+    # Install both published members with the published updater, not the candidate installer.
+    with CandidateServer(archive, V030["tag"], args.target) as baseline:
+        env.update(TELEX_UPGRADE_API_BASE=baseline.url, TELEX_UPGRADE_DOWNLOAD_BASE=baseline.url)
+        fixture.telex(old, env, "upgrade", "--skip-drain")
+    del env["TELEX_LAUNCHER_ACTIVE"]
+    env.update(TELEX_UPGRADE_API_BASE=server.url, TELEX_UPGRADE_DOWNLOAD_BASE=server.url)
+    root = Path(env["TELEX_INSTALL_ROOT"])
+    entrypoint = root / "bin" / "telex.exe"
+    installed, watcher = verify_installed(fixture, entrypoint, env, previous)
+    before = selected(fixture, entrypoint, env)
+    require(before["current_tag"] == V030["tag"] and before["build_id"] == V030["sha"]
+            and os.path.samefile(before["current_exe"], installed), "wrong published v0.3.0 launcher")
+    host, pinned, evidence = start_pinned(fixture, installed, watcher, env, report, admitted)
+    upgrade = json.loads(fixture.telex(entrypoint, env, *server.upgrade_args).stdout)
+    require(upgrade["release"]["verified"] and upgrade["switch"]["switched_to"] == args.tag
+            and upgrade["drain"]["drained"], "v0.3.0 did not verify, drain and switch in one invocation")
+    successor, _ = verify_installed(fixture, entrypoint, env, bundle)
+    after = selected(fixture, entrypoint, env)
+    require(after["current_tag"] == args.tag and after["build_id"] == args.source_sha
+            and os.path.samefile(after["current_exe"], successor), "wrong bundled successor")
+    unchanged = snapshot(root)
+    manifest = successor.with_name("manifest.json")
+    completed = manifest.read_bytes()
+    repeat = json.loads(fixture.telex(entrypoint, env, *server.upgrade_args).stdout)
+    require(repeat["status"] == "already_current" and snapshot(root) == unchanged
+            and manifest.read_bytes() == completed, "ordinary repeat changed the selected bundle")
+    forced = json.loads(fixture.telex(entrypoint, env, *server.upgrade_args, "--force").stdout)
+    require(forced["status"] == "already_bundled" and forced["release"]["verified"] and not forced["runtime_changed"]
+            and snapshot(root) == unchanged and manifest.read_bytes() == completed,
+            "forced repeat changed the selected bundle")
+    verify_installed(fixture, entrypoint, env, bundle)
+    verify_pinned(fixture, host, watcher, env, pinned, evidence)
+    fixture.stop(host, watcher, env)
+    report["v030"] = {
+        **provenance, "entrypoint_before": before, "selected_successor": after,
+        "upgrade": upgrade, "repeat": repeat, "forced_repeat": forced,
+        "selected_files": unchanged, "watcher_pid": host.pid, "pinned_hashes": pinned,
+        "preserved_operation_and_receipts": evidence, "installation_record_cutover_required": True,
     }
 
 
@@ -316,6 +388,7 @@ def main():
             if args.target == release_bundle.TARGETS[0]:
                 for baseline in PUBLIC_BASELINES:
                     public_first_hop(fixture, args, candidate, bundle, server, report, baseline)
+                public_bundled_upgrade(fixture, args, bundle, server, report, admitted)
             report["requests"] = server.requests
         report["status"] = "passed"
     except Exception as error:

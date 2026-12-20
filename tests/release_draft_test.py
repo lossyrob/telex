@@ -154,6 +154,21 @@ class DraftTests(unittest.TestCase):
             "proofs": [{"scenario": value} for value in (
                 "fresh-bundle-install", "legacy-completion", "bundled-upgrade-pinned-runtime",
                 "bundle-retention-and-rollback")],
+            "v030": {
+                "release_id": 485225426, "source_sha": "5a936921202d2f0cead0ec1510650c7b552d9cf7",
+                "entrypoint_before": {"build_id": "5a936921202d2f0cead0ec1510650c7b552d9cf7",
+                                      "current_tag": "v0.3.0", "current_watcher": "old-watcher"},
+                "pinned_hashes": {"old-watcher": "24574205fd22ef6364d4294abd7a9cd8e347590621d200dd5ba5bbb45f6d9d22"},
+                "upgrade": {"release": {"verified": True}, "drain": {"drained": True},
+                            "switch": {"switched_to": self.args.tag}},
+                "selected_successor": {"current_tag": self.args.tag, "build_id": self.args.source_sha,
+                                       "current_watcher": "new-watcher"},
+                "repeat": {"status": "already_current"},
+                "forced_repeat": {"status": "already_bundled", "release": {"verified": True},
+                                  "runtime_changed": False},
+                "preserved_operation_and_receipts": {"receipts": [{"id": 1}]},
+                "installation_record_cutover_required": True,
+            },
             **{key: {"source_sha": source,
                     "first_hop": {"watcher_absent": True},
                     "forced_old_same_tag": {"status": "already_current"},
@@ -237,6 +252,22 @@ class DraftTests(unittest.TestCase):
                 (self.root / "docs/releases" / (tag + ".md")).unlink()
                 with self.assertRaisesRegex(RuntimeError, "missing curated release notes"):
                     draft.release_notes.render(self.args, self.root)
+
+    def test_public_bundled_upgrade_requires_one_hop_repeats_and_pinned_watcher(self):
+        path = self.args.evidence / f"release-evidence-{draft.TARGETS[0]}" / "bundled-install-proof.json"
+        original = draft.load(path)
+        for key, value in (("source_sha", "f" * 40), ("pinned_hashes", {}),
+                           ("repeat", {"status": "bundle_completed"}),
+                           ("forced_repeat", {"status": "already_current"}),
+                           ("installation_record_cutover_required", False)):
+            with self.subTest(key=key):
+                self.json(path, {**original, "v030": {**original["v030"], key: value}})
+                with self.assertRaisesRegex(RuntimeError, "public v0.3.0 bundled upgrade"):
+                    draft.release_notes.render(self.args, self.root)
+        del original["v030"]
+        self.json(path, original)
+        with self.assertRaisesRegex(RuntimeError, "public v0.3.0 bundled upgrade"):
+            draft.local_manifest(self.args, "b" * 40)
 
     def test_notes_refuse_missing_or_mislabelled_windows_archives(self):
         target = draft.TARGETS[1]

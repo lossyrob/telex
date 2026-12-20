@@ -150,7 +150,7 @@ def local_manifest(args, tree):
         binary = contents["telex.exe" if extension == "zip" else "telex"]
         watcher_hash = sha(contents["telex-watcher.exe" if extension == "zip" else "telex-watcher"])
         bundled = evidence(directory / "bundled-install-proof.json")
-        release_notes.verify_install_receipt(bundled, target, args.source_sha, proof["candidate"], bundle)
+        release_notes.verify_install_receipt(bundled, target, args.source_sha, args.tag, proof["candidate"], bundle)
         clean_proof(bundled)
         require({"fresh-bundle-install", "legacy-completion", "bundled-upgrade-pinned-runtime",
                  "bundle-retention-and-rollback"} <= {row["scenario"] for row in bundled["proofs"]},
