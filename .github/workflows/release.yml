@@ -402,7 +402,7 @@ jobs:
             --report evidence/release-proof.json
           if ($LASTEXITCODE -ne 0) { throw "native release proof failed" }
 
-      - name: Prove native bundled installation and public RC3/v0.2.1 first hops
+      - name: Prove native installation, RC3/v0.2.1 first hops and bundled v0.3.0 upgrade
         shell: pwsh
         env:
           TELEX_PROOF_GITHUB_TOKEN: ${{ github.token }}
