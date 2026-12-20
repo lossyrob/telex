@@ -754,7 +754,6 @@ impl SqliteBackend {
         Ok(conn)
     }
 
-    #[cfg(windows)]
     pub(crate) async fn watch_binding_current(
         &self,
         session: String,

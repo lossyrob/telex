@@ -110,7 +110,8 @@ telex --backend <profile> --address <station> copilot watch-bridge
 The installed Copilot skill makes this part of ordinary Windows Desktop push
 setup; users do not need to request it separately. Use the same binary and
 profile/configuration as attach, including `TELEX_HOME`, `TELEX_CONFIG`,
-`TELEX_RUN_DIR` and any database override. The default has no time limit or renewal:
+`TELEX_RUN_DIR`, `TELEX_LIVENESS_WINDOW_SECS` and any database override.
+The default has no time limit or renewal:
 the original process watches the same authorized binding until it changes,
 the watch cannot verify a replacement, or the watch is stopped. Only an explicitly
 limited window uses `--for-secs` (1 to 86400 seconds). Wait for `Watching authenticated push bridge
@@ -173,8 +174,19 @@ the same executable, machine, boot, session and still-running bridge host.
 It checks registered `attended_push` coverage, the original daemon and epoch,
 a fresh durable lease and no withdrawal. It checks ownership before and after
 refreshing just the producer identity on the same authorized `Live` intent.
+An unanswered member check during discovery uses the same 30-second grace
+since the last confirmation, but neither a write nor continuation is allowed
+without positive proof. The watch reads `TELEX_LIVENESS_WINDOW_SECS` from its
+own environment. Match the daemon's setting (default 15 seconds). A heartbeat
+at or beyond that age ends the rotation even if the owner and epoch still match.
+
 If a turn hook records the same successor first, the watch still authenticates
-it independently. A fresh watch started after daemon recovery pins the daemon
+it independently. Brief lock contention allows a bounded retry within the
+original discovery deadline, with fresh ownership and registry checks, not
+another authentication. Same-binding edits to occupant, description, scope,
+tags or CC preferences survive the refresh. A changed producer descriptor
+before the original process exits ends the watch with `binding_changed`;
+the diagnostic names the reason. A fresh watch started after daemon recovery pins the daemon
 and epoch verified at startup, not the historical daemon in the arming record.
 Backend proofs have the separate timeouts above. A changed binding, missing
 proof or failed authentication ends the watch. On success, the original shell
@@ -497,8 +509,11 @@ it checks periodic evidence refresh and transfers the lease to a second
 isolated daemon during the gap. The original watch must stop without reclaiming it.
 `--watch-after-restore` first drains and replaces the daemon. The old watch
 must end; a fresh watch on the restored member then runs the rotation cases.
-`--watch-rotation-refusals` uses SQLite to check a timed watch, no successor,
-a foreign session, stale lease, supersession and session end. These tests keep
+`--watch-rotation-refusals` checks a descriptor change before process exit, a
+timed watch, no successor, a foreign session, stale lease, supersession and
+session end on SQLite or the configured disposable PostgreSQL database.
+The SDK runs are manual, not CI jobs. CI exercises the Windows rotation helpers
+and the read-only lease and withdrawal proofs on both backends. The SDK tests keep
 the SDK open; they do not measure Desktop idle retirement or explain why the
 host reloaded an extension.
 

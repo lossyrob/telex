@@ -1247,7 +1247,6 @@ impl PgBackend {
         Ok(row.is_some())
     }
 
-    #[cfg(windows)]
     pub(crate) async fn watch_binding_current(
         profile: &crate::profiles::BackendProfile,
         session: &str,

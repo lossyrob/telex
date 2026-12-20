@@ -114,7 +114,7 @@ let bound = false;
 try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
-  if (reloadWatch && !refuseRotation && process.env.TELEX_PG_URL) {
+  if (reloadWatch && process.env.TELEX_PG_URL) {
     assert(process.env.TELEX_PG_PASSWORD, "Set TELEX_PG_PASSWORD for the disposable PostgreSQL fixture");
     env.TELEX_PG_PASSWORD = process.env.TELEX_PG_PASSWORD;
     cmd("backend", "add", backend, "--postgres", process.env.TELEX_PG_URL,
@@ -232,6 +232,12 @@ try {
             return successor;
           };
           if (refuseRotation) {
+            const manifest = join(intentRoot, files[0]);
+            const replaceIntent = async record => {
+              record.generation++;
+              await writeFile(`${manifest}.replacement`, JSON.stringify(record));
+              await rename(`${manifest}.replacement`, manifest);
+            };
             const expectExit = async (guard, oldPid, reason) => {
               await assert.rejects(guard.stopped, error => {
                 assert.equal(error.code, 1);
@@ -249,6 +255,17 @@ try {
               });
               assert.equal((await intent()).producer.pid, oldPid);
             };
+            // A changed descriptor is not proof of exit, even when the generation advances.
+            const early = await startWatch(args);
+            const changed = await intent();
+            changed.producer.pid = process.pid;
+            await replaceIntent(changed);
+            assert.equal(JSON.parse(await early.stopped).outcome, "binding_changed");
+            assert.match(early.diagnostics, /descriptor changed before the original process exited/);
+            assert.doesNotMatch(early.diagnostics, /Waiting up to|Continuing authenticated/);
+            process.kill(secondPid, 0);
+            telex("copilot", "drain", "--session", sessionId);
+            assert.equal((await intent()).producer.pid, secondPid);
             const limited = await startWatch([...args, "--for-secs", "20"]);
             let currentPid = await reload(secondPid);
             await expectExit(limited, secondPid);
@@ -272,13 +289,11 @@ try {
             await expectExit(stale, currentPid, /lease expired/);
             const superseded = await startWatch(args);
             await unload(superseded, newer);
-            const manifest = join(intentRoot, files[0]);
             const replaced = await intent();
-            replaced.generation++;
             replaced.armed.armed_at_ms++;
-            await writeFile(`${manifest}.replacement`, JSON.stringify(replaced));
-            await rename(`${manifest}.replacement`, manifest);
+            await replaceIntent(replaced);
             assert.equal(JSON.parse(await superseded.stopped).outcome, "binding_changed");
+            assert.match(superseded.diagnostics, /live binding changed or was revoked/);
             assert.doesNotMatch(superseded.diagnostics, /Continuing authenticated/);
             assert.deepEqual((await intent()).armed, replaced.armed);
             await rename(join(root, "parked-extension"), extension);
@@ -289,8 +304,9 @@ try {
               { env, cwd: work, encoding: "utf8", input: '{"reason":"user_exit"}', timeout: 20000 }));
             assert.equal(ended.session_end, true);
             assert.equal(JSON.parse(await ending.stopped).outcome, "binding_changed");
+            assert.match(ending.diagnostics, /binding was withdrawn|live binding changed or was revoked/);
             assert.doesNotMatch(ending.diagnostics, /Continuing authenticated/);
-            console.log("Verified limited exit, bounded absence, foreign session, expired lease, supersession and session end during rotation");
+            console.log("Verified pre-exit descriptor change, limited exit, bounded absence, foreign session, expired lease, supersession and session end during rotation");
             continue;
           }
           const watch = await startWatch(args, 155000);

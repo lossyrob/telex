@@ -270,7 +270,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
    **Complete Windows Desktop push setup:** once you have verified the live
    binding, launch exactly one bridge watch using **this recipient's PowerShell
    tool**, `mode: "async"`, `detach: true`, subject to normal host approval.
-   Use the same binary, backend, `TELEX_HOME`, `TELEX_CONFIG`, and any run
+   Use the same binary, backend, `TELEX_HOME`, `TELEX_CONFIG`, `TELEX_LIVENESS_WINDOW_SECS`, and any run
    directory or database overrides as attach (omit `--backend` for implicit
    SQLite). If this binding already has a running watch, keep its
    shell handle; do not repeat attach or launch another.
@@ -293,7 +293,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    If the host replaces the bridge, **keep the original shell**. The unlimited
    watch waits up to 30 seconds for a new registration, authenticates it and
    refreshes the `Live` producer record only for the same host, session, daemon
-   and live lease epoch. `Continuing authenticated push bridge watch ...`
+   and live lease epoch. Same-binding address edits are preserved. A stale
+   heartbeat ends rotation; match the daemon's liveness window (default 15 seconds).
+   `Continuing authenticated push bridge watch ...`
    confirms the handoff. No new task, approval, reload or turn is needed.
    A timed watch ends on producer exit; never extend it.
    If the binding changes or the task is denied, stopped or fails to arm,

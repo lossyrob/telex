@@ -1031,17 +1031,19 @@ async fn finalize_intent(
     finalize_probed_intent(&store, &id, &identity, member, None).map(|_| ())
 }
 
-// Daemon evidence and the CC watermark can move without changing authorization.
-fn same_intent_authorization(a: &StationIntentV1, b: &StationIntentV1) -> bool {
-    a.generation == b.generation
-        && a.created_at_ms == b.created_at_ms
+// A resume can edit address metadata without changing the armed binding.
+fn same_intent_binding(a: &StationIntentV1, b: &StationIntentV1) -> bool {
+    a.created_at_ms == b.created_at_ms
         && a.store_key == b.store_key
         && a.session_id == b.session_id
         && a.address == b.address
         && a.state == b.state
         && a.handler == b.handler
         && a.armed == b.armed
-        && a.producer == b.producer
+}
+
+fn same_intent_authorization(a: &StationIntentV1, b: &StationIntentV1) -> bool {
+    a.generation == b.generation && a.producer == b.producer && same_intent_binding(a, b)
 }
 
 fn finalize_probed_intent(
@@ -1979,14 +1981,40 @@ where
 }
 
 #[cfg(windows)]
+async fn watch_member_check(member: &MemberStatus) -> Result<MemberCheck> {
+    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member)).await {
+        Ok(check) => check,
+        Err(_) => Ok(MemberCheck::Unconfirmed(anyhow!(
+            "timed out after {}s",
+            WATCH_MEMBER_CHECK_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+#[cfg(windows)]
+struct WatchMember<'a> {
+    original: &'a MemberStatus,
+    confirmed_at: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl WatchMember<'_> {
+    async fn still_current(&mut self) -> Result<bool> {
+        member_check_verdict(
+            watch_member_check(self.original).await?,
+            std::time::Instant::now(),
+            &mut self.confirmed_at,
+            WATCH_MEMBER_UNCONFIRMED_GRACE,
+        )
+    }
+}
+
+#[cfg(windows)]
 async fn original_watch_member_current(member: &MemberStatus) -> Result<bool> {
-    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member))
-        .await
-        .context("timed out confirming the original push lease before watch readiness")??
-    {
+    match watch_member_check(member).await? {
         MemberCheck::Answered(current) => Ok(current),
         MemberCheck::Unconfirmed(error) => {
-            Err(error.context("cannot confirm the original push lease before watch readiness"))
+            Err(error.context("cannot confirm the original push lease"))
         }
     }
 }
@@ -2060,7 +2088,7 @@ fn verify_watch_registry(
     let (registered, credential) = registered_producer_identity(registry)?;
     anyhow::ensure!(
         &registered == producer && credential == secret,
-        "the authenticated bridge registry changed before watch readiness"
+        "the authenticated bridge registry changed"
     );
     Ok(())
 }
@@ -2070,15 +2098,12 @@ const WATCH_SUCCESSOR_GRACE: Duration = Duration::from_secs(30);
 
 #[cfg(windows)]
 fn same_watch_binding(previous: &StationIntentV1, current: &StationIntentV1) -> bool {
-    let mut expected = previous.clone();
-    expected.generation = current.generation;
-    expected.updated_at_ms = current.updated_at_ms;
-    expected.evidence = current.evidence.clone();
-    expected.cc_watermark_ms = current.cc_watermark_ms;
-    expected.producer = current.producer.clone();
     current.state == crate::daemon_ipc::IntentRecoveryState::Live
         && current.generation >= previous.generation
-        && expected == *current
+        && current.delivery_mode == previous.delivery_mode
+        && current.singleton_hash == previous.singleton_hash
+        && current.daemon_compat == previous.daemon_compat
+        && same_intent_binding(previous, current)
 }
 
 #[cfg(windows)]
@@ -2109,9 +2134,7 @@ fn refresh_watch_producer(
                 converged = Some(current.clone());
                 return false;
             }
-            if !same_intent_authorization(previous, current)
-                || !same_watch_binding(previous, current)
-            {
+            if current.producer != previous.producer || !same_watch_binding(previous, current) {
                 return false;
             }
             current.apply_producer_identity(producer);
@@ -2123,6 +2146,84 @@ fn refresh_watch_producer(
         .context("push binding changed during rotation")
 }
 
+/// Never wait holding a proof. A busy writer invalidates only the current
+/// proof, not the authenticated process handle or a completed descriptor write.
+#[cfg(windows)]
+async fn commit_watch_successor<F>(
+    store: &crate::station_intent::IntentStore,
+    previous: &StationIntentV1,
+    producer: &ProducerIdentity,
+    deadline: tokio::time::Instant,
+    mut prove_ownership: impl FnMut() -> F,
+    verify: impl Fn() -> Result<()>,
+) -> Result<StationIntentV1>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    use crate::station_intent::IntentError;
+    use tokio::time::{sleep_until, timeout_at, Instant};
+    let mut refreshed_generation = None;
+    let mut retries = 0;
+    loop {
+        if retries == 0 {
+            prove_ownership().await?;
+        } else {
+            anyhow::ensure!(Instant::now() < deadline, "rotation lock deadline expired");
+            timeout_at(deadline, prove_ownership())
+                .await
+                .context("rotation lock deadline expired while renewing ownership proof")??;
+        }
+        let verify_current = || -> Result<()> {
+            verify()?;
+            anyhow::ensure!(
+                retries == 0 || Instant::now() < deadline,
+                "rotation lock deadline expired"
+            );
+            Ok(())
+        };
+        let result = if let Some(generation) = refreshed_generation {
+            store
+                .with_live_intent(&previous.id(), IntentLockMode::AfterProof, |current| {
+                    anyhow::ensure!(
+                        current.generation >= generation
+                            && same_watch_successor(previous, current, producer),
+                        "push binding changed during rotation"
+                    );
+                    verify_current()?;
+                    eprintln!(
+                        "Continuing authenticated push bridge watch from PID {} to PID {} for {}",
+                        previous.producer.pid, producer.pid, previous.address
+                    );
+                    Ok(current.clone())
+                })
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result.context("push recovery changed during rotation")?)
+        } else {
+            verify_current()?;
+            match refresh_watch_producer(store, previous, producer) {
+                Ok(live) => {
+                    refreshed_generation = Some(live.generation);
+                    continue;
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Err(error)
+                if retries < 5
+                    && matches!(
+                        error.downcast_ref::<IntentError>(),
+                        Some(IntentError::ContendedAfterProof(_))
+                    ) =>
+            {
+                retries += 1;
+                sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Only an absent registry or the exited PID is a discovery gap. A new
 /// registration gets one proof attempt, never a reload, resume or new watch.
 #[cfg(windows)]
@@ -2131,11 +2232,12 @@ async fn follow_watch_successor(
     profile: &crate::profiles::BackendProfile,
     store: &crate::station_intent::IntentStore,
     previous: &StationIntentV1,
-    member: &MemberStatus,
+    membership: &mut WatchMember<'_>,
     host: &crate::session_watch::ProcessExitWatch,
     timeout: Duration,
 ) -> Result<Option<(StationIntentV1, crate::session_watch::ProcessExitWatch)>> {
     use std::time::Instant;
+    let member = membership.original;
     let session = &member.session_id;
     let id = previous.id();
     let db_override = ctx.cfg.db_override.as_deref();
@@ -2171,13 +2273,18 @@ async fn follow_watch_successor(
                 || Ok(false),
             )
             .await?;
+            eprintln!("Bridge watch ended during rotation: binding was withdrawn");
             return Ok(None);
         };
         if !same_watch_binding(previous, &current) {
+            eprintln!("Bridge watch ended during rotation: live binding changed or was revoked");
             return Ok(None);
         }
         if Instant::now() >= check_at {
-            if !original_watch_member_current(member).await? {
+            if !membership.still_current().await? {
+                eprintln!(
+                    "Bridge watch ended during rotation: original push member is no longer current"
+                );
                 return Ok(None);
             }
             check_at = Instant::now() + Duration::from_secs(5);
@@ -2192,6 +2299,7 @@ async fn follow_watch_successor(
             }
         }
         if current.producer != previous.producer {
+            eprintln!("Bridge watch ended during rotation: producer changed without a matching registration");
             return Ok(None);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2201,9 +2309,12 @@ async fn follow_watch_successor(
         "bridge host changed"
     );
     let (producer, secret) = registered_producer_identity(registry)?;
-    if !same_intent_authorization(previous, &observed)
+    if observed.producer != previous.producer
         && !same_watch_successor(previous, &observed, &producer)
     {
+        eprintln!(
+            "Bridge watch ended during rotation: recorded producer does not match the replacement"
+        );
         return Ok(None);
     }
     // The pinned process handle already signalled exit. A restored Live
@@ -2245,7 +2356,10 @@ async fn follow_watch_successor(
             crate::profiles::watch_binding_current(
                 profile,
                 db_override,
-                member,
+                session,
+                &member.address,
+                &member.owner_instance_id,
+                member.lease_epoch,
                 ctx.cfg.liveness_window_secs,
             ),
         )
@@ -2258,31 +2372,15 @@ async fn follow_watch_successor(
         Ok::<_, anyhow::Error>(())
     };
 
-    // Fence both sides of the descriptor-only refresh. Do not replay address
-    // metadata from the startup snapshot or wait on a lock after a proof.
-    prove_ownership().await?;
-    verify()?;
-    let live = refresh_watch_producer(store, previous, &producer)?;
-    prove_ownership().await?;
-    let committed = store
-        .with_live_intent(
-            &id,
-            IntentLockMode::AfterProof,
-            |current| -> Result<StationIntentV1> {
-                anyhow::ensure!(
-                    current.generation >= live.generation
-                        && same_watch_successor(previous, current, &producer),
-                    "push binding changed during rotation"
-                );
-                verify()?;
-                eprintln!(
-                    "Continuing authenticated push bridge watch from PID {} to PID {} for {}",
-                    previous.producer.pid, producer.pid, member.address
-                );
-                Ok(current.clone())
-            },
-        )?
-        .context("push recovery changed during rotation")??;
+    let committed = commit_watch_successor(
+        store,
+        previous,
+        &producer,
+        deadline.into(),
+        prove_ownership,
+        verify,
+    )
+    .await?;
     Ok(Some((committed, watch)))
 }
 
@@ -2419,8 +2517,11 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
 
     let deadline = window.map(|duration| Instant::now() + duration);
     let mut armed = initial;
-    let mut member_confirmed_at = Instant::now();
-    let mut check_member_at = member_confirmed_at + Duration::from_secs(5);
+    let mut membership = WatchMember {
+        original: &member,
+        confirmed_at: Instant::now(),
+    };
+    let mut check_member_at = membership.confirmed_at + Duration::from_secs(5);
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
@@ -2443,18 +2544,22 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Reconciliation rewrites evidence and the CC watermark without changing
         // the generation. Neither withdraws the original producer authorization.
         if !same_watch_binding(&armed, &current) {
+            eprintln!("Bridge watch ended: live binding changed or was revoked");
             break "binding_changed";
         }
         let generation_changed = current.generation != armed.generation;
         if current.producer != armed.producer {
             // Never follow a changed descriptor alone. Only the original
             // pinned process's exit can initiate independent authentication.
-            if window.is_some()
-                || !generation_changed
-                || !watch
-                    .wait_until(Instant::now())
-                    .map_err(anyhow::Error::msg)?
+            if window.is_some() || !generation_changed {
+                eprintln!("Bridge watch ended: producer changed during a timed watch or without a new generation");
+                break "binding_changed";
+            }
+            if !watch
+                .wait_until(Instant::now())
+                .map_err(anyhow::Error::msg)?
             {
+                eprintln!("Bridge watch ended: producer descriptor changed before the original process exited");
                 break "binding_changed";
             }
         } else if generation_changed {
@@ -2466,22 +2571,8 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            let check =
-                match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(&member))
-                    .await
-                {
-                    Ok(check) => check?,
-                    Err(_) => MemberCheck::Unconfirmed(anyhow!(
-                        "timed out after {}s",
-                        WATCH_MEMBER_CHECK_TIMEOUT.as_secs()
-                    )),
-                };
-            if !member_check_verdict(
-                check,
-                Instant::now(),
-                &mut member_confirmed_at,
-                WATCH_MEMBER_UNCONFIRMED_GRACE,
-            )? {
+            if !membership.still_current().await? {
+                eprintln!("Bridge watch ended: original push member is no longer current");
                 break "binding_changed";
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
@@ -2504,7 +2595,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                             &profile,
                             &store,
                             &armed,
-                            &member,
+                            &mut membership,
                             host,
                             backend_proof_timeout,
                         )
@@ -2518,8 +2609,8 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                     Ok(Some((live, successor))) => {
                         armed = live;
                         watch = successor;
-                        member_confirmed_at = Instant::now();
-                        check_member_at = member_confirmed_at + Duration::from_secs(5);
+                        membership.confirmed_at = Instant::now();
+                        check_member_at = membership.confirmed_at + Duration::from_secs(5);
                         continue;
                     }
                     Ok(None) => break "binding_changed",
@@ -6259,8 +6350,12 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn watch_adopts_only_the_exact_successor_already_written_by_a_hook() {
+    fn watch_rotation_fixture() -> (
+        PathBuf,
+        crate::station_intent::IntentStore,
+        StationIntentV1,
+        ProducerIdentity,
+    ) {
         use crate::station_intent::{ArmedProofV1, IntentStore, ProtocolRange};
         let dir = std::env::temp_dir().join(unique_endpoint_name("watch-converge"));
         let store = IntentStore::open(&dir, "watch-scope").unwrap();
@@ -6288,7 +6383,13 @@ mod tests {
         store.write_atomic(&previous).unwrap();
         producer.pid += 1;
         producer.start_time += 1;
+        (dir, store, previous, producer)
+    }
 
+    #[cfg(windows)]
+    #[test]
+    fn watch_adopts_only_the_exact_successor_already_written_by_a_hook() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
         // Force the turn-boundary writer to win before the watch's locked refresh.
         let hook = finalize_probed_intent(&store, &previous.id(), &producer, None, None).unwrap();
         assert_eq!(
@@ -6309,6 +6410,153 @@ mod tests {
             store.write_atomic(&changed).unwrap();
             assert!(refresh_watch_producer(&store, &previous, &producer).is_err());
             assert_eq!(store.load(&previous.id()).unwrap(), changed);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_rotation_renews_proof_at_both_contended_locks() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        let path = store
+            .root()
+            .join(format!("{}.lock", previous.id().file_name()));
+        let mut holder = None;
+        let mut proofs = 0;
+        let committed = commit_watch_successor(
+            &store,
+            &previous,
+            &producer,
+            tokio::time::Instant::now() + WATCH_SUCCESSOR_GRACE,
+            || {
+                proofs += 1;
+                // Hold the real write lock across three waits at refresh and one at commit.
+                match proofs {
+                    1 | 5 => {
+                        holder = Some(
+                            crate::platform_fs::try_acquire_owner_private_advisory_lock(&path)
+                                .unwrap(),
+                        )
+                    }
+                    4 | 6 => drop(holder.take()),
+                    _ => {}
+                }
+                std::future::ready(Ok(()))
+            },
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proofs, 6);
+        assert_eq!(committed.generation, previous.generation + 1);
+        assert!(same_watch_successor(&previous, &committed, &producer));
+        assert_eq!(store.load(&previous.id()).unwrap(), committed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_rotation_never_reuses_a_contended_proof_or_extends_discovery() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        let path = store
+            .root()
+            .join(format!("{}.lock", previous.id().file_name()));
+        for (budget, expected) in [
+            (Duration::from_millis(10), "deadline expired"),
+            (WATCH_SUCCESSOR_GRACE, "ownership lost"),
+        ] {
+            let mut holder =
+                Some(crate::platform_fs::try_acquire_owner_private_advisory_lock(&path).unwrap());
+            let mut proofs = 0;
+            let error = commit_watch_successor(
+                &store,
+                &previous,
+                &producer,
+                tokio::time::Instant::now() + budget,
+                || {
+                    proofs += 1;
+                    std::future::ready(if proofs == 1 {
+                        Ok(())
+                    } else {
+                        drop(holder.take());
+                        Err(anyhow!("ownership lost"))
+                    })
+                },
+                || Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert_eq!(store.load(&previous.id()).unwrap(), previous);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn watch_rotation_preserves_resume_metadata_before_and_after_refresh() {
+        let (dir, store, previous, producer) = watch_rotation_fixture();
+        let mut member = attended_push_member();
+        member.description = Some("edited".into());
+        member.occupant = "new occupant".into();
+        member.tags = Some("updated".into());
+        member.scope = Some("local".into());
+        member.push_wake_on_cc = !previous.wake_on_cc;
+        let mut original = producer.clone();
+        original.pid = previous.producer.pid;
+        original.start_time = previous.producer.start_time;
+        let edited =
+            finalize_probed_intent(&store, &previous.id(), &original, Some(&member), None).unwrap();
+        assert!(same_watch_binding(&previous, &edited));
+        assert_eq!(edited.producer, previous.producer);
+        let mut proofs = 0;
+        let committed = commit_watch_successor(
+            &store,
+            &previous,
+            &producer,
+            tokio::time::Instant::now() + WATCH_SUCCESSOR_GRACE,
+            || {
+                proofs += 1;
+                if proofs == 2 {
+                    store
+                        .update_locked(&previous.id(), |current| {
+                            current.description = Some("later edit".into());
+                            true
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+                std::future::ready(Ok(()))
+            },
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(committed.description.as_deref(), Some("later edit"));
+        assert_eq!(committed.occupant, edited.occupant);
+        assert_eq!(committed.tags, edited.tags);
+        assert_eq!(committed.scope, edited.scope);
+        assert_eq!(committed.wake_on_cc, edited.wake_on_cc);
+        assert_eq!(committed.generation, edited.generation + 2);
+        assert_eq!(committed, store.load(&previous.id()).unwrap());
+        assert!(same_watch_successor(&previous, &committed, &producer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_rotation_requires_later_process_on_original_machine_boot_and_executable() {
+        let (dir, _store, previous, producer) = watch_rotation_fixture();
+        assert!(newer_watch_process(&previous, &producer));
+        for change in [
+            |p: &mut ProducerIdentity| p.start_time -= 1,
+            |p: &mut ProducerIdentity| p.host_id.push('x'),
+            |p: &mut ProducerIdentity| p.boot_id.push('x'),
+            |p: &mut ProducerIdentity| p.exe_path.push("other"),
+        ] {
+            let mut changed = producer.clone();
+            change(&mut changed);
+            assert!(!newer_watch_process(&previous, &changed));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

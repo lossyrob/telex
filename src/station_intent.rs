@@ -158,9 +158,7 @@ fn acquire_intent_lock<T>(
                 if source.kind() == std::io::ErrorKind::WouldBlock =>
             {
                 if matches!(mode, IntentLockMode::AfterProof) {
-                    return Err(refused(
-                        "contention immediately after lease proof; verify ownership again".into(),
-                    ));
+                    return Err(IntentError::ContendedAfterProof(id.clone()));
                 }
             }
             Err(error) => return Err(IntentError::from(error)),
@@ -209,6 +207,8 @@ pub enum IntentError {
     /// A security check failed. Distinct from `Invalid` because it maps to `Insecure`, not
     /// `Unverifiable`, and is never retried on the fast cadence.
     Insecure(String),
+    /// Only a busy lock is retryable, and only with a new ownership proof.
+    ContendedAfterProof(IntentId),
     Io(String),
     Json(String),
 }
@@ -234,6 +234,10 @@ impl std::fmt::Display for IntentError {
             ),
             IntentError::Invalid(msg) => write!(f, "invalid station intent: {msg}"),
             IntentError::Insecure(msg) => write!(f, "insecure station intent: {msg}"),
+            IntentError::ContendedAfterProof(id) => write!(
+                f,
+                "intent {id} is locked by another writer: contention immediately after lease proof; verify ownership again"
+            ),
             IntentError::Io(msg) => write!(f, "station-intent I/O failed: {msg}"),
             IntentError::Json(msg) => write!(f, "station-intent JSON failed: {msg}"),
         }
@@ -5185,7 +5189,7 @@ mod tests {
             || now,
             |_| panic!("must not wait on a point-in-time lease proof"),
         );
-        assert!(matches!(result, Err(IntentError::Io(detail)) if detail.contains("lease proof")));
+        assert!(matches!(result, Err(IntentError::ContendedAfterProof(_))));
     }
 
     #[test]

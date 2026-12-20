@@ -326,24 +326,21 @@ pub async fn lease_matches(
 
 /// A running Windows watch may only follow a successor while its original lease
 /// is still live and this session has not withdrawn, even before daemon demotion.
-#[cfg(windows)]
 #[allow(unused_variables)]
-pub(crate) async fn watch_binding_current(
+pub async fn watch_binding_current(
     profile: &BackendProfile,
     db_override: Option<&str>,
-    member: &crate::daemon_ipc::MemberStatus,
+    session: &str,
+    address: &str,
+    owner: &str,
+    epoch: i64,
     liveness_window_secs: i64,
 ) -> Result<bool> {
     let window_ms = liveness_window_secs.max(0).saturating_mul(1000);
     #[cfg(feature = "postgres")]
     if profile.kind == "postgres" {
         return crate::backend::postgres::PgBackend::watch_binding_current(
-            profile,
-            &member.session_id,
-            &member.address,
-            &member.owner_instance_id,
-            member.lease_epoch,
-            window_ms,
+            profile, session, address, owner, epoch, window_ms,
         )
         .await;
     }
@@ -352,10 +349,10 @@ pub(crate) async fn watch_binding_current(
         return readonly_sqlite(profile, db_override)
             .await?
             .watch_binding_current(
-                member.session_id.clone(),
-                member.address.clone(),
-                member.owner_instance_id.clone(),
-                member.lease_epoch,
+                session.to_owned(),
+                address.to_owned(),
+                owner.to_owned(),
+                epoch,
                 window_ms,
             )
             .await;
