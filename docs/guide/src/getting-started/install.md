@@ -78,17 +78,27 @@ particular, schema-3 migration is not reversed by rollback: v0.1.2 supports only
 schema 2 and refuses schema-3 stores. Back up before upgrading and reattach
 wanted addresses after ordered daemon replacement.
 
+### Upgrade from v0.3.0
+
+Run `telex upgrade` once through the installed launcher. Check `telex --json version`
+for the new `current_tag`, build ID and `current_watcher`. A running Watcher
+stays pinned until [explicit cutover](../guides/watcher-installation.md).
+On Windows, an existing `copilot watch-bridge` task does not upgrade in place.
+After the daemon drain, [verify push and re-arm once](../guides/copilot-push.md#a-new-bridge-pid-without-an-app-restart)
+if you still want attendance. Only new unlimited watches follow authenticated
+bridge replacements.
+
 ### Upgrade from v0.2.1
 
 **PostgreSQL with runtime-only roles:** v0.3.0 raises the PostgreSQL setup
-revision. Have the schema owner run v0.3.0's `telex init --backend <name>`
-before upgrading or installing v0.3.0 on hosts that use runtime-only roles;
+revision. Have the schema owner run the new version's `telex init --backend <name>`
+before upgrading or installing on hosts that use runtime-only roles;
 until then, commands that open that store fail. See the
 [v0.3.0 PostgreSQL warning](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0.md).
 
-**Run `telex upgrade` twice.** The v0.2.1 updater installs only the v0.3.0
+**Run `telex upgrade` twice.** The v0.2.1 updater installs only the new
 Telex executable on the first invocation. The second invocation through the
-ordinary installed launcher runs v0.3.0, verifies the matching archive again
+ordinary installed launcher runs the new version, verifies the matching archive again
 and completes its Watcher bundle: it prints `completed bundle <tag>`, or reports
 the status `bundle_completed` with `telex --json upgrade`. Then confirm that
 `telex --json version` reports `version.install.current_watcher`. Do not run
@@ -97,7 +107,7 @@ Telex-only version. Upgrading from published RC3 also takes two invocations;
 later RCs complete the bundle in one.
 
 Pin the CLI plugin marketplace to the installed release, for example
-`copilot plugin marketplace add lossyrob/telex#v0.3.0`, followed by
+`copilot plugin marketplace add lossyrob/telex#v0.3.1`, followed by
 `copilot plugin install telex@telex`. See the
 [v0.3.0 notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0.md)
 for migration notes, platform limits and rollback cautions. For Copilot App,
