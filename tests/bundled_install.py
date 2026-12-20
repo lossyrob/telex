@@ -1,6 +1,7 @@
 """Native same-build bundle installation and genuine public upgrade evidence."""
 
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import release_notes
 from release_candidate import (
     CandidateServer, ROOT, create_fixture_root, digest, read_fixture_identity, require, unpack_binary,
 )
-from watcher_release_archive import WatcherArchiveProof, EVENT_WATCH
+from watcher_release_archive import OwnedDaemon, WatcherArchiveProof, EVENT_WATCH
 
 RC3_TAG = "v0.3.0-rc.3"
 RC3_SHA = "63caf6bb1339e4066886982554af2c2103f09854"
@@ -118,7 +119,7 @@ def start_pinned(fixture, installed, watcher, env, report, admitted):
     if os.name != "nt":
         guard = watcher.with_name("watcher_process_guard")
         pinned[str(guard)] = digest(guard.read_bytes())
-    return host, pinned, evidence
+    return host, pinned, evidence, identity
 
 
 def verify_pinned(fixture, host, watcher, env, pinned, evidence):
@@ -151,7 +152,7 @@ def fresh_and_pinned(fixture, args, candidate, bundle, server, report, admitted)
             "fresh launcher differs from verified installed CLI")
     report["proofs"].append({"scenario": "fresh-bundle-install",
                              "selected": selected(fixture, entrypoint, env)})
-    host, pinned, evidence = start_pinned(fixture, installed, watcher, env, report, admitted)
+    host, pinned, evidence, _ = start_pinned(fixture, installed, watcher, env, report, admitted)
     # Different local labels exercise immutable promotion without publishing a tag.
     for tag in ("bundle-next", "bundle-current"):
         fixture.telex(candidate, env, "upgrade", "--from", candidate.parent,
@@ -327,10 +328,15 @@ def public_bundled_upgrade(fixture, args, bundle, server, report, admitted):
     before = selected(fixture, entrypoint, env)
     require(before["current_tag"] == V030["tag"] and before["build_id"] == V030["sha"]
             and os.path.samefile(before["current_exe"], installed), "wrong published v0.3.0 launcher")
-    host, pinned, evidence = start_pinned(fixture, installed, watcher, env, report, admitted)
-    upgrade = json.loads(fixture.telex(entrypoint, env, *server.upgrade_args).stdout)
-    require(upgrade["release"]["verified"] and upgrade["switch"]["switched_to"] == args.tag
-            and upgrade["drain"]["drained"], "v0.3.0 did not verify, drain and switch in one invocation")
+    host, pinned, evidence, identity = start_pinned(fixture, installed, watcher, env, report, admitted)
+    # A drained daemon can leave its capability file behind. Prove exit against
+    # the original process handle instead of trying to drain that stale PID again.
+    with closing(OwnedDaemon(identity, installed)) as daemon:
+        upgrade = json.loads(fixture.telex(entrypoint, env, *server.upgrade_args).stdout)
+        require(upgrade["release"]["verified"] and upgrade["switch"]["switched_to"] == args.tag
+                and upgrade["drain"]["drained"] and daemon.wait(timeout=15) == 0,
+                "v0.3.0 did not verify, drain and switch in one invocation")
+        report["cleanup"].append({"daemon_pid": daemon.pid, "exit_code": 0, "joined": True})
     successor, _ = verify_installed(fixture, entrypoint, env, bundle)
     after = selected(fixture, entrypoint, env)
     require(after["current_tag"] == args.tag and after["build_id"] == args.source_sha
@@ -348,6 +354,9 @@ def public_bundled_upgrade(fixture, args, bundle, server, report, admitted):
     verify_installed(fixture, entrypoint, env, bundle)
     verify_pinned(fixture, host, watcher, env, pinned, evidence)
     fixture.stop(host, watcher, env)
+    require(read_fixture_identity(Path(env["TELEX_RUN_DIR"])) in (None, identity),
+            "unexpected successor daemon in the paused Watcher fixture")
+    admitted.remove((installed, env))
     report["v030"] = {
         **provenance, "entrypoint_before": before, "selected_successor": after,
         "upgrade": upgrade, "repeat": repeat, "forced_repeat": forced,
