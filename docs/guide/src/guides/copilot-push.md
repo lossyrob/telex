@@ -493,6 +493,28 @@ the full artifact, timeout, recovery, and re-arm procedure.
 
 ## Compatibility
 
+On Windows, the App can resume a session from disk and load its bridge **before
+the first prompt**. The native runtime can defer `sessionStart` until that
+prompt. To recover buffered messages without waiting for a turn, the updated
+bridge notifies the installed CLI once after publishing its pipe. It uses
+`bin\telex.exe` under `TELEX_INSTALL_ROOT` or `%LOCALAPPDATA%\telex`, never
+searching the workspace or PATH. Older, already-loaded bridges keep working;
+the check needs the updated module on the next load.
+
+The bridge uses the session ID from `joinSession()` for both the CLI argument
+and the CLI child's environment. Desktop can omit the shell's session ID or
+inherit one from a different launcher. The CLI still requires those two
+inputs to agree, a live armed intent, an exited producer, a newer host
+process and an authenticated successor on the same machine, boot and
+executable path. A runtime upgrade that changes that path requires explicit
+recovery. The CLI updates only the producer. The daemon still checks withdrawal
+and lease ownership before delivering. This does not start a daemon, re-arm a
+watch or turn bridge readiness into evidence of attendance. If the launcher
+is unavailable or verification fails, check the session log. Only a CLI that
+ran can write `bridgeReady` diagnostics (`no_cold_binding` includes warm
+reloads). Verify ownership and attendance before
+using `copilot resume` with the original options.
+
 On Windows, the plugin's `sessionStart` hook checks this session's existing live
 or previously armed push intents. It verifies the current bridge, refreshes its
 process identity, and connects to the daemon (starting it normally if missing).
@@ -554,6 +576,17 @@ offers the native reload tool. The first ordinary user prompt must cause the
 fixture model to request that tool in response to the hook; the test acknowledges
 only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
+
+Pass `--cold-same-daemon` or `--cold-new-daemon` to exercise startup discovery
+without a prompt or manual resume. Both model the App's turn-complete hook,
+stop the SDK runtime, queue a peer message while unattended, and resume the
+same session from disk. The second drains and replaces the disposable daemon
+before resume. The first omits `COPILOT_AGENT_SESSION_ID` from the runtime;
+the second supplies an unrelated launcher value. Both require distinct
+pushed turns and acknowledgments for the
+buffered and post-startup messages, unchanged binding options and no return
+of stopped or detached stations. `--cold-refusals` withholds the launcher and
+checks the warning and rejection of unrelated session, producer and host IDs.
 
 Pass `--watch-bridge` as the final argument to exercise the Windows attendance
 command instead: startup finalizes recovery without a hook, an explicitly timed

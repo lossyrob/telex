@@ -10,8 +10,8 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
-const [sdkDir, runtimeExe, telexExe] = process.argv.slice(2).map(p => resolve(p));
-assert(process.platform === "win32" && telexExe, "Expected Windows and arguments: SDK_DIRECTORY RUNTIME_EXE TELEX_EXE");
+const [sdkDir, runtimeExe, sourceExe] = process.argv.slice(2).map(p => resolve(p));
+assert(process.platform === "win32" && sourceExe, "Expected Windows and arguments: SDK_DIRECTORY RUNTIME_EXE TELEX_EXE");
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
 const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
@@ -19,10 +19,15 @@ const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
 const restoredWatch = process.argv[5] === "--watch-after-restore";
 const crossSession = process.argv[5] === "--cross-session";
 const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
+const replaceDaemon = process.argv[5] === "--cold-new-daemon";
+const refuseCold = process.argv[5] === "--cold-refusals";
+const coldStart = replaceDaemon || refuseCold || process.argv[5] === "--cold-same-daemon";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
 const registry = join(home, "telex-bridge", `${sessionId}.json`);
+// The CLI verifies the daemon's image path. Start both from the same private install.
+const telexExe = coldStart && !refuseCold ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(systemroot|comspec|pathext|temp|tmp|os|processor_architecture|programfiles)$/i.test(key)));
 Object.assign(env, {
@@ -35,7 +40,8 @@ Object.assign(env, {
 const cmd = (...args) => JSON.parse(execFileSync(telexExe, ["--json", ...args], {
   env, cwd: work, encoding: "utf8", timeout: 20000,
 }));
-const backend = "sdk-cold", address = reloadWatch ? "telex://example.test/sdk/receiver" : "sdk:owner", sender = "sdk:sender", nonce = randomUUID();
+const backend = "sdk-cold", address = reloadWatch ? "telex://example.test/sdk/receiver" : "sdk:owner", sender = "sdk:sender";
+let nonce = randomUUID();
 const telex = (...args) => cmd("--backend", backend, ...args);
 const database = join(root, "disposable.sqlite");
 const pid = async () => {
@@ -239,8 +245,14 @@ const model = createServer(async (req, res) => {
   }
 });
 let bound = false;
+const status = () => telex("--address", address, "status");
+let original, manifest, originalOwner;
 try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
+  if (coldStart) {
+    if (!refuseCold) await cp(sourceExe, telexExe);
+    await cp(resolve("copilot", "bridge"), extension, { recursive: true });
+  }
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
   if (reloadWatch && process.env.TELEX_PG_URL) {
     assert(process.env.TELEX_PG_PASSWORD, "Set TELEX_PG_PASSWORD for the disposable PostgreSQL fixture");
@@ -258,12 +270,20 @@ try {
       "--schema", `sdk_${sessionId.replaceAll("-", "")}`, "--password-env", "TELEX_PG_PASSWORD");
   }
   env.TELEX_BACKEND = backend;
+  // Desktop gives the agent's shell a session ID, but the extension host can
+  // inherit a wrapper's unrelated value or no value at all.
+  const runtimeEnv = { ...env };
+  if (coldStart) {
+    delete runtimeEnv.COPILOT_AGENT_SESSION_ID;
+    if (replaceDaemon) runtimeEnv.COPILOT_AGENT_SESSION_ID = "unrelated-wrapper";
+  }
   let firstPid, messageId;
   for (const phase of watchOnly || reloadWatch || crossSession ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
+    if (coldStart && phase === "without-controller") continue;
     const client = new CopilotClient({
       mode: "coding-agent", github: { useLoggedInUser: false },
-      runtime: RuntimeConnection.forSpawnedStdio({ path: runtimeExe, baseDirectory: home, env, workingDirectory: work }),
+      runtime: RuntimeConnection.forSpawnedStdio({ path: runtimeExe, baseDirectory: home, env: runtimeEnv, workingDirectory: work }),
       extensions: { launchProvider: { async resolve({ modulePath, source }) {
         if (source !== "session" || modulePath !== join(extension, "extension.mjs")) return {};
         launches.push(modulePath);
@@ -288,7 +308,34 @@ try {
       const session = phase === "setup"
         ? await client.createSession({ ...config, name: "Disposable Telex lifecycle", sessionId })
         : await client.resumeSession(sessionId, config);
-      if (phase === "setup") {
+      if (coldStart && phase === "setup") {
+        firstPid = await until(pid, "Startup discovery missed the initial bridge");
+        bound = true;
+        telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge",
+          "--wake-on-cc", "--description", "Cold receiver", "--scope", "sdk", "--tags", "case:264",
+          "--occupant", "fixture-owner");
+        const intentRoot = join(env.TELEX_RUN_DIR, "intents");
+        const files = (await readdir(intentRoot, { recursive: true })).filter(f => f.endsWith(".intent.json"));
+        assert.equal(files.length, 1);
+        manifest = join(intentRoot, files[0]);
+        original = JSON.parse(await readFile(manifest));
+        assert.equal(original.producer.pid, firstPid);
+        assert.equal(original.state, "live");
+        assert.equal(original.wake_on_cc, true);
+        assert.equal(status().station_health, "attended_push");
+        originalOwner = status().lease.owner_instance_id;
+        for (const other of ["sdk:stopped", "sdk:detached"])
+          telex("--address", other, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+        assert(telex("--address", "sdk:stopped", "station", "stop", "--session", sessionId).detached);
+        telex("--address", "sdk:detached", "copilot", "detach", "--session", sessionId);
+        // Model Desktop's turn-complete anchor. The runtime stop, disk
+        // resume, native startup discovery and pushed turns are real SDK calls.
+        const complete = JSON.parse(execFileSync(telexExe, ["--json", "copilot", "session-end"], {
+          env, cwd: work, input: JSON.stringify({ sessionId, reason: "complete" }), timeout: 20000,
+        }));
+        assert.equal(complete.outcome, "live_bridge_complete");
+        telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+      } else if (phase === "setup") {
         await cp(resolve("copilot", "bridge"), extension, { recursive: true });
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Provisioning alone must not request reload");
         if (watchOnly) {
@@ -625,6 +672,52 @@ try {
         }
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Do not reload a live bridge");
         telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+      } else if (coldStart) {
+        const replacement = await until(async () => {
+          const current = await pid();
+          return current && current !== firstPid && current;
+        }, "Startup discovery did not launch the replacement");
+        assert.equal(launches.length, 1);
+        if (refuseCold) {
+          // Withhold only the installed launcher. The CLI on PATH must not run.
+          await until(async () => (await session.getEvents()).some(e =>
+            e.data.message?.includes("launcher missing") && e.data.message.includes("copilot resume")),
+          "Missing launcher did not surface recovery guidance", 15000);
+          const host = JSON.parse(await readFile(registry)).lifecyclePid;
+          const ready = (id, producer, parent) => cmd("copilot", "bridge-ready", "--session", id,
+            "--pid", String(producer), "--host-pid", String(parent));
+          assert.throws(() => ready(randomUUID(), replacement, host), /differs from the current Copilot session/);
+          assert.throws(() => ready(sessionId, process.pid, host), /does not match/);
+          assert.throws(() => ready(sessionId, replacement, process.pid), /does not match/);
+          assert.equal(JSON.parse(await readFile(manifest)).producer.pid, firstPid);
+          assert(!status().daemon_member_present);
+          assert(!(await session.getEvents()).some(e => e.type === "user.message"));
+          console.log("No launcher fallback, unrelated session, producer or host accepted; no push or ACK");
+          continue;
+        }
+        const receipt = await acknowledgePushedTurn(session, messageId);
+        const restored = JSON.parse(await readFile(manifest));
+        assert.equal(restored.producer.pid, replacement);
+        assert(restored.generation > original.generation);
+        for (const key of ["store_key", "address", "session_id", "occupant", "scope", "description", "tags",
+          "handler", "armed", "wake_on_cc", "cc_watermark_ms"]) assert.deepEqual(restored[key], original[key], key);
+        const current = status();
+        assert.equal(current.lease.owner_instance_id !== originalOwner, replaceDaemon);
+        const member = current.daemon_members.find(m => m.session_id === sessionId);
+        assert.equal(member.station_health, "attended_push");
+        assert.equal(member.push_registered, true);
+        assert.equal(member.push_wake_on_cc, true);
+        for (const other of ["sdk:stopped", "sdk:detached"])
+          assert(!telex("--address", other, "status").daemon_member_present);
+        nonce = randomUUID();
+        if (replaceDaemon) telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+        const next = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
+          "--body", nonce, "--attention", "interrupt", "--subject", "after startup").id;
+        const followUp = await acknowledgePushedTurn(session, next);
+        assert.notEqual(receipt.turn, followUp.turn);
+        assert(!(await session.getEvents()).some(e => e.data.message?.includes("Telex could not verify")));
+        assert.equal(reloadRequests, 0);
+        console.log(JSON.stringify({ firstPid, replacement, replaceDaemon, receipt, followUp }));
       } else if (phase === "without-controller") {
         const catalog = await session.rpc.extensions.list();
         assert.equal(catalog.configured, false);
@@ -674,9 +767,14 @@ try {
     }
     if (phase === "setup") {
       assert.throws(() => process.kill(firstPid, 0), { code: "ESRCH" });
+      if (coldStart) await until(() => !status().daemon_member_present, "Unloaded station is still occupied");
       messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
         "--body", nonce, "--attention", "interrupt", "--subject", "disposable SDK restart").id;
       assert(Number.isSafeInteger(messageId));
+      if (replaceDaemon) {
+        cmd("daemon", "stop", "--drain");
+        cmd("daemon", "reconcile");
+      }
     }
     if (phase === "without-controller") {
       // Reproduce a live controller that did not discover the provisioned module

@@ -87,7 +87,7 @@ def main():
     root = create_fixture_root()
     report = {"status": "failed", "source_sha": args.source_sha, "commands": [],
               "daemons": [], "proofs": [], "cleanup": [],
-              "qualification": "Actual RC1-identical Node bundle with fixture SDK, not a real App/sandbox experiment.",
+              "qualification": "Live RC1 bundle, then current Node bridge with fixture SDK, not a real App/sandbox experiment.",
               "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     report["source_files_sha256"] = {
         str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -138,6 +138,11 @@ def main():
         extension.mkdir(parents=True)
         for name, digest in RC1_MODULES.items():
             contents = (ROOT / "copilot" / "bridge" / name).read_bytes()
+            if name == "extension.mjs":
+                # The ready notification is appended to the frozen RC1 module.
+                # Run the exact old producer through upgrade, not a mock.
+                contents, marker, _ = contents.partition(b"\n// Windows can launch the extension on resume")
+                require(marker, "cannot locate the ready notification after the frozen RC1 module")
             require(hashlib.sha256(contents).hexdigest() == digest, "bridge module differs from RC1: " + name)
             (extension / name).write_bytes(contents)
             os.utime(extension / name, (1_600_000_000, 1_600_000_000))
@@ -188,7 +193,15 @@ def main():
         modules_before = snapshot(extension)
         current_daemon = proof.start_daemon(binary, env, CANDIDATE_PROTOCOL_MINOR)
         finalized("fixture:existing")
-        require(snapshot(extension) == modules_before, "matching RC1 modules/markers were rewritten")
+        upgraded = snapshot(extension)
+        require({name for name in modules_before.keys() | upgraded.keys()
+                 if modules_before.get(name) != upgraded.get(name)} == {"extension.mjs"},
+                "upgrade must replace only the outdated entry module")
+        require((extension / "extension.mjs").read_bytes() == (ROOT / "copilot/bridge/extension.mjs").read_bytes(),
+                "upgrade did not stage the current bridge")
+        modules_before = upgraded
+        finalized("fixture:existing")
+        require(snapshot(extension) == modules_before, "matching modules/markers were rewritten")
         require(json.loads(read_identity_text(registry))["pid"] == node.pid, "producer was replaced")
         for label, address in (("same", "fixture:existing"), ("other", "fixture:new")):
             bindings = registry.with_name(session + ".bindings.json")
