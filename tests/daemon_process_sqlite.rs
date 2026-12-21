@@ -4807,7 +4807,9 @@ fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_
     use telex::daemon_ipc::IntentRecoveryState::{Live, Pending};
     use telex::station_intent::{IntentId, IntentStore, STATION_INTENT_ARMED_PENDING_TTL};
 
-    let env = ProcessEnv::new("watch-bridge-cold");
+    let mut env = ProcessEnv::new("watch-bridge-cold");
+    // The general crash fixtures use zero to expire every heartbeat immediately.
+    env.liveness_window_secs = 15;
     let session = format!("watch-cold-{}", std::process::id());
     let address = "addr:watch-cold";
     let copilot = |args: &[&str]| bridge_command(&env, &session, address, args);
@@ -4826,7 +4828,12 @@ fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_
         telex::intent_test_support::FakeProducer::start_copilot_bridge(&session, &secret, || {}),
     );
     let watch = || copilot(&["watch-bridge", "--for-secs", "1"]);
+    let status = || copilot(&["push-status"]).json("push status");
     publish_bridge(&env, &session, &"x".repeat(64));
+    let unverified = status();
+    assert_eq!(unverified["bridge_reachable"], false);
+    assert_eq!(unverified["daemon_member_present"], true);
+    assert!(unverified["attended_push"].is_null());
     let refused = watch();
     assert_eq!(refused.code, Some(1), "{refused:?}");
     assert!(refused.stderr.contains("refused the probe"), "{refused:?}");
@@ -4850,6 +4857,11 @@ fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_
     assert_eq!(store.load(&id).unwrap().generation, live.generation);
 
     assert!(env.stop_daemon_best_effort());
+    let down = status();
+    assert_eq!(down["bridge_reachable"], true);
+    assert_eq!(down["daemon_present"], false);
+    assert_eq!(down["attended_push"], false);
+    assert_eq!(store.load(&id).unwrap().generation, live.generation);
     let after_ttl = pending.armed.unwrap().armed_at_ms
         + STATION_INTENT_ARMED_PENDING_TTL.as_millis() as i64
         + 1;
@@ -4866,6 +4878,20 @@ fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_
     wait_until_push_restored(&env, &session, address, Duration::from_secs(30))
         .expect("the successor must restore the watched binding without a hook or reattach");
     assert_ne!(cap["server_pid"], env.cap_json()["server_pid"]);
+    let restored = status();
+    assert_eq!(restored["bridge_pid"], down["bridge_pid"]);
+    assert_eq!(
+        restored["daemon_instance_id"],
+        env.cap_json()["instance_id"]
+    );
+    assert_eq!(restored["attended_push"], true, "{restored}");
+    transfer_fixture_lease(
+        &env.db,
+        address,
+        restored["daemon_instance_id"].as_str().unwrap(),
+        restored["lease_epoch"].as_i64().unwrap(),
+    );
+    assert_eq!(status()["attended_push"], false);
 }
 
 /// Seed a `Live` intent for `session`/`address` into the daemon scope that `env` uses.

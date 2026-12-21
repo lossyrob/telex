@@ -111,6 +111,8 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
         CopilotCmd::WatchBridge { for_secs } => {
             watch_bridge(ctx, for_secs.map(Duration::from_secs)).await
         }
+        #[cfg(windows)]
+        CopilotCmd::PushStatus => push_status(ctx).await,
 
         CopilotCmd::SessionStart => {
             if cfg!(windows) {
@@ -2397,7 +2399,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         .address
         .as_deref()
         .context("watch-bridge requires --address")?;
-    let (_, profile) = ctx.resolved()?;
+    let (backend, profile) = ctx.resolved()?;
     let db_override = ctx.cfg.db_override.as_deref();
     let backend_proof_timeout = parse_watch_backend_proof_timeout(
         env_nonempty(WATCH_BACKEND_PROOF_TIMEOUT_ENV).as_deref(),
@@ -2571,9 +2573,19 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            if !membership.still_current().await? {
-                eprintln!("Bridge watch ended: original push member is no longer current");
-                break "binding_changed";
+            match membership.still_current().await {
+                Ok(true) => {}
+                lost => {
+                    eprintln!(
+                        "Bridge watch ended: cannot confirm the original push member for \
+                         {address} on {backend} ({}). A live bridge does not prove attendance. \
+                         Run `telex copilot push-status` with the original backend and address. \
+                         Do not automatically relaunch, reattach or transfer this watch.",
+                        profile.kind
+                    );
+                    lost?;
+                    break "binding_changed";
+                }
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
         }
@@ -2704,11 +2716,150 @@ async fn check_push_member(member: &MemberStatus) -> Result<MemberCheck> {
     classify_member_check(response)
 }
 
-fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
-    anyhow::ensure!(
-        env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session),
-        "hook session differs from the current Copilot session"
+/// A diagnostic, never a watch readiness proof. In particular, an absent member
+/// must be diagnosable even when the backend itself cannot be opened.
+#[cfg(windows)]
+async fn push_status(ctx: &Ctx) -> Result<i32> {
+    use crate::daemon::DaemonError;
+    let session = env_nonempty("COPILOT_AGENT_SESSION_ID")
+        .context("push-status must run in the receiving Copilot session")?;
+    crate::station_intent::validate_session_id(&session)?;
+    let address = ctx
+        .address
+        .as_deref()
+        .context("push-status requires --address")?;
+    let (backend, profile) = ctx.resolved()?;
+    let db = ctx.cfg.db_override.as_deref();
+    let key = crate::profiles::store_key(&profile, db);
+    let store = crate::daemon::store_label(&key);
+    let bridge = async {
+        let (identity, secret) = capture_producer_identity(&session)?;
+        probe_local_bridge(&session, &identity, &secret).await?;
+        Ok::<_, anyhow::Error>(identity.pid)
+    };
+    let (probe, connection) = tokio::join!(
+        bridge,
+        tokio::time::timeout(
+            WATCH_MEMBER_CHECK_TIMEOUT,
+            crate::daemon::connect_existing(&key)
+        )
     );
+    let (present, status) = match connection {
+        Ok(Ok(mut client)) => {
+            let cap = crate::daemon::read_cap_file(&client.paths.cap_path);
+            let status = match cap {
+                Ok(cap) => tokio::time::timeout(
+                    WATCH_MEMBER_CHECK_TIMEOUT,
+                    daemon_status(&mut client, &key, &cap.admin_cap),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok),
+                Err(_) => None,
+            };
+            (Some(true), status)
+        }
+        Ok(Err(DaemonError::NotRunning(_))) => (Some(false), None),
+        _ => (None, None),
+    };
+    let member = status.as_ref().and_then(|s| {
+        s.members.iter().find(|m| {
+            !m.idle
+                && m.store_key == key
+                && m.session_id == session
+                && m.address == address
+                && m.owner_instance_id == s.instance_id
+        })
+    });
+    let intent = status.as_ref().and_then(|s| {
+        s.intents
+            .iter()
+            .find(|i| i.store_key == key && i.session_id == session && i.address == address)
+    });
+    let (attended, detail) = match member {
+        None if present == Some(false) => (
+            Some(false),
+            "daemon absent; check for a stop or drain before authorizing recovery in this session",
+        ),
+        None if status.is_none() => (
+            None,
+            "cannot verify daemon status; check the local daemon and run directory",
+        ),
+        None => (
+            Some(false),
+            intent.map_or(
+                "no current member or indexed intent; check backend, address and withdrawal",
+                |i| i.recovery_hint(),
+            ),
+        ),
+        Some(m)
+            if !m.push_registered
+                || m.station_health != crate::daemon_ipc::StationHealth::AttendedPush =>
+        {
+            (
+                Some(false),
+                "member lacks attended push; check delivery mode and daemon status",
+            )
+        }
+        Some(_) if probe.is_err() => (
+            None,
+            "cannot verify the receiving session's bridge; check its registry and host",
+        ),
+        Some(m) => match tokio::time::timeout(
+            WATCH_MEMBER_CHECK_TIMEOUT,
+            crate::profiles::watch_binding_current(
+                &profile,
+                db,
+                &session,
+                address,
+                &m.owner_instance_id,
+                m.lease_epoch,
+                ctx.cfg.liveness_window_secs,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(true)) => (
+                Some(true),
+                "attended push; verify delivery separately with a new pushed turn",
+            ),
+            Ok(Ok(false)) => (
+                Some(false),
+                "lease stale, changed or withdrawn; check ownership before recovery",
+            ),
+            _ => (
+                None,
+                "cannot verify lease; check backend connectivity and credentials",
+            ),
+        },
+    };
+    let instance = status.as_ref().map(|s| s.instance_id.as_str());
+    let info = serde_json::json!({
+        "backend": backend, "store": store, "address": address, "session_id": session,
+        "bridge_reachable": probe.is_ok(), "bridge_pid": probe.ok(),
+        "daemon_present": present, "daemon_instance_id": instance,
+        "daemon_member_present": status.as_ref().map(|_| member.is_some()),
+        "lease_epoch": member.map(|m| m.lease_epoch),
+        "intent_state": intent.map(|i| i.state),
+        "next_attempt_ms": intent.and_then(|i| i.next_attempt_ms),
+        "attended_push": attended, "detail": detail,
+    });
+    emit(ctx.fmt, &info, || {
+        println!("{address} on {backend} ({store}): bridge_reachable={} daemon_present={} daemon_instance={} attended_push={}",
+            info["bridge_reachable"], info["daemon_present"], instance.unwrap_or("unverified"), info["attended_push"]);
+        println!("{detail}");
+    });
+    Ok(0)
+}
+
+const HOOK_SESSION_MISMATCH: &str = "hook session differs from the current Copilot session; recovery skipped. Check the hook sessionId and COPILOT_AGENT_SESSION_ID in the receiving session; do not override either identity";
+
+fn hook_session_matches(session: &str) -> bool {
+    env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session)
+}
+
+fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
+    anyhow::ensure!(hook_session_matches(session), HOOK_SESSION_MISMATCH);
     let paths = crate::daemon::DaemonPaths::current()?;
     let Some(store) =
         crate::station_intent::IntentStore::open_existing(&paths.run_dir, &paths.singleton_hash)?
@@ -2833,7 +2984,9 @@ async fn recover_session(session: &str) -> Result<()> {
     };
     let (identity, secret) = capture_producer_identity(session)?;
     let needs_refresh = |intent: &crate::station_intent::StationIntentV1| {
-        intent.state == Pending || !intent.producer.names_same_process(&identity)
+        intent.state == Pending
+            || !intent.producer.names_same_process(&identity)
+            || intent.producer.protocol != identity.protocol
     };
     if !mine.iter().any(needs_refresh)
         && crate::daemon::connect_existing(&first.store_key)
@@ -2848,11 +3001,33 @@ async fn recover_session(session: &str) -> Result<()> {
     let mut bootstrap_store = None;
     let mut failures = Vec::new();
     for intent in &mine {
-        match finalize_probed_intent(&store, &intent.id(), &identity, None, None) {
-            Ok(_) => {
+        let admitted = if needs_refresh(intent) {
+            finalize_probed_intent(&store, &intent.id(), &identity, None, Some(intent)).map(|_| ())
+        } else {
+            // A different session can lose the shared daemon while this bridge
+            // stays live. Validate the original authority without rewriting it.
+            store
+                .with_live_generation(
+                    &intent.id(),
+                    intent.generation,
+                    IntentLockMode::AfterProof,
+                    |current| same_intent_authorization(intent, current),
+                )
+                .map_err(anyhow::Error::from)
+                .and_then(|same| {
+                    anyhow::ensure!(same == Some(true), "binding changed or was withdrawn");
+                    Ok(())
+                })
+        };
+        match admitted {
+            Ok(()) => {
                 bootstrap_store.get_or_insert(&intent.store_key);
             }
-            Err(error) => failures.push(format!("{}: {error}", intent.address)),
+            Err(error) => failures.push(format!(
+                "{} ({}): {error}",
+                intent.address,
+                crate::daemon::store_label(&intent.store_key)
+            )),
         }
     }
     if let Some(key) = bootstrap_store {
@@ -2873,13 +3048,17 @@ async fn recover_at_boundary(session: &str, hook: &'static str) {
         Ok(Err(e)) => e.to_string(),
         Err(_) => "recovery deadline exceeded".into(),
     };
+    log_recovery_deferred(session, hook, &detail);
+}
+
+fn log_recovery_deferred(session: &str, hook: &'static str, detail: &str) {
     write_hook_log_best_effort(&HookLogEvent {
         ts_ms: now_ms(),
         hook,
         subhook: "session_recovery",
         reason_code: "recovery_deferred",
         session_id: Some(session),
-        detail: Some(&detail),
+        detail: Some(detail),
         nudges: None,
         cap: None,
     });
@@ -2926,6 +3105,15 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
     }
 
     if cfg!(windows) {
+        // Refusing bootstrap alone is insufficient: the rest of this hook can also
+        // finalize a stale producer and re-sweep another session's deferred pushes.
+        if !hook_session_matches(&session) {
+            log_recovery_deferred(&session, "agentStop", HOOK_SESSION_MISMATCH);
+            print_json(&serde_json::json!({
+                "drain": false, "outcome": "session_mismatch", "detail": HOOK_SESSION_MISMATCH,
+            }));
+            return Ok(0);
+        }
         recover_at_boundary(&session, "agentStop").await;
     }
     let store_key = match ctx.store_key() {
@@ -4787,7 +4975,15 @@ fn evaluate_guard(
     let unrestored_summary = || {
         unrestored_push_intents
             .iter()
-            .map(|intent| format!("{} ({:?})", intent.address, intent.state))
+            .map(|intent| {
+                format!(
+                    "{} on {} ({:?}): {}",
+                    intent.address,
+                    crate::daemon::store_label(&intent.store_key),
+                    intent.state,
+                    intent.recovery_hint()
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };

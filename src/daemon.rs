@@ -1931,6 +1931,15 @@ pub fn short_hash(bytes: &[u8]) -> String {
     format!("{h:016x}")[..12].to_string()
 }
 
+pub(crate) fn store_label(key: &str) -> String {
+    let kind = match key.split_once(':') {
+        Some(("postgres" | "pg", _)) => "postgres",
+        Some(("sqlite", _)) => "sqlite",
+        _ => "store",
+    };
+    format!("{kind}:{}", short_hash(key.as_bytes()))
+}
+
 pub fn verify_admin_proof(
     expected: &str,
     proof: Option<&str>,
@@ -6335,10 +6344,26 @@ async fn drain_deferred(
         swept_members += 1;
         spawn_on_deliver_backlog(state.clone(), member);
     }
+    let mut detail = format!(
+        "drain deferred: cleared {cleared} deferred message(s), re-swept {swept_members} member(s)"
+    );
+    // The hook's ambient store need not be one of the session's bindings. Report
+    // missing siblings from the cached index without querying their backends.
+    for intent in state.intent_statuses(None).into_iter().filter(|i| {
+        i.session_id == session_id
+            && !i.has_member
+            && i.state != proto::IntentRecoveryState::Revoked
+    }) {
+        detail.push_str(&format!(
+            "; no member for {} on {} ({:?}): {}",
+            intent.address,
+            store_label(&intent.store_key),
+            intent.state,
+            intent.recovery_hint()
+        ));
+    }
     Response::Ack {
-        message: Some(format!(
-            "drain deferred: cleared {cleared} deferred message(s), re-swept {swept_members} member(s)"
-        )),
+        message: Some(detail),
         delivery_outcome: None,
         address: None,
         message_id: None,
@@ -11468,6 +11493,30 @@ mod p3_tests {
         );
         assert_eq!(state.on_deliver_deferred_count(&member_key), 1);
 
+        // A failed sibling can have the same address. Do not leak another
+        // session's binding or the backend's connection error into hook logs.
+        let pg_key = "postgres:private-host|private-schema";
+        for (session, address) in [("s1", "addr:a"), ("s2", "addr:foreign")] {
+            state
+                .intents
+                .index_for_test()
+                .lock()
+                .unwrap()
+                .entries
+                .insert(
+                    reconcile::IntentKey {
+                        store_key: pg_key.into(),
+                        session_id: session.into(),
+                        address: address.into(),
+                    },
+                    reconcile::IntentIndexEntry {
+                        state: proto::IntentRecoveryState::Unverifiable,
+                        failure_code: Some("backend_unavailable: private-error".into()),
+                        ..Default::default()
+                    },
+                );
+        }
+
         // Drain with a DIFFERENT store_key (as the ambient default would be for a named-backend
         // session). The daemon matches by session id across stores, so the member is still drained.
         let drained = request(
@@ -11479,7 +11528,16 @@ mod p3_tests {
             },
         )
         .await;
-        assert!(matches!(drained, Response::Ack { .. }));
+        let Response::Ack {
+            message: Some(detail),
+            ..
+        } = drained
+        else {
+            panic!("expected drain detail");
+        };
+        assert!(detail.contains("addr:a on postgres:"));
+        assert!(detail.contains("backend_unavailable"));
+        assert!(!detail.contains("private-") && !detail.contains("addr:foreign"));
         assert_eq!(
             state.on_deliver_deferred_count(&member_key),
             0,

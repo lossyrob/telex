@@ -17,6 +17,7 @@ const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
 const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
 const restoredWatch = process.argv[5] === "--watch-after-restore";
+const crossSession = process.argv[5] === "--cross-session";
 const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
@@ -69,16 +70,137 @@ async function startWatch(args, timeout = 35000) {
   return { stopped, expect, pid: child.pid, get diagnostics() { return diagnostics; } };
 }
 
-async function acknowledgePushedTurn(session, messageId) {
+async function acknowledgePushedTurn(session, messageId, store = backend, body = nonce) {
   assert(Number.isSafeInteger(messageId));
   const turn = await until(async () => (await session.getEvents()).find(e =>
-    e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(nonce)),
+    e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(body)),
   "Message did not become a separate pushed user turn");
-  const ack = telex("--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
+  const ack = cmd("--backend", store, "--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
   assert.equal(ack.message_id, messageId);
   assert.equal(ack.state, "acknowledged");
   assert.equal(ack.recipient, address);
-  return { backend, messageId, turn: turn.id, state: ack.state };
+  return { backend: store, messageId, turn: turn.id, state: ack.state };
+}
+
+const destination = (store, ...argv) => JSON.parse(execFileSync(telexExe, ["--json", "--backend", store, ...argv], {
+  env: { ...env, TELEX_HOME: join(root, "destination-home"), TELEX_RUN_DIR: join(root, "destination-run") },
+  cwd: work, encoding: "utf8", timeout: 20000,
+}));
+
+async function crossSessionLoss(session, firstPid) {
+  const stores = [backend, "sdk-pg"];
+  const args = store => ["--backend", store, "--address", address];
+  const status = store => cmd(...args(store), "status");
+  const check = (store, instance, attended) => {
+    const info = cmd(...args(store), "copilot", "push-status");
+    assert.equal(info.backend, store);
+    assert.equal(info.bridge_reachable, true);
+    assert.equal(info.bridge_pid, firstPid);
+    assert.equal(info.daemon_present, instance !== null);
+    assert.equal(info.daemon_instance_id, instance);
+    assert.equal(info.attended_push, attended, JSON.stringify(info));
+    assert(!JSON.stringify(info).includes(env.TELEX_PG_PASSWORD));
+    assert(!JSON.stringify(info).includes("127.0.0.1"));
+    return info;
+  };
+  const owner = execFile(telexExe, ["daemon", "serve"], {
+    env: { ...env, COPILOT_AGENT_SESSION_ID: randomUUID() }, cwd: work,
+  });
+  const exited = new Promise(resolve => owner.once("exit", resolve));
+  try {
+    const original = await until(() => cmd("daemon", "status").instance_id, "Fixture daemon A did not start");
+    const withdrawn = "sdk:withdrawn";
+    telex("--address", withdrawn, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+    const guards = [];
+    for (const store of stores) {
+      cmd(...args(store), "copilot", "attach", "--session", sessionId, "--copilot-bridge");
+      assert.equal(status(store).lease.owner_instance_id, original);
+      guards.push(await startWatch([...args(store), "copilot", "watch-bridge"]));
+    }
+    telex("--address", withdrawn, "copilot", "detach", "--session", sessionId);
+    // Hard-stop only the daemon owned by this test. B never receives sessionStart.
+    owner.kill();
+    await exited;
+    for (const [index, guard] of guards.entries()) {
+      await assert.rejects(guard.stopped, error => {
+        assert(error.stderr.includes(stores[index]));
+        assert.match(error.stderr, /copilot push-status/);
+        assert.match(error.stderr, /daemon can no longer confirm/);
+        return true;
+      });
+    }
+    assert.equal(await pid(), firstPid);
+    for (const store of stores) check(store, null, false);
+    const intents = join(env.TELEX_RUN_DIR, "intents");
+    const generations = async () => {
+      const files = (await readdir(intents, { recursive: true })).filter(f => f.endsWith(".intent.json")).sort();
+      return Promise.all(files.map(async f => JSON.parse(await readFile(join(intents, f))).generation));
+    };
+    const before = await generations();
+    assert(before.length >= stores.length);
+    const mismatch = () => JSON.parse(execFileSync(telexExe, ["--json", "copilot", "drain"], {
+      env: { ...env, COPILOT_AGENT_SESSION_ID: randomUUID() }, cwd: work,
+      input: JSON.stringify({ sessionId }), encoding: "utf8", timeout: 20000,
+    }));
+    assert.equal(mismatch().outcome, "session_mismatch");
+    assert(!cmd("daemon", "status").instance_id);
+    // Withhold PostgreSQL access only from the bootstrap process, not from B.
+    const { TELEX_PG_PASSWORD, ...limited } = env;
+    execFileSync(telexExe, ["--json", "copilot", "drain"], {
+      env: limited, cwd: work, input: JSON.stringify({ sessionId }), timeout: 20000,
+    });
+    const replacement = cmd("daemon", "status").instance_id;
+    assert(replacement && replacement !== original);
+    assert.deepEqual(await generations(), before, "Bootstrap rewrote the unchanged producer");
+    await until(() => status(backend).station_health === "attended_push", "SQLite never recovered");
+    assert.equal(mismatch().outcome, "session_mismatch");
+    check(backend, replacement, true);
+    const partial = check(stores[1], replacement, false);
+    assert(!partial.daemon_member_present);
+    assert.equal(partial.intent_state, "unverifiable");
+    assert.match(partial.detail, /backend_unavailable.*credentials/);
+    const drained = cmd("copilot", "drain", "--session", sessionId);
+    assert(drained.detail.includes(partial.store));
+    assert.match(drained.detail, /backend_unavailable/);
+    assert(!drained.detail.includes("127.0.0.1"));
+    assert.equal(await pid(), firstPid);
+    const outgoing = await startWatch([...args(backend), "copilot", "watch-bridge"]);
+    cmd("daemon", "stop", "--drain");
+    cmd("daemon", "reconcile");
+    const result = await outgoing.stopped.then(out => JSON.parse(out).outcome,
+      error => { assert.match(error.stderr, /daemon can no longer confirm/); return "daemon_gone"; });
+    assert(["binding_changed", "daemon_gone"].includes(result));
+    assert.match(outgoing.diagnostics, /copilot push-status/);
+    const recovered = cmd("daemon", "status").instance_id;
+    assert(recovered && recovered !== replacement);
+    for (const store of stores) {
+      await until(() => status(store).station_health === "attended_push", `${store} did not recover`, 90000);
+      check(store, recovered, true);
+      cmd("--backend", store, "--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+      const body = randomUUID();
+      const sent = cmd("--backend", store, "send", "--session", "fixture-sender", "--from", sender,
+        "--to", address, "--body", body, "--attention", "interrupt");
+      console.log(JSON.stringify(await acknowledgePushedTurn(session, sent.id, store, body)));
+    }
+    assert.equal(await pid(), firstPid);
+    assert(!telex("--address", withdrawn, "status").daemon_member_present);
+    const pg = stores[1];
+    const lease = status(pg).lease;
+    try {
+      destination(pg, "--address", address, "station", "takeover", "--from-instance", recovered,
+        "--from-epoch", String(lease.lease_epoch), "--session", "fixture-successor");
+      cmd("copilot", "drain", "--session", sessionId);
+      check(pg, recovered, false);
+      assert.equal(status(pg).lease.lease_epoch, lease.lease_epoch + 1);
+      assert.notEqual(status(pg).lease.owner_instance_id, recovered);
+    } finally { destination(pg, "daemon", "stop", "--drain"); }
+    cmd("daemon", "stop", "--drain");
+    check(backend, null, false);
+    assert(!cmd("daemon", "status").instance_id);
+  } finally {
+    if (owner.exitCode === null && owner.signalCode === null) owner.kill();
+    await exited;
+  }
 }
 
 // Keep inference local. The assertion is against a real SDK user.message, not
@@ -120,9 +242,18 @@ try {
     cmd("backend", "add", backend, "--postgres", process.env.TELEX_PG_URL,
       "--schema", `sdk_${sessionId.replaceAll("-", "")}`, "--password-env", "TELEX_PG_PASSWORD");
   } else cmd("backend", "add", backend, "--sqlite", "--path", database);
+  if (crossSession) {
+    assert(process.env.TELEX_PG_URL && process.env.TELEX_PG_PASSWORD);
+    const pg = new URL(process.env.TELEX_PG_URL);
+    assert(["localhost", "127.0.0.1", "[::1]"].includes(pg.hostname) && !pg.password && !pg.searchParams.has("host"),
+      "Use a disposable loopback PostgreSQL URL with the password supplied separately");
+    env.TELEX_PG_PASSWORD = process.env.TELEX_PG_PASSWORD;
+    cmd("backend", "add", "sdk-pg", "--postgres", process.env.TELEX_PG_URL,
+      "--schema", `sdk_${sessionId.replaceAll("-", "")}`, "--password-env", "TELEX_PG_PASSWORD");
+  }
   env.TELEX_BACKEND = backend;
   let firstPid, messageId;
-  for (const phase of watchOnly || reloadWatch ? ["setup"] : ["setup", "without-controller", "restored"]) {
+  for (const phase of watchOnly || reloadWatch || crossSession ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
     const client = new CopilotClient({
       mode: "coding-agent", github: { useLoggedInUser: false },
@@ -161,6 +292,10 @@ try {
         await session.rpc.extensions.reload();
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
+        if (crossSession) {
+          await crossSessionLoss(session, firstPid);
+          continue;
+        }
         if (!watchOnly) telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
         if (reloadWatch) {
           const intentRoot = join(env.TELEX_RUN_DIR, "intents");
@@ -364,10 +499,7 @@ try {
                 assert.deepEqual(refreshed.producer, previous.producer);
                 await sleep(6000);
               })()]);
-            const dest = (...argv) => JSON.parse(execFileSync(telexExe, ["--json", "--backend", backend, ...argv], {
-              env: { ...env, TELEX_HOME: join(root, "destination-home"), TELEX_RUN_DIR: join(root, "destination-run") },
-              cwd: work, encoding: "utf8", timeout: 20000,
-            }));
+            const dest = (...argv) => destination(backend, ...argv);
             try {
               await unload(watch, successor);
               dest("--address", address, "station", "takeover", "--from-instance", owner, "--from-epoch", String(epoch),
@@ -548,6 +680,6 @@ try {
   }
 } finally {
   model.close();
-  if (bound) cmd("daemon", "stop", "--drain");
+  if (bound && (!crossSession || cmd("daemon", "status").instance_id)) cmd("daemon", "stop", "--drain");
   await rm(root, { recursive: true, force: true, maxRetries: 3 });
 }
