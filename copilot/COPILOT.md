@@ -343,11 +343,14 @@ recovery; reinstalling is not a drop-in replacement for reload.
 
    ```sh
    telex ack --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID"
+   # Example: work complete, no response required.
    telex handle --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID" --note "completed"
    ```
 
-   The pushed turn already includes these commands with your address, id, and session
-   filled in -- prefer copying them. Generic `telex ack`/`handle` do not read Copilot env
+   The pushed turn includes these commands with your address, id, and session
+   filled in. **If a response is requested or you promised to report back, do
+   not run the suggested `handle` yet.** Follow "Required replies" below.
+   Generic `telex ack`/`handle` do not read Copilot env
    vars, so they need the session via `--session` (your session id is in
    `COPILOT_AGENT_SESSION_ID`; on PowerShell use `$env:COPILOT_AGENT_SESSION_ID`).
 
@@ -415,6 +418,28 @@ provide a meaningful replacement instead of perpetuating an unhelpful thread tit
 telex --address <addr> reply --to-message <id> --subject "CI failure needs repair" --body "..." --session "$COPILOT_AGENT_SESSION_ID"
 ```
 
+### Required replies
+
+For push and pull, when a response is requested or you promised to report back,
+ack and dedupe by id first. Keep the bridge live or re-arm pull before longer
+work. Reply in the original thread before any terminal disposition:
+
+```sh
+telex reply --json --address <addr> --session "$COPILOT_AGENT_SESSION_ID" --to-message <request-id> --body "..."
+```
+
+Verify exit 0 and the JSON receipt: a new reply `id`, `parent_id` equal to the
+request id, the original `thread_id`, `from` your address, `to` the requester,
+and `receipt` of `delivered` or `queued-unoccupied`. Both mean durable acceptance.
+They report occupancy at send time, not whether the requester was reachable,
+woke up or consumed the reply. Only then record the actual reply id and receipt
+in the terminal note, for example `--note "reply id=42 receipt=queued-unoccupied"`.
+
+If submission fails or acceptance is uncertain (including a missing or
+mismatched receipt), keep the request non-terminal. Use `defer` or `escalate`
+with the error, any candidate reply id and the next recovery step. Inspect
+`telex read --json --id <request-id> --full` before retrying to avoid duplicates.
+
 ## Fallback: no bridge (pull mode)
 
 When a live bridge is unavailable and a restart is unacceptable or liveness does
@@ -470,15 +495,15 @@ it is written last and is the durable completion marker. Do not trust the detach
 task's reported process exit code.
 
 - **`0` (message):** read `delivery.json` (or flat `message.json`), dedupe by
-  message id, then ack and disposition it:
+  message id, then ack the primary delivery:
 
   ```sh
   telex ack --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID"
-  telex handle --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID" --note "completed"
   ```
 
   PowerShell uses `$env:COPILOT_AGENT_SESSION_ID`. After processing the terminal
-  artifacts, call `fallback prepare` again; it creates the next unique run.
+  artifacts, call `fallback prepare` again and launch the next wait before longer
+  work. Follow "Required replies" above before recording terminal disposition.
   For `delivery_role: "cc"`, follow the recipient-specific metadata: the observer
   copy is notification-only and does not require the primary recipient's ack or
   terminal disposition.

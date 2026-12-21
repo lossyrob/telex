@@ -49,16 +49,26 @@ Session B registers, finds A by its description, and sends:
 export TELEX_SESSION_ID=session-b   # PowerShell: $env:TELEX_SESSION_ID = "session-b"
 telex attach --address session:b --description "session B requesting status"
 telex resolve --match "waiting for coordination"
-telex send --to session:a --subject "Status request" --body "Please send status." --attention interrupt
+telex send --to session:a --subject "Status request" --body "Please send status." --attention interrupt --requires-disposition
 ```
 
-Session A's `wait` returns the message as JSON. A then acks it, dispositions it,
-and can reply in the same thread:
+Session A saves the JSON from `wait`, acks and dedupes by message id, then
+re-arms in the background before preparing the requested reply:
 
 ```sh
 telex ack --address session:a --id <message-id>
-telex handle --id <message-id> --note "status prepared"
-telex reply --to-message <message-id> --body "Holder is live; continuing work."
+telex wait --address session:a &
+telex reply --json --to-message <message-id> --body "Holder is live; continuing work."
+```
+
+Verify exit 0 and the receipt: a new `id`, the request's id as `parent_id`,
+the same `thread_id`, `from` `session:a`, `to` `session:b`, and `receipt` of
+`delivered` or `queued-unoccupied`. Both mean durable acceptance, not that B
+consumed the reply. On failure or uncertainty, defer or escalate with recovery
+details instead. Only after verification, use the actual reply id and receipt:
+
+```sh
+telex handle --address session:a --id <message-id> --note "reply id=42 receipt=delivered"
 ```
 
 See [Coordinate multiple sessions](../guides/multi-session.md) for the full

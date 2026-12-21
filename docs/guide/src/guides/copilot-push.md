@@ -329,10 +329,16 @@ session filled in. The generic verbs do not read Copilot env vars, so they need
 
 ```sh
 telex ack --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID"
+# Example: work complete, no response required.
 telex handle --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID" --note "completed"
 ```
 
 Sending is not push: `telex send` and `telex reply` also need `--session`.
+For push and pull, ack and dedupe first. Keep push live or re-arm pull before
+longer work. If asked to respond or you promised to report back, do not run
+the suggested `handle` until you [reply and verify the receipt](multi-session.md#session-a-reply-before-handling).
+Record the reply id and exact receipt in the note. On failure or uncertainty,
+[defer or escalate](../concepts/disposition.md#ordering) with recovery evidence.
 
 ## CC observers
 
@@ -387,7 +393,7 @@ The launcher refuses to leave a live bridge unless `prepare --force` records an
 intentional downgrade; `--force` is not a recovery default.
 
 The task completion notification is only a wakeup, not the result. `exit.code` is
-written last: `0` means read the delivery, dedupe, ack and disposition by id;
+written last: `0` means [follow the receive procedure](#receive-and-disposition);
 `1` means inspect `status.json.detail` for setup/error; `2` is idle timeout;
 `3`/`4` mean daemon gone/hung; `5` means presence ended. Repair errors before
 preparing another run. For `5`, inspect status: do not re-arm pull if mode is

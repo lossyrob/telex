@@ -119,11 +119,12 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    three seconds and never extends a finite wait's original deadline; timeout
    wins as exit 2. `--reconnect-grace-ms` controls IPC reconnect, not this budget.
 
-3. After reading the delivered JSON, explicitly ack it, then apply the workflow
-   disposition that reflects the actual outcome:
+3. Ack the delivery, dedupe by message id and re-arm before longer work.
+   Record the workflow disposition only after completing the requested outcome:
 
    ```sh
    telex ack --address <addr> --session <session-id> --id <message-id>
+   # Example: work complete, no response required.
    telex handle --address <addr> --session <session-id> --id <message-id> --note "completed"
    ```
 
@@ -132,6 +133,21 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    `escalate` are non-terminal. Dispositions default to the current `--address`
    recipient; pass `--recipient` only when intentionally recording for another
    recipient.
+
+   **When a response is requested or you promised to report back**, reply in
+   the original thread before any terminal disposition. Local work alone is
+   not enough. Run `telex reply --json --to-message <request-id> --body "..."` with
+   your address and session. Verify success and the receipt: a new reply `id`,
+   `parent_id` equal to the request id, the original `thread_id`, `from` your
+   address, `to` the requester, and `receipt` of `delivered` or `queued-unoccupied`.
+   Both mean durable acceptance. They report occupancy at send time, not whether
+   the requester was reachable, woke up or consumed the reply. Record the reply
+   id and exact receipt in the terminal note.
+
+   If submission fails or acceptance is uncertain (including a missing or
+   mismatched receipt), keep the request non-terminal. Use `defer` or `escalate`
+   with the error, any candidate reply id and the next recovery step. Inspect
+   `telex read --json --id <request-id> --full` before retrying to avoid duplicates.
 
 ### The re-arm pattern (one wait per delivery, not a shell loop)
 
@@ -570,19 +586,32 @@ telex resolve --match "waiting for coordination" --scope project:telex
 telex send --to session:a --subject "Status request" --body "Please send your current status." --attention interrupt --requires-disposition
 ```
 
-A's `wait` command completes (exit 0) with the delivered message as JSON, which notifies A. A saves the JSON, **acks + dedupes by message id**, immediately re-arms a fresh background `wait` before longer processing, then handles the work, dispositions it, and replies in the same thread.
+A saves the JSON from `wait` (exit 0), acks and dedupes by message id, then
+re-arms a background wait before preparing the requested status.
 
 ```sh
 telex ack --address session:a --id <message-id-from-wait-json>
-telex wait --address session:a   # start this as a fresh background wait after ack/dedupe
-telex handle --id <message-id-from-wait-json> --note "status prepared"
-telex reply --to-message <message-id-from-wait-json> --body "Status: holder is live; continuing work." --attention next-checkpoint
+telex wait --address session:a &
+telex reply --json --to-message <message-id-from-wait-json> --body "Status: holder is live; continuing work." --attention next-checkpoint
 ```
 
-Session B waits, receives A's reply, and closes or handles it.
+Verify exit 0 and the JSON receipt before handling: `id` is the new reply id,
+`parent_id` matches the request id, `thread_id` matches the saved thread,
+`from` is `session:a`, `to` is `session:b`, and `receipt` is `delivered` or
+`queued-unoccupied`. If any check fails, defer or escalate the request with
+recovery evidence instead. Only after verification, substitute the actual
+reply id and receipt in the note. If B was unoccupied, record
+`reply id=42 receipt=queued-unoccupied` instead of `delivered`.
+
+```sh
+telex handle --address session:a --id <message-id-from-wait-json> --note "reply id=42 receipt=delivered"
+```
+
+Even `delivered` does not prove B consumed the reply. B waits (after
+re-attaching if needed), receives A's reply, and records consumption:
 
 ```sh
 telex wait --address session:b
 telex ack --address session:b --id <reply-message-id-from-wait-json>
-telex handle --id <reply-message-id-from-wait-json> --note "reply received"
+telex handle --address session:b --id <reply-message-id-from-wait-json> --note "reply received"
 ```

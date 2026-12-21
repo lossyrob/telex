@@ -13,17 +13,7 @@ telex attach --address session:a \
 telex wait --address session:a
 ```
 
-`attach` is one-shot; only `wait` blocks. When A's `wait` returns (exit 0) with
-the message as JSON, A acks and dedupes by id, arms a fresh wait before longer
-processing, then handles and replies:
-
-```sh
-telex ack --address session:a --id <message-id>
-telex wait --address session:a                       # re-arm before longer work
-telex handle --id <message-id> --note "status prepared"
-telex reply --to-message <message-id> \
-  --body "Holder is live; continuing work." --attention next-checkpoint
-```
+`attach` is one-shot; only `wait` blocks.
 
 ## Session B: find A and send
 
@@ -36,12 +26,40 @@ telex send --to session:a --subject "Status request" \
   --body "Please send your current status." --attention interrupt --requires-disposition
 ```
 
-B then waits for A's reply and closes it out:
+## Session A: reply before handling
+
+When `wait` returns (exit 0), A saves the JSON, acks and dedupes by message id,
+then re-arms in the background before preparing the requested status:
+
+```sh
+telex ack --address session:a --id <message-id>
+telex wait --address session:a &
+telex reply --json --to-message <message-id> \
+  --body "Holder is live; continuing work." --attention next-checkpoint
+```
+
+Verify exit 0 and the JSON receipt: a new reply `id`, `parent_id` equal to
+the request id, the original `thread_id`, `from` `session:a`, `to` `session:b`,
+and `receipt` of `delivered` or `queued-unoccupied`. Both mean durable acceptance,
+not that B was reachable or consumed the reply. If submission fails or any
+check is uncertain, [defer or escalate](../concepts/disposition.md#ordering)
+with recovery evidence instead.
+
+Only after verification, record the actual reply id and receipt. For example,
+if B stopped attending before A replied:
+
+```sh
+telex handle --address session:a --id <message-id> --note "reply id=42 receipt=queued-unoccupied"
+```
+
+## Session B: receive the reply
+
+B re-attaches if needed, then waits for A's reply and closes it out:
 
 ```sh
 telex wait --address session:b
 telex ack --address session:b --id <reply-id>
-telex handle --id <reply-id> --note "reply received"
+telex handle --address session:b --id <reply-id> --note "reply received"
 ```
 
 ## The re-arm loop
