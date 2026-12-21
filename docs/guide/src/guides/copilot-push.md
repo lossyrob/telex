@@ -194,13 +194,16 @@ prints `Continuing authenticated push bridge watch from PID ... to PID ...`.
 The same checks apply on every rotation; no agent turn or new approval is
 needed.
 
-**Upgrading from v0.3.0:** a running guard keeps the old code. It ends when
-its producer exits or it loses the original daemon binding. An ordinary
+**Upgrading from v0.3.0 or v0.3.1:** a running guard keeps the old code.
+An unlimited v0.3.1 guard can follow a verified bridge replacement on the
+same daemon and lease epoch; a v0.3.0 guard cannot. An ordinary
 upgrade drains the daemon; this is not a bridge rotation. Even if push
-recovers, the old task does not transfer. In the original session, confirm the
-old task has ended, verify the current bridge and the restored daemon's live
-member and lease as at startup, then start one fresh v0.3.1 watch if still
-authorized and wanted. Check the authenticated readiness line and test delivery
+recovers, the old task does not transfer. The [cold-resume check](#compatibility)
+requires the matching v0.3.2 bridge to load, not just a CLI upgrade. In the
+original session, confirm the old task has ended, verify the current bridge
+and the restored daemon's live member and lease as at startup, then start
+one fresh v0.3.2 watch if still authorized and wanted. Check the authenticated
+readiness line and test delivery
 after idle. If proof is missing, report the gap. Do not loop or extend a timed
 watch. The same-daemon recovery steps below are not for a daemon replacement.
 

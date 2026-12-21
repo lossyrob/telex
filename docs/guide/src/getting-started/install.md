@@ -78,15 +78,18 @@ particular, schema-3 migration is not reversed by rollback: v0.1.2 supports only
 schema 2 and refuses schema-3 stores. Back up before upgrading and reattach
 wanted addresses after ordered daemon replacement.
 
-### Upgrade from v0.3.0
+### Upgrade from v0.3.0 or v0.3.1
 
-Run `telex upgrade` once through the installed launcher. Check `telex --json version`
+After publication, run `telex upgrade --version v0.3.2` once through the installed launcher. Check `telex --json version`
 for the new `current_tag`, build ID and `current_watcher`. A running Watcher
 stays pinned until [explicit cutover](../guides/watcher-installation.md).
+Match the [CLI plugin](#copilot-cli-plugin) to the release. For Copilot App,
+the Windows cold-resume fix requires the [matching session bridge](../guides/copilot-push.md#app-session-installer)
+to load. Updating the CLI does not replace a loaded module.
 On Windows, an existing `copilot watch-bridge` task does not upgrade in place.
 After the daemon drain, [verify push and re-arm once](../guides/copilot-push.md#a-new-bridge-pid-without-an-app-restart)
-if you still want attendance. Only new unlimited watches follow authenticated
-bridge replacements.
+if still authorized and wanted. Only unlimited watches can follow authenticated
+bridge replacements on the same daemon and lease epoch.
 
 ### Upgrade from v0.2.1
 
@@ -107,7 +110,7 @@ Telex-only version. Upgrading from published RC3 also takes two invocations;
 later RCs complete the bundle in one.
 
 Pin the CLI plugin marketplace to the installed release, for example
-`copilot plugin marketplace add lossyrob/telex#v0.3.1`, followed by
+`copilot plugin marketplace add lossyrob/telex#v0.3.2`, followed by
 `copilot plugin install telex@telex`. See the
 [v0.3.0 notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0.md)
 for migration notes, platform limits and rollback cautions. For Copilot App,
