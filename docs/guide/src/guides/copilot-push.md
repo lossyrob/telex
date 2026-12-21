@@ -96,6 +96,31 @@ Do not delete shared files or disrupt another binding to force installation.
 These restrictions also apply to upgrades and recovery; this is not a
 reload-only API.
 
+### Refresh an existing session bridge
+
+A CLI upgrade and `sessionStart` do not replace the bridge files. For an
+authorized upgrade, first verify that the original session still owns the
+binding and that refresh is wanted for all addresses sharing this bridge.
+Stop if ownership is uncertain or the binding was stopped, detached or
+transferred. Do not detach, reclaim the address or install another extension.
+
+In the original session, run `telex --backend <name> --address <addr> copilot resume`
+with the original description, scope, tags, occupant and `--wake-on-cc` if set.
+For implicit SQLite omit `--backend`; preserve the original database overrides.
+This writes the embedded modules, re-registers push and rescans unacknowledged
+messages. It does **not** load the new code. Use a supported extension reload
+or an agreed restart of the same session with startup discovery. Verify a new
+bridge process, the live push member and lease on each store, and real delivery.
+On rollback, pair the restored CLI with its matching plugin and repeat the
+authorized bridge refresh with that version before relying on push.
+
+**Test cold resume separately.** Check that the session's `extension.mjs`
+matches the [installed build](#app-session-installer) before testing. After
+setup, queue a distinct message while the recipient is unloaded, then let the
+host resume the same session from disk. Require a separate pushed turn before
+the first prompt, without another `copilot resume`, manual reload or reattach.
+Delivery during setup is not evidence of [cold recovery](#compatibility).
+
 ### Keeping a Windows desktop push station attended
 
 The desktop can retire an idle session while the Telex daemon and its queue
@@ -199,13 +224,13 @@ An unlimited v0.3.1 guard can follow a verified bridge replacement on the
 same daemon and lease epoch; a v0.3.0 guard cannot. An ordinary
 upgrade drains the daemon; this is not a bridge rotation. Even if push
 recovers, the old task does not transfer. The [cold-resume check](#compatibility)
-requires the matching v0.3.2 bridge to load, not just a CLI upgrade. In the
+requires the [matching v0.3.2 bridge](#refresh-an-existing-session-bridge) to load. In the
 original session, confirm the old task has ended, verify the current bridge
 and the restored daemon's live member and lease as at startup, then start
 one fresh v0.3.2 watch if still authorized and wanted. Check the authenticated
-readiness line and test delivery
-after idle. If proof is missing, report the gap. Do not loop or extend a timed
-watch. The same-daemon recovery steps below are not for a daemon replacement.
+readiness line and test delivery after idle. If proof is missing, report the
+gap. Do not loop or extend a timed watch. The same-daemon recovery steps
+below are not for a daemon replacement.
 
 **If another session loses the shared Windows daemon**, your bridge may
 stay up without a session-start event. A missing endpoint or a different
