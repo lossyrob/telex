@@ -1063,7 +1063,9 @@ fn finalize_probed_intent(
     let wake_on_cc = member.map(|member| member.push_wake_on_cc);
     let member = member.cloned();
     let mut refused = None;
-    let lock_mode = if expected.is_some() {
+    // Only the watch holds a point-in-time lease proof. Hook recovery can
+    // wait for a writer and still check the scanned authorization under lock.
+    let lock_mode = if expected.is_some() && member.is_some() {
         IntentLockMode::AfterProof
     } else {
         IntentLockMode::Retry
@@ -2524,6 +2526,14 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         confirmed_at: Instant::now(),
     };
     let mut check_member_at = membership.confirmed_at + Duration::from_secs(5);
+    let report_gap = || {
+        eprintln!(
+            "Check {address} on {backend} ({}). A live bridge does not prove attendance. \
+             Run `telex copilot push-status` with the original backend and address. \
+             Do not automatically relaunch, reattach or transfer this watch.",
+            profile.kind
+        );
+    };
     let outcome = loop {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
@@ -2573,19 +2583,14 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            match membership.still_current().await {
-                Ok(true) => {}
-                lost => {
-                    eprintln!(
-                        "Bridge watch ended: cannot confirm the original push member for \
-                         {address} on {backend} ({}). A live bridge does not prove attendance. \
-                         Run `telex copilot push-status` with the original backend and address. \
-                         Do not automatically relaunch, reattach or transfer this watch.",
-                        profile.kind
-                    );
-                    lost?;
-                    break "binding_changed";
-                }
+            if !membership
+                .still_current()
+                .await
+                .inspect_err(|_| report_gap())?
+            {
+                eprintln!("Bridge watch ended: original push member is no longer current");
+                report_gap();
+                break "binding_changed";
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
         }
@@ -2625,9 +2630,13 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                         check_member_at = membership.confirmed_at + Duration::from_secs(5);
                         continue;
                     }
-                    Ok(None) => break "binding_changed",
+                    Ok(None) => {
+                        report_gap();
+                        break "binding_changed";
+                    }
                     Err(error) => eprintln!("Cannot continue the original bridge watch: {error:#}"),
                 }
+                report_gap();
                 eprintln!(
                     "Windows Desktop watch ended; a replacement bridge is not watched. \
                      Do not automatically relaunch or reattach. If a new producer appears in this \
@@ -2732,6 +2741,9 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
     let db = ctx.cfg.db_override.as_deref();
     let key = crate::profiles::store_key(&profile, db);
     let store = crate::daemon::store_label(&key);
+    let proof_timeout = parse_watch_backend_proof_timeout(
+        env_nonempty(WATCH_BACKEND_PROOF_TIMEOUT_ENV).as_deref(),
+    )?;
     let bridge = async {
         let (identity, secret) = capture_producer_identity(&session)?;
         probe_local_bridge(&session, &identity, &secret).await?;
@@ -2744,23 +2756,31 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
             crate::daemon::connect_existing(&key)
         )
     );
-    let (present, status) = match connection {
+    let (present, status, status_error) = match connection {
         Ok(Ok(mut client)) => {
-            let cap = crate::daemon::read_cap_file(&client.paths.cap_path);
-            let status = match cap {
-                Ok(cap) => tokio::time::timeout(
-                    WATCH_MEMBER_CHECK_TIMEOUT,
-                    daemon_status(&mut client, &key, &cap.admin_cap),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok),
-                Err(_) => None,
+            // Like watch startup, detailed status reads backend mailbox counts.
+            let result = async {
+                let cap = crate::daemon::read_cap_file(&client.paths.cap_path)
+                    .map_err(|e| e.to_string())?;
+                daemon_status(&mut client, &key, &cap.admin_cap).await
             };
-            (Some(true), status)
+            match tokio::time::timeout(proof_timeout, result).await {
+                Ok(Ok(status)) => (Some(true), Some(status), ""),
+                Ok(Err(_)) => (Some(true), None, "daemon connected but detailed status failed; check daemon access and compatibility"),
+                Err(_) => (Some(true), None, "daemon connected but detailed status timed out; check backend latency and credentials or increase TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS"),
+            }
         }
-        Ok(Err(DaemonError::NotRunning(_))) => (Some(false), None),
-        _ => (None, None),
+        Ok(Err(DaemonError::NotRunning(_))) => (Some(false), None, ""),
+        Err(_) => (
+            None,
+            None,
+            "daemon connection timed out; check local daemon responsiveness",
+        ),
+        _ => (
+            None,
+            None,
+            "cannot verify daemon connection; check the local daemon and run directory",
+        ),
     };
     let member = status.as_ref().and_then(|s| {
         s.members.iter().find(|m| {
@@ -2781,10 +2801,7 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
             Some(false),
             "daemon absent; check for a stop or drain before authorizing recovery in this session",
         ),
-        None if status.is_none() => (
-            None,
-            "cannot verify daemon status; check the local daemon and run directory",
-        ),
+        None if status.is_none() => (None, status_error),
         None => (
             Some(false),
             intent.map_or(
@@ -2806,7 +2823,7 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
             "cannot verify the receiving session's bridge; check its registry and host",
         ),
         Some(m) => match tokio::time::timeout(
-            WATCH_MEMBER_CHECK_TIMEOUT,
+            proof_timeout,
             crate::profiles::watch_binding_current(
                 &profile,
                 db,
@@ -2827,13 +2844,38 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
                 Some(false),
                 "lease stale, changed or withdrawn; check ownership before recovery",
             ),
-            _ => (
+            Err(_) => (
+                None,
+                "lease check timed out; check backend latency and credentials or increase TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS",
+            ),
+            Ok(Err(_)) => (
                 None,
                 "cannot verify lease; check backend connectivity and credentials",
             ),
         },
     };
-    let instance = status.as_ref().map(|s| s.instance_id.as_str());
+    // A slow store need not hide which daemon is running. Minimal status
+    // contains no members and must never be used to infer their absence.
+    let instance = if let Some(status) = &status {
+        Some(status.instance_id.clone())
+    } else if present == Some(true) {
+        let minimal = async {
+            let mut client = crate::daemon::connect_existing(&key).await?;
+            client
+                .request(&Request::Status {
+                    store_key: Some(key.clone()),
+                    detail: false,
+                    proof: None,
+                })
+                .await
+        };
+        match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, minimal).await {
+            Ok(Ok(Response::StatusReport { status })) => Some(status.instance_id),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let info = serde_json::json!({
         "backend": backend, "store": store, "address": address, "session_id": session,
         "bridge_reachable": probe.is_ok(), "bridge_pid": probe.ok(),
@@ -2846,7 +2888,7 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
     });
     emit(ctx.fmt, &info, || {
         println!("{address} on {backend} ({store}): bridge_reachable={} daemon_present={} daemon_instance={} attended_push={}",
-            info["bridge_reachable"], info["daemon_present"], instance.unwrap_or("unverified"), info["attended_push"]);
+            info["bridge_reachable"], info["daemon_present"], instance.as_deref().unwrap_or("unverified"), info["attended_push"]);
         println!("{detail}");
     });
     Ok(0)
@@ -2856,6 +2898,30 @@ const HOOK_SESSION_MISMATCH: &str = "hook session differs from the current Copil
 
 fn hook_session_matches(session: &str) -> bool {
     env_nonempty("COPILOT_AGENT_SESSION_ID").is_none_or(|id| id == session)
+}
+
+#[cfg(windows)]
+fn hook_has_bridge(session: &str) -> bool {
+    crate::station_intent::validate_session_id(session).is_ok()
+        && !no_bridge_fast_path(bridge_registry_path(session))
+}
+
+// The drain launcher discards stdout. Surface a mismatch through the guard
+// once, without looking up members or modifying either session's guard state.
+#[cfg(windows)]
+fn claim_mismatch_notice(current: &str, session: &str) -> Result<bool> {
+    if !drain_enabled() || !(hook_has_bridge(current) || hook_has_bridge(session)) {
+        return Ok(false);
+    }
+    let marker = turn_guard_state_path(current)?.with_extension("mismatch");
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match File::create_new(marker) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn recoverable_intents(session: &str) -> Result<Option<SessionIntents>> {
@@ -3010,7 +3076,7 @@ async fn recover_session(session: &str) -> Result<()> {
                 .with_live_generation(
                     &intent.id(),
                     intent.generation,
-                    IntentLockMode::AfterProof,
+                    IntentLockMode::Retry,
                     |current| same_intent_authorization(intent, current),
                 )
                 .map_err(anyhow::Error::from)
@@ -3094,6 +3160,14 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
         return Ok(0);
     }
 
+    // Neither identity authorizes acting on the other's deferred messages.
+    if cfg!(windows) && !hook_session_matches(&session) {
+        log_recovery_deferred(&session, "agentStop", HOOK_SESSION_MISMATCH);
+        print_json(&serde_json::json!({
+            "drain": false, "outcome": "session_mismatch", "detail": HOOK_SESSION_MISMATCH,
+        }));
+        return Ok(0);
+    }
     // Fast path: a session that never provisioned a bridge has no registry file and therefore no
     // possible deferred pushes, so skip the daemon round-trip entirely. This keeps the drain a true
     // no-op for pull-only / non-bridge sessions, which run this hook on every turn-stop too.
@@ -3105,15 +3179,6 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
     }
 
     if cfg!(windows) {
-        // Refusing bootstrap alone is insufficient: the rest of this hook can also
-        // finalize a stale producer and re-sweep another session's deferred pushes.
-        if !hook_session_matches(&session) {
-            log_recovery_deferred(&session, "agentStop", HOOK_SESSION_MISMATCH);
-            print_json(&serde_json::json!({
-                "drain": false, "outcome": "session_mismatch", "detail": HOOK_SESSION_MISMATCH,
-            }));
-            return Ok(0);
-        }
         recover_at_boundary(&session, "agentStop").await;
     }
     let store_key = match ctx.store_key() {
@@ -4188,6 +4253,42 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
             TURN_GUARD_DISABLED,
             "TELEX_TURN_GUARD disabled the guard.",
         );
+    }
+
+    #[cfg(windows)]
+    if let Some(current) = env_nonempty("COPILOT_AGENT_SESSION_ID") {
+        if current != session {
+            if settings.max_nudges == 0
+                || !claim_mismatch_notice(&current, &session).unwrap_or_else(|e| {
+                    eprintln!("telex: cannot record hook mismatch notice: {e}");
+                    false
+                })
+            {
+                return allow_with_log(None, "session_mismatch", HOOK_SESSION_MISMATCH);
+            }
+            let reason = format!(
+                "Telex: {HOOK_SESSION_MISMATCH}. Turn-end push drain and binding finalization \
+                 are skipped. A running daemon can retry busy deliveries after 30 seconds. \
+                 Report the routing mismatch and check `telex copilot push-status` for each \
+                 original backend and address in the verified receiver. Do not reattach or restart."
+            );
+            write_hook_log_best_effort(&HookLogEvent::turn_guard(
+                "session_mismatch",
+                None,
+                Some(&reason),
+                1,
+                settings.max_nudges,
+            ));
+            print_json(&serde_json::json!({"decision": "block", "reason": reason}));
+            return Ok(0);
+        }
+        if let Ok(path) = turn_guard_state_path(&current) {
+            if let Err(e) = std::fs::remove_file(path.with_extension("mismatch")) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("telex: cannot reset hook mismatch notice: {e}");
+                }
+            }
+        }
     }
 
     let store_key = match ctx.store_key() {
@@ -5722,6 +5823,8 @@ fn cleanup_turn_guard_state_best_effort(session: &str) {
     let file_stem = path_token(session);
     let _ = std::fs::remove_file(root.join(format!("{file_stem}.json")));
     let _ = std::fs::remove_file(root.join(format!("{file_stem}.lock")));
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(root.join(format!("{file_stem}.mismatch")));
 }
 
 #[derive(Debug, Serialize)]

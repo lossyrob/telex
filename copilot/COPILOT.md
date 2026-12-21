@@ -310,8 +310,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    A sibling's success is not proof for this binding. Report any false or
    unknown attendance and its backend-specific reason. Respect stops, drains,
    withdrawal and handoff. A matching enabled turn-stop hook can recover
-   previously armed bindings; a session mismatch is not permission to change
-   identities. Never carry a watch across daemon instances. Verify fresh
+   previously armed bindings even after a completed daemon drain, which
+   does not withdraw them. A session mismatch skips recovery and turn-end
+   drain. Report it; do not change identities. A running daemon can retry
+   busy deliveries after 30 seconds. Never carry a watch across daemon instances. Verify fresh
    ownership and approval separately before starting a new watch.
 
    **`producer_exited` while the App stays open:** the watch could not continue.

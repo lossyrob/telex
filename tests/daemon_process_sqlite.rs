@@ -4803,6 +4803,81 @@ fn station_intent_watch_bridge_never_waits_out_a_handoff_to_promote_or_announce(
 
 #[cfg(windows)]
 #[test]
+fn station_intent_turn_stop_refuses_mismatched_hooks_and_recovers_unchanged_bridge() {
+    use telex::daemon_ipc::IntentRecoveryState::{Live, Pending};
+    use telex::station_intent::{IntentId, IntentStore};
+
+    let mut env = ProcessEnv::new("turn-stop-recovery");
+    env.liveness_window_secs = 15;
+    let session = format!("turn-stop-{}", std::process::id());
+    let address = "addr:turn-stop";
+    bridge_command(&env, &session, address, &["attach", "--copilot-bridge"])
+        .assert_success("cold attach");
+    let cap = env.cap_json();
+    let store = IntentStore::open(&env.run_dir, cap["singleton_hash"].as_str().unwrap()).unwrap();
+    let id = IntentId::derive(&station_intent_store_key(&env), &session, address);
+    let pending = store.load(&id).unwrap();
+    assert_eq!(pending.state, Pending);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let secret = "h".repeat(64);
+    let _bridge = runtime.block_on(
+        telex::intent_test_support::FakeProducer::start_copilot_bridge(&session, &secret, || {}),
+    );
+    publish_bridge(&env, &session, &secret);
+    let payload = env.root.join("agent-stop.json");
+    std::fs::write(
+        &payload,
+        serde_json::json!({"sessionId": session}).to_string(),
+    )
+    .unwrap();
+    let hook = |name: &str, current: &str| {
+        let mut cmd = env.command_with_session(current);
+        configure_copilot_home(&mut cmd, &env.home);
+        cmd.env("COPILOT_AGENT_SESSION_ID", current)
+            .env("TELEX_COPILOT_DRAIN", "on")
+            .env("TELEX_TURN_GUARD", "on")
+            .env("TELEX_TURN_GUARD_MAX_NUDGES", "2")
+            .args(["--json", "copilot", name])
+            .stdin(Stdio::from(std::fs::File::open(&payload).unwrap()));
+        let result = run_command_with_capture(cmd, &env.root, Duration::from_secs(20));
+        result.assert_success(name);
+        result.json(name)
+    };
+
+    let warning = hook("turn-guard", "different-session");
+    assert_eq!(warning["decision"], "block");
+    let reason = warning["reason"].as_str().unwrap();
+    assert!(reason.contains("push-status") && reason.contains("30 seconds"));
+    assert!(!reason.contains(&session) && !reason.contains(address));
+    assert_eq!(hook("turn-guard", "different-session")["decision"], "allow");
+    assert_eq!(
+        hook("drain", "different-session")["outcome"],
+        "session_mismatch"
+    );
+    assert_eq!(store.load(&id).unwrap(), pending);
+    assert_eq!(hook("drain", &session)["drain"], true);
+    let live = store.load(&id).unwrap();
+    assert_eq!(live.state, Live);
+
+    // A daemon drain ends that instance, not the durable binding.
+    assert!(env.stop_daemon_best_effort());
+    assert_eq!(
+        hook("drain", "different-session")["outcome"],
+        "session_mismatch"
+    );
+    assert!(env.wait_until_not_running(Duration::from_secs(3)));
+    assert_eq!(store.load(&id).unwrap().generation, live.generation);
+    assert_eq!(hook("drain", &session)["drain"], true);
+    assert_ne!(env.cap_json()["instance_id"], cap["instance_id"]);
+    wait_until_push_restored(&env, &session, address, Duration::from_secs(30))
+        .expect("matching turn stop should restore push without reattaching");
+    let restored = store.load(&id).unwrap();
+    assert_eq!(restored.producer, live.producer);
+    assert_eq!(restored.generation, live.generation);
+}
+
+#[cfg(windows)]
+#[test]
 fn station_intent_watch_bridge_finalizes_cold_attach_without_hooks_and_survives_restart() {
     use telex::daemon_ipc::IntentRecoveryState::{Live, Pending};
     use telex::station_intent::{IntentId, IntentStore, STATION_INTENT_ARMED_PENDING_TTL};

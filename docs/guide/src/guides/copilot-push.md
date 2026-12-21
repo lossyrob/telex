@@ -219,20 +219,34 @@ message. `bridge_reachable` reports a successful authenticated probe, not
 delivery. `daemon_present` reports the local daemon connection; check
 `daemon_instance_id` against the prior instance. `attended_push: true` also
 requires this session's push member and a fresh, matching, non-withdrawn
-lease on that store. `null` means unverified, not success. Check `detail`,
+lease on that store. `null` means unverified, not success. Exit code 0
+means the diagnostic ran, even if attendance is false or unknown. The
+detailed status and lease checks each use the watch's backend timeout
+(`TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS`, default 30 seconds). A slow
+backend can delay status even after the daemon connects. A minimal status
+retry can identify the daemon but cannot establish membership. Check `detail`,
 `intent_state` and `next_attempt_ms` before intervening. For example,
 `backend_unavailable` on PostgreSQL calls for checking the daemon's access
 and credentials, even if SQLite is attended. A deferred lease may belong
 to another owner; do not force takeover. Confirm actual delivery with a
 new pushed turn and acknowledge on that same backend.
 
-If attendance is still authorized and no deliberate stop or drain is in
-progress, the enabled `agentStop` hook can bootstrap normally for a verified
-binding. The daemon reconciles each store independently. The drain hook log
+`daemon stop --drain` ends that instance; it does not withdraw bindings
+or set a persistent stop flag. As before, a matching Windows `sessionStart`
+or enabled `agentStop` hook can start a replacement for a verified armed
+binding. The hook cannot tell a completed stop from a crash. Detach a binding
+to withdraw it. The daemon reconciles each store independently. The drain hook log
 includes missing members by address and store label (kind and opaque ID,
 also shown by `push-status`). If the hook's `sessionId` disagrees with
-`COPILOT_AGENT_SESSION_ID`, Windows skips recovery and drain. Check the
-host's session routing; do not substitute IDs. With no matching hook, the
+`COPILOT_AGENT_SESSION_ID`, Windows skips recovery, pending producer
+finalization, reconciliation and turn-end drain. A running daemon can retry
+busy deliveries on a subsequent sweep after the 30-second cooldown. This
+does not start a missing daemon or finalize a pending binding.
+
+With drain and guard nudges enabled, the turn guard reports the mismatch
+once when either ID has a bridge registry, then allows subsequent turns
+until the IDs agree. The notice does not identify either session's stations.
+Check the host's session routing; do not substitute IDs. With no matching hook, the
 watch alone cannot restart anything. Use an authorized `telex daemon reconcile`
 in the original environment if needed; it does not bypass retry or ownership
 checks. Do not resume a stopped, withdrawn or transferred binding.

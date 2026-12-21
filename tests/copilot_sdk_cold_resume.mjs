@@ -118,6 +118,15 @@ async function crossSessionLoss(session, firstPid) {
       guards.push(await startWatch([...args(store), "copilot", "watch-bridge"]));
     }
     telex("--address", withdrawn, "copilot", "detach", "--session", sessionId);
+    const differentSession = randomUUID();
+    const mismatch = (hook = "drain") => JSON.parse(execFileSync(telexExe, ["--json", "copilot", hook], {
+      env: { ...env, COPILOT_AGENT_SESSION_ID: differentSession }, cwd: work,
+      input: JSON.stringify({ sessionId }), encoding: "utf8", timeout: 20000,
+    }));
+    const notice = mismatch("turn-guard");
+    assert.equal(notice.decision, "block");
+    assert.match(notice.reason, /copilot push-status/);
+    assert.equal(mismatch().outcome, "session_mismatch");
     // Hard-stop only the daemon owned by this test. B never receives sessionStart.
     owner.kill();
     await exited;
@@ -138,10 +147,7 @@ async function crossSessionLoss(session, firstPid) {
     };
     const before = await generations();
     assert(before.length >= stores.length);
-    const mismatch = () => JSON.parse(execFileSync(telexExe, ["--json", "copilot", "drain"], {
-      env: { ...env, COPILOT_AGENT_SESSION_ID: randomUUID() }, cwd: work,
-      input: JSON.stringify({ sessionId }), encoding: "utf8", timeout: 20000,
-    }));
+    assert.deepEqual(mismatch("turn-guard"), { decision: "allow" });
     assert.equal(mismatch().outcome, "session_mismatch");
     assert(!cmd("daemon", "status").instance_id);
     // Withhold PostgreSQL access only from the bootstrap process, not from B.
