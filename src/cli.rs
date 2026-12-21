@@ -2,7 +2,7 @@
 //! default address, and output format; each subcommand maps to a handler in `commands`.
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -371,6 +371,9 @@ pub struct ReplyArgs {
 
 #[derive(Args)]
 pub struct DispArgs {
+    /// Exact SQLite file selected by a push handler, independent of profile defaults.
+    #[arg(long, hide = true, value_parser = absolute_sqlite_store)]
+    pub sqlite_store: Option<String>,
     /// Message id to disposition.
     #[arg(long)]
     pub id: i64,
@@ -700,6 +703,9 @@ pub struct CopilotTurnGuardArgs {
 
 #[derive(Args)]
 pub struct CopilotPushArgs {
+    /// Physical SQLite store from the daemon's store key, not a profile path override.
+    #[arg(long, hide = true, value_parser = absolute_sqlite_store)]
+    pub sqlite_store: Option<String>,
     /// Stable Copilot session identity whose bridge should receive the message;
     /// defaults to COPILOT_AGENT_SESSION_ID.
     #[arg(long)]
@@ -911,6 +917,13 @@ fn parse_attention_arg(raw: &str) -> std::result::Result<Attention, String> {
     Attention::parse(raw).map_err(|e| e.to_string())
 }
 
+fn absolute_sqlite_store(path: &str) -> std::result::Result<String, String> {
+    if !std::path::Path::new(path).is_absolute() {
+        return Err("expected an absolute SQLite store path".into());
+    }
+    Ok(path.to_owned())
+}
+
 /// Shared command context.
 pub struct Ctx {
     pub cfg: Config,
@@ -919,6 +932,19 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// A push already has an exact store. Do not resolve its file as an override on
+    /// whichever profile happens to be selected in the receiving shell.
+    pub fn delivery_profile(
+        &self,
+        sqlite_store: Option<&str>,
+    ) -> Result<(BackendProfile, Option<&str>)> {
+        if let Some(path) = sqlite_store {
+            return Ok((crate::profiles::implicit_sqlite(Some(path)), None));
+        }
+        let (_, profile) = self.resolved()?;
+        Ok((profile, self.cfg.db_override.as_deref()))
+    }
+
     /// Resolve and build the selected backend (initializing its schema).
     pub async fn backend(&self) -> Result<Arc<dyn Backend>> {
         let (_name, profile) = self.resolved()?;
@@ -951,8 +977,45 @@ impl Ctx {
     }
 }
 
+fn parse_dispatch(mut matches: clap::ArgMatches) -> Result<Cli> {
+    // clap's conflicts_with also rejects environment defaults. A pinned SQLite
+    // delivery must override those, but never accept two explicit selectors.
+    let explicit =
+        |name| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
+    let backend = explicit("backend");
+    let db = explicit("db");
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    let sqlite_store = match &cli.command {
+        Command::Copilot(CopilotCmd::Push(args)) => &args.sqlite_store,
+        Command::Ack(args)
+        | Command::Handle(args)
+        | Command::Defer(args)
+        | Command::Reject(args)
+        | Command::Close(args)
+        | Command::Escalate(args) => &args.sqlite_store,
+        _ => return Ok(cli),
+    };
+    if sqlite_store.is_some() && (backend || db) {
+        anyhow::bail!("--sqlite-store cannot be combined with --backend or --db");
+    }
+    // Older registered push handlers passed the absolute store key as --db
+    // alone. It must not become a PostgreSQL selector when the helper upgrades.
+    if let (Command::Copilot(CopilotCmd::Push(args)), Some(path)) = (&mut cli.command, &cli.db) {
+        if db && !backend && args.daemon_instance.is_some() {
+            args.sqlite_store = Some(absolute_sqlite_store(path).map_err(anyhow::Error::msg)?);
+        }
+    }
+    Ok(cli)
+}
+
 pub async fn run() -> i32 {
-    let cli = Cli::parse();
+    let cli = match parse_dispatch(Cli::command().get_matches()) {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!("telex: {e:#}");
+            return 1;
+        }
+    };
     // Composition root (ADR 0039 / ADR 0052). The harness layer registers its handler kind and its
     // producer credential root exactly once per process, *before* any command — including
     // `daemon serve` — runs. The daemon core therefore only ever learns "kind K and root R are
@@ -1015,6 +1078,51 @@ pub async fn run() -> i32 {
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn push_store_rejects_conflicts_and_honors_legacy_handler_paths() {
+        let path = std::env::temp_dir().join("push.db");
+        let path = path.to_str().unwrap();
+        for selector in ["--backend", "--db"] {
+            let matches = Cli::command()
+                .try_get_matches_from([
+                    "telex",
+                    selector,
+                    "other",
+                    "ack",
+                    "--sqlite-store",
+                    path,
+                    "--id",
+                    "1",
+                ])
+                .unwrap();
+            assert!(parse_dispatch(matches).is_err());
+        }
+        assert!(Cli::try_parse_from([
+            "telex",
+            "handle",
+            "--sqlite-store",
+            "relative.db",
+            "--id",
+            "1",
+        ])
+        .is_err());
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "telex",
+                "--db",
+                path,
+                "copilot",
+                "push",
+                "--daemon-instance",
+                "owner",
+            ])
+            .unwrap();
+        assert!(matches!(
+            parse_dispatch(matches).unwrap().command,
+            Command::Copilot(CopilotCmd::Push(args)) if args.sqlite_store.as_deref() == Some(path)
+        ));
+    }
 
     #[test]
     fn daemon_subcommand_is_hidden_from_top_level_help() {

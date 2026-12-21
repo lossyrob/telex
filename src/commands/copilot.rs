@@ -383,65 +383,15 @@ fn remove_bridge_extension(session_id: &str) {
     }
 }
 
-/// The backend name to freeze into the handler argv so the pushed ack/handle hints keep targeting
-/// this session's store even if the config `default` pointer later changes: explicit `--backend`,
-/// else `$TELEX_BACKEND`, else the config default pointer. `None` for the built-in implicit sqlite
-/// default (stable, and "default" is not a real backend name to pass to `--backend`).
-fn resolved_backend_name(cfg: &crate::config::Config) -> Option<String> {
-    if let Some(backend) = cfg.backend_selector.as_deref().filter(|s| !s.is_empty()) {
-        return Some(backend.to_string());
-    }
-    if let Ok(env) = std::env::var("TELEX_BACKEND") {
-        if !env.is_empty() {
-            return Some(env);
-        }
-    }
-    crate::profiles::load().ok().and_then(|c| c.default)
-}
-
 async fn bridge_handler_argv(ctx: &Ctx, session_id: &str) -> Result<(Vec<String>, String)> {
     let exe = std::env::current_exe()?;
     let store_key = ctx.store_key()?;
-    let selector = store_selector_for_store(&ctx.cfg, &store_key);
+    let selector = crate::daemon_reconcile::store_selector_for_key(&store_key)
+        .map_err(|e| anyhow!("resolving the push handler store: {e}"))?;
     let instance_id = daemon_instance_id(&store_key).await?;
     let argv = crate::handler_kinds::build_push_argv(&exe, &selector, session_id, &instance_id)
         .map_err(|e| anyhow!("building the push handler argv: {e}"))?;
     Ok((argv, instance_id))
-}
-
-/// The selector to bake into the handler argv for `store_key`.
-///
-/// Resolved through the **daemon's own** `store_selector_for_key` whenever that mapping succeeds,
-/// so the argv an attach stores and the argv a later reconcile pass rebuilds are byte-identical by
-/// construction rather than by two independent resolutions happening to agree. They did not always
-/// agree: for a station reached through a named SQLite profile the client baked `--backend <name>`
-/// (from the config `default` pointer) while the daemon rebuilt `--db <path>`, and if that default
-/// pointer named a *postgres* profile the rebuilt handler acked against the wrong store.
-///
-/// Falls back to the ambient config selector when the store key cannot be mapped (no configured
-/// profile matches), which is the pre-existing behavior.
-fn store_selector_for_store(
-    cfg: &crate::config::Config,
-    store_key: &str,
-) -> crate::handler_kinds::StoreSelector {
-    crate::daemon_reconcile::store_selector_for_key(store_key)
-        .unwrap_or_else(|_| store_selector_for_ctx(cfg))
-}
-
-/// The store selector for this invocation, resolved from the ambient config exactly as before.
-///
-/// Split out of `bridge_handler_argv` so the *shape* of the argv lives in exactly one place
-/// (`handler_kinds::build_push_argv`) while each side keeps its own selector resolution: the client
-/// reads `ctx.cfg`, the daemon uses `store_selector_for_key`. A unit test asserts the two produce
-/// byte-identical argv for the same inputs.
-fn store_selector_for_ctx(cfg: &crate::config::Config) -> crate::handler_kinds::StoreSelector {
-    crate::handler_kinds::StoreSelector::new(
-        // Bake this session's *resolved* backend selection into the handler argv the daemon execs,
-        // so `telex copilot push` (and the ack/handle hints it prints) target the exact store even
-        // if the config `default` pointer later changes.
-        resolved_backend_name(cfg),
-        cfg.db_override.clone(),
-    )
 }
 
 /// The daemon instance id that will own this handler, read from the capability file.
@@ -461,18 +411,13 @@ async fn daemon_instance_id(store_key: &str) -> Result<String> {
         .map_err(|e| anyhow!("reading the daemon capability file for the handler fence: {e}"))
 }
 
-/// The `--backend`/`--db` flags that select this invocation's store, as a shell fragment to
-/// prepend to the ack/handle hints so a named-backend user runs them against the right store.
-/// Empty for the default store (the session's ambient config already resolves it).
-fn store_selector_flags(cfg: &crate::config::Config) -> String {
-    let mut parts = Vec::new();
-    if let Some(backend) = cfg.backend_selector.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("--backend \"{backend}\""));
-    }
-    if let Some(db) = cfg.db_override.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("--db \"{db}\""));
-    }
-    parts.join(" ")
+fn store_selector_flags(selector: &crate::handler_kinds::StoreSelector) -> Result<String> {
+    #[cfg(windows)]
+    let quote = powershell_quote;
+    #[cfg(not(windows))]
+    let quote = posix_quote;
+    let (flag, value) = selector.push_flag()?;
+    Ok(format!("{flag} {}", quote(value)))
 }
 
 /// On `--copilot-bridge` bind: materialize the bridge, record the binding, and return the
@@ -1427,8 +1372,6 @@ fn build_push_prompt(d: &OnDeliverDescriptor, session_id: &str, store_selector: 
         .requires_disposition_for_current_recipient
         .unwrap_or(d.requires_disposition);
     let nonce = message_fence_nonce();
-    // Prefix the ack/handle hints with the session's backend selector (empty for the default
-    // store) so the commands target the right store even for named-backend / profile users.
     let sel = if store_selector.is_empty() {
         String::new()
     } else {
@@ -1465,12 +1408,12 @@ fn build_push_prompt(d: &OnDeliverDescriptor, session_id: &str, store_selector: 
     p.push_str(&d.body);
     p.push_str(&format!("\n----- END TELEX MESSAGE {nonce} -----\n\n"));
     p.push_str(&format!(
-        "This was pushed by telex. Record consumption with `telex{sel} ack --address {} --id {} --session {}`",
+        "This was pushed by telex. Record consumption with `telex ack{sel} --address {} --id {} --session {}`",
         d.address, d.message_id, session_id
     ));
     if requires_for_current {
         p.push_str(&format!(
-            ", then a terminal disposition (`telex{sel} handle|reject|close --address {} --id {} --session {}`)",
+            ", then record a terminal disposition with `telex handle{sel} --address {} --id {} --session {}` (replace `handle` with `reject` or `close` as appropriate)",
             d.address, d.message_id, session_id
         ));
     }
@@ -1568,7 +1511,12 @@ async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
     // an in-flight helper from the ended attendance must not inject a turn.
     // Fail-open on a transient tombstone-query error: the check is defense-in-depth, not the
     // primary stop, so a backend blip must not block all delivery.
-    match ctx.backend().await {
+    let (profile, db) = ctx.delivery_profile(args.sqlite_store.as_deref())?;
+    let store_key = crate::profiles::store_key(&profile, db);
+    let selector = crate::daemon_reconcile::store_selector_for_key(&store_key)
+        .map_err(|e| anyhow!("resolving the push receipt store: {e}"))?;
+    let flags = store_selector_flags(&selector)?;
+    match crate::profiles::build(&profile, db).await {
         Ok(backend) => match backend
             .detach_tombstone(&session, &descriptor.address)
             .await
@@ -1697,7 +1645,7 @@ async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
     let bridge_secret = registry.secret;
 
     let request = BridgePushRequest {
-        prompt: build_push_prompt(&descriptor, &session, &store_selector_flags(&ctx.cfg)),
+        prompt: build_push_prompt(&descriptor, &session, &flags),
         display_prompt: push_display_prompt(&descriptor),
         mode: attention_to_send_mode(&descriptor.attention),
         secret: bridge_secret,
@@ -5291,7 +5239,17 @@ fn shell_join_powershell(program: &str, args: &[String]) -> String {
 
 #[cfg(windows)]
 fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut literal = String::from("'");
+    for ch in value.chars() {
+        // PowerShell treats all five characters as single-quote delimiters.
+        // Double each in place so even mixed pairs retain their exact code points.
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            literal.push(ch);
+        }
+        literal.push(ch);
+    }
+    literal.push('\'');
+    literal
 }
 
 async fn daemon_status_snapshot(store_key: &str) -> Result<DaemonStatus> {
@@ -6032,7 +5990,7 @@ mod tests {
         assert!(prompt.contains("subject: hello"));
         assert!(prompt.contains("the body"));
         assert!(prompt.contains("telex ack --address role:telex/rcv --id 42 --session sess-1"));
-        assert!(prompt.contains("handle|reject|close"));
+        assert!(prompt.contains("telex handle --address role:telex/rcv --id 42 --session sess-1"));
         assert!(prompt.contains("--session sess-1"));
     }
 
@@ -6056,7 +6014,7 @@ mod tests {
         let prompt = build_push_prompt(&descriptor, "sess-2", "");
         assert!(prompt.contains("from: unknown"));
         assert!(prompt.contains("telex ack --address role:x --id 7 --session sess-2"));
-        assert!(!prompt.contains("handle|reject|close"));
+        assert!(!prompt.contains("telex handle"));
     }
 
     #[test]
@@ -6081,7 +6039,7 @@ mod tests {
         assert!(prompt.contains("primary_to: role:primary"));
         assert!(prompt.contains("requires_disposition: false"));
         assert!(prompt.contains("telex ack --address role:observer --id 8 --session sess-cc"));
-        assert!(!prompt.contains("handle|reject|close"));
+        assert!(!prompt.contains("telex handle"));
     }
 
     #[test]
@@ -6149,6 +6107,75 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sqlite")]
+    fn push_prompt_quotes_the_physical_sqlite_store_for_both_receipts() {
+        #[cfg(windows)]
+        let path = concat!(
+            r"C:\fixture\one's $HOME ",
+            "\u{2018}a\u{2019}b\u{201a}c\u{201b} ",
+            "''\u{2018}\u{2018}\u{2019}\u{2019}\u{201a}\u{201a}\u{201b}\u{201b} ",
+            "'\u{2018}\u{2019}\u{201a}\u{201b}'.db"
+        );
+        #[cfg(not(windows))]
+        let path = "/tmp/one's $HOME.db";
+        let key = format!("sqlite:{path}");
+        let selector = crate::daemon_reconcile::store_selector_for_key(&key).unwrap();
+        let descriptor = serde_json::from_value(serde_json::json!({
+            "message_id": 1, "address": "role:x", "requires_disposition": true
+        }))
+        .unwrap();
+        let flags = store_selector_flags(&selector).unwrap();
+        let prompt = build_push_prompt(&descriptor, "sess-1", &flags);
+        // Capture what the shell passes to telex, without invoking an installed binary.
+        let commands = prompt
+            .split('`')
+            .filter(|s| s.starts_with("telex "))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 2);
+        #[cfg(windows)]
+        let output = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "function telex {{ $args }}; {}",
+                commands.join("; ")
+            ))
+            .output()
+            .unwrap();
+        #[cfg(not(windows))]
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "telex() {{ printf '%s\\n' \"$@\"; }}; {}",
+                commands.join("; ")
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = ["ack", "handle"].into_iter().flat_map(|verb| {
+            [
+                verb,
+                "--sqlite-store",
+                path,
+                "--address",
+                "role:x",
+                "--id",
+                "1",
+                "--session",
+                "sess-1",
+            ]
+        });
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            expected.collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn push_prompt_threads_store_selector_into_disposition_hints() {
         let descriptor = OnDeliverDescriptor {
             message_id: 9,
@@ -6165,10 +6192,17 @@ mod tests {
             subject: None,
             body: "b".to_string(),
         };
-        let prompt = build_push_prompt(&descriptor, "sess-1", "--backend \"prod\"");
+        let selector = crate::handler_kinds::StoreSelector::new(Some("prod".into()), None);
+        let prompt = build_push_prompt(
+            &descriptor,
+            "sess-1",
+            &store_selector_flags(&selector).unwrap(),
+        );
+        assert!(
+            prompt.contains("telex ack --backend 'prod' --address role:x --id 9 --session sess-1")
+        );
         assert!(prompt
-            .contains("telex --backend \"prod\" ack --address role:x --id 9 --session sess-1"));
-        assert!(prompt.contains("telex --backend \"prod\" handle|reject|close"));
+            .contains("telex handle --backend 'prod' --address role:x --id 9 --session sess-1"));
     }
 
     #[test]

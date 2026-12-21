@@ -323,9 +323,11 @@ than calling `install_extension` after provisioning.
 
 ## Receive and disposition
 
-A pushed turn includes the `ack` and `handle` commands with the address, id, and
-session filled in. The generic verbs do not read Copilot env vars, so they need
-`--session "$COPILOT_AGENT_SESSION_ID"`:
+A pushed turn includes the `ack` and, when required, `handle` commands with the
+store, address, id, and session filled in. Keep the printed `--sqlite-store`
+absolute path or `--backend` profile on both commands. Do not substitute `--db`:
+it overrides a SQLite path but does not select SQLite over a PostgreSQL default.
+For manual commands on the default store, supply the session explicitly:
 
 ```sh
 telex ack --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID"

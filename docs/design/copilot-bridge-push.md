@@ -433,9 +433,10 @@ A second review pass and builder-directed follow-ups added:
   profile permissions, without an owner/DACL privacy check: a reader with pipe-write permission
   can inject prompts. Server peer verification does not authenticate incoming prompt senders.
   See [Windows delivery limits](../guide/src/guides/copilot-push.md#windows-inherited-permissions-and-rc1-upgrades).
-- **Store-correct disposition hints.** The on-deliver handler argv carries the session's
-  `--backend` / `--db` selection, so the `ack` / `handle` hints in the pushed turn target the exact
-  store even for named-backend / profile users.
+- **Store-correct disposition hints.** Attach and restore derive the handler argv from
+  the effective store key. SQLite uses `--sqlite-store` with the absolute file path for
+  both the helper and the receipt commands; PostgreSQL uses the matching `--backend`
+  profile. A bare `--db` only overrides a path on an already selected SQLite backend.
 - **Direct bridge-liveness signal.** The bridge heartbeats into its registry; the turn guard treats
   a push member whose registry heartbeat is stale as uncovered (bridge not loaded / live) and
   gives the prerequisite-aware resume/reload/fallback sequence, rather than only inferring
