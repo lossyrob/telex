@@ -48,7 +48,9 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let command_name = args.command_name();
-    let envelope = if let Some(Action::Restore { file }) = &args.action {
+    let envelope = if matches!(args.action, Some(Action::Inspect)) {
+        telex_watcher::inspection::inspect(registry, args.install_root.as_deref()).await
+    } else if let Some(Action::Restore { file }) = &args.action {
         match telex_watcher::backup::restore(registry, file) {
             Ok(report) => Envelope {
                 schema_version: telex_watcher::presentation::OUTPUT_SCHEMA_VERSION,

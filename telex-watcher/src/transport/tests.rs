@@ -67,6 +67,7 @@ async fn connect_native(registry: &Path) -> impl AsyncRead + AsyncWrite + Unpin 
 fn commands_round_trip_without_adding_operations() {
     let cwd = std::env::current_dir().unwrap();
     let commands = vec![
+        Command::Inspect,
         Command::Register {
             json: vec![0, 255],
             working_directory: cwd.clone(),

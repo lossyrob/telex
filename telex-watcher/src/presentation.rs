@@ -64,6 +64,7 @@ impl Envelope {
     ) -> Self {
         let mut error = None;
         let (kind, value) = match response {
+            Response::Owner(owner) => ("owner", json!(owner)),
             Response::Mutation(mutation) => {
                 if let Some(refusal) = mutation.refusal {
                     error = Some(PublicError {
@@ -155,6 +156,7 @@ impl Envelope {
         }
         if let Some(result) = &self.result {
             match result.r#type.as_str() {
+                "inspection" => lines.extend(crate::inspection::human(&result.value)),
                 "mutation" => {
                     if let Some(item) = result.value.get("watch").filter(|item| !item.is_null()) {
                         lines.extend(human_watch(item));

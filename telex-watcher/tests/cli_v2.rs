@@ -594,6 +594,7 @@ async fn binary_owned_stall_detector_reads_live_management_and_readonly_store() 
 fn parser_covers_every_operation_without_requiring_install_root() {
     let commands = [
         ("run", vec!["run"]),
+        ("inspect", vec!["inspect"]),
         ("register", vec!["register", "registration.json"]),
         ("list", vec!["list"]),
         ("show", vec!["show", "watch"]),
@@ -1412,6 +1413,94 @@ fn executable_not_running_and_parser_errors_are_stable_json_and_do_not_open_regi
 }
 
 #[test]
+fn executable_inspection_never_creates_or_repairs_an_offline_registry() {
+    let fixture = Fixture::new();
+    let (_, missing) = fixture.execute(&["inspect"]);
+    assert_eq!(missing["result"]["value"]["state"], "absent");
+    assert_eq!(
+        missing["result"]["value"]["selected"]["state"],
+        "unselected"
+    );
+    assert!(!fixture.root.join("registry.sqlite").exists());
+    let registry = fixture.file("registry.sqlite", SECRET);
+    let (_, offline) = fixture.execute(&["inspect"]);
+    assert_eq!(offline["ok"], false);
+    assert_eq!(offline["result"]["value"]["state"], "unreachable");
+    assert!(offline["result"]["value"]["owner"].is_null());
+    assert!(!offline.to_string().contains(SECRET));
+    assert_eq!(std::fs::read_to_string(registry).unwrap(), SECRET);
+}
+
+#[test]
+fn executable_inspection_compares_the_selected_bundle_to_the_same_owner_through_an_alias() {
+    use telex::{bundle, install};
+    let fixture = Fixture::new();
+    let mut host = fixture.start_host();
+    let layout = install::layout_for_root(fixture.root.join("install"));
+    let binary = fixture.file("candidate", "test executable");
+    install::install_binary(&layout, "candidate", &binary, SECRET, true, None).unwrap();
+    let (_, legacy) = fixture.execute(&["inspect"]);
+    let initial = &legacy["result"]["value"];
+    assert_eq!(initial["selected"]["state"], "telex-only");
+    assert!(initial["buildMatches"].is_null());
+    assert_eq!(initial["owner"]["pid"], host.0.id());
+    assert_eq!(initial["owner"]["buildId"], install::BUILD_ID);
+    assert_eq!(initial["management"], "external");
+    let directory = layout.versions_dir.join("candidate");
+    let mut manifest = install::read_manifest(&layout, "candidate").unwrap();
+    manifest.build_id = "other-build".into();
+    std::fs::create_dir(directory.join(bundle::WATCHER_DIRECTORY)).unwrap();
+    let mut members = Vec::new();
+    for name in bundle::member_names() {
+        let path = bundle::BundleManifest::member_path(&directory, name, true);
+        if !path.exists() {
+            std::fs::copy(directory.join(install::exe_name()), &path).unwrap();
+        }
+        members.push(bundle::BundleMember {
+            name: name.into(),
+            sha256: bundle::file_sha256(&path).unwrap(),
+            build_id: manifest.build_id.clone(),
+        });
+    }
+    manifest.bundle = Some(bundle::BundleManifest {
+        schema_version: 1,
+        build_id: manifest.build_id.clone(),
+        members,
+    });
+    std::fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let alias = fixture.root.join("alias.sqlite");
+    std::fs::hard_link(fixture.root.join("registry.sqlite"), &alias).unwrap();
+    let (_, inspected) = fixture.execute(&["--registry", alias.to_str().unwrap(), "inspect"]);
+    assert_eq!(inspected["ok"], true, "{inspected}");
+    let value = &inspected["result"]["value"];
+    assert_eq!(value["selected"]["state"], "verified");
+    assert_eq!(value["selected"]["buildId"], "other-build");
+    if install::BUILD_ID != install::UNKNOWN_BUILD_ID {
+        assert_eq!(value["buildMatches"], false);
+    }
+    assert_eq!(value["owner"]["runtimeId"], initial["owner"]["runtimeId"]);
+    assert_eq!(value["owner"]["registryId"], initial["owner"]["registryId"]);
+    assert!(!inspected.to_string().contains(SECRET));
+    std::fs::write(
+        directory
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name()),
+        SECRET,
+    )
+    .unwrap();
+    let (_, damaged) = fixture.execute(&["inspect"]);
+    assert_eq!(damaged["error"]["code"], "invalid-selection");
+    assert_eq!(damaged["result"]["value"]["owner"]["pid"], host.0.id());
+    assert!(damaged["result"]["value"]["buildMatches"].is_null());
+    assert!(!damaged.to_string().contains(SECRET));
+    fixture.stop_host(&mut host);
+}
+
+#[test]
 fn executable_runtime_supports_complete_ordinary_lifecycle_and_safe_defaults() {
     let fixture = Fixture::new();
     let mut host = fixture.start_host();
@@ -1449,8 +1538,22 @@ fn executable_runtime_supports_complete_ordinary_lifecycle_and_safe_defaults() {
     assert!(!refused.to_string().contains(SECRET));
     let (_, listed) = fixture.execute(&["list", "--active"]);
     assert_eq!(listed["result"]["value"].as_array().unwrap().len(), 1);
+    let (_, inspected) = fixture.execute(&["inspect"]);
+    let snapshot = &inspected["result"]["value"];
+    assert_eq!(snapshot["state"], "degraded");
+    assert_eq!(snapshot["owner"]["activeWatches"], json!(["ordinary"]));
+    assert!(!inspected.to_string().contains(SECRET));
+    let human = fixture.process().arg("inspect").output().unwrap();
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("ordinary") && human.contains("external"));
+    assert!(!human.contains(SECRET));
     let (_, paused) = fixture.execute(&["pause", "ordinary"]);
     assert_eq!(paused["result"]["value"]["watch"]["lifecycle"], "paused");
+    let (_, inspected) = fixture.execute(&["inspect"]);
+    assert_eq!(
+        inspected["result"]["value"]["owner"]["activeWatches"],
+        json!([])
+    );
     let null = fixture.file("state.json", "null");
     let (_, updated) = fixture.execute(&[
         "update",

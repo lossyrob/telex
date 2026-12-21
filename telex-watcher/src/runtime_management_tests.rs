@@ -75,6 +75,27 @@ async fn health(runtime: &mut Runtime) -> RuntimeHealth {
 }
 
 #[tokio::test]
+async fn inspection_observes_the_new_revision_without_persisting_a_health_refresh() {
+    let fixture = Fixture::new();
+    let (mut runtime, _management) = fixture.owner();
+    fixture.register(&mut runtime).await;
+    let Response::Owner(snapshot) = runtime.manage(Command::Inspect).await.unwrap() else {
+        panic!("expected an owner snapshot");
+    };
+    let snapshot = serde_json::to_value(snapshot).unwrap();
+    assert_eq!(snapshot["registryRevision"], 1);
+    assert_eq!(snapshot["productionReady"], false);
+    assert_eq!(snapshot["activeWatches"], json!(["watch"]));
+    let saved = lock(&runtime.registry)
+        .unwrap()
+        .runtime(&runtime.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.registry_revision, 0);
+    assert!(saved.diagnostics.is_empty());
+}
+
+#[tokio::test]
 async fn shutdown_retains_stderr_captured_by_a_drained_attempt() {
     for failed_process in [false, true] {
         let fixture = Fixture::new();

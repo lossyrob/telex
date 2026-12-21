@@ -67,6 +67,8 @@ fn feature_version() -> &'static str {
 pub enum Action {
     /// Start the registry owner (also the default when no command is given).
     Run,
+    /// Inspect the owner without starting it. Supply --install-root to compare the selected bundle.
+    Inspect,
     /// Register a trusted-local v2 registration file.
     Register {
         file: PathBuf,
@@ -268,6 +270,7 @@ impl Cli {
     pub fn command_name(&self) -> &'static str {
         match &self.action {
             None | Some(Action::Run) => "run",
+            Some(Action::Inspect) => "inspect",
             Some(Action::Register { .. }) => "register",
             Some(Action::List { .. }) => "list",
             Some(Action::Show { .. }) => "show",
@@ -310,6 +313,7 @@ impl Cli {
                     message: "run starts the runtime host, not a management request",
                 })
             }
+            Some(Action::Inspect) => Command::Inspect,
             Some(Action::Register { file }) => Command::Register {
                 json: read_file(file, MAX_REGISTRATION_FILE_BYTES, "registration-file")?,
                 working_directory: current_directory()?,
