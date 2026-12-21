@@ -399,9 +399,6 @@ async function notifyBridgeReady() {
     if (error.code === "ENOENT") return;
     throw error;
   }
-  if (process.env.COPILOT_AGENT_SESSION_ID !== sessionId) {
-    throw new Error("session mismatch");
-  }
   // Never search the workspace or PATH for an executable.
   const root = process.env.TELEX_INSTALL_ROOT || join(process.env.LOCALAPPDATA, "telex");
   if (!/^[a-z]:[\\/]/i.test(root)) throw new Error("expected local install root");
@@ -411,16 +408,26 @@ async function notifyBridgeReady() {
   await promisify(execFile)(join(bin, "telex.exe"), [
     "--json", "copilot", "bridge-ready", "--session", sessionId,
     "--pid", String(process.pid), "--host-pid", String(process.ppid),
-  ], { cwd: bin, windowsHide: true, timeout: 10000, maxBuffer: 16384 });
+  ], {
+    // Desktop's extension host may inherit an unrelated shell session ID.
+    // Scope the CLI child to the session joined by this bridge.
+    env: { ...process.env, COPILOT_AGENT_SESSION_ID: sessionId },
+    cwd: bin, windowsHide: true, timeout: 10000, maxBuffer: 16384,
+  });
 }
 
 if (!isPosix) {
   try {
     await notifyBridgeReady();
-  } catch {
+  } catch (error) {
+    // Do not log child output or command lines containing local paths.
+    const reason = error.code === "ENOENT" ? "launcher missing"
+      : error.killed ? "launcher timed out"
+      : Number.isInteger(error.code) ? `CLI exited with code ${error.code}`
+      : "launcher unavailable";
     await session.log(
-      "Telex could not verify push recovery. Check this session's attendance on the original backend and address. Only if still owned, authorized and not stopped or detached, run telex --backend <backend> --address <address> copilot resume with the original options.",
-      { level: "warning" },
+      `Telex could not verify push recovery (${reason}). Check this session's attendance on the original backend and address. Only if still owned, authorized and not stopped or detached, run telex --backend <backend> --address <address> copilot resume with the original options.`,
+      { level: error.code === "ENOENT" ? "info" : "warning" },
     );
   }
 }

@@ -128,20 +128,23 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
             pid,
             host_pid,
         } => {
-            let refreshed = recover_cold_bridge(&session, pid, host_pid)
-                .await
-                .inspect_err(|error| {
-                    write_hook_log_best_effort(&HookLogEvent {
-                        ts_ms: now_ms(),
-                        hook: "bridgeReady",
-                        subhook: "session_recovery",
-                        reason_code: "recovery_deferred",
-                        session_id: Some(&session),
-                        detail: Some(&error.to_string()),
-                        nudges: None,
-                        cap: None,
-                    });
-                })?;
+            let result = recover_cold_bridge(&session, pid, host_pid).await;
+            let (reason_code, detail) = match &result {
+                Ok(0) => ("no_cold_binding", None),
+                Ok(_) => ("producer_refreshed", None),
+                Err(error) => ("recovery_deferred", Some(error.to_string())),
+            };
+            write_hook_log_best_effort(&HookLogEvent {
+                ts_ms: now_ms(),
+                hook: "bridgeReady",
+                subhook: "session_recovery",
+                reason_code,
+                session_id: Some(&session),
+                detail: detail.as_deref(),
+                nudges: None,
+                cap: None,
+            });
+            let refreshed = result?;
             print_json(&serde_json::json!({"refreshed": refreshed}));
             Ok(0)
         }
@@ -2702,8 +2705,29 @@ fn previous_bridge_exited(intent: &StationIntentV1) -> Result<bool> {
 }
 
 #[cfg(windows)]
+fn cold_bridge_candidate(
+    previous: &StationIntentV1,
+    host_start: u64,
+    successor: &ProducerIdentity,
+) -> Result<bool> {
+    // A warm reload (including an active watch) belongs to the existing host.
+    if previous.state != crate::daemon_ipc::IntentRecoveryState::Live
+        || previous.armed.is_none()
+        || previous.producer.start_time >= host_start
+    {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        host_start <= successor.start_time
+            && newer_watch_process(previous, successor)
+            && previous_bridge_exited(previous)?,
+        "cannot verify cold successor"
+    );
+    Ok(true)
+}
+
+#[cfg(windows)]
 async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<usize> {
-    use crate::daemon_ipc::IntentRecoveryState::Live;
     use crate::session_watch::{capture_process_start_time, ProcessExitWatch};
     crate::station_intent::validate_session_id(session)?;
     anyhow::ensure!(
@@ -2720,24 +2744,13 @@ async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
     );
     let host_start = capture_process_start_time(host_pid).context("cannot identify bridge host")?;
     let (producer, secret) = registered_producer_identity(registry)?;
-    anyhow::ensure!(host_start <= producer.start_time, "bridge host changed");
     let host = ProcessExitWatch::open(host_pid, host_start).map_err(anyhow::Error::msg)?;
     let mut eligible = Vec::new();
     let mut failures = Vec::new();
     for previous in &mine {
-        // A warm reload (including an active watch) belongs to the existing host.
-        if previous.state != Live
-            || previous.armed.is_none()
-            || previous.producer.start_time >= host_start
-        {
-            continue;
-        }
-        match previous_bridge_exited(previous) {
-            Ok(true) if newer_watch_process(previous, &producer) => eligible.push(previous),
-            Ok(_) => failures.push(format!(
-                "{}: cannot verify cold successor",
-                previous.address
-            )),
+        match cold_bridge_candidate(previous, host_start, &producer) {
+            Ok(true) => eligible.push(previous),
+            Ok(false) => {}
             Err(error) => failures.push(format!("{}: {error}", previous.address)),
         }
     }
@@ -6655,6 +6668,38 @@ mod tests {
             change(&mut changed);
             assert!(!newer_watch_process(&previous, &changed));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_bridge_requires_live_arming_new_host_and_verified_exit() {
+        let (dir, _store, mut previous, mut successor) = watch_rotation_fixture();
+        let old = ForeignProcess::spawn().unwrap();
+        previous.producer.pid = old.pid;
+        previous.producer.start_time = old.start_time;
+        previous.producer.exe_path = old.exe.clone();
+        successor.exe_path = old.exe.clone();
+        let host_start = old.start_time + 1;
+        successor.start_time = host_start + 1;
+        assert!(cold_bridge_candidate(&previous, host_start, &successor).is_err());
+        drop(old);
+        let eligible = |intent: &StationIntentV1| {
+            cold_bridge_candidate(intent, host_start, &successor).unwrap()
+        };
+        assert!(eligible(&previous));
+        assert!(!cold_bridge_candidate(&previous, host_start - 1, &successor).unwrap());
+        assert!(cold_bridge_candidate(&previous, host_start + 2, &successor).is_err());
+        let mut foreign = successor.clone();
+        foreign.boot_id.push('x');
+        assert!(cold_bridge_candidate(&previous, host_start, &foreign).is_err());
+        for state in [IntentRecoveryState::Revoked, IntentRecoveryState::Pending] {
+            let mut withdrawn = previous.clone();
+            withdrawn.state = state;
+            assert!(!eligible(&withdrawn));
+        }
+        previous.armed = None;
+        assert!(!eligible(&previous));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

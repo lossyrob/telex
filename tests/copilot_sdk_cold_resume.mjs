@@ -133,13 +133,20 @@ try {
       "--schema", `sdk_${sessionId.replaceAll("-", "")}`, "--password-env", "TELEX_PG_PASSWORD");
   } else cmd("backend", "add", backend, "--sqlite", "--path", database);
   env.TELEX_BACKEND = backend;
+  // Desktop gives the agent's shell a session ID, but the extension host can
+  // inherit a wrapper's unrelated value or no value at all.
+  const runtimeEnv = { ...env };
+  if (coldStart) {
+    delete runtimeEnv.COPILOT_AGENT_SESSION_ID;
+    if (replaceDaemon) runtimeEnv.COPILOT_AGENT_SESSION_ID = "unrelated-wrapper";
+  }
   let firstPid, messageId;
   for (const phase of watchOnly || reloadWatch ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
     if (coldStart && phase === "without-controller") continue;
     const client = new CopilotClient({
       mode: "coding-agent", github: { useLoggedInUser: false },
-      runtime: RuntimeConnection.forSpawnedStdio({ path: runtimeExe, baseDirectory: home, env, workingDirectory: work }),
+      runtime: RuntimeConnection.forSpawnedStdio({ path: runtimeExe, baseDirectory: home, env: runtimeEnv, workingDirectory: work }),
       extensions: { launchProvider: { async resolve({ modulePath, source }) {
         if (source !== "session" || modulePath !== join(extension, "extension.mjs")) return {};
         launches.push(modulePath);
@@ -536,7 +543,7 @@ try {
         if (refuseCold) {
           // Withhold only the installed launcher. The CLI on PATH must not run.
           await until(async () => (await session.getEvents()).some(e =>
-            e.data.message?.includes("Telex could not verify") && e.data.message.includes("copilot resume")),
+            e.data.message?.includes("launcher missing") && e.data.message.includes("copilot resume")),
           "Missing launcher did not surface recovery guidance", 15000);
           const host = JSON.parse(await readFile(registry)).lifecyclePid;
           const ready = (id, producer, parent) => cmd("copilot", "bridge-ready", "--session", id,

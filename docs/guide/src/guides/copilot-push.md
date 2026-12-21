@@ -446,14 +446,18 @@ bridge notifies the installed CLI once after publishing its pipe. It uses
 searching the workspace or PATH. Older, already-loaded bridges keep working;
 the check needs the updated module on the next load.
 
-The CLI requires matching SDK and environment session IDs, a live armed
-intent, an exited producer, a newer host process, and an authenticated
-successor on the same machine, boot and executable. It updates only the
-producer. The existing or replacement daemon still checks withdrawal and
-lease ownership before delivering. This does not start a daemon, re-arm a
+The bridge uses the session ID from `joinSession()` for both the CLI argument
+and the CLI child's environment. Desktop can omit the shell's session ID or
+inherit one from a different launcher. The CLI still requires those two
+inputs to agree, a live armed intent, an exited producer, a newer host
+process and an authenticated successor on the same machine, boot and
+executable path. A runtime upgrade that changes that path requires explicit
+recovery. The CLI updates only the producer. The daemon still checks withdrawal
+and lease ownership before delivering. This does not start a daemon, re-arm a
 watch or turn bridge readiness into evidence of attendance. If the launcher
-is unavailable or verification fails, check the session warning and
-`bridgeReady` hook diagnostics, then verify ownership and attendance before
+is unavailable or verification fails, check the session log. Only a CLI that
+ran can write `bridgeReady` diagnostics (`no_cold_binding` includes warm
+reloads). Verify ownership and attendance before
 using `copilot resume` with the original options.
 
 On Windows, the plugin's `sessionStart` hook checks this session's existing live
@@ -522,7 +526,9 @@ Pass `--cold-same-daemon` or `--cold-new-daemon` to exercise startup discovery
 without a prompt or manual resume. Both model the App's turn-complete hook,
 stop the SDK runtime, queue a peer message while unattended, and resume the
 same session from disk. The second drains and replaces the disposable daemon
-before resume. Both require distinct pushed turns and acknowledgments for the
+before resume. The first omits `COPILOT_AGENT_SESSION_ID` from the runtime;
+the second supplies an unrelated launcher value. Both require distinct
+pushed turns and acknowledgments for the
 buffered and post-startup messages, unchanged binding options and no return
 of stopped or detached stations. `--cold-refusals` withholds the launcher and
 checks the warning and rejection of unrelated session, producer and host IDs.

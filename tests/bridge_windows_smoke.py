@@ -141,7 +141,8 @@ def main():
             if name == "extension.mjs":
                 # The ready notification is appended to the frozen RC1 module.
                 # Run the exact old producer through upgrade, not a mock.
-                contents = contents[:15759]
+                contents, marker, _ = contents.partition(b"\n// Windows can launch the extension on resume")
+                require(marker, "cannot locate the ready notification after the frozen RC1 module")
             require(hashlib.sha256(contents).hexdigest() == digest, "bridge module differs from RC1: " + name)
             (extension / name).write_bytes(contents)
             os.utime(extension / name, (1_600_000_000, 1_600_000_000))

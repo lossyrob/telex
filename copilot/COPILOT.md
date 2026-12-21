@@ -199,7 +199,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
 
    On Windows a newly loaded bridge can refresh an armed binding on cold
    resume before the first prompt. It does not start a daemon or a watch.
-   If you see "Telex could not verify push recovery", check the original
+   If the session log says "Telex could not verify push recovery", check the original
    binding as described below. Do not reinstall or reload a live bridge.
 
    **If an already-loaded bridge stops receiving turns:** `telex_bridge_info`
