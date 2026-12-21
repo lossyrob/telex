@@ -78,15 +78,28 @@ particular, schema-3 migration is not reversed by rollback: v0.1.2 supports only
 schema 2 and refuses schema-3 stores. Back up before upgrading and reattach
 wanted addresses after ordered daemon replacement.
 
-### Upgrade from v0.3.0
+### Upgrade from v0.3.0 or v0.3.1
 
-Run `telex upgrade` once through the installed launcher. Check `telex --json version`
-for the new `current_tag`, build ID and `current_watcher`. A running Watcher
-stays pinned until [explicit cutover](../guides/watcher-installation.md).
-On Windows, an existing `copilot watch-bridge` task does not upgrade in place.
-After the daemon drain, [verify push and re-arm once](../guides/copilot-push.md#a-new-bridge-pid-without-an-app-restart)
-if you still want attendance. Only new unlimited watches follow authenticated
-bridge replacements.
+Coordinate the daemon drain with other sessions. Once the target release is
+published, run `telex upgrade --version <tag>` once through the installed
+launcher. Check `telex --json version` for the new `current_tag`, build ID
+and `current_watcher`. A running Watcher stays pinned until
+[explicit cutover](../guides/watcher-installation.md).
+
+Match the [CLI plugin](#copilot-cli-plugin) to the release. In a **new App
+session**, use the [session installer](../guides/copilot-push.md#app-session-installer)
+before attaching. For an **existing authorized push binding**, the CLI upgrade
+alone leaves the old bridge on disk. In the original session, verify ownership,
+then use `copilot resume` with the original backend, address and options and
+load the updated files with a supported reload or session restart. Follow the
+[bridge refresh procedure](../guides/copilot-push.md#refresh-an-existing-session-bridge)
+before testing cold resume. Do not detach or reclaim a binding to upgrade.
+
+On Windows, the old `copilot watch-bridge` task does not survive the drain.
+[Verify push and re-arm once](../guides/copilot-push.md#a-new-bridge-pid-without-an-app-restart)
+if still authorized and wanted. An unlimited watch started with v0.3.1 or
+later can follow an authenticated bridge replacement on the same daemon and
+lease epoch. A v0.3.0 watch cannot.
 
 ### Upgrade from v0.2.1
 
@@ -107,13 +120,13 @@ Telex-only version. Upgrading from published RC3 also takes two invocations;
 later RCs complete the bundle in one.
 
 Pin the CLI plugin marketplace to the installed release, for example
-`copilot plugin marketplace add lossyrob/telex#v0.3.1`, followed by
+`copilot plugin marketplace add lossyrob/telex#<tag>`, followed by
 `copilot plugin install telex@telex`. See the
 [v0.3.0 notes](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0.md)
 for migration notes, platform limits and rollback cautions. For Copilot App,
-use the separate
-[installer-first bridge procedure](../guides/copilot-push.md#app-session-installer):
-INSTALL, then ATTACH, then VERIFY; the CLI plugin command is not an App loader.
+use the [session installer](../guides/copilot-push.md#app-session-installer)
+for a new session or [refresh an existing bridge](../guides/copilot-push.md#refresh-an-existing-session-bridge).
+The CLI plugin command is not an App loader.
 
 ### Opt into a prerelease
 
