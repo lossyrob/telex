@@ -587,11 +587,18 @@ telex send --to session:a --subject "Status request" --body "Please send your cu
 ```
 
 A saves the JSON from `wait` (exit 0), acks and dedupes by message id, then
-re-arms a background wait before preparing the requested status.
+uses the harness's background task to re-arm before longer work. Use a fresh
+output directory and a task that wakes A on completion (see "The re-arm pattern").
 
 ```sh
 telex ack --address session:a --id <message-id-from-wait-json>
-telex wait --address session:a &
+# Launch separately as one background task in the harness:
+telex wait --address session:a --out-dir <next-dir>
+```
+
+Without waiting for another delivery, A prepares and sends the requested status:
+
+```sh
 telex reply --json --to-message <message-id-from-wait-json> --body "Status: holder is live; continuing work." --attention next-checkpoint
 ```
 

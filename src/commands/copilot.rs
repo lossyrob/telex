@@ -1469,12 +1469,21 @@ fn build_push_prompt(d: &OnDeliverDescriptor, session_id: &str, store_selector: 
         d.address, d.message_id, session_id
     ));
     if requires_for_current {
+        p.push_str(
+            ", dedupe by id and complete the work (for a requested or promised response, \
+             reply in-thread and verify durable acceptance first)",
+        );
         p.push_str(&format!(
             ", then a terminal disposition (`telex{sel} handle|reject|close --address {} --id {} --session {}`)",
             d.address, d.message_id, session_id
         ));
+        p.push_str(
+            ". Include the reply id and receipt in `--note` if applicable. If the reply failed \
+             or acceptance is uncertain, defer or escalate with recovery evidence instead.",
+        );
+    } else {
+        p.push_str(". Dedupe by id if you have already seen it.");
     }
-    p.push_str(". Dedupe by id if you have already seen it.");
     p
 }
 
@@ -6031,6 +6040,12 @@ mod tests {
         assert!(prompt.contains("attention: interrupt"));
         assert!(prompt.contains("subject: hello"));
         assert!(prompt.contains("the body"));
+        let (_, instructions) = prompt.split_once("END TELEX MESSAGE").unwrap();
+        let (before, after) = instructions.split_once("terminal disposition").unwrap();
+        assert!(before.contains("requested or promised response"));
+        assert!(before.contains("reply in-thread and verify durable acceptance"));
+        assert!(after.contains("reply id and receipt"));
+        assert!(after.contains("defer or escalate with recovery evidence"));
         assert!(prompt.contains("telex ack --address role:telex/rcv --id 42 --session sess-1"));
         assert!(prompt.contains("handle|reject|close"));
         assert!(prompt.contains("--session sess-1"));
@@ -6079,6 +6094,7 @@ mod tests {
         let prompt = build_push_prompt(&descriptor, "sess-cc", "");
         assert!(prompt.contains("delivery_role: cc"));
         assert!(prompt.contains("primary_to: role:primary"));
+        assert!(!prompt.contains("reply in-thread"));
         assert!(prompt.contains("requires_disposition: false"));
         assert!(prompt.contains("telex ack --address role:observer --id 8 --session sess-cc"));
         assert!(!prompt.contains("handle|reject|close"));

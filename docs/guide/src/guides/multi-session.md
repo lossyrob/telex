@@ -33,7 +33,14 @@ then re-arms in the background before preparing the requested status:
 
 ```sh
 telex ack --address session:a --id <message-id>
-telex wait --address session:a &
+# Launch separately in a harness background task or another terminal for A:
+telex wait --address session:a --session session-a --out-dir <next-dir>
+```
+
+Use a fresh directory for the [wait artifacts](agent-pull.md#3-wait-for-one-message-then-re-arm).
+In A's original session, reply without waiting for another delivery:
+
+```sh
 telex reply --json --to-message <message-id> \
   --body "Holder is live; continuing work." --attention next-checkpoint
 ```

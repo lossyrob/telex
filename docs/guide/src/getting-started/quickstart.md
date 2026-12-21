@@ -57,7 +57,13 @@ re-arms in the background before preparing the requested reply:
 
 ```sh
 telex ack --address session:a --id <message-id>
-telex wait --address session:a &
+# Launch separately in a harness background task or another terminal for A:
+telex wait --address session:a --session session-a --out-dir <next-dir>
+```
+
+In A's original terminal, send the reply without waiting for another delivery:
+
+```sh
 telex reply --json --to-message <message-id> --body "Holder is live; continuing work."
 ```
 

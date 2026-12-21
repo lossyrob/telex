@@ -457,7 +457,11 @@ fn status_examples_verify_the_reply_before_handling_the_request() {
         let (_, example) = source.split_once(heading).expect("two-session example");
         let (before, handle) = example.split_once("telex handle ").expect("first handle");
         let (_, after_ack) = before.split_once("telex ack ").expect("ack request");
-        let (_, rearmed) = after_ack.split_once("telex wait ").expect("re-arm wait");
+        let (_, rearmed) = after_ack
+            .split_once("telex wait --address session:a ")
+            .expect("re-arm wait");
+        let wait = rearmed.lines().next().unwrap();
+        assert!(wait.contains("--out-dir") && !wait.ends_with('&'));
         let (_, checks) = rearmed
             .split_once("telex reply --json --to-message ")
             .expect("reply before the first handle");
