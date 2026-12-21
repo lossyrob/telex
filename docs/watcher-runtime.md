@@ -173,8 +173,10 @@ identity makes canonical path aliases and hard links reach the same owner.
 
 Ordinary management never opens SQLite, acquires the registry lock, or falls
 back to offline mutation. Explicit `restore` is the sole offline maintenance
-exception described below. A missing registry, absent owner, or stale endpoint returns
-`runtime-not-running`. Shutdown removes or invalidates the endpoint before
+exception described below. Ordinary commands return `runtime-not-running` for
+a missing registry, absent listener, or stale endpoint. This can also mean a
+connection deadline expired; it does not authorize starting a replacement.
+Shutdown removes or invalidates the endpoint before
 releasing the registry lock. Hosts embedding the library must retain the opaque
 `Runtime::retain_registry_ownership()` guard until endpoint teardown completes.
 
@@ -227,7 +229,7 @@ Matching results are never silently truncated. Inspect before retrying a
 mutation. Once writing a command may have admitted it, missing or invalid
 replies report `outcome-unknown`, never a safe-to-resend assertion.
 
-`Command` covers registration, filtered list/show, pause/resume, update
+`Command` covers owner inspection, registration, filtered list/show, pause/resume, update
 with optional state replacement, reconciliation, finite query/send grants,
 permanent-rejection closure, removal, and health/attempt/event/pending inspection.
 This is local same-user administration, not remote administration. A host must
@@ -257,6 +259,7 @@ require a running owner; `run` (or no command) starts that owner.
 
 | Command | Purpose |
 | --- | --- |
+| `inspect [--install-root ROOT]` | Check owner identity, readiness and active watch IDs without refreshing persisted health. Optionally compare the selected bundle. |
 | `register FILE` | Validate one v2 registration and capture the current absolute directory when omitted. |
 | `list [FILTERS]`, `show ID [FILTERS]` | Inspect effective policy, revision, lifecycle, sequence high-water marks, pending identity, recurrence, and attempt summary. |
 | `pause ID`, `resume ID` | Pause execution or explicitly resume a corrected watch. Pending operations refuse both except an individual restore-review resume. |
@@ -275,6 +278,39 @@ require a running owner; `run` (or no command) starts that owner.
 | `backup FILE` | Publish an owner-only, marked, consistent snapshot at a new absolute path. |
 | `restore FILE` | Offline only: preserve the original, restore in place, fence each non-terminal watch. |
 | `shutdown` (alias `stop`) | Gracefully stop the owner and detach its known senders. |
+
+### Inspect before starting a process
+
+```powershell
+& $watcher --registry $registry --install-root $installRoot inspect
+& $watcher --registry $registry --install-root $installRoot --json inspect
+```
+
+`inspect` never starts a process, opens the registry offline, or writes a
+health row. The same-user owner takes one snapshot under its registry lock.
+`result.value.owner` includes the durable registry ID, runtime ID, PID, Watcher
+package version and build, heartbeat, reconciliation revisions, diagnostics
+and active watch IDs. Active is a lifecycle, not a delivery guarantee. Check
+`health ID` for an individual watch. Manually launched owners are `external`:
+use the existing endpoint and leave process control to the operator.
+
+`result.value.state` is `healthy`, `degraded` (not ready), or `stale`
+(not running, invalid heartbeat, or heartbeat outside the last five seconds).
+`absent` means the *path* was missing, not that a new registry is appropriate.
+An existing registry with no reply is `unreachable`, even for
+`runtime-not-running`. A peer rejecting the inspection request, including an
+older owner without `inspect`, is `incompatible`. Keep the registry intact,
+follow `nextStep`, and never infer permission to replace an owner from a
+failed request.
+
+`selected.state` describes the caller's `--install-root` or `TELEX_INSTALL_ROOT`:
+`not-requested`, `unselected`, `telex-only`, `invalid`, or `verified`. Only a
+verified bundle supplies a selected Watcher build for comparison. `buildMatches`
+is null without both known builds. Matching build labels do not prove binary
+identity or grant management authority. An invalid selection or transport
+failure exits nonzero but preserves the other available evidence in `result`.
+
+### Filters and bounds
 
 Filters are `--active`, `--paused`, `--terminal`, `--removed`,
 `--unsupported-v1`, and `--unresolved-tombstones`. Selectors form a union within

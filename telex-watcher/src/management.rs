@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
     deny_unknown_fields
 )]
 pub enum Command {
+    Inspect,
     Register {
         json: Vec<u8>,
         working_directory: PathBuf,
@@ -96,6 +97,7 @@ pub enum Command {
 impl Command {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Inspect => "inspect",
             Self::Register { .. } => "register",
             Self::List { .. } => "list",
             Self::Show { .. } => "show",
@@ -128,6 +130,7 @@ impl Command {
     deny_unknown_fields
 )]
 pub enum Response {
+    Owner(crate::inspection::Owner),
     Mutation(Mutation),
     Watch(Option<Watch>),
     Watches(Vec<Watch>),

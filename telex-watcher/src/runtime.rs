@@ -583,6 +583,11 @@ impl Runtime {
 
     fn refresh_health(&self) -> Result<()> {
         let registry = lock(&self.registry)?;
+        let health = self.current_health(&registry, &registry.list()?)?;
+        registry.save_runtime(&health)
+    }
+
+    fn current_health(&self, registry: &Registry, watches: &[Watch]) -> Result<RuntimeHealth> {
         let mut health = registry
             .runtime(&self.id)?
             .context("runtime record missing")?;
@@ -591,7 +596,6 @@ impl Runtime {
         health.registry_revision = registry.revision()?;
         health.reconciled_registry_revision = self.reconciled_registry_revision;
         health.diagnostics.clear();
-        let watches = registry.list()?;
         if self.reconciled_registry_revision != Some(health.registry_revision)
             || self.clients.reconciliation_needed
         {
@@ -599,7 +603,7 @@ impl Runtime {
                 .diagnostics
                 .push(RuntimeDiagnostic::MembershipReconciliationPending);
         }
-        for watch in &watches {
+        for watch in watches {
             let Some(registration) = &watch.registration else {
                 continue;
             };
@@ -678,11 +682,21 @@ impl Runtime {
                 .push(RuntimeDiagnostic::ContainmentUnproven);
         }
         health.production_ready = health.diagnostics.is_empty() && health.restart_reconciled;
-        registry.save_runtime(&health)
+        Ok(health)
     }
 
     async fn manage(&mut self, command: Command) -> Result<Response> {
         match command {
+            Command::Inspect => {
+                let registry = lock(&self.registry)?;
+                let watches = registry.list()?;
+                let health = self.current_health(&registry, &watches)?;
+                Ok(Response::Owner(crate::inspection::Owner::snapshot(
+                    registry.responsibility.clone(),
+                    health,
+                    watches,
+                )))
+            }
             Command::Register {
                 json,
                 working_directory,

@@ -7,6 +7,7 @@
 pub mod cli;
 mod client;
 pub mod evidence;
+pub mod inspection;
 pub mod management;
 mod ownership;
 pub mod presentation;
