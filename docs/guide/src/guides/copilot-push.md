@@ -204,6 +204,53 @@ authorized and wanted. Check the authenticated readiness line and test delivery
 after idle. If proof is missing, report the gap. Do not loop or extend a timed
 watch. The same-daemon recovery steps below are not for a daemon replacement.
 
+**If another session loses the shared Windows daemon**, your bridge may
+stay up without a session-start event. A missing endpoint or a different
+daemon ends the old watch. Its completion notice names the binding. In the
+receiving session, check each original backend separately, even for the same
+address, using the same overrides and liveness window as at attach:
+
+```powershell
+telex --backend <backend> --address <addr> --json copilot push-status
+```
+
+This does not start a daemon, refresh a lease, reload a bridge or read a
+message. `bridge_reachable` reports a successful authenticated probe, not
+delivery. `daemon_present` reports the local daemon connection; check
+`daemon_instance_id` against the prior instance. `attended_push: true` also
+requires this session's push member and a fresh, matching, non-withdrawn
+lease on that store. `null` means unverified, not success. Exit code 0
+means the diagnostic ran, even if attendance is false or unknown. The
+detailed status and lease checks each use the watch's backend timeout
+(`TELEX_WATCH_BRIDGE_PROOF_TIMEOUT_SECS`, default 30 seconds). A slow
+backend can delay status even after the daemon connects. A minimal status
+retry can identify the daemon but cannot establish membership. Check `detail`,
+`intent_state` and `next_attempt_ms` before intervening. For example,
+`backend_unavailable` on PostgreSQL calls for checking the daemon's access
+and credentials, even if SQLite is attended. A deferred lease may belong
+to another owner; do not force takeover. Confirm actual delivery with a
+new pushed turn and acknowledge on that same backend.
+
+`daemon stop --drain` ends that instance; it does not withdraw bindings
+or set a persistent stop flag. As before, a matching Windows `sessionStart`
+or enabled `agentStop` hook can start a replacement for a verified armed
+binding. The hook cannot tell a completed stop from a crash. Detach a binding
+to withdraw it. The daemon reconciles each store independently. The drain hook log
+includes missing members by address and store label (kind and opaque ID,
+also shown by `push-status`). If the hook's `sessionId` disagrees with
+`COPILOT_AGENT_SESSION_ID`, Windows skips recovery, pending producer
+finalization, reconciliation and turn-end drain. A running daemon can retry
+busy deliveries on a subsequent sweep after the 30-second cooldown. This
+does not start a missing daemon or finalize a pending binding.
+
+With drain and guard nudges enabled, the turn guard reports the mismatch
+once when either ID has a bridge registry, then allows subsequent turns
+until the IDs agree. The notice does not identify either session's stations.
+Check the host's session routing; do not substitute IDs. With no matching hook, the
+watch alone cannot restart anything. Use an authorized `telex daemon reconcile`
+in the original environment if needed; it does not bypass retry or ownership
+checks. Do not resume a stopped, withdrawn or transferred binding.
+
 `producer_exited` (exit 1) ends the watch, not necessarily push delivery.
 A successor can register even after the old watch exits. Neither a live pipe
 nor `attended_push` means the App is tracking a retention task. The prompt
@@ -520,6 +567,14 @@ it checks periodic evidence refresh and transfers the lease to a second
 isolated daemon during the gap. The original watch must stop without reclaiming it.
 `--watch-after-restore` first drains and replaces the daemon. The old watch
 must end; a fresh watch on the restored member then runs the rotation cases.
+`--cross-session` requires `TELEX_PG_URL` and `TELEX_PG_PASSWORD` for a
+disposable loopback PostgreSQL server requiring password authentication.
+It hard-stops a fixture daemon with a different session ID while one native
+SDK recipient keeps its original bridge on named SQLite and PostgreSQL.
+It checks mismatched and matching turn stops, a deliberately credential-limited
+replacement, new pushed turns and ACKs after configured replacement, detach
+and takeover. It does not unload a real Desktop session or establish why a
+daemon exited.
 `--watch-rotation-refusals` checks a descriptor change before process exit, a
 timed watch, no successor, a foreign session, stale lease, supersession and
 session end on SQLite or the configured disposable PostgreSQL database.

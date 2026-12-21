@@ -617,6 +617,33 @@ pub struct IntentStatus {
     pub index_as_of_ms: Option<i64>,
 }
 
+impl IntentStatus {
+    /// A failure code can include a backend error, connection string or producer text.
+    /// Never copy it into a hook log or a recovery instruction.
+    pub(crate) fn recovery_hint(&self) -> &'static str {
+        use IntentRecoveryState::*;
+        match self.state {
+            Revoked | Tombstoned => "binding withdrawn; do not reattach",
+            OwnershipConflict | DeferredLease => "check lease ownership and handoff; do not take over",
+            DeferredPullWaiter => "a pull waiter has precedence; check the intended delivery mode",
+            Incompatible | LegacyProducer => "check daemon and bridge compatibility",
+            Insecure => "check the bridge credential and file permissions",
+            Pending => "verify the original registration and bridge before finalization",
+            _ => match self.failure_code.as_deref() {
+                Some(s) if s.starts_with("backend_unavailable:") =>
+                    "backend_unavailable: check connectivity and credentials in the daemon environment",
+                Some("store_selector_unresolved" | "store_missing") =>
+                    "check that the original backend profile and store are available to the daemon",
+                Some("per_intent_timeout") =>
+                    "per_intent_timeout: check bridge and backend latency; inspect the next retry",
+                Some("producer_identity_mismatch" | "producer_unreachable") =>
+                    "check the live bridge identity in the original session",
+                _ => "check the original binding, lease and reconciliation history before recovery",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
     pub pass_seq: u64,

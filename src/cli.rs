@@ -519,6 +519,9 @@ pub enum CopilotCmd {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
         for_secs: Option<u64>,
     },
+    /// Check this Windows session's bridge, daemon and push lease without starting or changing them.
+    #[cfg(windows)]
+    PushStatus,
     /// Recover previously armed push bindings for the local session-start hook.
     #[command(hide = true)]
     SessionStart,
