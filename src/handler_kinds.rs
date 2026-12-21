@@ -65,9 +65,8 @@ impl std::error::Error for RegistryError {}
 
 pub type Result<T> = std::result::Result<T, RegistryError>;
 
-/// Which store a rebuilt handler should target, expressed the way the CLI expresses it. Resolved
-/// per side (`ctx.cfg` on the client, `store_selector_for_key` on the daemon) and then funnelled
-/// through one argv builder, so there is exactly one argv shape and one selector mapping per side.
+/// Which store a rebuilt handler should target. Both attach and restore derive this from
+/// the effective store key, not the profile default in the handler's environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreSelector {
     pub backend: Option<String>,
@@ -79,6 +78,16 @@ impl StoreSelector {
         Self {
             backend: backend.filter(|s| !s.is_empty()),
             db: db.filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn push_flag(&self) -> Result<(&'static str, &str)> {
+        match (self.backend.as_deref(), self.db.as_deref()) {
+            (Some(name), None) if !name.is_empty() => Ok(("--backend", name)),
+            (None, Some(path)) if Path::new(path).is_absolute() => Ok(("--sqlite-store", path)),
+            _ => Err(RegistryError::InvalidParameter(
+                "push requires one backend name or absolute SQLite store path".into(),
+            )),
         }
     }
 }
@@ -98,19 +107,16 @@ pub fn build_push_argv(
     validate_session_id(session_id)
         .map_err(|e| RegistryError::InvalidParameter(format!("session id: {e}")))?;
     validate_instance_id(instance_id)?;
-    let mut argv = vec![exe.to_string_lossy().to_string()];
-    if let Some(backend) = selector.backend.as_deref().filter(|s| !s.is_empty()) {
-        argv.push("--backend".to_string());
-        argv.push(backend.to_string());
-    }
-    if let Some(db) = selector.db.as_deref().filter(|s| !s.is_empty()) {
-        argv.push("--db".to_string());
-        argv.push(db.to_string());
-    }
-    argv.push("copilot".to_string());
-    argv.push("push".to_string());
-    argv.push("--session".to_string());
-    argv.push(session_id.to_string());
+    let (flag, value) = selector.push_flag()?;
+    let mut argv = vec![
+        exe.to_string_lossy().to_string(),
+        "copilot".to_string(),
+        "push".to_string(),
+        flag.to_string(),
+        value.to_string(),
+        "--session".to_string(),
+        session_id.to_string(),
+    ];
     // Epoch fencing (issue #106 / decision 8): the helper re-reads the daemon cap file immediately
     // before injecting and aborts if the instance changed, so a helper spawned by a dying daemon
     // cannot inject into a session its successor now owns.
@@ -255,14 +261,25 @@ mod tests {
     #[test]
     fn argv_shape_is_stable_and_always_carries_the_fence_flag() {
         let exe = PathBuf::from("/opt/telex/versions/v1/telex");
-        let argv = build_push_argv(&exe, &StoreSelector::default(), "sess-1", "inst-1")
-            .expect("default selector");
+        let path = std::env::temp_dir()
+            .join("a file.db")
+            .to_string_lossy()
+            .into_owned();
+        let argv = build_push_argv(
+            &exe,
+            &StoreSelector::new(None, Some(path.clone())),
+            "sess-1",
+            "inst-1",
+        )
+        .expect("SQLite selector");
         assert_eq!(
             argv,
             vec![
                 exe.to_string_lossy().to_string(),
                 "copilot".to_string(),
                 "push".to_string(),
+                "--sqlite-store".to_string(),
+                path,
                 "--session".to_string(),
                 "sess-1".to_string(),
                 "--daemon-instance".to_string(),
@@ -273,7 +290,7 @@ mod tests {
 
         let selected = build_push_argv(
             &exe,
-            &StoreSelector::new(Some("prod".into()), Some("/tmp/x.db".into())),
+            &StoreSelector::new(Some("prod".into()), None),
             "sess-1",
             "inst-1",
         )
@@ -282,12 +299,10 @@ mod tests {
             selected,
             vec![
                 exe.to_string_lossy().to_string(),
-                "--backend".to_string(),
-                "prod".to_string(),
-                "--db".to_string(),
-                "/tmp/x.db".to_string(),
                 "copilot".to_string(),
                 "push".to_string(),
+                "--backend".to_string(),
+                "prod".to_string(),
                 "--session".to_string(),
                 "sess-1".to_string(),
                 "--daemon-instance".to_string(),
@@ -299,12 +314,14 @@ mod tests {
     #[test]
     fn argv_refuses_injected_parameters() {
         let exe = PathBuf::from("telex");
-        assert!(build_push_argv(&exe, &StoreSelector::default(), "--backend evil", "i").is_err());
-        assert!(build_push_argv(&exe, &StoreSelector::default(), "a/../b", "i").is_err());
-        assert!(build_push_argv(&exe, &StoreSelector::default(), "", "i").is_err());
-        assert!(build_push_argv(&exe, &StoreSelector::default(), "ok", "--evil").is_err());
-        assert!(build_push_argv(&exe, &StoreSelector::default(), "--evil", "i").is_err());
-        assert!(build_push_argv(&exe, &StoreSelector::default(), "ok", "").is_err());
+        let selector = StoreSelector::new(Some("prod".into()), None);
+        assert!(build_push_argv(&exe, &selector, "--backend evil", "i").is_err());
+        assert!(build_push_argv(&exe, &selector, "a/../b", "i").is_err());
+        assert!(build_push_argv(&exe, &selector, "", "i").is_err());
+        assert!(build_push_argv(&exe, &selector, "ok", "--evil").is_err());
+        assert!(build_push_argv(&exe, &selector, "--evil", "i").is_err());
+        assert!(build_push_argv(&exe, &selector, "ok", "").is_err());
+        assert!(build_push_argv(&exe, &StoreSelector::default(), "ok", "i").is_err());
     }
 
     #[test]

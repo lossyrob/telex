@@ -3901,6 +3901,105 @@ fn kill_pid(pid: u32) {
 }
 
 #[tokio::test]
+async fn sqlite_push_receipts_leave_colliding_postgres_default_untouched() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(url) =
+        pg_url_or_skip("sqlite_push_receipts_leave_colliding_postgres_default_untouched")
+    else {
+        return;
+    };
+    let schema = format!("telex_push_{}_{}", std::process::id(), now_ms());
+    let _schema = PgSchemaGuard::new(pg_config(&url), schema.clone());
+    let pg = BackendProfile {
+        kind: "postgres".into(),
+        url: Some(url),
+        auth: Some("password".into()),
+        password_env: std::env::var("TELEX_PG_PASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(|_| "TELEX_PG_PASSWORD".into()),
+        schema: Some(schema),
+        ..profiles::implicit_sqlite(None)
+    };
+    let config = write_temp_config("push", &ConfigFile::default());
+    let _tree = PgTempTreeGuard::new(config.parent().unwrap().to_owned());
+    let env = PgProcessEnv::new("push", &config);
+    let path = env.home.join("one's $store.db");
+    let local = profiles::implicit_sqlite(Some(path.to_str().unwrap()));
+    let selector =
+        telex::daemon_reconcile::store_selector_for_key(&profiles::store_key(&local, None))
+            .unwrap();
+    let (flag, value) = selector.push_flag().unwrap();
+    let sqlite = profiles::build(&local, None).await.unwrap();
+    let postgres = profiles::build(&pg, None).await.unwrap();
+    std::fs::write(
+        &config,
+        toml::to_string(&ConfigFile {
+            default: Some("pg".into()),
+            backends: BTreeMap::from([("pg".into(), pg), ("local".into(), local)]),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Same address and live session in both stores: a wrong-store write cannot
+    // pass this test merely because the other store refuses the operation.
+    let address = "role:push";
+    let session = "push-session";
+    let timeout = Duration::from_secs(30);
+    env.attach(session, address);
+    env.run_ok(
+        session,
+        &[
+            "--backend",
+            "local",
+            "--address",
+            address,
+            "attach",
+            "--description",
+            "SQLite push",
+        ],
+        timeout,
+    );
+    let id = insert_message(&sqlite, address).await;
+    assert_eq!(insert_message(&postgres, address).await, id);
+    let receipt = |verb| {
+        env.run_ok(
+            session,
+            &[
+                "--json",
+                verb,
+                flag,
+                value,
+                "--address",
+                address,
+                "--id",
+                &id.to_string(),
+                "--session",
+                session,
+            ],
+            timeout,
+        )
+        .json(verb)
+    };
+    assert_eq!(receipt("ack")["delivery_outcome"], "marked");
+    assert_eq!(receipt("handle")["state"], "handled");
+    for (backend, consumed) in [(&sqlite, true), (&postgres, false)] {
+        let row = backend
+            .delivery_for_recipient(id, address)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.consumed_at_ms.is_some(), consumed);
+        let dispositions = backend.dispositions_for(id).await.unwrap();
+        assert_eq!(dispositions.len(), usize::from(consumed));
+        if consumed {
+            assert_eq!(dispositions[0].state, "handled");
+        }
+    }
+}
+
+#[tokio::test]
 async fn postgres_process_boundary_fences_an_already_active_predecessor_consumer() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(url) =

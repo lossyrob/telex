@@ -18,7 +18,8 @@ pub async fn ack(ctx: &Ctx, args: DispArgs) -> Result<i32> {
         .clone()
         .or_else(|| ctx.address.clone())
         .ok_or_else(|| anyhow!("ack requires --recipient or global --address"))?;
-    let store_key = ctx.store_key()?;
+    let (profile, db) = ctx.delivery_profile(args.sqlite_store.as_deref())?;
+    let store_key = crate::profiles::store_key(&profile, db);
     let session_id = resolve_session_id(args.session.as_deref())?;
 
     let response = match ack_with_retry(&store_key, &session_id, &address, args.id).await {
@@ -335,7 +336,8 @@ pub async fn run(ctx: &Ctx, state: &str, args: DispArgs) -> Result<i32> {
     // Validate the state up front so a bad call fails clearly.
     let _ = Disposition::parse(state)?;
 
-    let backend = ctx.backend().await?;
+    let (profile, db) = ctx.delivery_profile(args.sqlite_store.as_deref())?;
+    let backend = crate::profiles::build(&profile, db).await?;
     let msg = backend
         .get_message(args.id)
         .await?
