@@ -2,7 +2,6 @@
 //! inspects its own selector. Neither observation conveys lifecycle authority.
 
 use crate::evidence::{Lifecycle, RuntimeDiagnostic, RuntimeHealth, RuntimeStatus, Watch};
-use crate::management::Command;
 use crate::presentation::{
     Envelope, ProjectedResult, PublicError, HEARTBEAT_STALE_AFTER_MS, OUTPUT_SCHEMA_VERSION,
 };
@@ -14,7 +13,7 @@ use telex::install;
 
 /// Allowlist only: never transport raw registrations, state, or client errors.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Owner {
     registry_id: String,
     runtime_id: String,
@@ -62,9 +61,7 @@ impl Owner {
         let age = chrono::DateTime::parse_from_rfc3339(&self.heartbeat_at)
             .ok()
             .map(|t| now_ms.saturating_sub(t.timestamp_millis()));
-        if self.management_protocol != transport::PROTOCOL_VERSION {
-            "incompatible"
-        } else if self.status != RuntimeStatus::Running
+        if self.status != RuntimeStatus::Running
             || age.is_none_or(|age| !(0..=HEARTBEAT_STALE_AFTER_MS).contains(&age))
         {
             "stale"
@@ -111,24 +108,41 @@ fn selection(root: &Path) -> anyhow::Result<Selection> {
     })
 }
 
-async fn probe(registry: &Path) -> Result<Option<Owner>, TransportErrorCode> {
-    // Only a missing path is absence. A missing listener on an existing file
-    // could be a starting, stalled, or externally supervised owner.
+enum Observation {
+    Absent,
+    Unowned,
+    Owner(Owner),
+}
+
+async fn probe(registry: &Path) -> Result<Observation, TransportErrorCode> {
     match std::fs::symlink_metadata(registry) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Observation::Absent)
+        }
         Err(_) => return Err(TransportErrorCode::Io),
         Ok(_) => {}
     }
-    let reply = transport::execute(registry, Command::Inspect, None)
+    let Some(reply) = transport::inspect_owner(registry)
         .await
-        .map_err(|error| error.code)?;
+        .map_err(|error| error.code)?
+    else {
+        return Ok(Observation::Unowned);
+    };
+    decode_owner(reply).map(Observation::Owner)
+}
+
+fn decode_owner(reply: Envelope) -> Result<Owner, TransportErrorCode> {
     let result = reply
         .result
         .filter(|r| reply.ok && reply.command == "inspect" && r.r#type == "owner")
-        .ok_or(TransportErrorCode::OutcomeUnknown)?;
-    serde_json::from_value(result.value)
-        .map(Some)
-        .map_err(|_| TransportErrorCode::OutcomeUnknown)
+        .ok_or(TransportErrorCode::IncompatibleResponse)?;
+    // Drop additive fields before output, but never use a different protocol.
+    let owner: Owner = serde_json::from_value(result.value)
+        .map_err(|_| TransportErrorCode::IncompatibleResponse)?;
+    if owner.management_protocol != transport::PROTOCOL_VERSION {
+        return Err(TransportErrorCode::IncompatibleResponse);
+    }
+    Ok(owner)
 }
 
 pub async fn inspect(registry: &Path, install_root: Option<&Path>) -> Envelope {
@@ -146,16 +160,19 @@ pub async fn inspect(registry: &Path, install_root: Option<&Path>) -> Envelope {
 fn report(
     registry: &Path,
     selected: Selection,
-    probe: Result<Option<Owner>, TransportErrorCode>,
+    probe: Result<Observation, TransportErrorCode>,
     now_ms: i64,
 ) -> Envelope {
-    let state = match &probe {
-        Ok(None) => "absent",
-        Ok(Some(owner)) => owner.state(now_ms),
-        Err(TransportErrorCode::InvalidRequest) => "incompatible",
-        Err(_) => "unreachable",
+    let (state, owner) = match &probe {
+        Ok(Observation::Absent) => ("absent", None),
+        Ok(Observation::Unowned) => ("unowned", None),
+        Ok(Observation::Owner(owner)) => (owner.state(now_ms), Some(owner)),
+        Err(TransportErrorCode::InvalidRequest | TransportErrorCode::IncompatibleResponse) => {
+            ("incompatible", None)
+        }
+        Err(TransportErrorCode::Busy) => ("busy", None),
+        Err(_) => ("unreachable", None),
     };
-    let owner = probe.as_ref().ok().and_then(Option::as_ref);
     let matches = match (&selected, owner) {
         (Selection::Verified { build_id, .. }, Some(owner))
             if owner.build_id != install::UNKNOWN_BUILD_ID =>
@@ -166,6 +183,8 @@ fn report(
     };
     let next = match state {
         "absent" => "Check the registry path and installation record before initializing anything.",
+        "unowned" => "No owner lock observed. Verify the registry and follow the operator's approved startup procedure.",
+        "busy" => "Management is busy. Retry shortly. Do not start a replacement.",
         "unreachable" => "Retry inspection and check the owner logs. Do not start a replacement.",
         "incompatible" => "Use the owner's matching management client. Do not replace the owner.",
         "stale" => "Check the owner heartbeat and system clock before taking action.",
@@ -211,35 +230,39 @@ fn report(
 }
 
 pub(crate) fn human(value: &Value) -> Vec<String> {
+    let display = |field: &Value| match field.as_str() {
+        Some(text) if !text.chars().any(char::is_control) => text.to_owned(),
+        _ => field.to_string(),
+    };
     let selected = &value["selected"];
     let mut lines = vec![format!(
         "{} registry={}",
         value["state"].as_str().unwrap_or("unknown"),
-        value["registry"]
+        display(&value["registry"])
     )];
-    let mut summary = format!("selected: {}", selected["state"]);
+    let mut summary = format!("selected: {}", display(&selected["state"]));
     if let Some(tag) = selected.get("tag") {
-        summary.push_str(&format!(" tag={tag}"));
+        summary.push_str(&format!(" tag={}", display(tag)));
     }
     if let Some(build) = selected.get("buildId") {
-        summary.push_str(&format!(" build={build}"));
+        summary.push_str(&format!(" build={}", display(build)));
     }
     lines.push(summary);
     let owner = &value["owner"];
     if !owner.is_null() {
         lines.push(format!(
             "owner: {} pid={} management={} registryId={} Watcher={} build={} buildMatches={}",
-            owner["runtimeId"],
+            display(&owner["runtimeId"]),
             owner["pid"],
-            value["management"],
-            owner["registryId"],
-            owner["watcherVersion"],
-            owner["buildId"],
+            display(&value["management"]),
+            display(&owner["registryId"]),
+            display(&owner["watcherVersion"]),
+            display(&owner["buildId"]),
             value["buildMatches"]
         ));
         lines.push(format!(
             "heartbeat={} ready={} diagnostics={} active watches={}",
-            owner["heartbeatAt"],
+            display(&owner["heartbeatAt"]),
             owner["productionReady"],
             owner["diagnostics"],
             owner["activeWatches"]
@@ -268,10 +291,25 @@ mod tests {
         let owner = Owner::snapshot("registry".into(), health, vec![]);
         assert_eq!(owner.state(HEARTBEAT_STALE_AFTER_MS), "healthy");
         assert_eq!(owner.state(HEARTBEAT_STALE_AFTER_MS + 1), "stale");
+        let mut reply = Envelope::from_response(
+            "inspect",
+            &crate::management::Response::Owner(owner),
+            None,
+            0,
+        );
+        reply.result.as_mut().unwrap().value["futureField"] = json!("never echo this");
+        let decoded = decode_owner(reply).unwrap();
+        assert!(serde_json::to_value(decoded)
+            .unwrap()
+            .get("futureField")
+            .is_none());
         for (code, state) in [
             (TransportErrorCode::OutcomeUnknown, "unreachable"),
             (TransportErrorCode::RuntimeNotRunning, "unreachable"),
             (TransportErrorCode::InvalidRequest, "incompatible"),
+            (TransportErrorCode::IncompatibleResponse, "incompatible"),
+            (TransportErrorCode::Timeout, "unreachable"),
+            (TransportErrorCode::Busy, "busy"),
         ] {
             let envelope = report(registry, Selection::NotRequested, Err(code), 0);
             assert!(!envelope.ok);

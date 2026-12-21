@@ -1416,6 +1416,7 @@ fn executable_not_running_and_parser_errors_are_stable_json_and_do_not_open_regi
 fn executable_inspection_never_creates_or_repairs_an_offline_registry() {
     let fixture = Fixture::new();
     let (_, missing) = fixture.execute(&["inspect"]);
+    assert_eq!(missing["ok"], true);
     assert_eq!(missing["result"]["value"]["state"], "absent");
     assert_eq!(
         missing["result"]["value"]["selected"]["state"],
@@ -1424,8 +1425,8 @@ fn executable_inspection_never_creates_or_repairs_an_offline_registry() {
     assert!(!fixture.root.join("registry.sqlite").exists());
     let registry = fixture.file("registry.sqlite", SECRET);
     let (_, offline) = fixture.execute(&["inspect"]);
-    assert_eq!(offline["ok"], false);
-    assert_eq!(offline["result"]["value"]["state"], "unreachable");
+    assert_eq!(offline["ok"], true);
+    assert_eq!(offline["result"]["value"]["state"], "unowned");
     assert!(offline["result"]["value"]["owner"].is_null());
     assert!(!offline.to_string().contains(SECRET));
     assert_eq!(std::fs::read_to_string(registry).unwrap(), SECRET);
@@ -1481,6 +1482,19 @@ fn executable_inspection_compares_the_selected_bundle_to_the_same_owner_through_
     assert_eq!(value["selected"]["buildId"], "other-build");
     if install::BUILD_ID != install::UNKNOWN_BUILD_ID {
         assert_eq!(value["buildMatches"], false);
+        manifest.build_id = install::BUILD_ID.into();
+        let bundle = manifest.bundle.as_mut().unwrap();
+        bundle.build_id = manifest.build_id.clone();
+        for member in &mut bundle.members {
+            member.build_id = manifest.build_id.clone();
+        }
+        std::fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let (_, matched) = fixture.execute(&["inspect"]);
+        assert_eq!(matched["result"]["value"]["buildMatches"], true);
     }
     assert_eq!(value["owner"]["runtimeId"], initial["owner"]["runtimeId"]);
     assert_eq!(value["owner"]["registryId"], initial["owner"]["registryId"]);
@@ -1546,6 +1560,10 @@ fn executable_runtime_supports_complete_ordinary_lifecycle_and_safe_defaults() {
     let human = fixture.process().arg("inspect").output().unwrap();
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(human.contains("ordinary") && human.contains("external"));
+    assert!(human.contains(&format!(
+        "registry={}",
+        fixture.root.join("registry.sqlite").display()
+    )));
     assert!(!human.contains(SECRET));
     let (_, paused) = fixture.execute(&["pause", "ordinary"]);
     assert_eq!(paused["result"]["value"]["watch"]["lifecycle"], "paused");
@@ -1608,6 +1626,9 @@ fn executable_runtime_supports_complete_ordinary_lifecycle_and_safe_defaults() {
     let (_, evidence) = fixture.execute(&["removed-evidence", "ordinary"]);
     assert_eq!(evidence["ok"], true);
     fixture.stop_host(&mut host);
+    let (_, stopped) = fixture.execute(&["inspect"]);
+    assert_eq!(stopped["result"]["value"]["state"], "unowned");
+    assert!(stopped["result"]["value"]["owner"].is_null());
 }
 
 #[test]

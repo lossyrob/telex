@@ -24,10 +24,32 @@ impl Ownership {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        lock(&file).map_err(lock_error)?;
+        lock(&file, Mode::Exclusive).map_err(lock_error)?;
         let path = std::fs::canonicalize(path)?;
         Ok(Self { _file: file, path })
     }
+}
+
+enum Mode {
+    Exclusive,
+    SharedProbe,
+}
+
+/// A momentary observation, never a launch permit. Use the same physical
+/// lock as the owner without creating a file or opening SQLite.
+pub(crate) fn probe_unowned(path: &Path, expected_identity: &str) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file_identity(&file)? != expected_identity {
+        return Err(std::io::Error::other("registry changed during inspection"));
+    }
+    lock(&file, Mode::SharedProbe)
 }
 
 fn lock_error(error: std::io::Error) -> anyhow::Error {
@@ -39,12 +61,15 @@ fn lock_error(error: std::io::Error) -> anyhow::Error {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn lock(file: &File) -> std::io::Result<()> {
-    fs2::FileExt::try_lock_exclusive(file)
+fn lock(file: &File, mode: Mode) -> std::io::Result<()> {
+    match mode {
+        Mode::Exclusive => fs2::FileExt::try_lock_exclusive(file),
+        Mode::SharedProbe => fs2::FileExt::try_lock_shared(file),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn lock(file: &File) -> std::io::Result<()> {
+fn lock(file: &File, mode: Mode) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     // Darwin's whole-file flock conflicts with SQLite's POSIX locks. An OFD
     // byte outside SQLite's range retains last-close lifetime and exclusion
@@ -53,7 +78,10 @@ fn lock(file: &File) -> std::io::Result<()> {
         l_start: i64::MAX - 1,
         l_len: 1,
         l_pid: 0,
-        l_type: libc::F_WRLCK,
+        l_type: match mode {
+            Mode::Exclusive => libc::F_WRLCK,
+            Mode::SharedProbe => libc::F_RDLCK,
+        },
         l_whence: libc::SEEK_SET as libc::c_short,
     };
     let result = unsafe {
@@ -79,8 +107,17 @@ pub(crate) fn physical_identity(path: &Path) -> std::io::Result<String> {
 
 #[cfg(unix)]
 fn physical_identity_canonical(path: &Path) -> std::io::Result<String> {
+    unix_identity(&std::fs::metadata(path)?)
+}
+
+#[cfg(unix)]
+fn file_identity(file: &File) -> std::io::Result<String> {
+    unix_identity(&file.metadata()?)
+}
+
+#[cfg(unix)]
+fn unix_identity(metadata: &std::fs::Metadata) -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(path)?;
     if !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -93,10 +130,8 @@ fn physical_identity_canonical(path: &Path) -> std::io::Result<String> {
 #[cfg(windows)]
 fn physical_identity_canonical(path: &Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     // Like the store identity helper, query the open handle, not path text.
     // Read attributes suffices even while the owner holds its registry lock.
@@ -105,6 +140,15 @@ fn physical_identity_canonical(path: &Path) -> std::io::Result<String> {
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)?;
+    file_identity(&file)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -133,7 +177,7 @@ fn physical_identity_canonical(path: &Path) -> std::io::Result<String> {
 }
 
 #[cfg(windows)]
-fn lock(file: &File) -> std::io::Result<()> {
+fn lock(file: &File, mode: Mode) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
@@ -144,10 +188,14 @@ fn lock(file: &File) -> std::io::Result<()> {
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     overlapped.Anonymous.Anonymous.Offset = 0xffff_fffe;
     overlapped.Anonymous.Anonymous.OffsetHigh = 0x7fff_ffff;
+    let flags = match mode {
+        Mode::Exclusive => LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+        Mode::SharedProbe => LOCKFILE_FAIL_IMMEDIATELY,
+    };
     let ok = unsafe {
         LockFileEx(
             file.as_raw_handle() as isize,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            flags,
             0,
             1,
             0,

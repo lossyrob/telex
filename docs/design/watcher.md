@@ -1104,8 +1104,12 @@ envelope may carry validated presentation-only selectors for existing
 list/show filters, without adding an operation or mutation authority. Required
 public refusal/recovery, revision, lifecycle, eligibility, health, and
 audit/evidence fields remain in the projected result consumed by both human
-and JSON output. Ordinary management never opens the registry or takes its lock, and cannot
-bypass the owner's mutation transactions. Explicit offline `restore` is the
+and JSON output. Ordinary management never opens SQLite or takes registry
+ownership, and cannot bypass the owner's mutation transactions. Only `inspect`
+may probe a missing listener with a non-creating, read-only handle and a
+momentary shared lock on the same physical file. A conflicting lock, changed
+identity, access error, timeout or lost reply cannot establish `unowned`.
+The probe confers no startup authority. Explicit offline `restore` is the
 maintenance exception below; it requires both physical-file locks.
 
 Authorization is the same local OS user only: a Unix domain socket in an
@@ -1114,6 +1118,10 @@ with an owner-only DACL that rejects remote clients. The endpoint is removed or
 invalidated when ownership ends. Missing or stale endpoints produce typed
 `runtime-not-running`, without a hang or implicit offline mutation. No
 management command attaches a Telex sender.
+
+Inspection distinguishes incompatible complete replies from lost responses.
+Additive owner fields are ignored on input and never copied to the client
+projection. An unsupported reply to a mutation still means `outcome-unknown`.
 
 Requests have byte, timeout, and concurrent-client bounds. Once a mutation is
 admitted to `LocalManagement`, client disconnection does not roll it back.

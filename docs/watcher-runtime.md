@@ -171,8 +171,9 @@ Unix domain socket in a user-private directory. Windows uses a named pipe with
 an owner-only current-token-user DACL and rejects remote clients. Physical file
 identity makes canonical path aliases and hard links reach the same owner.
 
-Ordinary management never opens SQLite, acquires the registry lock, or falls
-back to offline mutation. Explicit `restore` is the sole offline maintenance
+Ordinary management never opens SQLite, acquires registry ownership, or falls
+back to offline mutation. `inspect` can briefly probe for a conflicting owner
+lock as described below. Explicit `restore` is the sole offline maintenance
 exception described below. Ordinary commands return `runtime-not-running` for
 a missing registry, absent listener, or stale endpoint. This can also mean a
 connection deadline expired; it does not authorize starting a replacement.
@@ -286,7 +287,7 @@ require a running owner; `run` (or no command) starts that owner.
 & $watcher --registry $registry --install-root $installRoot --json inspect
 ```
 
-`inspect` never starts a process, opens the registry offline, or writes a
+`inspect` never starts a process, opens SQLite, or writes a
 health row. The same-user owner takes one snapshot under its registry lock.
 `result.value.owner` includes the durable registry ID, runtime ID, PID, Watcher
 package version and build, heartbeat, reconciliation revisions, diagnostics
@@ -294,14 +295,25 @@ and active watch IDs. Active is a lifecycle, not a delivery guarantee. Check
 `health ID` for an individual watch. Manually launched owners are `external`:
 use the existing endpoint and leave process control to the operator.
 
-`result.value.state` is `healthy`, `degraded` (not ready), or `stale`
-(not running, invalid heartbeat, or heartbeat outside the last five seconds).
-`absent` means the *path* was missing, not that a new registry is appropriate.
-An existing registry with no reply is `unreachable`, even for
-`runtime-not-running`. A peer rejecting the inspection request, including an
-older owner without `inspect`, is `incompatible`. Keep the registry intact,
-follow `nextStep`, and never infer permission to replace an owner from a
-failed request.
+Check `result.value.state`, **not just the exit code**. Exit zero means the
+inspection succeeded, even for `absent`, `unowned`, `degraded`, or `stale`.
+
+| State | Evidence and next step |
+| --- | --- |
+| `healthy` | The owner is ready at the current revision. Use its management endpoint. |
+| `degraded`, `stale` | The owner is not ready, or the status/heartbeat is not current. Check `health`, the clock and owner logs. |
+| `absent` | The path was missing. Check the record before initializing anything. |
+| `unowned` | There was no listener and the physical file had no conflicting owner lock at the instant of inspection. Verify the installation and follow its approved startup procedure. |
+| `busy` | The management endpoint is busy. Retry shortly. |
+| `incompatible` | The peer rejected `inspect` or sent an unsupported reply. Use its matching client. |
+| `unreachable` | Ownership could not be determined, the lock was held without a listener, or the reply was lost. Retry inspection; do not start a replacement. |
+
+Only after a missing listener does `inspect` open the existing file read-only,
+verify its physical identity against the endpoint lookup, and try a nonblocking
+shared lock in the owner's lock range. The handle closes immediately. The probe
+neither reads registry contents nor validates the file as a registry. It does
+not run after a timeout or lost reply. No observation reserves the file or
+authorizes a start; a subsequent owner still needs exclusive admission.
 
 `selected.state` describes the caller's `--install-root` or `TELEX_INSTALL_ROOT`:
 `not-requested`, `unselected`, `telex-only`, `invalid`, or `verified`. Only a
