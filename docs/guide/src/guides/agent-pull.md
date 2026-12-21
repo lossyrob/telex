@@ -45,15 +45,16 @@ wait, handle its completion, then arm the next.
 
 ## 4. Ack and disposition
 
-After reading the delivered JSON, ack it (transport consumption), then record the
-workflow [disposition](../concepts/disposition.md):
+After reading the delivered JSON, ack it (transport consumption), dedupe by
+message id and re-arm before longer work. If asked to respond or you promised
+to report back, [reply and verify the receipt](multi-session.md#session-a-reply-before-handling)
+before terminal [disposition](../concepts/disposition.md#ordering).
 
 ```sh
 telex ack --address <addr> --session <id> --id <message-id>
+# Example: work complete, no response required.
 telex handle --address <addr> --session <id> --id <message-id> --note "completed"
 ```
-
-Dedupe by message id: delivery is at-least-once.
 
 ## 5. Stop the station when done
 

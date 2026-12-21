@@ -45,6 +45,18 @@ reflects the actual outcome. A message that requires disposition
 (`--requires-disposition` on send) stays actionable until it reaches a terminal
 state.
 
+If the requester asks for a response or you promised to report back, reply in
+the original thread **before any terminal disposition**. Requiring disposition
+alone does not require a reply. Verify the [reply receipt](../guides/multi-session.md#session-a-reply-before-handling)
+and record the reply id and exact receipt in the note. `delivered` means Telex
+observed occupancy; `queued-unoccupied` means it did not. Both confirm durable
+acceptance, not requester reachability, notification or consumption.
+
+If submission fails or acceptance is uncertain, keep the request non-terminal:
+use `defer` or `escalate` with the error, any candidate reply id and a recovery
+step. Check `telex read --json --id <request-id> --full` before retrying to
+avoid sending a duplicate.
+
 ---
 
 Next: [Backends](backends.md)

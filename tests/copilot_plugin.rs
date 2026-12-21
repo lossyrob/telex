@@ -439,6 +439,72 @@ fn root_skill_points_copilot_sessions_at_the_binary_command() {
 }
 
 #[test]
+fn status_examples_verify_the_reply_before_handling_the_request() {
+    for (source, heading) in [
+        (
+            include_str!("../SKILL.md"),
+            "## Worked example: two sessions",
+        ),
+        (
+            include_str!("../docs/guide/src/getting-started/quickstart.md"),
+            "## A two-session taste",
+        ),
+        (
+            include_str!("../docs/guide/src/guides/multi-session.md"),
+            "## Session A: reply before handling",
+        ),
+    ] {
+        let (_, example) = source.split_once(heading).expect("two-session example");
+        let (before, handle) = example.split_once("telex handle ").expect("first handle");
+        let (_, after_ack) = before.split_once("telex ack ").expect("ack request");
+        let (_, rearmed) = after_ack
+            .split_once("telex wait --address session:a ")
+            .expect("re-arm wait");
+        let wait = rearmed.lines().next().unwrap();
+        assert!(wait.contains("--out-dir") && !wait.ends_with('&'));
+        let (_, checks) = rearmed
+            .split_once("telex reply --json --to-message ")
+            .expect("reply before the first handle");
+        for field in [
+            "Verify exit 0",
+            "`id`",
+            "`parent_id`",
+            "`thread_id`",
+            "`from`",
+            "`to`",
+            "`delivered`",
+            "`queued-unoccupied`",
+        ] {
+            assert!(checks.contains(field), "{heading}: missing {field}");
+        }
+        let command = handle.lines().next().unwrap();
+        assert!(command.contains("--address session:a"));
+        assert!(command.contains("--note \"reply id=") && command.contains(" receipt="));
+    }
+}
+
+#[test]
+fn required_reply_guidance_keeps_uncertain_submissions_recoverable() {
+    for source in [
+        include_str!("../SKILL.md"),
+        include_str!("../copilot/COPILOT.md"),
+    ] {
+        let text = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "a response is requested or you promised to report back",
+            "original thread before any terminal disposition",
+            "Both mean durable acceptance",
+            "not whether the requester was reachable, woke up or consumed the reply",
+            "keep the request non-terminal",
+            "`defer` or `escalate`",
+            "telex read --json --id <request-id> --full",
+        ] {
+            assert!(text.contains(required), "missing guidance: {required}");
+        }
+    }
+}
+
+#[test]
 fn binary_owned_copilot_skill_uses_prepared_cross_platform_fallback() {
     let copilot_skill = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -493,7 +559,9 @@ fn binary_owned_copilot_skill_uses_prepared_cross_platform_fallback() {
         "**`7` (backend-unavailable):**",
         "status.json.detail",
         "dedupe by message id",
-        "then ack and disposition",
+        "then ack the primary delivery",
+        "launch the next wait before longer work",
+        "Follow \"Required replies\" above before recording terminal disposition",
         "For `delivery_role: \"cc\"`",
         "call `fallback prepare` again",
         "If `delivery_mode` is `push`, do not re-arm pull",
