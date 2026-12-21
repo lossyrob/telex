@@ -5239,7 +5239,17 @@ fn shell_join_powershell(program: &str, args: &[String]) -> String {
 
 #[cfg(windows)]
 fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut literal = String::from("'");
+    for ch in value.chars() {
+        // PowerShell treats all five characters as single-quote delimiters.
+        // Double each in place so even mixed pairs retain their exact code points.
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            literal.push(ch);
+        }
+        literal.push(ch);
+    }
+    literal.push('\'');
+    literal
 }
 
 async fn daemon_status_snapshot(store_key: &str) -> Result<DaemonStatus> {
@@ -6099,8 +6109,16 @@ mod tests {
     #[test]
     #[cfg(feature = "sqlite")]
     fn push_prompt_quotes_the_physical_sqlite_store_for_both_receipts() {
-        let path = std::env::temp_dir().join("one's $store.db");
-        let key = format!("sqlite:{}", path.display());
+        #[cfg(windows)]
+        let path = concat!(
+            r"C:\fixture\one's $HOME ",
+            "\u{2018}a\u{2019}b\u{201a}c\u{201b} ",
+            "''\u{2018}\u{2018}\u{2019}\u{2019}\u{201a}\u{201a}\u{201b}\u{201b} ",
+            "'\u{2018}\u{2019}\u{201a}\u{201b}'.db"
+        );
+        #[cfg(not(windows))]
+        let path = "/tmp/one's $HOME.db";
+        let key = format!("sqlite:{path}");
         let selector = crate::daemon_reconcile::store_selector_for_key(&key).unwrap();
         let descriptor = serde_json::from_value(serde_json::json!({
             "message_id": 1, "address": "role:x", "requires_disposition": true
@@ -6108,15 +6126,53 @@ mod tests {
         .unwrap();
         let flags = store_selector_flags(&selector).unwrap();
         let prompt = build_push_prompt(&descriptor, "sess-1", &flags);
+        // Capture what the shell passes to telex, without invoking an installed binary.
+        let commands = prompt
+            .split('`')
+            .filter(|s| s.starts_with("telex "))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 2);
         #[cfg(windows)]
-        let escaped = path.to_str().unwrap().replace('\'', "''");
+        let output = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "function telex {{ $args }}; {}",
+                commands.join("; ")
+            ))
+            .output()
+            .unwrap();
         #[cfg(not(windows))]
-        let escaped = path.to_str().unwrap().replace('\'', "'\"'\"'");
-        for verb in ["ack", "handle"] {
-            assert!(prompt.contains(&format!(
-                "`telex {verb} --sqlite-store '{escaped}' --address role:x --id 1 --session sess-1`"
-            )));
-        }
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "telex() {{ printf '%s\\n' \"$@\"; }}; {}",
+                commands.join("; ")
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = ["ack", "handle"].into_iter().flat_map(|verb| {
+            [
+                verb,
+                "--sqlite-store",
+                path,
+                "--address",
+                "role:x",
+                "--id",
+                "1",
+                "--session",
+                "sess-1",
+            ]
+        });
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            expected.collect::<Vec<_>>()
+        );
     }
 
     #[test]
