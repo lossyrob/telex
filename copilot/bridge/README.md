@@ -93,10 +93,12 @@ A writer that can replace the registry can disrupt service; combined with contro
 of a same-user server at the session-derived endpoint it can impersonate the
 producer. Containment and shape checks do not prevent that.
 
-The three bridge modules are byte-identical to RC1: there is no additional helper
-process, native compilation, ACL pinning or module-staging/reload requirement.
-An already-loaded RC1 bridge can remain loaded. Upgrade/restart the owning
-daemon as well: an old daemon retains its old reader policy.
+An already-loaded protocol-2 bridge can remain loaded. The new Windows
+bridge-ready check takes effect when the updated `extension.mjs` next loads
+after provisioning. It invokes the local install's `bin\telex.exe` once,
+without a shell or PATH lookup. It does not install software, start a daemon
+or request an agent turn. See [cold resume](../../docs/guide/src/guides/copilot-push.md#compatibility).
+Upgrade/restart the owning daemon as well: an old daemon retains its old reader policy.
 
 ## Reproduce the proofs
 

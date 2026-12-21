@@ -386,3 +386,41 @@ const cleanup = async () => {
 
 process.once("SIGTERM", cleanup);
 process.once("SIGINT", cleanup);
+
+// Windows can launch the extension on resume but defer sessionStart until the
+// first prompt. Never wait for a prompt to discover the buffered first turn.
+async function notifyBridgeReady() {
+  // The teardown refcount is only a hint to skip unbound sessions. The CLI
+  // checks the armed intent and authenticates this process over the live pipe.
+  const { stat } = await import("node:fs/promises");
+  try {
+    await stat(join(registryDir, `${sessionId}.bindings.json`));
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  if (process.env.COPILOT_AGENT_SESSION_ID !== sessionId) {
+    throw new Error("session mismatch");
+  }
+  // Never search the workspace or PATH for an executable.
+  const root = process.env.TELEX_INSTALL_ROOT || join(process.env.LOCALAPPDATA, "telex");
+  if (!/^[a-z]:[\\/]/i.test(root)) throw new Error("expected local install root");
+  const bin = join(root, "bin");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  await promisify(execFile)(join(bin, "telex.exe"), [
+    "--json", "copilot", "bridge-ready", "--session", sessionId,
+    "--pid", String(process.pid), "--host-pid", String(process.ppid),
+  ], { cwd: bin, windowsHide: true, timeout: 10000, maxBuffer: 16384 });
+}
+
+if (!isPosix) {
+  try {
+    await notifyBridgeReady();
+  } catch {
+    await session.log(
+      "Telex could not verify push recovery. Check this session's attendance on the original backend and address. Only if still owned, authorized and not stopped or detached, run telex --backend <backend> --address <address> copilot resume with the original options.",
+      { level: "warning" },
+    );
+  }
+}

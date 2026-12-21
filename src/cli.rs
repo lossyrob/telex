@@ -519,6 +519,17 @@ pub enum CopilotCmd {
     /// Recover previously armed push bindings for the local session-start hook.
     #[command(hide = true)]
     SessionStart,
+    /// Notify Telex that a Windows session bridge has published its live pipe.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    BridgeReady {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        host_pid: u32,
+    },
     /// Contribute recovery context on a Windows user turn if its expected bridge is absent.
     #[command(hide = true)]
     PromptStart,

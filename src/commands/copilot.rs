@@ -122,6 +122,29 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
             print_json(&serde_json::json!({}));
             Ok(0)
         }
+        #[cfg(windows)]
+        CopilotCmd::BridgeReady {
+            session,
+            pid,
+            host_pid,
+        } => {
+            let refreshed = recover_cold_bridge(&session, pid, host_pid)
+                .await
+                .inspect_err(|error| {
+                    write_hook_log_best_effort(&HookLogEvent {
+                        ts_ms: now_ms(),
+                        hook: "bridgeReady",
+                        subhook: "session_recovery",
+                        reason_code: "recovery_deferred",
+                        session_id: Some(&session),
+                        detail: Some(&error.to_string()),
+                        nudges: None,
+                        cap: None,
+                    });
+                })?;
+            print_json(&serde_json::json!({"refreshed": refreshed}));
+            Ok(0)
+        }
         CopilotCmd::PromptStart => {
             #[cfg(windows)]
             if let Some(session) = resolve_copilot_session(None, read_stdin_payload().as_deref()) {
@@ -2652,8 +2675,6 @@ fn watch_started_after_reload(
     member: &MemberStatus,
     successor: &ProducerIdentity,
 ) -> Result<bool> {
-    use crate::session_watch::{ExitWatchError, ProcessExitWatch};
-    let old = &intent.producer;
     if !newer_watch_process(intent, successor)
         || !intent
             .armed
@@ -2662,6 +2683,13 @@ fn watch_started_after_reload(
     {
         return Ok(false);
     }
+    previous_bridge_exited(intent)
+}
+
+#[cfg(windows)]
+fn previous_bridge_exited(intent: &StationIntentV1) -> Result<bool> {
+    use crate::session_watch::{ExitWatchError, ProcessExitWatch};
+    let old = &intent.producer;
     // A PID lookup denied by the OS is not proof of exit. This checks the
     // exact previous kernel process; `watch` pins the authenticated successor.
     match ProcessExitWatch::open(old.pid, old.start_time) {
@@ -2671,6 +2699,75 @@ fn watch_started_after_reload(
         Err(ExitWatchError::Gone | ExitWatchError::IdentityMismatch) => Ok(true),
         Err(error) => Err(anyhow!("cannot verify the previous bridge exited: {error}")),
     }
+}
+
+#[cfg(windows)]
+async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<usize> {
+    use crate::daemon_ipc::IntentRecoveryState::Live;
+    use crate::session_watch::{capture_process_start_time, ProcessExitWatch};
+    crate::station_intent::validate_session_id(session)?;
+    anyhow::ensure!(
+        env_nonempty("COPILOT_AGENT_SESSION_ID").as_deref() == Some(session),
+        "bridge session differs from the current Copilot session"
+    );
+    let Some((store, mine)) = recoverable_intents(session)? else {
+        return Ok(0);
+    };
+    let registry = read_bridge_registry(session)?.context("bridge registry disappeared")?;
+    anyhow::ensure!(
+        pid != host_pid && registry.pid == Some(pid) && registry.lifecycle_pid == Some(host_pid),
+        "bridge-ready process does not match the registered producer and host"
+    );
+    let host_start = capture_process_start_time(host_pid).context("cannot identify bridge host")?;
+    let (producer, secret) = registered_producer_identity(registry)?;
+    anyhow::ensure!(host_start <= producer.start_time, "bridge host changed");
+    let host = ProcessExitWatch::open(host_pid, host_start).map_err(anyhow::Error::msg)?;
+    let mut eligible = Vec::new();
+    let mut failures = Vec::new();
+    for previous in &mine {
+        // A warm reload (including an active watch) belongs to the existing host.
+        if previous.state != Live
+            || previous.armed.is_none()
+            || previous.producer.start_time >= host_start
+        {
+            continue;
+        }
+        match previous_bridge_exited(previous) {
+            Ok(true) if newer_watch_process(previous, &producer) => eligible.push(previous),
+            Ok(_) => failures.push(format!(
+                "{}: cannot verify cold successor",
+                previous.address
+            )),
+            Err(error) => failures.push(format!("{}: {error}", previous.address)),
+        }
+    }
+    if let Some(first) = eligible.first() {
+        let bridge = authenticate_watch_producer(session, &producer, &secret).await?;
+        for previous in &eligible {
+            verify_watch_registry(session, &producer, &secret, Some(host_pid))?;
+            for watch in [&host, &bridge] {
+                anyhow::ensure!(
+                    !watch
+                        .wait_until(std::time::Instant::now())
+                        .map_err(anyhow::Error::msg)?,
+                    "bridge or host exited during recovery"
+                );
+            }
+            // Change only the producer under the original binding lock. Never
+            // attach, start a daemon, take a lease or re-arm a stopped watch.
+            if let Err(error) = refresh_watch_producer(&store, previous, &producer) {
+                failures.push(format!("{}: {error}", previous.address));
+            }
+        }
+        // Do not bootstrap from an extension's potentially restricted environment.
+        crate::daemon::connect_existing(&first.store_key).await?;
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "bindings deferred: {}",
+        failures.join("; ")
+    );
+    Ok(eligible.len())
 }
 
 /// Outer `Err` is fatal; see [`classify_member_check`] for which failures are only `Unconfirmed`.
