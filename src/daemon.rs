@@ -2694,29 +2694,41 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
 }
 
 #[cfg(windows)]
+fn try_recovery_leadership(
+    path: &Path,
+) -> Result<Option<crate::platform_fs::OwnerPrivateAdvisoryLock>> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    match crate::platform_fs::try_acquire_owner_private_advisory_lock(path) {
+        Ok(guard) => Ok(Some(guard)),
+        // First use: the creator still has a share-mode-zero handle while
+        // syncing the new file. Like a lost LockFileEx race, only follow.
+        Err(crate::platform_fs::FsError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::WouldBlock
+                || source.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
 pub(crate) async fn recover_after_exit(store_key: &str, predecessor: &str) -> Result<DaemonClient> {
     let paths = DaemonPaths::current()?;
     // One launcher across bindings and hooks. Contenders may connect, never
     // queue another launch if the winner times out or loses its own host.
-    let guard = crate::platform_fs::try_acquire_owner_private_advisory_lock(
-        &paths.cap_path.with_extension("recovery.lock"),
-    );
-    match guard {
-        Ok(_guard) => connect_or_spawn_inner(store_key, Some(predecessor)).await,
-        Err(crate::platform_fs::FsError::Io { source, .. })
-            if source.kind() == std::io::ErrorKind::WouldBlock =>
-        {
-            let deadline = Instant::now() + READINESS_TIMEOUT;
-            loop {
-                match connect_existing(store_key).await {
-                    Err(DaemonError::NotRunning(_)) if Instant::now() < deadline => {
-                        tokio::time::sleep(BACKOFF_INITIAL).await;
-                    }
-                    other => return other,
-                }
+    if let Some(_guard) = try_recovery_leadership(&paths.cap_path.with_extension("recovery.lock"))?
+    {
+        return connect_or_spawn_inner(store_key, Some(predecessor)).await;
+    }
+    let deadline = Instant::now() + READINESS_TIMEOUT;
+    loop {
+        match connect_existing(store_key).await {
+            Err(DaemonError::NotRunning(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(BACKOFF_INITIAL).await;
             }
+            other => return other,
         }
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -18249,6 +18261,45 @@ mod tests {
     use super::*;
     use crate::daemon_ipc::{ERROR_UNAUTHORIZED, REDACTED_SECRET};
     use crate::ipc::test_support::short_runtime_root;
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_election_first_use_has_one_leader_and_no_failed_contenders() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = short_runtime_root();
+        let path = dir.join("recovery.lock");
+        let barrier = std::sync::Barrier::new(4);
+        let guards = std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        try_recovery_leadership(&path).unwrap()
+                    })
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .filter_map(|a| a.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(guards.len(), 1);
+        drop(guards);
+
+        // Force the same sharing violation even when creation was too fast
+        // for any of the concurrent callers above to observe it.
+        let creating = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(try_recovery_leadership(&path).unwrap().is_none());
+        drop(creating);
+        std::fs::write(&path, [0; 4097]).unwrap();
+        assert!(try_recovery_leadership(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     #[test]
