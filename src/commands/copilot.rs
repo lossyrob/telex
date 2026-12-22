@@ -2372,6 +2372,178 @@ async fn follow_watch_successor(
 }
 
 #[cfg(windows)]
+fn pin_watch_daemon(
+    paths: &crate::daemon::DaemonPaths,
+    member: &MemberStatus,
+) -> Result<Option<crate::session_watch::ProcessExitWatch>> {
+    let cap = crate::daemon::recovery_cap(paths)?;
+    anyhow::ensure!(
+        cap.instance_id == member.owner_instance_id,
+        "daemon changed before watch readiness"
+    );
+    if !matches!(
+        cap.recovery,
+        Some(crate::daemon::DaemonRecovery::Ready { .. })
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::session_watch::ProcessExitWatch::open(
+            cap.server_pid.context("missing daemon PID")?,
+            cap.server_start_time.context("missing daemon start time")?,
+        )
+        .map_err(|e| anyhow!("cannot pin the original daemon: {e}"))?,
+    ))
+}
+
+#[cfg(windows)]
+struct WatchRecovery<'a> {
+    ctx: &'a Ctx,
+    paths: &'a crate::daemon::DaemonPaths,
+    profile: &'a crate::profiles::BackendProfile,
+    store: &'a crate::station_intent::IntentStore,
+    armed: &'a StationIntentV1,
+    host: &'a crate::session_watch::ProcessExitWatch,
+    timeout: Duration,
+}
+
+#[cfg(windows)]
+impl WatchRecovery<'_> {
+    async fn prove_lease(&self, member: &MemberStatus) -> Result<()> {
+        let current = tokio::time::timeout(
+            self.timeout,
+            crate::profiles::watch_binding_current(
+                self.profile,
+                self.ctx.cfg.db_override.as_deref(),
+                &member.session_id,
+                &member.address,
+                &member.owner_instance_id,
+                member.lease_epoch,
+                self.ctx.cfg.liveness_window_secs,
+            ),
+        )
+        .await
+        .context("timed out verifying the lease and withdrawal state")?
+        .map_err(|_| anyhow!("cannot verify this backend; check credentials and connectivity"))?;
+        anyhow::ensure!(current, "lease expired, changed or was withdrawn");
+        Ok(())
+    }
+
+    async fn renew(
+        &self,
+        old: &MemberStatus,
+    ) -> Result<(MemberStatus, crate::session_watch::ProcessExitWatch)> {
+        use crate::daemon::{recovery_cap, DaemonRecovery};
+        use std::time::Instant;
+        let session = &old.session_id;
+        let (producer, secret) = capture_producer_identity(session)?;
+        anyhow::ensure!(
+            self.armed.producer.names_same_process(&producer)
+                && self.armed.producer.protocol == producer.protocol,
+            "bridge changed during daemon loss"
+        );
+        let bridge = authenticate_watch_producer(session, &producer, &secret).await?;
+        let check_host = || -> Result<()> {
+            verify_watch_registry(session, &producer, &secret, Some(self.host.pid()))?;
+            anyhow::ensure!(
+                !self
+                    .host
+                    .wait_until(Instant::now())
+                    .map_err(anyhow::Error::msg)?
+                    && !bridge
+                        .wait_until(Instant::now())
+                        .map_err(anyhow::Error::msg)?,
+                "bridge or host exited"
+            );
+            Ok(())
+        };
+        let check_local = || -> Result<()> {
+            check_host()?;
+            let unchanged = self.store.with_live_generation(
+                &self.armed.id(),
+                self.armed.generation,
+                IntentLockMode::AfterProof,
+                |current| {
+                    same_intent_authorization(self.armed, current)
+                        && same_watch_binding(self.armed, current)
+                },
+            )?;
+            anyhow::ensure!(unchanged == Some(true), "binding changed or was withdrawn");
+            Ok(())
+        };
+        let cap = recovery_cap(self.paths)?;
+        if cap.instance_id == old.owner_instance_id {
+            anyhow::ensure!(
+                matches!(cap.recovery, Some(DaemonRecovery::Ready { .. })),
+                "daemon was drained; automatic recovery disabled"
+            );
+            self.prove_lease(old).await?;
+            check_local()?;
+            crate::daemon::recover_after_exit(&old.store_key, &old.owner_instance_id).await?;
+        }
+        // A sibling watch can win the launch. Never follow an unrelated
+        // replacement or let a watch carry its old epoch across the gap.
+        let cap = recovery_cap(self.paths)?;
+        anyhow::ensure!(
+            matches!(cap.recovery, Some(DaemonRecovery::Ready { predecessor: Some(ref id) })
+            if id == &old.owner_instance_id),
+            "daemon was drained or replaced independently"
+        );
+        let mut expected = old.clone();
+        expected.owner_instance_id = cap.instance_id;
+        expected.lease_epoch = old
+            .lease_epoch
+            .checked_add(1)
+            .context("lease epoch exhausted")?;
+        let daemon = pin_watch_daemon(self.paths, &expected)?.context("replacement was drained")?;
+        let deadline = Instant::now()
+            + Duration::from_millis(crate::daemon_reconcile::crash_recovery_bound_ms())
+            + self.timeout;
+        loop {
+            check_host()?;
+            anyhow::ensure!(
+                self.store
+                    .load_if_present(&self.armed.id())?
+                    .is_some_and(|current| same_intent_authorization(self.armed, &current)),
+                "binding changed or was withdrawn"
+            );
+            anyhow::ensure!(
+                !daemon
+                    .wait_until(Instant::now())
+                    .map_err(anyhow::Error::msg)?,
+                "replacement exited"
+            );
+            if original_watch_member_current(&expected).await? {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "replacement did not restore this member; check backend access and lease ownership"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let member = verify_initial_attendance(
+            daemon_member_status(&old.store_key, session, &old.address),
+            self.timeout,
+        )
+        .await?;
+        anyhow::ensure!(
+            member.owner_instance_id == expected.owner_instance_id
+                && member.lease_epoch == expected.lease_epoch,
+            "unexpected successor lease"
+        );
+        probe_local_bridge(session, &producer, &secret).await?;
+        anyhow::ensure!(
+            original_watch_member_current(&member).await?,
+            "replacement member was lost"
+        );
+        self.prove_lease(&member).await?;
+        check_local()?;
+        Ok((member, daemon))
+    }
+}
+
+#[cfg(windows)]
 async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     use crate::daemon_ipc::IntentRecoveryState::{Live, Pending};
     use crate::station_intent::{IntentId, IntentStore};
@@ -2416,7 +2588,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         &store.root().join(format!("{id}.bridge-watch.lock")),
     )
     .context("cannot acquire exclusive bridge watch for this binding")?;
-    let member = verify_initial_attendance(
+    let mut member = verify_initial_attendance(
         daemon_member_status(&key, &session, address),
         backend_proof_timeout,
     )
@@ -2470,6 +2642,12 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         initial
     };
     drop(secret);
+    let mut daemon_watch = if host.is_some() {
+        pin_watch_daemon(&paths, &member)?
+    } else {
+        None
+    };
+    let mut last_recovery: Option<Instant> = None;
     let announced = store.with_live_generation(
         &id,
         initial.generation,
@@ -2563,14 +2741,62 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
             }
             armed = current;
         }
+        if let (Some(daemon), Some(host)) = (&daemon_watch, &host) {
+            if daemon
+                .wait_until(Instant::now())
+                .map_err(anyhow::Error::msg)?
+            {
+                eprintln!(
+                    "Original daemon exited for {address} on {backend}; watch coverage suspended"
+                );
+                if last_recovery.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                    report_gap();
+                    return Err(anyhow!(
+                        "replacement exited too soon; refusing a restart loop"
+                    ));
+                }
+                let recovery = WatchRecovery {
+                    ctx,
+                    paths: &paths,
+                    profile: &profile,
+                    store: &store,
+                    armed: &armed,
+                    host,
+                    timeout: backend_proof_timeout,
+                };
+                let (fresh, pinned) = recovery
+                    .renew(&member)
+                    .await
+                    .context("daemon can no longer confirm the original push member")
+                    .inspect_err(|_| report_gap())?;
+                member = fresh;
+                daemon_watch = Some(pinned);
+                membership = WatchMember {
+                    original: &member,
+                    confirmed_at: Instant::now(),
+                };
+                last_recovery = Some(membership.confirmed_at);
+                check_member_at = membership.confirmed_at + Duration::from_secs(5);
+                eprintln!(
+                    "Verified fresh push watch for {address} on {backend} at lease epoch {}",
+                    member.lease_epoch
+                );
+                continue;
+            }
+        }
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            if !membership
-                .still_current()
-                .await
-                .inspect_err(|_| report_gap())?
-            {
+            let current = membership.still_current().await;
+            if let Some(daemon) = &daemon_watch {
+                if daemon
+                    .wait_until(Instant::now())
+                    .map_err(anyhow::Error::msg)?
+                {
+                    continue;
+                }
+            }
+            if !current.inspect_err(|_| report_gap())? {
                 eprintln!("Bridge watch ended: original push member is no longer current");
                 report_gap();
                 break "binding_changed";
@@ -3164,6 +3390,12 @@ async fn recover_session(session: &str) -> Result<()> {
         }
     }
     if let Some(key) = bootstrap_store {
+        #[cfg(windows)]
+        {
+            let cap = crate::daemon::recovery_cap(&crate::daemon::DaemonPaths::current()?)?;
+            crate::daemon::recover_after_exit(key, &cap.instance_id).await?;
+        }
+        #[cfg(not(windows))]
         crate::daemon::connect_or_spawn(key).await?;
     }
     anyhow::ensure!(
@@ -3181,16 +3413,16 @@ async fn recover_at_boundary(session: &str, hook: &'static str) {
         Ok(Err(e)) => e.to_string(),
         Err(_) => "recovery deadline exceeded".into(),
     };
-    log_recovery_deferred(session, hook, &detail);
+    log_recovery_deferred(Some(session), hook, &detail);
 }
 
-fn log_recovery_deferred(session: &str, hook: &'static str, detail: &str) {
+fn log_recovery_deferred(session: Option<&str>, hook: &'static str, detail: &str) {
     write_hook_log_best_effort(&HookLogEvent {
         ts_ms: now_ms(),
         hook,
         subhook: "session_recovery",
         reason_code: "recovery_deferred",
-        session_id: Some(session),
+        session_id: session,
         detail: Some(detail),
         nudges: None,
         cap: None,
@@ -3229,7 +3461,17 @@ async fn drain(ctx: &Ctx, args: CopilotDrainArgs) -> Result<i32> {
 
     // Neither identity authorizes acting on the other's deferred messages.
     if cfg!(windows) && !hook_session_matches(&session) {
-        log_recovery_deferred(&session, "agentStop", HOOK_SESSION_MISMATCH);
+        let fingerprint = |id: &str| crate::platform_fs::sha256_hex(id.as_bytes())[..12].to_owned();
+        let detail = format!(
+            "{HOOK_SESSION_MISMATCH}; hook_pid={} selected_id_hash={} environment_id_hash={}",
+            std::process::id(),
+            fingerprint(&session),
+            env_nonempty("COPILOT_AGENT_SESSION_ID")
+                .as_deref()
+                .map(fingerprint)
+                .unwrap_or_default(),
+        );
+        log_recovery_deferred(None, "agentStop", &detail);
         print_json(&serde_json::json!({
             "drain": false, "outcome": "session_mismatch", "detail": HOOK_SESSION_MISMATCH,
         }));

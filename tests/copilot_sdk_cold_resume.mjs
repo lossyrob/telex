@@ -1,7 +1,7 @@
 // Opt-in Windows integration proof using the App's SDK and native stdio runtime,
 // not the desktop UI. Run from the repository root; see guides/copilot-push.md.
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -17,7 +17,8 @@ const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
 const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
 const restoredWatch = process.argv[5] === "--watch-after-restore";
-const crossSession = process.argv[5] === "--cross-session";
+const ownerLoss = process.argv[5] === "--owner-loss";
+const crossSession = process.argv[5] === "--cross-session" || ownerLoss;
 const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
 const replaceDaemon = process.argv[5] === "--cold-new-daemon";
 const refuseCold = process.argv[5] === "--cold-refusals";
@@ -27,7 +28,7 @@ const home = join(root, ".copilot"), work = join(root, "work"), sessionId = rand
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
 const registry = join(home, "telex-bridge", `${sessionId}.json`);
 // The CLI verifies the daemon's image path. Start both from the same private install.
-const telexExe = coldStart && !refuseCold ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
+let telexExe = coldStart && !refuseCold ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(systemroot|comspec|pathext|temp|tmp|os|processor_architecture|programfiles)$/i.test(key)));
 Object.assign(env, {
@@ -93,6 +94,84 @@ const destination = (store, ...argv) => JSON.parse(execFileSync(telexExe, ["--js
   cwd: work, encoding: "utf8", timeout: 20000,
 }));
 
+async function upgradeOwnerLoss(session, firstPid) {
+  const install = join(root, "install");
+  const version = tag => join(install, "versions", tag, "telex.exe");
+  const upgrade = tag => ["upgrade", "--from", sourceExe, "--root", install, "--version", tag];
+  cmd(...upgrade("vtest-before"), "--skip-drain");
+  env.TELEX_INSTALL_ROOT = install;
+  telexExe = version("vtest-before");
+  const attach = ["copilot", "attach", "--session", sessionId, "--copilot-bridge"];
+  telex("--address", "sdk:seed", ...attach);
+  const seed = await startWatch(["--backend", backend, "--address", "sdk:seed", "copilot", "watch-bridge"], 90000);
+  const owner = spawn("python", [resolve("tests", "windows_upgrade_owner.py"), telexExe, "--json",
+    ...upgrade("vtest-after")], { cwd: work, env: { ...env, COPILOT_AGENT_SESSION_ID: randomUUID() } });
+  let output = "";
+  owner.stdout.on("data", data => { output += data; });
+  owner.stderr.pipe(process.stderr);
+  const exited = new Promise(resolve => owner.once("exit", resolve));
+  const stores = [backend, "sdk-pg"];
+  const args = store => ["--backend", store, "--address", address];
+  const watch = store => [...args(store), "copilot", "watch-bridge"];
+  const status = store => cmd(...args(store), "copilot", "push-status");
+  const guards = [];
+  try {
+    await until(() => {
+      assert.equal(owner.exitCode, null, "Fixture upgrade failed");
+      return output.includes("successor started");
+    }, "Upgrade did not reconcile", 70000);
+    telexExe = version("vtest-after");
+    await seed.stopped.then(out => assert.equal(JSON.parse(out).outcome, "binding_changed"),
+      error => assert.match(error.stderr, /copilot push-status/));
+    const original = cmd("daemon", "status");
+    assert.equal(original.daemon_host_contained, true);
+    for (const store of stores) {
+      cmd(...args(store), ...attach);
+      assert.equal(status(store).attended_push, true);
+      guards.push(await startWatch(watch(store), 150000));
+    }
+    telex("--address", "sdk:seed", "copilot", "detach", "--session", sessionId);
+    const mismatch = () => JSON.parse(execFileSync(telexExe, ["--json", "copilot", "drain"], {
+      cwd: work, env: { ...env, COPILOT_AGENT_SESSION_ID: randomUUID() },
+      input: JSON.stringify({sessionId}), timeout: 20000,
+    }));
+    assert.equal(mismatch().outcome, "session_mismatch");
+    await sleep(7000);
+    assert.equal(cmd("daemon", "status").instance_id, original.instance_id);
+    assert(stores.every(store => status(store).attended_push));
+    assert(guards.every(g => !g.diagnostics.includes("suspended")));
+    owner.stdin.end();
+    await exited;
+    // No Telex command or SDK event between job close and fresh watch proof.
+    await Promise.all(guards.map(g => g.expect("Verified fresh push watch")));
+    const replacement = cmd("daemon", "status").instance_id;
+    assert(replacement && replacement !== original.instance_id);
+    assert.equal(await pid(), firstPid);
+    assert.equal(mismatch().outcome, "session_mismatch");
+    assert(!telex("--address", "sdk:seed", "status").daemon_member_present);
+    for (const store of stores) {
+      const info = status(store);
+      assert.equal(info.daemon_instance_id, replacement);
+      assert.equal(info.attended_push, true);
+      assert.equal(info.bridge_pid, firstPid);
+      assert.throws(() => cmd(...watch(store), "--for-secs", "1"), /exclusive bridge watch/);
+      cmd("--backend", store, "--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+      const body = randomUUID();
+      const sent = cmd("--backend", store, "send", "--session", "fixture-sender", "--from", sender,
+        "--to", address, "--body", body, "--attention", "interrupt");
+      const ack = await acknowledgePushedTurn(session, sent.id, store, body);
+      console.log(JSON.stringify({store, pushed: true, ack: ack.state, freshWatch: true}));
+    }
+    cmd("daemon", "stop", "--drain");
+    for (const guard of guards) await assert.rejects(guard.stopped, /copilot push-status/);
+    assert.equal(cmd("copilot", "drain", "--session", sessionId).drain, false);
+    assert(!cmd("daemon", "status").instance_id);
+  } finally {
+    owner.stdin.end();
+    await exited;
+  }
+}
+
 async function crossSessionLoss(session, firstPid) {
   const stores = [backend, "sdk-pg"];
   const args = store => ["--backend", store, "--address", address];
@@ -121,7 +200,7 @@ async function crossSessionLoss(session, firstPid) {
     for (const store of stores) {
       cmd(...args(store), "copilot", "attach", "--session", sessionId, "--copilot-bridge");
       assert.equal(status(store).lease.owner_instance_id, original);
-      guards.push(await startWatch([...args(store), "copilot", "watch-bridge"]));
+      guards.push(await startWatch([...args(store), "copilot", "watch-bridge", "--for-secs", "30"]));
     }
     telex("--address", withdrawn, "copilot", "detach", "--session", sessionId);
     const differentSession = randomUUID();
@@ -346,7 +425,8 @@ try {
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
         if (crossSession) {
-          await crossSessionLoss(session, firstPid);
+          if (ownerLoss) await upgradeOwnerLoss(session, firstPid);
+          else await crossSessionLoss(session, firstPid);
           continue;
         }
         if (!watchOnly) telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");

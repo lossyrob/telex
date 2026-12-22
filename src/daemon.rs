@@ -350,6 +350,69 @@ pub struct CapFile {
     pub bootstrap_admission_version: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_executable_file_identity: Option<CapFileIdentity>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<DaemonRecovery>,
+}
+
+/// Absence denotes an older daemon, never permission for a watch to start one.
+#[cfg(windows)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DaemonRecovery {
+    Ready { predecessor: Option<String> },
+    Drained,
+}
+
+#[cfg(windows)]
+const RECOVERY_FROM_ENV: &str = "TELEX_DAEMON_RECOVERY_FROM";
+
+#[cfg(windows)]
+pub(crate) fn recovery_cap(paths: &DaemonPaths) -> Result<CapFile> {
+    let bytes = crate::platform_fs::read_owner_only_file(&paths.cap_path, 16 * 1024)?;
+    let cap: CapFile = serde_json::from_slice(&bytes)?;
+    if cap.singleton_hash != paths.singleton_hash
+        || cap.protocol_major != paths.singleton.protocol_major
+        || cap.instance_id.is_empty()
+    {
+        return Err(DaemonError::Unauthorized(
+            "invalid recovery singleton".into(),
+        ));
+    }
+    Ok(cap)
+}
+
+#[cfg(windows)]
+fn require_lost_predecessor(paths: &DaemonPaths, expected: &str) -> Result<()> {
+    let cap = recovery_cap(paths)?;
+    let (pid, start) = cap_required_peer_identity(&cap)?;
+    if cap.instance_id != expected
+        || !matches!(cap.recovery, Some(DaemonRecovery::Ready { .. }))
+        || !crate::session_watch::process_exited_with_start_time(pid, start)
+    {
+        return Err(DaemonError::Unauthorized(
+            "daemon is still live, drained, replaced or not eligible for automatic recovery".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn revoke_automatic_recovery(state: &DaemonState) -> Result<()> {
+    let path = &state.paths.cap_path;
+    if !crate::platform_fs::path_present(path)? {
+        // No published capability means no automatic launch authority.
+        return Ok(());
+    }
+    let mut cap = recovery_cap(&state.paths)?;
+    if cap.instance_id != state.instance_id || cap.admin_cap != state.admin_cap {
+        return Err(DaemonError::Unauthorized(
+            "daemon capability changed".into(),
+        ));
+    }
+    // Revoke before releasing any lease. Even an interrupted drain is not a crash.
+    cap.recovery = Some(DaemonRecovery::Drained);
+    crate::platform_fs::replace_owner_only_file_atomic(path, &serde_json::to_vec(&cap)?)?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2627,6 +2690,40 @@ fn bootstrap_spawn_env(
 }
 
 pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
+    connect_or_spawn_inner(store_key, None).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn recover_after_exit(store_key: &str, predecessor: &str) -> Result<DaemonClient> {
+    let paths = DaemonPaths::current()?;
+    // One launcher across bindings and hooks. Contenders may connect, never
+    // queue another launch if the winner times out or loses its own host.
+    let guard = crate::platform_fs::try_acquire_owner_private_advisory_lock(
+        &paths.cap_path.with_extension("recovery.lock"),
+    );
+    match guard {
+        Ok(_guard) => connect_or_spawn_inner(store_key, Some(predecessor)).await,
+        Err(crate::platform_fs::FsError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            let deadline = Instant::now() + READINESS_TIMEOUT;
+            loop {
+                match connect_existing(store_key).await {
+                    Err(DaemonError::NotRunning(_)) if Instant::now() < deadline => {
+                        tokio::time::sleep(BACKOFF_INITIAL).await;
+                    }
+                    other => return other,
+                }
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn connect_or_spawn_inner(
+    store_key: &str,
+    predecessor: Option<&str>,
+) -> Result<DaemonClient> {
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
@@ -2657,7 +2754,11 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
             )));
         }
         launches.push(Instant::now());
-        let spawn_admission = spawn_daemon().await?;
+        #[cfg(windows)]
+        if let Some(expected) = predecessor {
+            require_lost_predecessor(&DaemonPaths::current()?, expected)?;
+        }
+        let spawn_admission = spawn_daemon(predecessor).await?;
 
         loop {
             if Instant::now() >= deadline {
@@ -2725,32 +2826,50 @@ impl Drop for AdmittedSpawn {
     }
 }
 
-async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
+async fn spawn_daemon(predecessor: Option<&str>) -> Result<Option<AdmittedSpawn>> {
     let exe = canonical_current_exe()?;
+    #[cfg(windows)]
+    let recovery_env: Vec<_> = predecessor
+        .map(|id| {
+            (
+                std::ffi::OsString::from(RECOVERY_FROM_ENV),
+                std::ffi::OsString::from(id),
+            )
+        })
+        .into_iter()
+        .collect();
+    #[cfg(not(windows))]
+    let _ = predecessor;
+    let spawn_local = || {
+        #[cfg(windows)]
+        return spawn_daemon_process_windows_native(&exe, &recovery_env, None, false);
+        #[cfg(not(windows))]
+        spawn_daemon_process(&exe)
+    };
     let inferred_root = crate::install::active_tag_from_exe(&exe)
         .and_then(|_| crate::install::infer_install_root_from_exe(&exe));
     let explicit_root = std::env::var_os(crate::install::INSTALL_ROOT_ENV).map(PathBuf::from);
     let Some(root) = inferred_root.clone().or(explicit_root) else {
-        spawn_daemon_process(&exe)?;
+        spawn_local()?;
         return Ok(None);
     };
     let policy = match crate::daemon_bootstrap::BootstrapPolicy::installed_current(root) {
         Ok(policy) => policy,
         Err(_error) if inferred_root.is_none() => {
-            spawn_daemon_process(&exe)?;
+            spawn_local()?;
             return Ok(None);
         }
         Err(error) => return Err(DaemonError::Bootstrap(error)),
     };
     let Some(trusted_root) = policy.installed_current_root() else {
-        spawn_daemon_process(&exe)?;
+        spawn_local()?;
         return Ok(None);
     };
     let (selection, admission) =
         match crate::daemon_bootstrap::resolve_installed_current_admitted(trusted_root).await {
             Ok(resolved) => resolved,
             Err(_error) if inferred_root.is_none() => {
-                spawn_daemon_process(&exe)?;
+                spawn_local()?;
                 return Ok(None);
             }
             Err(error) => return Err(DaemonError::Bootstrap(error)),
@@ -2762,7 +2881,7 @@ async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
                 crate::daemon_bootstrap::DaemonBootstrapFailure::SelectionUnstable,
             ));
         }
-        spawn_daemon_process(&exe)?;
+        spawn_local()?;
         return Ok(None);
     };
     let paths = DaemonPaths::current()?;
@@ -2779,9 +2898,12 @@ async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
             crate::daemon_bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
         ));
     }
+    let env = bootstrap_spawn_env(Some(&selection), Some(&result_path));
+    #[cfg(windows)]
+    let env: Vec<_> = env.into_iter().chain(recovery_env).collect();
     spawn_daemon_process_bootstrap(
         &selection.target_exe,
-        &bootstrap_spawn_env(Some(&selection), Some(&result_path)),
+        &env,
         #[cfg(windows)]
         Some(&witness),
     )?;
@@ -2846,11 +2968,6 @@ fn spawn_daemon_process_with_env(
 
 #[cfg(not(windows))]
 fn configure_daemon_spawn(_command: &mut std::process::Command) {}
-
-#[cfg(windows)]
-fn spawn_daemon_process(exe: &Path) -> Result<()> {
-    spawn_daemon_process_windows_native(exe, &[], None, false)
-}
 
 #[cfg(windows)]
 fn spawn_daemon_process_bootstrap(
@@ -3244,7 +3361,21 @@ fn publish_capability(
     paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
 ) -> Result<CapFile> {
+    // The pipe is exclusively bound now. A concurrent manual start/stop
+    // between the parent's proof and this child must supersede that proof.
+    #[cfg(windows)]
+    let predecessor = std::env::var_os(RECOVERY_FROM_ENV)
+        .map(|value| {
+            let id = value
+                .into_string()
+                .map_err(|_| DaemonError::Protocol("invalid recovery predecessor".into()))?;
+            require_lost_predecessor(paths, &id)?;
+            Ok::<_, DaemonError>(id)
+        })
+        .transpose()?;
     let cap = CapFile {
+        #[cfg(windows)]
+        recovery: Some(DaemonRecovery::Ready { predecessor }),
         instance_id: random_token("inst")?,
         admin_cap: random_token("cap")?,
         singleton_hash: paths.singleton_hash.clone(),
@@ -5050,6 +5181,13 @@ async fn handle_request_with_capabilities(
         Request::Drain { proof } => {
             if let Err(response) = state.check_admin_cap(proof.as_deref()) {
                 return (response, ClientAction::Continue);
+            }
+            #[cfg(windows)]
+            if let Err(error) = revoke_automatic_recovery(&state) {
+                return (
+                    proto::internal(format!("cannot fence daemon recovery: {error}")),
+                    ClientAction::Continue,
+                );
             }
             #[cfg(windows)]
             if let Some(history) = state.lifecycle_history.get() {
@@ -18236,6 +18374,8 @@ mod tests {
     #[test]
     fn cap_identity_requires_pid_and_start_time() {
         let missing_pid = CapFile {
+            #[cfg(windows)]
+            recovery: None,
             instance_id: "inst".to_string(),
             admin_cap: "cap".to_string(),
             singleton_hash: "hash".to_string(),

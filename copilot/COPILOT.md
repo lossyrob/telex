@@ -308,17 +308,21 @@ recovery; reinstalling is not a drop-in replacement for reload.
    Task completion alone never authorizes a relaunch.
 
    **Daemon missing or replaced on Windows:** a different session can lose
-   the shared daemon while your bridge stays alive. For **each** original
+   the shared daemon while your bridge stays alive. Keep an existing unlimited
+   watch running. On verified unexpected exit it can start a replacement from
+   the receiving host. Coverage is suspended until `Verified fresh push watch`
+   confirms a new daemon, member and lease for that binding. A timed watch,
+   missing host identity, drain or upgrade does not authorize this recovery.
+   Never start a second task to help it. For **each** original
    binding, run `telex --backend <backend> --address <addr> --json copilot push-status`
    with the same environment and overrides. Check `bridge_reachable`,
    `daemon_present`, `daemon_instance_id`, `attended_push` and `detail`.
    A sibling's success is not proof for this binding. Report any false or
    unknown attendance and its backend-specific reason. Respect stops, drains,
-   withdrawal and handoff. A matching enabled turn-stop hook can recover
-   previously armed bindings even after a completed daemon drain, which
-   does not withdraw them. A session mismatch skips recovery and turn-end
+   withdrawal and handoff. `daemon stop --drain` prevents automatic restart
+   but does not withdraw bindings. A session mismatch skips hook recovery and turn-end
    drain. Report it; do not change identities. A running daemon can retry
-   busy deliveries after 30 seconds. Never carry a watch across daemon instances. Verify fresh
+   busy deliveries after 30 seconds. Never assume the old watch still covers a new daemon. Verify fresh
    ownership and approval separately before starting a new watch.
 
    **`producer_exited` while the App stays open:** the watch could not continue.

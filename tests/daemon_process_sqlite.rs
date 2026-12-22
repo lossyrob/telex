@@ -4859,8 +4859,16 @@ fn station_intent_turn_stop_refuses_mismatched_hooks_and_recovers_unchanged_brid
     let live = store.load(&id).unwrap();
     assert_eq!(live.state, Live);
 
-    // A daemon drain ends that instance, not the durable binding.
-    assert!(env.stop_daemon_best_effort());
+    let hook_log =
+        std::fs::read_to_string(env.run_dir.join("copilot").join("hook-events.ndjson")).unwrap();
+    let mismatch = hook_log
+        .lines()
+        .find(|line| line.contains("selected_id_hash="))
+        .unwrap();
+    assert!(mismatch.contains("hook_pid=") && mismatch.contains("environment_id_hash="));
+    assert!(!mismatch.contains(&session) && !mismatch.contains("different-session"));
+
+    terminate_pid(env.daemon_pid());
     assert_eq!(
         hook("drain", "different-session")["outcome"],
         "session_mismatch"
@@ -4874,6 +4882,115 @@ fn station_intent_turn_stop_refuses_mismatched_hooks_and_recovers_unchanged_brid
     let restored = store.load(&id).unwrap();
     assert_eq!(restored.producer, live.producer);
     assert_eq!(restored.generation, live.generation);
+    assert!(env.stop_daemon_best_effort());
+    assert_eq!(hook("drain", &session)["drain"], false);
+    assert!(env.wait_until_not_running(Duration::from_secs(3)));
+}
+
+#[cfg(windows)]
+#[test]
+fn station_intent_watch_recovers_only_unexpected_loss_with_current_authority() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for case in ["loss", "drain", "handoff", "expired", "timed"] {
+        let mut env = ProcessEnv::new(&format!("watch-loss-{case}"));
+        env.liveness_window_secs = 15;
+        let session = format!("watch-loss-{case}-{}", std::process::id());
+        let address = "addr:watch-loss";
+        bridge_command(&env, &session, address, &["attach", "--copilot-bridge"])
+            .assert_success("attach");
+        let secret = "b".repeat(64);
+        let _bridge = runtime.block_on(
+            telex::intent_test_support::FakeProducer::start_copilot_bridge(
+                &session,
+                &secret,
+                || {},
+            ),
+        );
+        let registry = serde_json::json!({
+            "sessionId": session, "pid": std::process::id(), "lifecyclePid": std::process::id(),
+            "protocol": 2, "secret": secret
+        });
+        telex::platform_fs::write_owner_only_file_atomic(
+            &copilot_bridge_registry_path(&env.home, &session),
+            registry.to_string().as_bytes(),
+        )
+        .unwrap();
+        let mut cmd = env.command_with_session(&session);
+        configure_copilot_home(&mut cmd, &env.home);
+        let log = env.root.join("watch.log");
+        cmd.env("COPILOT_AGENT_SESSION_ID", &session)
+            .args(["--json", "--address", address, "copilot", "watch-bridge"])
+            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(Stdio::null());
+        if case == "timed" {
+            cmd.args(["--for-secs", "30"]);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut expect = |text: &str, seconds| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            loop {
+                let output = std::fs::read_to_string(&log).unwrap();
+                if output.contains(text) {
+                    return;
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "{case}: missing {text}: {output}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        expect("Watching authenticated", 12);
+        let original = env.cap_json();
+        if case == "drain" {
+            assert!(env.stop_daemon_best_effort());
+        } else {
+            terminate_pid(env.daemon_pid());
+            if case == "handoff" {
+                transfer_fixture_lease(
+                    &env.db,
+                    address,
+                    original["instance_id"].as_str().unwrap(),
+                    1,
+                );
+            } else if case == "expired" {
+                let db = rusqlite::Connection::open(&env.db).unwrap();
+                assert_eq!(
+                    db.execute(
+                        "UPDATE leases SET heartbeat_at_ms=0, daemon_fence_token=daemon_fence_token+1 WHERE address=?1",
+                        [address]
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+        }
+        if case == "loss" {
+            expect("Verified fresh push watch", 45);
+            assert_ne!(env.cap_json()["instance_id"], original["instance_id"]);
+            let info =
+                bridge_command(&env, &session, address, &["push-status"]).json("push status");
+            assert_eq!(info["attended_push"], true);
+            terminate_pid(env.daemon_pid());
+        }
+        assert_eq!(
+            wait_status_with_timeout(child, Duration::from_secs(12)),
+            (Some(1), false),
+            "{case}"
+        );
+        let output = std::fs::read_to_string(&log).unwrap();
+        assert!(output.contains("copilot push-status"), "{case}: {output}");
+        if case == "loss" {
+            assert!(output.contains("refusing a restart loop"), "{output}");
+        } else {
+            assert_eq!(
+                env.cap_json()["instance_id"],
+                original["instance_id"],
+                "{case}"
+            );
+        }
+        assert!(env.wait_until_not_running(Duration::from_secs(3)));
+    }
 }
 
 #[cfg(windows)]
