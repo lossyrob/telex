@@ -161,6 +161,16 @@ impl Fixture {
         let output = run_with_timeout(command, Duration::from_secs(45));
         serde_json::from_str(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
     }
+
+    fn telex_watcher(&self, args: &[&str]) -> Value {
+        let mut command = self.process(&self.isolation.current_binary());
+        command.args(["--json", "watcher"]).args(args);
+        let output = run_with_timeout(command, Duration::from_secs(120));
+        let reply: Value =
+            serde_json::from_str(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+        assert_eq!(reply["ok"], output.code == Some(0), "{output:?}");
+        reply
+    }
 }
 
 #[test]
@@ -263,9 +273,11 @@ fn managed_first_use_converges_and_restart_preserves_the_registry() {
         .tool(json!({"Action":"preflight"}))
         .assert_success("preflight managed record");
     let (sent, capture) = std::sync::mpsc::channel();
-    for _ in 0..2 {
-        let mut client = fixture.0.process(&fixture.0.watcher);
-        client.args(["--json", "ensure"]);
+    for session in ["first", "second"] {
+        let mut client = fixture.0.process(&fixture.0.isolation.current_binary());
+        client
+            .env("TELEX_SESSION_ID", session)
+            .args(["--json", "watcher", "ensure"]);
         let sent = sent.clone();
         std::thread::spawn(move || {
             let _ = sent.send(client.output().unwrap());
@@ -284,14 +296,14 @@ fn managed_first_use_converges_and_restart_preserves_the_registry() {
     assert_eq!(owner["runtimeId"], results[1]["owner"]["runtimeId"]);
     assert_eq!(owner["pid"], results[1]["owner"]["pid"]);
     assert_eq!(owner["productionReady"], true);
-    let inspected = fixture.0.management(&["inspect"]);
+    let inspected = fixture.0.telex_watcher(&["inspect"]);
     assert_eq!(inspected["result"]["value"]["management"], "managed");
     assert_eq!(
         inspected["result"]["value"]["owner"]["runtimeId"],
         owner["runtimeId"]
     );
     fixture.stop();
-    let next = fixture.0.management(&[
+    let next = fixture.0.telex_watcher(&[
         "ensure",
         "--record",
         fixture.0.record_path().to_str().unwrap(),
@@ -300,6 +312,206 @@ fn managed_first_use_converges_and_restart_preserves_the_registry() {
     let restarted = &next["result"]["value"]["owner"];
     assert_ne!(restarted["runtimeId"], owner["runtimeId"]);
     assert_eq!(restarted["registryId"], owner["registryId"]);
+}
+
+#[test]
+fn telex_discovery_uses_only_the_requested_record_and_never_starts_an_owner() {
+    let fixture = ManagedFixture::new();
+    let missing = fixture
+        .0
+        .isolation
+        .home
+        .join("unconfigured")
+        .join("installation.json");
+    let absent = fixture
+        .0
+        .telex_watcher(&["inspect", "--record", missing.to_str().unwrap()]);
+    assert_eq!(absent["error"]["code"], "installation-absent");
+    assert!(!missing.parent().unwrap().exists());
+    let invalid = fixture
+        .0
+        .telex_watcher(&["--record", "relative.json", "inspect"]);
+    assert_eq!(invalid["error"]["code"], "invalid-record-path");
+    let observed = fixture.0.telex_watcher(&["inspect"]);
+    assert_eq!(
+        observed["result"]["value"]["installation"]["management"],
+        "managed"
+    );
+    assert_eq!(
+        observed["result"]["value"]["installation"]["selectionMatches"],
+        true
+    );
+    assert_eq!(
+        observed["result"]["value"]["state"], "unowned",
+        "{observed}"
+    );
+    assert!(!fixture
+        .0
+        .record_path()
+        .with_file_name("startup.lock")
+        .exists());
+    let parked = fixture.0.registry.with_extension("saved");
+    std::fs::rename(&fixture.0.registry, parked).unwrap();
+    assert_eq!(
+        fixture.0.telex_watcher(&["inspect"])["result"]["value"]["state"],
+        "absent"
+    );
+    assert_eq!(fixture.0.telex_watcher(&["ensure"])["ok"], false);
+    assert!(!fixture.0.registry.exists());
+    let tool = fixture.0.record_path().with_file_name("installation.ps1");
+    std::fs::write(tool, b"test-only-private-marker").unwrap();
+    let rejected = fixture.0.telex_watcher(&["inspect"]);
+    assert_eq!(rejected["error"]["code"], "installation-invalid");
+    assert!(!rejected.to_string().contains("test-only-private-marker"));
+}
+
+#[test]
+fn telex_registers_two_routes_and_retries_without_duplicate_delivery() {
+    let fixture = ManagedFixture::new();
+    let f = &fixture.0;
+    let telex = f.isolation.current_binary();
+    let make_registration = |id: &str, label: &str| {
+        let detector = f.isolation.root.join(format!("{label}.json"));
+        let event = json!({"schemaVersion":2,"outcome":"event","nextState":{"sent":label},
+            "event":{"kind":"fixture.changed","subject":"Changed","body":label}});
+        std::fs::write(&detector, json!({"stdout":event.to_string()}).to_string()).unwrap();
+        let registration = f.isolation.root.join(format!("{id} registration.json"));
+        std::fs::write(
+            &registration,
+            json!({
+                "schemaVersion":2, "id":id, "target":format!("agent:{id}"),
+                "command":[env!("CARGO_BIN_EXE_fake_detector"),detector],
+                "intervalSeconds":86400, "timeoutSeconds":30
+            })
+            .to_string(),
+        )
+        .unwrap();
+        registration
+    };
+    let first = make_registration("first", "first-delivery");
+    let second = make_registration("second", "second-delivery");
+    let invalid = f.isolation.root.join("bad.json");
+    std::fs::write(&invalid, br#"{"id":"one","id":"two"}"#).unwrap();
+    assert_eq!(
+        f.telex_watcher(&["register", invalid.to_str().unwrap()])["error"]["code"],
+        "invalid-registration"
+    );
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["state"],
+        "unowned"
+    );
+    let mut conflict: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+    conflict["sender"] = json!("service:not-the-recorded-sender");
+    std::fs::write(&invalid, conflict.to_string()).unwrap();
+    assert_eq!(
+        f.telex_watcher(&["register", invalid.to_str().unwrap()])["error"]["code"],
+        "invalid-registration"
+    );
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["state"],
+        "unowned"
+    );
+    let clients = [("first", &first), ("second", &second)].map(|(session, path)| {
+        let mut command = f.process(&telex);
+        command
+            .env("TELEX_SESSION_ID", session)
+            .args(["--json", "watcher", "register"])
+            .arg(path);
+        std::thread::spawn(move || run_with_timeout(command, Duration::from_secs(120)))
+    });
+    for client in clients {
+        let output = client.join().unwrap();
+        output.assert_success("independent registration");
+        let reply: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(
+            reply["result"]["value"]["watch"]["registration"]["sender"],
+            "service:watcher/bootstrap"
+        );
+    }
+    let delivered = |id: &str, sequence: u64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = f.management(&["health", id]);
+            if status["result"]["value"]["lastCommittedEventSequence"] == sequence {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{status}\n{}",
+                f.management(&["attempts", id])
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let events = f.telex_watcher(&["events", id, "--limit", "1"]);
+        assert_eq!(
+            events["result"]["value"][0]["status"], "accepted",
+            "{events}"
+        );
+    };
+    delivered("first", 1);
+    delivered("second", 1);
+    let original = f.management(&["inspect"])["result"]["value"]["owner"].clone();
+    let replay = f.telex_watcher(&["register", first.to_str().unwrap()]);
+    assert_eq!(
+        replay["result"]["value"]["audit"]["action"], "register-match",
+        "{replay}"
+    );
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["owner"]["registryRevision"],
+        original["registryRevision"]
+    );
+    assert_eq!(f.telex_watcher(&["remove", "first"])["ok"], true);
+    let tombstone = f.telex_watcher(&["register", first.to_str().unwrap()]);
+    assert_eq!(tombstone["error"]["code"], "id-already-allocated");
+    let paused = f.telex_watcher(&["pause", "second"]);
+    assert_eq!(paused["result"]["value"]["watch"]["lifecycle"], "paused");
+    let retry = f.telex_watcher(&["register", second.to_str().unwrap()]);
+    assert_eq!(retry["result"]["value"]["watch"]["lifecycle"], "paused");
+    let updated = make_registration("second", "after-retirement");
+    let collision = f.telex_watcher(&["register", updated.to_str().unwrap()]);
+    assert_eq!(collision["error"]["code"], "id-already-allocated");
+    let change = f.telex_watcher(&["update", "second", updated.to_str().unwrap()]);
+    assert_eq!(change["ok"], true, "{change}");
+    assert_eq!(
+        change["result"]["value"]["watch"]["stateHash"],
+        paused["result"]["value"]["watch"]["stateHash"]
+    );
+    assert_eq!(f.telex_watcher(&["resume", "second"])["ok"], true);
+    delivered("second", 2);
+    let listed = f.telex_watcher(&["list", "--active"]);
+    assert_eq!(listed["result"]["value"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["result"]["value"][0]["id"], "second");
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["owner"]["runtimeId"],
+        original["runtimeId"]
+    );
+    for (address, expected) in [
+        ("agent:first", vec!["first-delivery"]),
+        ("agent:second", vec!["after-retirement", "second-delivery"]),
+    ] {
+        let mut command = f.process(&telex);
+        command.env("TELEX_SESSION_ID", address.trim_start_matches("agent:"));
+        command.args([
+            "--json",
+            "--backend",
+            "fixture",
+            "--address",
+            address,
+            "inbox",
+            "--all",
+        ]);
+        let output = run_with_timeout(command, Duration::from_secs(30));
+        output.assert_success("read dedicated recipient inbox");
+        let inbox: Value = serde_json::from_str(&output.stdout).unwrap();
+        let mut bodies: Vec<_> = inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["body"].as_str().unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, expected);
+    }
 }
 
 #[test]

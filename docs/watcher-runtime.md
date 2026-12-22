@@ -6,7 +6,9 @@ Watcher owns scheduling, execution bounds, identities, and the transaction
 between that cursor and durable Telex acceptance.
 
 For an [operator-authorized managed installation](guide/src/guides/watcher-installation.md#reuse-or-start-a-managed-owner),
-run `telex-watcher ensure` from the recorded build. Use `ensure --record PATH`
+use [the Telex commands](guide/src/guides/watcher-installation.md#use-an-existing-installation-from-telex)
+for ordinary watch management. `telex watcher register FILE` handles managed
+startup. Alternatively run `telex-watcher ensure` from the recorded build. Use `ensure --record PATH`
 for an explicit installation. The command reuses a healthy matching process
 or starts one if authorized. Do not start a private copy per agent.
 
@@ -201,7 +203,11 @@ pipe instance against an already-bound endpoint.
 
 Frames are a four-byte big-endian length and one JSON object. The wire version
 is 1, with one request per connection. Requests contain `version`, the existing
-serde-tagged management `command`, and optional presentation-only `filters`.
+serde-tagged management `command`, optional `expected_installation` and
+optional presentation-only `filters`. Managed Telex requests carry the
+verified record fingerprint. A different or external owner rejects the
+request before admission, even if it acquired the registry after inspection.
+This precondition is not a credential or a substitute for peer verification.
 Filters use the CLI selector names in camelCase with boolean values; omitted
 selectors default to false. They are accepted only for `show` and compatible
 `list` commands: removed/unsupported selectors cannot broaden the typed list
@@ -222,6 +228,13 @@ with no matches exchanges these objects:
 {"version":1,"command":{"type":"list","value":{"includeRemoved":false,"includeUnsupported":false}},"filters":{"paused":true}}
 {"version":1,"result":{"Ok":{"schemaVersion":1,"command":"list","ok":true,"result":{"type":"watches","value":[]}}}}
 ```
+
+Managed Telex registration validates the supplied strict JSON before filling
+omitted route defaults and issuing `registerOrMatch`. An exact effective
+registration match returns the current watch and an audited `register-match`
+without changing revision, lifecycle, state or scheduling. A different
+registration or a tombstone retains `id-already-allocated`. Direct
+`telex-watcher register` keeps its original create-only semantics.
 
 Registration is an exact byte vector so the owner's strict parser, not the
 transport, decides registration admission. Explicit-null state replacement

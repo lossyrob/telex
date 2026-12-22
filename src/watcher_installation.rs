@@ -82,7 +82,7 @@ fn verify_program(path: &Path, digest: &str) -> Result<()> {
 }
 
 impl Record {
-    fn check_selection(&self) -> Result<()> {
+    pub(crate) fn check_selection(&self) -> Result<()> {
         let selected = bootstrap::resolve_installed_current(&self.install_root)
             .map_err(|_| anyhow::anyhow!("cannot verify current Telex selection"))?;
         ensure!(
@@ -95,11 +95,29 @@ impl Record {
 }
 
 impl Installation {
+    pub fn path(path: Option<&Path>) -> Result<PathBuf> {
+        Ok(match path {
+            Some(path) => path.to_path_buf(),
+            None => config::telex_home()?
+                .join("watcher")
+                .join("installation.json"),
+        })
+    }
+
     pub fn read(path: Option<&Path>) -> Result<Self> {
+        let installation = Self::for_inspection(path)?;
+        installation.record.check_selection()?;
+        if installation.record.managed.is_some() {
+            trusted_file(&installation.record.watcher_registry)?;
+        }
+        Ok(installation)
+    }
+
+    /// Still verify the exact program and tool. Selector drift and a missing
+    /// registry are observations, not reasons to suppress read-only evidence.
+    pub fn for_inspection(path: Option<&Path>) -> Result<Self> {
         let home = config::telex_home()?;
-        let path = path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| home.join("watcher").join("installation.json"));
+        let path = Self::path(path)?;
         trusted_file(&path)?;
         let bytes = platform_fs::read_owner_only_file(&path, 65536)?;
         let record: Record = serde_json::from_slice(&bytes).context("invalid Watcher record")?;
@@ -125,7 +143,6 @@ impl Installation {
             platform_fs::sha256_hex(&script) == record.verification_tool_sha256,
             "installation tool changed"
         );
-        record.check_selection()?;
         verify_program(&record.watcher_executable, &record.watcher_sha256)?;
         #[cfg(unix)]
         {
@@ -151,7 +168,6 @@ impl Installation {
                     && bootstrap::same_path(&managed.run_dir, &daemon::resolved_runtime_dir()?),
                 "managed launch configuration changed"
             );
-            trusted_file(&record.watcher_registry)?;
         }
         ensure!(
             (1..=86400).contains(&record.poll_interval_seconds)

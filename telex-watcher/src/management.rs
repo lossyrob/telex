@@ -20,6 +20,10 @@ pub enum Command {
         json: Vec<u8>,
         working_directory: PathBuf,
     },
+    RegisterOrMatch {
+        json: Vec<u8>,
+        working_directory: PathBuf,
+    },
     List {
         include_removed: bool,
         include_unsupported: bool,
@@ -98,7 +102,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Inspect => "inspect",
-            Self::Register { .. } => "register",
+            Self::Register { .. } | Self::RegisterOrMatch { .. } => "register",
             Self::List { .. } => "list",
             Self::Show { .. } => "show",
             Self::Pause { .. } => "pause",
@@ -162,12 +166,19 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub struct LocalManagement {
     sender: mpsc::Sender<Request>,
+    pub(crate) installation: Option<String>,
 }
 
 impl LocalManagement {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (sender, receiver) = mpsc::channel(64);
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                installation: None,
+            },
+            receiver,
+        )
     }
 
     pub async fn execute(&self, command: Command) -> anyhow::Result<Response> {

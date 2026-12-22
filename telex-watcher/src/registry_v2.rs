@@ -338,9 +338,43 @@ impl Registry {
     }
 
     pub fn register(&mut self, registration: Registration, now: i64) -> Result<Mutation> {
+        self.register_inner(registration, now, false)
+    }
+
+    pub fn register_or_match(&mut self, registration: Registration, now: i64) -> Result<Mutation> {
+        self.register_inner(registration, now, true)
+    }
+
+    fn register_inner(
+        &mut self,
+        registration: Registration,
+        now: i64,
+        allow_match: bool,
+    ) -> Result<Mutation> {
         let tx = self.connection.transaction()?;
         let id = &registration.id;
         if let Some(watch) = get_watch(&tx, id)? {
+            if allow_match
+                && watch.lifecycle != Lifecycle::Removed
+                && watch.schema_version == 2
+                && watch.registration.as_ref() == Some(&registration)
+            {
+                let audit = ManagementAudit::unchanged(
+                    "register-match",
+                    Some(watch.registration_revision),
+                    Some(&watch),
+                    None,
+                );
+                audit_management(&tx, id, &audit, json!({}))?;
+                tx.commit()?;
+                return Ok(Mutation {
+                    watch: Some(watch),
+                    refusal: None,
+                    diagnostic: None,
+                    recovery: None,
+                    audit: Some(Box::new(audit)),
+                });
+            }
             return mutation_refused(tx, Some(watch), id, "register", Refusal::IdAlreadyAllocated);
         }
         let watch = new_watch(

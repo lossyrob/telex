@@ -122,12 +122,13 @@ impl Runtime {
         let id = format!("watcher-runtime-{}", Uuid::new_v4());
         let containment_directory = registry.containment_directory();
         let clients = Clients::new(registry.responsibility.clone(), config.daemon);
-        let (management, requests) = LocalManagement::channel();
+        let (mut management, requests) = LocalManagement::channel();
+        management.installation = installation.map(|i| i.fingerprint.clone());
         Ok((
             Self {
                 registry: Arc::new(Mutex::new(registry)),
                 id,
-                installation: installation.map(|i| i.fingerprint.clone()),
+                installation: management.installation.clone(),
                 clients,
                 requests,
                 concurrency: config.concurrency,
@@ -709,6 +710,7 @@ impl Runtime {
     }
 
     async fn manage(&mut self, command: Command) -> Result<Response> {
+        let allow_match = matches!(command, Command::RegisterOrMatch { .. });
         match command {
             Command::Inspect => {
                 let registry = lock(&self.registry)?;
@@ -724,6 +726,10 @@ impl Runtime {
             Command::Register {
                 json,
                 working_directory,
+            }
+            | Command::RegisterOrMatch {
+                json,
+                working_directory,
             } => {
                 let registration = match protocol_v2::parse_registration(&json, &working_directory)
                 {
@@ -737,9 +743,12 @@ impl Runtime {
                         )
                     }
                 };
-                Ok(Response::Mutation(
-                    lock(&self.registry)?.register(registration, now_ms())?,
-                ))
+                let mut registry = lock(&self.registry)?;
+                Ok(Response::Mutation(if allow_match {
+                    registry.register_or_match(registration, now_ms())?
+                } else {
+                    registry.register(registration, now_ms())?
+                }))
             }
             Command::List {
                 include_removed,

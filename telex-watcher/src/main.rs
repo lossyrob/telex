@@ -94,11 +94,24 @@ async fn main() -> ExitCode {
         match args.management_command() {
             Err(error) => Envelope::error(command_name, error.code, error.message),
             Ok(command) => {
-                match transport::execute(registry, command, args.filters().cloned()).await {
+                let command = match telex_watcher::managed::prepare(&args, command).await {
+                    Ok(command) => command,
+                    Err(error) => return finish(*error, args.json),
+                };
+                let response = transport::execute_for_installation(
+                    registry,
+                    command,
+                    args.filters().cloned(),
+                    args.expected_installation.clone(),
+                )
+                .await;
+                match response {
                     Ok(mut envelope) => {
                         envelope.command = command_name.into();
                         envelope
                     }
+                    Err(error) if args.managed_record.is_some() && error.code == transport::TransportErrorCode::RuntimeNotRunning =>
+                        Envelope::error(command_name, error.code(), "no owner answered; use telex watcher inspect, then ensure if authorized"),
                     Err(error) => Envelope::error(
                         command_name,
                         error.code(),

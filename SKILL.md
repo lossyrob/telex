@@ -371,6 +371,29 @@ with `--subject` instead of perpetuating an unhelpful thread title.
 
 Optional reply flags are `--body-file <path>` / `--body-stdin` (UTF-8 file or stdin; mutually exclusive with `--body`, exactly one of the three required), `--from <your-addr>`, `--subject <s>`, `--cc <a,b>` / repeated `--cc <c>`, `--kind <s>`, `--attention interrupt|next-checkpoint|background|fyi`, and `--requires-disposition`. As with `send`, `--from` defaults to `$TELEX_ADDRESS` / `--address`; the reply's destination is taken from the parent message's sender (so the parent must itself have had a `from`). On Windows/PowerShell, see the UTF-8 piping note above.
 
+## Monitor work with Watcher
+
+Use `telex --json watcher inspect` to discover the default installation.
+For an operator-supplied absolute record use `telex watcher --record PATH`
+before each verb. Check `result.value.state` and `installation.management`,
+not just exit status. Reuse the existing owner. Never create a private copy
+or stop a shared runtime for a single watch.
+
+On a managed installation, `telex watcher register FILE` starts the owner
+if authorized. Supply a trusted local detector in a v2 JSON registration:
+`schemaVersion: 2`, a stable `id`, `command` as an argv array, `timeoutSeconds`
+and your `target` address. The record supplies backend, sender and default
+interval. Explicitly allowlist only environment names the detector needs.
+For external installations use the operator's running owner and full v2
+registration. If no installation is configured, report that to the operator.
+
+Inspect `telex watcher show ID`, `health ID`, `attempts ID` and `events ID`
+for the route, readiness, failures and receipt. Verify the recipient inbox.
+After an uncertain result, inspect first. Retry managed registration with the
+same ID, file and working directory, never a fresh ID. Use `pause ID`,
+`update ID FILE` and `resume ID` for changes. `remove ID` retires just that
+watch and permanently reserves its ID. Client exit does not retire it.
+
 ## Reading
 
 List actionable and recent messages for an address:
