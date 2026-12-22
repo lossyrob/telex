@@ -141,6 +141,8 @@ impl Watch {
 pub struct Attempt {
     pub schema_version: u32,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
     pub watch_id: String,
     pub runtime_id: String,
     pub registration_revision: u64,

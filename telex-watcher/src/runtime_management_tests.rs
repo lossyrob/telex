@@ -75,6 +75,90 @@ async fn health(runtime: &mut Runtime) -> RuntimeHealth {
 }
 
 #[tokio::test]
+async fn sharing_excludes_divergent_authority_execution_and_cursor() {
+    let fixture = Fixture::new();
+    let (mut runtime, _management) = fixture.owner();
+    fixture.register(&mut runtime).await;
+    let mut first = lock(&runtime.registry)
+        .unwrap()
+        .get("watch")
+        .unwrap()
+        .unwrap();
+    first.logical_store_id = Some("bound".into());
+    first.observed_logical_store_id = first.logical_store_id.clone();
+    first.registration.as_mut().unwrap().shared_observation = Some(serde_json::from_value(json!({
+        "sourceId":"one", "credentialScope":"account", "visibilityScope":"team", "semantics":"v1"
+    })).unwrap());
+    let mut second = first.clone();
+    second.id = "peer".into();
+    let registration = second.registration.as_mut().unwrap();
+    registration.id = second.id.clone();
+    registration.target = "agent:peer".into();
+    registration
+        .shared_observation
+        .as_mut()
+        .unwrap()
+        .event_kinds = vec!["review".into()];
+    assert!(can_share(&first, &second));
+    let peer = serde_json::to_value(&second).unwrap();
+    for (path, value) in [
+        ("/logicalStoreId", json!("other")),
+        ("/state", json!({"cursor":1})),
+        ("/registration/backendProfile", json!("other")),
+        ("/registration/sender", json!("service:other")),
+        ("/registration/command", json!(["other"])),
+        (
+            "/registration/workingDirectory",
+            json!(fixture.root.join("other")),
+        ),
+        ("/registration/environmentAllowlist", json!(["TOKEN"])),
+        ("/registration/parameters", json!({"project":1})),
+        ("/registration/intervalSeconds", json!(2)),
+        ("/registration/timeoutSeconds", json!(2)),
+        ("/registration/sharedObservation/sourceId", json!("two")),
+        ("/registration/sharedObservation/semantics", json!("v2")),
+        (
+            "/registration/sharedObservation/credentialScope",
+            json!("other"),
+        ),
+        (
+            "/registration/sharedObservation/visibilityScope",
+            json!("other"),
+        ),
+    ] {
+        let mut changed = peer.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(!can_share(&first, &changed), "{path}");
+    }
+    for scope in [
+        None,
+        Some("dynamic"),
+        Some("unknown"),
+        Some("recipient-dependent"),
+    ] {
+        let mut ambiguous = first.clone();
+        ambiguous
+            .registration
+            .as_mut()
+            .unwrap()
+            .shared_observation
+            .as_mut()
+            .unwrap()
+            .credential_scope = scope.map(str::to_owned);
+        assert!(!can_share(&ambiguous, &ambiguous));
+    }
+    first.state = json!(-0.0);
+    second.state = json!(0.0);
+    assert!(
+        !can_share(&first, &second),
+        "signed zero changes the wire value"
+    );
+    first.registration.as_mut().unwrap().shared_observation = None;
+    assert!(!can_share(&first, &first));
+}
+
+#[tokio::test]
 async fn inspection_observes_the_new_revision_without_persisting_a_health_refresh() {
     let fixture = Fixture::new();
     let (mut runtime, _management) = fixture.owner();
@@ -165,9 +249,8 @@ async fn shutdown_retains_stderr_captured_by_a_drained_attempt() {
             })
         };
         assert!(completion
-            .send(CompletedAttempt {
-                watch,
-                attempt,
+            .send(CompletedObservation {
+                members: vec![(watch, attempt)],
                 output
             })
             .is_ok());

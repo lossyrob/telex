@@ -41,6 +41,8 @@ pub struct RegistrySummary {
     pub pending: usize,
     pub in_flight: usize,
     pub profiles: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_shared_observations: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

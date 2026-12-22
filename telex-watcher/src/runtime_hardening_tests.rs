@@ -132,17 +132,21 @@ async fn subprocess_host() {
     }
     let (mut runtime, management) = Runtime::open(config).unwrap();
     let ownership = runtime.retain_registry_ownership();
-    if mode == "staged" {
+    if mode == "staged" || mode == "shared-retry" {
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (mut resume, resume_rx) = tokio::sync::oneshot::channel();
         runtime.send_barrier = Some(crate::runtime_resilience_tests::SendBarrier {
-            event_sequence: 1,
+            event_sequence: if mode == "shared-retry" { 2 } else { 1 },
             reached,
             resume: resume_rx,
         });
         tokio::spawn(async move {
             reached_rx.await.unwrap();
-            std::fs::write(root.join("staged-send-intent"), b"before-send-poll").unwrap();
+            std::fs::write(
+                root.join(format!("{mode}-send-intent")),
+                b"before-send-poll",
+            )
+            .unwrap();
             resume.closed().await;
         });
     }
@@ -919,7 +923,229 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
     assert_eq!(recipient_history(receiver).await.len(), before);
 }
 
-async fn battery(iso: &Isolation) {
+fn subscription(iso: &Isolation, id: &str, group: &str, mode: &str) -> Value {
+    let mut value = registration(iso, id, group, mode);
+    value["target"] = json!(format!("agent:{group}-{id}"));
+    value["sharedObservation"] = json!({
+        "sourceId":"source", "semantics":"rounds-v1",
+        "credentialScope":"account", "visibilityScope":"team"
+    });
+    value
+}
+
+async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &str) {
+    let root = iso.root.join(group);
+    let mut reviews = subscription(iso, "reviews", group, "rounds");
+    let mut all = subscription(iso, "updates", group, "rounds");
+    reviews["sharedObservation"]["eventKinds"] = json!(["review"]);
+    if group == "separate" {
+        all["sharedObservation"]["credentialScope"] = json!("other");
+    }
+    let path = seed(iso, group, vec![reviews, all]);
+    let retry = group == "shared-retry";
+    let kinds: &[&str] = if retry {
+        &["check", "review"]
+    } else {
+        &["check", "review", "check"]
+    };
+    for (cursor, kind) in kinds.iter().enumerate() {
+        let outcome = if cursor + 1 == kinds.len() {
+            "terminal"
+        } else {
+            "event"
+        };
+        std::fs::write(
+            root.join(format!("round-{cursor}.json")),
+            json!({
+                "schemaVersion":2, "outcome":outcome, "nextState": cursor + 1,
+                "event":{"kind":kind,"subject":"Round","body":cursor.to_string()}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let mut owner = RuntimeProcess::spawn(iso, &path, retry.then_some(group));
+    if retry {
+        wait_for_file(&mut owner, &iso.root.join("shared-retry-send-intent")).await;
+        owner.kill();
+        let frozen = {
+            let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
+            let accepted = registry.get("reviews").unwrap().unwrap();
+            assert_eq!(accepted.lifecycle, Lifecycle::Terminal);
+            assert_eq!(accepted.last_committed_event_sequence, 1);
+            let pending = registry.get("updates").unwrap().unwrap();
+            assert_eq!(pending.state, 1);
+            let op = registry
+                .operation(pending.pending_operation_id.as_ref().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(op.send_budget.used, 1);
+            assert_eq!(op.status, OperationStatus::QueryRequired);
+            op
+        };
+        owner = RuntimeProcess::spawn(iso, &path, None);
+        ready(&mut owner, &path).await;
+        wait_for(
+            &path,
+            || Command::Show {
+                id: "updates".into(),
+            },
+            |watch| watch["lifecycle"] == "terminal",
+        )
+        .await;
+        let evidence = request(
+            &path,
+            Command::ReceiptEvidence {
+                operation_id: frozen.operation_id,
+                limit: 10,
+            },
+        )
+        .await;
+        assert!(evidence
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["evidence"]["result"]["status"] == "not-recorded"));
+    } else {
+        ready(&mut owner, &path).await;
+    }
+    for id in ["reviews", "updates"] {
+        wait_for(
+            &path,
+            || Command::Show { id: id.into() },
+            |watch| watch["lifecycle"] == "terminal",
+        )
+        .await;
+    }
+    owner.stop(&path).await;
+    let calls = started(&root);
+    let expected = if group == "separate" { 2 } else { 1 };
+    for cursor in 0..kinds.len() {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c["request"]["state"] == cursor)
+                .count(),
+            expected
+        );
+    }
+    assert_eq!(calls.len(), kinds.len() * expected);
+    let observations: BTreeSet<_> = calls
+        .iter()
+        .map(|call| {
+            let request = &call["request"];
+            assert_eq!(request["watch"]["id"], "source");
+            assert_eq!(request["watch"]["activatedAt"], request["attempt"]["now"]);
+            assert!(request["watch"]["lastSuccessAt"].is_null());
+            request["attempt"]["id"].as_str().unwrap()
+        })
+        .collect();
+    let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
+    let mut attempts = BTreeSet::new();
+    let mut receipts = BTreeSet::new();
+    for id in ["reviews", "updates"] {
+        let watch = registry.get(id).unwrap().unwrap();
+        assert_eq!(watch.state, kinds.len());
+        let records = registry.attempts(id, 10).unwrap();
+        assert_eq!(records.len(), kinds.len());
+        for attempt in records {
+            assert!(attempts.insert(attempt.id));
+            assert!(observations.contains(attempt.observation_id.as_deref().unwrap()));
+            assert!(attempt.containment.is_some() && attempt.state_committed);
+        }
+        let target = format!("agent:{group}-{id}");
+        let history = receiver
+            .history(Some(target.clone()), false, None, None, None, 10)
+            .await
+            .unwrap();
+        let events = registry.events(id, 10).unwrap();
+        let count = if id == "reviews" { 1 } else { kinds.len() };
+        assert_eq!(history.len(), count);
+        assert_eq!(events.len(), count);
+        assert_eq!(watch.last_committed_event_sequence, count as u64);
+        for event in events {
+            let receipt = event.receipt.unwrap();
+            assert!(receipts.insert(receipt.message_id));
+            assert_eq!(receipt.recipient, target);
+            let record = history
+                .iter()
+                .find(|item| item.message.id == receipt.message_id)
+                .unwrap();
+            let cursor = if id == "reviews" {
+                1
+            } else {
+                event.event_sequence as usize - 1
+            };
+            assert_eq!(record.message.kind, kinds[cursor]);
+            assert_eq!(record.message.body, cursor.to_string());
+            assert_eq!(
+                event.send_budget.used,
+                if retry && id == "updates" && cursor == 1 {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+    }
+    println!("{group}: {} source reads, {} distinct attempts, {} distinct receipts (reviews: 1, updates: {})",
+        calls.len(), attempts.len(), receipts.len(), kinds.len());
+}
+
+async fn shared_cancellation(iso: &Isolation, receiver: &ApplicationClient) {
+    let path = seed(
+        iso,
+        "cancel",
+        vec![
+            subscription(iso, "alice", "cancel", "event"),
+            subscription(iso, "bob", "cancel", "event"),
+        ],
+    );
+    let mut owner = RuntimeProcess::spawn(iso, &path, None);
+    ready(&mut owner, &path).await;
+    let root = iso.root.join("cancel");
+    let attempts = wait_for(
+        &path,
+        || Command::Attempts {
+            id: "alice".into(),
+            limit: 1,
+        },
+        |attempts| attempts[0]["observationId"].is_string(),
+    )
+    .await;
+    let observation = attempts[0]["observationId"].as_str().unwrap();
+    wait_for_file(&mut owner, &root.join(format!("started-{observation}"))).await;
+    request(&path, Command::Remove { id: "alice".into() }).await;
+    std::fs::write(root.join("release-all"), b"event").unwrap();
+    wait_for(
+        &path,
+        || Command::Show { id: "bob".into() },
+        |watch| watch["lifecycle"] == "terminal",
+    )
+    .await;
+    owner.stop(&path).await;
+    assert_eq!(started(&root).len(), 1);
+    let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
+    for (id, count) in [("alice", 0), ("bob", 1)] {
+        let watch = registry.get(id).unwrap().unwrap();
+        assert_eq!(watch.state, count);
+        let history = receiver
+            .history(
+                Some(format!("agent:cancel-{id}")),
+                false,
+                None,
+                None,
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(history.len(), count);
+        assert_eq!(registry.events(id, 10).unwrap().len(), count);
+    }
+}
+
+async fn receiver(iso: &Isolation, targets: &[&str]) -> ApplicationClient {
     let receiver = ApplicationClient::connect_with_daemon(
         ApplicationClientConfig {
             responsibility: ApplicationResponsibility(format!(
@@ -935,22 +1161,50 @@ async fn battery(iso: &Isolation) {
     )
     .await
     .unwrap();
-    let attached = receiver
-        .attach(&[AddressSpec {
-            address: TARGET.into(),
+    let specs: Vec<_> = targets
+        .iter()
+        .map(|address| AddressSpec {
+            address: (*address).into(),
             capability: ApplicationCapability::Bidirectional,
             description: None,
             scope: None,
             tags: None,
-        }])
-        .await;
+        })
+        .collect();
+    let attached = receiver.attach(&specs).await;
     assert!(attached.ready, "{attached:?}");
+    receiver
+}
+
+async fn battery(iso: &Isolation) {
+    let receiver = receiver(iso, &[TARGET]).await;
     idle_crash(iso).await;
     mid_attempt_crash(iso, &receiver).await;
     staged_send_crash(iso, &receiver).await;
     bad_detectors(iso, &receiver).await;
     capacity(iso, &receiver).await;
     receiver.detach(TARGET).await.unwrap();
+}
+
+async fn shared_battery(iso: &Isolation) {
+    let targets = [
+        "agent:separate-reviews",
+        "agent:separate-updates",
+        "agent:shared-reviews",
+        "agent:shared-updates",
+        "agent:shared-retry-reviews",
+        "agent:shared-retry-updates",
+        "agent:cancel-alice",
+        "agent:cancel-bob",
+    ];
+    let receiver = receiver(iso, &targets).await;
+    for group in ["separate", "shared", "shared-retry"] {
+        shared_rounds(iso, &receiver, group).await;
+    }
+    shared_cancellation(iso, &receiver).await;
+    for address in targets {
+        receiver.detach(address).await.unwrap();
+    }
 }
 
 struct Fixture {
@@ -1066,6 +1320,15 @@ impl Drop for PostgresSchema {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_watcher_runtime_hardening_shared_observations() {
+    let _lock = isolation::ENV_LOCK.lock().await;
+    let fixture = Fixture::sqlite();
+    let _restore = fixture.iso.apply_env();
+    shared_battery(&fixture.iso).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_watcher_runtime_hardening() {
     let _lock = isolation::ENV_LOCK.lock().await;
     let fixture = Fixture::sqlite();
@@ -1083,4 +1346,5 @@ async fn postgres_watcher_runtime_hardening() {
     let fixture = Fixture::postgres(url);
     let _restore = fixture.iso.apply_env();
     battery(&fixture.iso).await;
+    shared_battery(&fixture.iso).await;
 }

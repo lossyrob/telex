@@ -45,8 +45,9 @@ pub struct Runtime {
     clients: Clients,
     requests: mpsc::Receiver<Request>,
     concurrency: usize,
-    attempts: JoinSet<CompletedAttempt>,
-    cancellations: BTreeMap<String, oneshot::Sender<()>>,
+    attempts: JoinSet<CompletedObservation>,
+    // process::execute cancels when the last interested watch drops its sender.
+    cancellations: BTreeMap<String, Arc<oneshot::Sender<()>>>,
     containment_directory: PathBuf,
     reconciled_registry_revision: Option<u64>,
     quiesce_until: Option<tokio::time::Instant>,
@@ -56,19 +57,50 @@ pub struct Runtime {
     pub(crate) send_barrier: Option<crate::runtime_resilience_tests::SendBarrier>,
 }
 
-struct CompletedAttempt {
-    watch: Watch,
-    attempt: Attempt,
+const MAX_OBSERVATION_MEMBERS: usize = 16;
+pub(crate) const SCHEDULER_TICK_MS: i64 = 200;
+
+struct CompletedObservation {
+    members: Vec<(Watch, Attempt)>,
     output: Result<ProcessOutput, process::ProcessFailure>,
 }
 
-impl CompletedAttempt {
+impl CompletedObservation {
     fn stderr_excerpt(&self) -> Option<&str> {
         match &self.output {
             Ok(output) => Some(output.stderr_excerpt.as_str()),
             Err(error) => error.stderr_excerpt.as_deref(),
         }
     }
+}
+
+fn can_share(a: &Watch, b: &Watch) -> bool {
+    let (Some(left), Some(right)) = (&a.registration, &b.registration) else {
+        return false;
+    };
+    let (Some(source), Some(other)) = (&left.shared_observation, &right.shared_observation) else {
+        return false;
+    };
+    source.has_known_scopes()
+        && source.source_id == other.source_id
+        && source.semantics == other.semantics
+        && source.credential_scope == other.credential_scope
+        && source.visibility_scope == other.visibility_scope
+        && a.logical_store_id.is_some()
+        && a.logical_store_id == b.logical_store_id
+        && left.backend_profile == right.backend_profile
+        && left.sender == right.sender
+        && left.command == right.command
+        && left.working_directory == right.working_directory
+        && left.environment_allowlist == right.environment_allowlist
+        && left.interval_seconds == right.interval_seconds
+        && left.timeout_seconds == right.timeout_seconds
+        // Compare the actual transport, not JCS hashes (which normalize numbers).
+        && matches!(
+            (serde_json::to_vec(&(&left.parameters, &a.state)),
+             serde_json::to_vec(&(&right.parameters, &b.state))),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 struct HeartbeatTask(Option<tokio::task::JoinHandle<()>>);
@@ -219,31 +251,29 @@ impl Runtime {
         })));
         let mut result = self.run_inner(&mut heartbeat_failure).await;
         self.stopping = true;
-        for (_, cancel) in std::mem::take(&mut self.cancellations) {
-            let _ = cancel.send(());
-        }
+        self.cancellations.clear();
         while let Some(completion) = self.attempts.join_next().await {
             match completion {
                 Ok(completion) => {
                     let mut registry = lock(&self.registry)?;
-                    if let Some(excerpt) = completion.stderr_excerpt() {
-                        registry.record_stderr(&completion.attempt.id, excerpt)?;
-                    }
-                    registry.fail_attempt(
-                        &completion.attempt.id,
-                        DiagnosticCategory::RuntimeInterrupted,
-                        "runtime shutting down",
-                        now_ms(),
-                    )?;
-                    if completion
-                        .output
-                        .as_ref()
-                        .is_err_and(|error| error.category() == "orphan-containment-unproven")
-                    {
-                        registry.block_watch(
-                            &completion.watch.id,
-                            BlockedReason::OrphanContainmentUnproven,
+                    for (watch, attempt) in &completion.members {
+                        if let Some(excerpt) = completion.stderr_excerpt() {
+                            registry.record_stderr(&attempt.id, excerpt)?;
+                        }
+                        registry.fail_attempt(
+                            &attempt.id,
+                            DiagnosticCategory::RuntimeInterrupted,
+                            "runtime shutting down",
+                            now_ms(),
                         )?;
+                        if completion
+                            .output
+                            .as_ref()
+                            .is_err_and(|error| error.category() == "orphan-containment-unproven")
+                        {
+                            registry
+                                .block_watch(&watch.id, BlockedReason::OrphanContainmentUnproven)?;
+                        }
                     }
                 }
                 Err(error) => {
@@ -284,7 +314,7 @@ impl Runtime {
         &mut self,
         heartbeat_failure: &mut mpsc::Receiver<anyhow::Error>,
     ) -> Result<()> {
-        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let mut tick = tokio::time::interval(Duration::from_millis(SCHEDULER_TICK_MS as u64));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_membership = 0_i64;
         let mut next_compaction = 0_i64;
@@ -304,8 +334,7 @@ impl Runtime {
                 }
                 completed = self.attempts.join_next(), if !self.attempts.is_empty() => {
                     let completed = completed.context("attempt completion missing")??;
-                    self.cancellations.remove(&completed.watch.id);
-                    self.complete_attempt(completed).await?;
+                    self.complete_observation(completed).await?;
                 }
                 _ = tick.tick() => {
                     let now = now_ms();
@@ -368,42 +397,73 @@ impl Runtime {
         self.quiesce_until = None;
         let now = now_ms();
         let watches = lock(&self.registry)?.list()?;
-        for watch in watches {
+        let mut due: Vec<_> = watches
+            .iter()
+            .rev()
+            .filter(|watch| {
+                watch.lifecycle == Lifecycle::Active
+                    && watch.eligibility == Eligibility::Eligible
+                    && watch.pending_operation_id.is_none()
+                    && watch.running_attempt_id.is_none()
+                    && now >= watch.next_attempt_ms
+                    && (watch.coalesced_due || now >= watch.next_due_ms)
+                    && watch.store_verified()
+                    && watch.registration.as_ref().is_some_and(|registration| {
+                        self.clients.ready(
+                            &registration.backend_profile,
+                            &registration.sender,
+                            watch.logical_store_id.as_deref(),
+                        )
+                    })
+            })
+            .collect();
+        while let Some(watch) = due.pop() {
             if self.attempts.len() >= self.concurrency {
                 break;
             }
-            let Some(registration) = &watch.registration else {
-                continue;
-            };
-            if watch.lifecycle != Lifecycle::Active
-                || watch.eligibility != Eligibility::Eligible
-                || watch.pending_operation_id.is_some()
-                || watch.running_attempt_id.is_some()
-                || now < watch.next_attempt_ms
-                || (!watch.coalesced_due && now < watch.next_due_ms)
-                || !self.clients.ready(
-                    &registration.backend_profile,
-                    &registration.sender,
-                    watch.logical_store_id.as_deref(),
-                )
-            {
-                continue;
-            }
-            let (watch, attempt) = lock(&self.registry)?.begin_attempt(&watch.id, &self.id, now)?;
             let registration = watch
                 .registration
                 .as_ref()
                 .context("v2 registration missing")?;
+            let shared = registration.shared_observation.as_ref();
+            let mut ids = vec![watch.id.as_str()];
+            if shared.is_some_and(|source| source.has_known_scopes()) {
+                due.retain(|candidate| {
+                    if ids.len() < MAX_OBSERVATION_MEMBERS && can_share(watch, candidate) {
+                        ids.push(candidate.id.as_str());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let observation_id = shared.map(|_| format!("observation-{}", Uuid::new_v4()));
+            let members = lock(&self.registry)?.begin_observation(
+                &ids,
+                &self.id,
+                now,
+                observation_id.as_deref(),
+            )?;
+            let attempt = &members[0].1;
+            // Opted-in detectors see only source context, even for a single reader.
+            let (id, activated_at, last_success_at) = match shared {
+                Some(source) => (source.source_id.clone(), attempt.started_at.clone(), None),
+                None => (
+                    watch.id.clone(),
+                    watch.activated_at.clone(),
+                    watch.last_success_at.clone(),
+                ),
+            };
             let request = DetectorRequest {
                 schema_version: 2,
                 attempt: AttemptRequest {
-                    id: attempt.id.clone(),
+                    id: observation_id.unwrap_or_else(|| attempt.id.clone()),
                     now: attempt.started_at.clone(),
                 },
                 watch: WatchRequest {
-                    id: watch.id.clone(),
-                    activated_at: watch.activated_at.clone(),
-                    last_success_at: watch.last_success_at.clone(),
+                    id,
+                    activated_at,
+                    last_success_at,
                     parameters: registration.parameters.clone(),
                 },
                 state: watch.state.clone(),
@@ -417,79 +477,77 @@ impl Runtime {
                 containment_directory: self.containment_directory.clone(),
             };
             let (cancel, receive) = oneshot::channel();
-            self.cancellations.insert(watch.id.clone(), cancel);
+            let cancel = Arc::new(cancel);
+            for id in ids {
+                self.cancellations.insert(id.to_owned(), cancel.clone());
+            }
             let registry = self.registry.clone();
-            let attempt_id = attempt.id.clone();
+            let attempt_ids: Vec<_> = members.iter().map(|(_, a)| a.id.clone()).collect();
             self.attempts.spawn(async move {
                 let output = process::execute(&spec, bytes, receive, move |identity| async move {
                     (|| -> Result<()> {
-                        lock(&registry)?.containment(&attempt_id, serde_json::to_value(identity)?)
+                        lock(&registry)?
+                            .bind_containment(&attempt_ids, serde_json::to_value(identity)?)
                     })()
                     .map_err(|error| error.to_string())
                 })
                 .await;
-                CompletedAttempt {
-                    watch,
-                    attempt,
-                    output,
-                }
+                CompletedObservation { members, output }
             });
         }
         Ok(())
     }
 
-    async fn complete_attempt(&mut self, completion: CompletedAttempt) -> Result<()> {
-        if let Some(excerpt) = completion.stderr_excerpt() {
-            lock(&self.registry)?.record_stderr(&completion.attempt.id, excerpt)?;
-        }
-        let CompletedAttempt {
-            watch,
-            attempt,
-            output,
-        } = completion;
-        if !lock(&self.registry)?.attempt_is_current(&attempt)? {
-            let mut registry = lock(&self.registry)?;
-            registry.fail_attempt(
-                &attempt.id,
-                DiagnosticCategory::RuntimeInterrupted,
-                "registration or lifecycle changed during attempt",
-                now_ms(),
-            )?;
-            if output
+    async fn complete_observation(&mut self, completion: CompletedObservation) -> Result<()> {
+        let result = completion
+            .output
+            .as_ref()
+            .map_err(|error| (process_category(error), error.to_string()))
+            .and_then(|output| {
+                protocol_v2::parse_result(&output.stdout)
+                    .map_err(|error| (protocol_category(&error), error.to_string()))
+            });
+        for (watch, attempt) in &completion.members {
+            self.cancellations.remove(&watch.id);
+            if let Some(excerpt) = completion.stderr_excerpt() {
+                lock(&self.registry)?.record_stderr(&attempt.id, excerpt)?;
+            }
+            if !lock(&self.registry)?.attempt_is_current(attempt)? {
+                lock(&self.registry)?.fail_attempt(
+                    &attempt.id,
+                    DiagnosticCategory::RuntimeInterrupted,
+                    "registration or lifecycle changed during attempt",
+                    now_ms(),
+                )?;
+            } else {
+                match &result {
+                    Ok(result) => self.complete_attempt(watch, attempt, result).await?,
+                    Err((category, message)) => lock(&self.registry)?.fail_attempt(
+                        &attempt.id,
+                        *category,
+                        message,
+                        now_ms(),
+                    )?,
+                }
+            }
+            if completion
+                .output
                 .as_ref()
                 .is_err_and(|error| error.category() == "orphan-containment-unproven")
             {
-                registry.block_watch(&watch.id, BlockedReason::OrphanContainmentUnproven)?;
+                lock(&self.registry)?
+                    .block_watch(&watch.id, BlockedReason::OrphanContainmentUnproven)?;
             }
-            return Ok(());
         }
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => {
-                let mut registry = lock(&self.registry)?;
-                registry.fail_attempt(
-                    &attempt.id,
-                    process_category(&error),
-                    &error.to_string(),
-                    now_ms(),
-                )?;
-                if error.category() == "orphan-containment-unproven" {
-                    registry.block_watch(&watch.id, BlockedReason::OrphanContainmentUnproven)?;
-                }
-                return Ok(());
-            }
-        };
-        let result = match protocol_v2::parse_result(&output.stdout) {
-            Ok(result) => result,
-            Err(error) => {
-                return lock(&self.registry)?.fail_attempt(
-                    &attempt.id,
-                    protocol_category(&error),
-                    &error.to_string(),
-                    now_ms(),
-                );
-            }
-        };
+        Ok(())
+    }
+
+    async fn complete_attempt(
+        &mut self,
+        watch: &Watch,
+        attempt: &Attempt,
+        result: &protocol_v2::DetectorResult,
+    ) -> Result<()> {
         if result.outcome == Outcome::Degraded {
             return lock(&self.registry)?.fail_attempt(
                 &attempt.id,
@@ -498,28 +556,39 @@ impl Runtime {
                 now_ms(),
             );
         }
-        let next_state = result.next_state.unwrap_or_else(|| watch.state.clone());
+        let next_state = result.next_state.as_ref().unwrap_or(&watch.state).clone();
         let terminal = result.outcome == Outcome::Terminal;
-        if let Some(event) = result.event {
-            let registration = watch
-                .registration
+        let registration = watch
+            .registration
+            .as_ref()
+            .context("registration missing")?;
+        if let Some(event) = result.event.as_ref().filter(|event| {
+            registration
+                .shared_observation
                 .as_ref()
-                .context("registration missing")?;
+                .is_none_or(|shared| shared.accepts(&event.kind))
+        }) {
             let client = self
                 .clients
                 .get(&registration.backend_profile)
                 .context("client missing")?;
             let proposal = EventProposal {
-                event,
+                event: event.clone(),
                 next_state,
                 terminal,
             };
             let prepared =
-                crate::staging::prepare(&client, &watch, &attempt, proposal, now_ms()).await;
+                crate::staging::prepare(&client, watch, attempt, proposal, now_ms()).await;
             match prepared {
                 Ok(operation) => {
                     lock(&self.registry)?.stage(&operation, now_ms())?;
-                    self.recover(&operation.operation_id, false).await
+                    // Stage all subscribers before any send. The ordinary recovery
+                    // tick handles each staged operation independently.
+                    if attempt.observation_id.is_some() {
+                        Ok(())
+                    } else {
+                        self.recover(&operation.operation_id, false).await
+                    }
                 }
                 Err(error) => lock(&self.registry)?.fail_attempt(
                     &attempt.id,
@@ -718,19 +787,24 @@ impl Runtime {
         Ok(health)
     }
 
+    fn owner_snapshot(&self, registry: &Registry) -> Result<crate::inspection::Owner> {
+        let watches = registry.list()?;
+        let health = self.current_health(registry, &watches)?;
+        Ok(crate::inspection::Owner::snapshot(
+            registry.responsibility.clone(),
+            self.installation.clone(),
+            health,
+            watches,
+            self.installation.is_some() && registry.requires_shared_observations()?,
+        ))
+    }
+
     async fn manage(&mut self, command: Command) -> Result<Response> {
         let allow_match = matches!(command, Command::RegisterOrMatch { .. });
         match command {
             Command::Inspect => {
                 let registry = lock(&self.registry)?;
-                let watches = registry.list()?;
-                let health = self.current_health(&registry, &watches)?;
-                Ok(Response::Owner(crate::inspection::Owner::snapshot(
-                    registry.responsibility.clone(),
-                    self.installation.clone(),
-                    health,
-                    watches,
-                )))
+                Ok(Response::Owner(self.owner_snapshot(&registry)?))
             }
             Command::Register {
                 json,
@@ -953,14 +1027,7 @@ impl Runtime {
                 {
                     return Ok(Response::HandoffRefused);
                 }
-                let watches = registry.list()?;
-                let health = self.current_health(&registry, &watches)?;
-                let owner = crate::inspection::Owner::snapshot(
-                    registry.responsibility.clone(),
-                    self.installation.clone(),
-                    health,
-                    watches,
-                );
+                let owner = self.owner_snapshot(&registry)?;
                 if owner.state(now_ms()) != "healthy" {
                     return Ok(Response::HandoffRefused);
                 }
@@ -1001,9 +1068,7 @@ impl Runtime {
         );
         let result = lock(&self.registry)?.change(id, change, now_ms())?;
         if result.refusal.is_none() && cancels {
-            if let Some(cancel) = self.cancellations.remove(id) {
-                let _ = cancel.send(());
-            }
+            self.cancellations.remove(id);
         }
         Ok(Response::Mutation(result))
     }

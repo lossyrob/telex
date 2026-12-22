@@ -77,10 +77,69 @@ pub struct Registration {
     pub working_directory: PathBuf,
     #[serde(default)]
     pub environment_allowlist: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_sharing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shared_observation: Option<SharedObservation>,
     #[serde(default = "empty_object", deserialize_with = "deserialize_value")]
     pub parameters: Value,
     #[serde(default, deserialize_with = "deserialize_value")]
     pub initial_state: Value,
+}
+
+/// Explicit source contract. Scopes name an authorization context, never its
+/// credentials. Without both assertions the detector must execute separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedObservation {
+    pub source_id: String,
+    pub semantics: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_scope: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_kinds",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub event_kinds: Vec<String>,
+}
+
+impl SharedObservation {
+    pub fn has_known_scopes(&self) -> bool {
+        [
+            Some(self.source_id.as_str()),
+            Some(self.semantics.as_str()),
+            self.credential_scope.as_deref(),
+            self.visibility_scope.as_deref(),
+        ]
+        .into_iter()
+        .all(|label| {
+            !matches!(
+                label,
+                None | Some("unknown" | "dynamic" | "recipient-dependent")
+            )
+        })
+    }
+
+    pub fn accepts(&self, kind: &str) -> bool {
+        self.event_kinds.is_empty() || self.event_kinds.iter().any(|k| k == kind)
+    }
+}
+
+fn present_sharing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SharedObservation>, D::Error> {
+    SharedObservation::deserialize(d).map(Some)
+}
+
+fn present_kinds<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let kinds = Vec::<String>::deserialize(d)?;
+    if kinds.is_empty() {
+        return Err(de::Error::custom("omit eventKinds to accept all kinds"));
+    }
+    Ok(kinds)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,6 +285,24 @@ pub fn validate_registration(registration: &Registration) -> Result<(), Protocol
             || !names.insert(name)
         {
             return malformed("environmentAllowlist must contain unique valid variable names");
+        }
+    }
+    if let Some(shared) = &registration.shared_observation {
+        watch_id(&shared.source_id)?;
+        watch_id(&shared.semantics)?;
+        for scope in [&shared.credential_scope, &shared.visibility_scope]
+            .into_iter()
+            .flatten()
+        {
+            watch_id(scope)?;
+        }
+        let mut kinds = BTreeSet::new();
+        for kind in &shared.event_kinds {
+            non_control("sharedObservation.eventKinds", kind)?;
+            byte_cap("sharedObservation.eventKinds", kind.len(), MAX_KIND_BYTES)?;
+            if !kinds.insert(kind) || kinds.len() > 64 {
+                return malformed("eventKinds must contain at most 64 distinct kinds");
+            }
         }
     }
     json_cap("parameters", &registration.parameters, MAX_PARAMETERS_BYTES)?;

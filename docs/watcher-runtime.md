@@ -45,6 +45,38 @@ native containment conformance. Source builds require a matching
 hash and verifies the pair. Release-archive packaging and distribution remain
 separate from this source-build support.
 
+## Share a detector read across recipients
+
+Use this only with a trusted detector that can read the same source for both
+recipients without using either watch's identity or timestamps. Register
+two files as usual, with different watch IDs and targets. Add this field to
+each registration, omitting `eventKinds` on the one that wants every event:
+
+```json
+{
+  "sharedObservation": {
+    "sourceId": "project-42",
+    "semantics": "change-feed-v1",
+    "credentialScope": "project-reader",
+    "visibilityScope": "project-members",
+    "eventKinds": ["review"]
+  }
+}
+```
+
+These labels are assertions, **not credentials or access controls**. Use
+different labels for different accounts, visibility or detector behavior.
+Omit an uncertain scope to force separate reads. Omit `sharedObservation`
+entirely for a detector that needs per-watch requests. Opted-in detectors
+always receive the source ID, observation time as activation, and null
+previous success. See the [compatibility and cursor rules](design/watcher.md#opt-in-shared-observations).
+
+Compare `telex-watcher --json attempts ID` for both watches. The same
+`observationId` with distinct attempt IDs identifies one read. A `review`
+can produce two receipts. Other kinds advance the reviews-only cursor
+without sending to it. Inspect `events ID` and `pending ID` separately for
+each watch. Removing one watch does not stop the other's read.
+
 ## macOS detector containment
 
 macOS has no ordinary-user primitive that contains a descendant after it
@@ -55,7 +87,7 @@ assigns to the attempt. A detector that daemonizes, calls `setsid`, or moves
 work to another group is nonconforming, and that work is outside the cleanup
 guarantee.
 
-Each attempt gets a private `watcher_process_guard` process, which must sit
+Each detector process gets a private `watcher_process_guard` process, which must sit
 beside the `telex-watcher` executable. The guard runs in its own session,
 outside the detector group, and is controlled only through inherited private
 handles. It also watches the runtime process itself through a kernel exit
@@ -333,6 +365,11 @@ and schema contract without accessing a registry. `handoff-status` reports
 identity, revision, counts and required profile names, not detector state,
 credentials or message bodies. Unlike ordinary inspection, offline handoff
 status requires exclusive ownership; it never creates or migrates a file.
+
+After the first shared registration, even an updated or removed watch leaves
+retained revisions. Managed preflight refuses a bundle without shared-read
+support before stopping the owner. Choose a compatible build; do not remove
+history or replace the registry to force a downgrade.
 
 The internal handoff stop request is conditional on the exact managed
 installation, registry ID and revision, runtime ID, build and current

@@ -600,6 +600,8 @@ fn managed_upgrade_and_rollback_keep_receipts_pause_and_detector_state() {
         std::fs::write(&file, json!({
             "schemaVersion":2,"id":id,"command":["pwsh","-NoProfile","-NonInteractive","-File",detector],
             "intervalSeconds":1,"timeoutSeconds":20,"target":format!("agent:{id}"),
+            "sharedObservation":{"sourceId":"condition","semantics":"file-v1",
+                "credentialScope":"local","visibilityScope":"same-user"},
             "parameters":{"path":condition}
         }).to_string()).unwrap();
         let reply = f.telex_watcher(&["register", file.to_str().unwrap()]);
@@ -713,6 +715,11 @@ fn managed_upgrade_and_rollback_keep_receipts_pause_and_detector_state() {
         .assert_success("rollback record verifies");
     set_ready(false);
     observed("active", false, 2);
+    let attempts = f.telex_watcher(&["attempts", "active", "--limit", "1"]);
+    assert!(
+        attempts["result"]["value"][0]["observationId"].is_string(),
+        "{attempts}"
+    );
     let events = f.telex_watcher(&["events", "active"]);
     let events = events["result"]["value"].as_array().unwrap();
     assert_eq!(events.len(), 2);
