@@ -13,7 +13,7 @@ use crate::daemon_ipc::{
 use crate::install;
 use crate::output::emit;
 
-const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; inspect the original installation and use `telex watcher recover` with the same record if handoff evidence exists";
+const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; a failed drain can leave a marker. Inspect the original installation and run `telex watcher recover` with the same record before retrying if the marker exists";
 
 pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
     let info = install::version_info(args.root)?;

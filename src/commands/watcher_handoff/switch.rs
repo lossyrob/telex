@@ -49,15 +49,21 @@ fn bound_record(path: &Path, layout: &install::InstallLayout) -> Result<bool> {
         return Ok(false);
     }
     let (record, _) = Installation::record_at(path).map_err(|_| {
-        anyhow::anyhow!("cannot verify the Watcher record; inspect it before switching Telex")
+        anyhow::anyhow!("cannot determine whether this Watcher record belongs to the target root; verify its ownership and contents before switching Telex")
     })?;
     if record.managed.is_none() {
         return Ok(false);
     }
-    Ok(
-        daemon_bootstrap::same_path(&record.install_root, &layout.root)
-            || record.install_root.canonicalize()? == layout.root.canonicalize()?,
-    )
+    if daemon_bootstrap::same_path(&record.install_root, &layout.root) {
+        return Ok(true);
+    }
+    match record.install_root.canonicalize() {
+        Ok(root) => Ok(root == layout.root.canonicalize()?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            Err(e).context("cannot determine whether the Watcher install root aliases the target")
+        }
+    }
 }
 
 fn replacement(installation: &Installation, tag: &str) -> Result<Vec<u8>> {
@@ -348,13 +354,19 @@ impl Switch {
         let observed = state(&current).await?;
         ensure!(
             observed.summary.registry_id == self.pending.registry_id
-                && observed.summary.registry_revision >= self.pending.revision
-                && observed.runtime_id.is_some() == self.pending.runtime_id.is_some(),
+                && observed.summary.registry_revision >= self.pending.revision,
             "Watcher successor did not verify on the original registry"
         );
-        if selected == self.pending.to && observed.runtime_id.is_some() {
+        // An idle installation needs no restart, but another client can
+        // legitimately ensure/register after selector admission is released.
+        // state() has verified that owner's build and installation binding.
+        if let Some(previous) = &self.pending.runtime_id {
+            let owner = observed
+                .runtime_id
+                .as_ref()
+                .context("Watcher did not restart")?;
             ensure!(
-                observed.runtime_id != self.pending.runtime_id,
+                selected != self.pending.to || owner != previous,
                 "old Watcher still owns the registry"
             );
         }

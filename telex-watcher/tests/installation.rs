@@ -714,7 +714,7 @@ fn managed_upgrade_and_rollback_keep_receipts_pause_and_detector_state() {
 }
 
 #[test]
-fn interrupted_record_publication_recovers_to_selected_bundle_without_starting_an_idle_owner() {
+fn interrupted_idle_handoff_recovers_with_or_without_on_demand_start_on_either_side() {
     use telex::platform_fs::{sha256_hex, write_owner_only_file_exact};
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
@@ -764,6 +764,85 @@ fn interrupted_record_publication_recovers_to_selected_bundle_without_starting_a
         "unowned"
     );
     assert_eq!(f.telex_watcher(&["recover"])["ok"], false);
+
+    // A client may start the selected successor after record publication
+    // but before the upgrader observes it and clears the marker.
+    write_owner_only_file_exact(&marker, &serde_json::to_vec(&pending).unwrap()).unwrap();
+    let started = f.telex_watcher(&["ensure"]);
+    assert_eq!(started["result"]["value"]["started"], true, "{started}");
+    let owner = &started["result"]["value"]["owner"];
+    let recovered = f.telex_watcher(&["recover"]);
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(
+        recovered["result"]["value"]["runtimeId"],
+        owner["runtimeId"]
+    );
+    assert_eq!(
+        recovered["result"]["value"]["registryId"],
+        owner["registryId"]
+    );
+    assert!(!marker.exists());
+    fixture.stop();
+
+    // An interrupted rollback still on its original side can likewise be
+    // followed by register, which starts the owner and advances the revision.
+    let rollback_manifest = telex::install::read_manifest(&f.isolation.layout(), "before").unwrap();
+    let original: telex::watcher_installation::Record = serde_json::from_slice(&before).unwrap();
+    let mut pending = json!({
+        "version":1, "from":"after", "to":"before", "before":sha256_hex(&after),
+        "after":sha256_hex(&serde_json::to_vec_pretty(&original).unwrap()),
+        "manifestHash":sha256_hex(&serde_json::to_vec(&rollback_manifest).unwrap()),
+        "registryId":owner["registryId"], "revision":0, "runtimeId":null
+    });
+    write_owner_only_file_exact(&marker, &serde_json::to_vec(&pending).unwrap()).unwrap();
+    let detector = f.isolation.home.join("idle.json");
+    std::fs::write(
+        &detector,
+        r#"{"stdout":"{\"schemaVersion\":2,\"outcome\":\"idle\"}"}"#,
+    )
+    .unwrap();
+    let watch = f.isolation.home.join("on-demand.json");
+    std::fs::write(
+        &watch,
+        json!({"schemaVersion":2,"id":"on-demand","target":"agent:observer",
+        "command":[env!("CARGO_BIN_EXE_fake_detector"),detector],"timeoutSeconds":10})
+        .to_string(),
+    )
+    .unwrap();
+    let registered = f.telex_watcher(&["register", watch.to_str().unwrap()]);
+    assert_eq!(registered["ok"], true, "{registered}");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let live = loop {
+        let current = f.management(&["inspect"]);
+        if current["result"]["value"]["state"] == "healthy" {
+            break current["result"]["value"]["owner"].clone();
+        }
+        assert!(Instant::now() < deadline, "{current}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(live["registryRevision"], 1);
+    pending["revision"] = json!(2);
+    std::fs::write(&marker, serde_json::to_vec(&pending).unwrap()).unwrap();
+    assert_eq!(f.telex_watcher(&["recover"])["ok"], false);
+    assert!(marker.exists());
+    pending["revision"] = json!(0);
+    std::fs::write(&marker, serde_json::to_vec(&pending).unwrap()).unwrap();
+    let recovered = f.telex_watcher(&["recover"]);
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["result"]["value"]["runtimeId"], live["runtimeId"]);
+    assert_eq!(recovered["result"]["value"]["registryRevision"], 1);
+    assert!(!marker.exists());
+    let rollback = fixture.switch(None);
+    rollback.assert_success("rollback after normal on-demand starts during recovery");
+    let report: Value = serde_json::from_str(&rollback.stdout).unwrap();
+    assert_eq!(
+        report["watcher_handoff"]["previousRuntimeId"],
+        live["runtimeId"]
+    );
+    assert_eq!(report["watcher_handoff"]["registryId"], owner["registryId"]);
+    assert_ne!(report["watcher_handoff"]["runtimeId"], live["runtimeId"]);
+    assert_eq!(f.telex_watcher(&["show", "on-demand"])["ok"], true);
+    assert!(!marker.exists());
 }
 
 #[test]

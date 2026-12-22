@@ -424,8 +424,10 @@ Watcher drain and ownership-release wait is capped at 60 seconds. A stale
 target, lost stop reply or busy registry cannot authorize a switch.
 
 Telex selects the candidate, atomically replaces the record's executable
-pins and verifies the successor on the **same registry**. A previously
-stopped installation stays stopped. Check `watcher_handoff.verified` in
+pins and verifies the successor on the **same registry**. A switch does not
+start an initially stopped installation, but another client may start it
+with `ensure` or `register` once selector admission is released. Check
+`watcher_handoff.verified` in
 the JSON result and `telex watcher inspect`. Compare watch IDs, paused
 state, event sequence and receipts; check actual delivery after a trigger.
 Rollback follows the same admission checks. It does not restore a database
@@ -445,7 +447,8 @@ Keep the private `.handoff` file beside the record. It records the two
 versions, fingerprints, original registry identity, revision and prior
 runtime ID, not credentials or detector state. Do not remove the lock or
 marker to force a retry. With the original configuration and launch
-environment, run:
+environment, run the following before retrying, including after a drain
+timeout or refusal that left a marker:
 
 ```text
 telex watcher inspect
@@ -456,7 +459,9 @@ For a non-default installation use `telex watcher --record PATH recover`.
 Recovery follows the existing selector. Before publication it verifies or
 restarts the original owner if needed; after publication it completes the
 verified record update and checks the successor. It never issues another
-stop or switches versions. Only verified recovery clears the marker. If
+stop or switches versions. If another client started a previously idle
+owner, recovery verifies it against the selected record, build, registry
+and revision instead of stopping it. Only verified recovery clears the marker. If
 recovery fails, retain both bundles, the original registry and any SQLite
 journal, WAL and SHM files together. Offline verification may be blocked
 by a concurrent owner or a database needing journal recovery. Resolve those
