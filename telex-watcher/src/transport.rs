@@ -375,8 +375,7 @@ where
             "The request read deadline expired before admission.",
         )),
     };
-    let shutdown_requested =
-        matches!(&request, Ok(frame) if matches!(frame.command, Command::Shutdown));
+    let shutdown_requested = matches!(&request, Ok(frame) if matches!(frame.command, Command::Shutdown | Command::Handoff(_)));
     let mut stopping = false;
     let result = match request {
         Err(error) => Err(error),

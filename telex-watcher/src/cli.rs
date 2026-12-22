@@ -81,6 +81,17 @@ pub enum Action {
     },
     #[command(hide = true)]
     InitializeManaged,
+    /// Show this binary's handoff protocol and storage compatibility.
+    HandoffInfo,
+    /// Check a managed installation without starting or stopping its owner.
+    HandoffStatus {
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    Handoff {
+        target: String,
+    },
     #[command(hide = true)]
     RunManaged {
         record: PathBuf,
@@ -293,6 +304,9 @@ impl Cli {
             Some(Action::Inspect) => "inspect",
             Some(Action::Ensure { .. }) => "ensure",
             Some(Action::InitializeManaged) => "initialize-managed",
+            Some(Action::HandoffInfo) => "handoff-info",
+            Some(Action::HandoffStatus { .. }) => "handoff-status",
+            Some(Action::Handoff { .. }) => "handoff",
             Some(Action::RunManaged { .. }) => "run-managed",
             Some(Action::Register { .. }) => "register",
             Some(Action::List { .. }) => "list",
@@ -337,7 +351,19 @@ impl Cli {
                 })
             }
             Some(Action::Inspect) => Command::Inspect,
-            Some(Action::Ensure { .. } | Action::InitializeManaged | Action::RunManaged { .. }) => {
+            Some(Action::Handoff { target }) => {
+                Command::Handoff(serde_json::from_str(target).map_err(|_| InputError {
+                    code: "invalid-handoff",
+                    message: "handoff requires one exact owner target",
+                })?)
+            }
+            Some(
+                Action::Ensure { .. }
+                | Action::InitializeManaged
+                | Action::RunManaged { .. }
+                | Action::HandoffInfo
+                | Action::HandoffStatus { .. },
+            ) => {
                 return Err(InputError {
                     code: "invalid-command",
                     message: "installation operations cannot be sent to a runtime",

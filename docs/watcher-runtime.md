@@ -324,6 +324,29 @@ ownership without SQLite create permission. A client starts at most one
 child. Its 60-second admission/readiness deadline does not cancel or replace
 an owner. If startup is uncertain, inspect the original installation.
 
+### Upgrade admission
+
+`telex watcher preflight --version TAG` checks an installed candidate against
+the original installation and the required profiles of active, paused and
+undelivered watches. `telex-watcher handoff-info` reports the build's protocol
+and schema contract without accessing a registry. `handoff-status` reports
+identity, revision, counts and required profile names, not detector state,
+credentials or message bodies. Unlike ordinary inspection, offline handoff
+status requires exclusive ownership; it never creates or migrates a file.
+
+The internal handoff stop request is conditional on the exact managed
+installation, registry ID and revision, runtime ID, build and current
+readiness. With attempts in flight it reports `draining` instead of stopping.
+New attempts pause for at most two seconds per request; the normal completion
+path still persists state, receipts and recovery evidence. If the controller
+disappears, scheduling resumes. Only an exact repeat with no in-flight
+attempts can stop the owner. A lost reply is never a confirmed stop.
+
+An existing owner reconciling sender membership gets a short retry window,
+then `owner-reconciling` rather than a new launch. Check `health` before
+retrying. This is distinct from a newly launched child that has not yet
+confirmed readiness.
+
 ### Inspect before starting a process
 
 ```powershell

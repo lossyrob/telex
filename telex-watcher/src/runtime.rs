@@ -49,6 +49,7 @@ pub struct Runtime {
     cancellations: BTreeMap<String, oneshot::Sender<()>>,
     containment_directory: PathBuf,
     reconciled_registry_revision: Option<u64>,
+    quiesce_until: Option<tokio::time::Instant>,
     stopping: bool,
     maintenance_deferred: bool,
     #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
@@ -136,6 +137,7 @@ impl Runtime {
                 cancellations: BTreeMap::new(),
                 containment_directory,
                 reconciled_registry_revision: None,
+                quiesce_until: None,
                 stopping: false,
                 maintenance_deferred: false,
                 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
@@ -357,6 +359,13 @@ impl Runtime {
     }
 
     fn launch_due(&mut self) -> Result<()> {
+        if self
+            .quiesce_until
+            .is_some_and(|until| until > tokio::time::Instant::now())
+        {
+            return Ok(());
+        }
+        self.quiesce_until = None;
         let now = now_ms();
         let watches = lock(&self.registry)?.list()?;
         for watch in watches {
@@ -934,6 +943,38 @@ impl Runtime {
                     .backup(&path)
                     .context("backup-failed")?,
             )),
+            Command::Handoff(target) => {
+                let registry = lock(&self.registry)?;
+                if self.installation.as_ref() != Some(&target.installation)
+                    || self.id != target.runtime_id
+                    || target.build_id != telex::install::BUILD_ID
+                    || registry.responsibility != target.registry_id
+                    || registry.revision()? != target.registry_revision
+                {
+                    return Ok(Response::HandoffRefused);
+                }
+                let watches = registry.list()?;
+                let health = self.current_health(&registry, &watches)?;
+                let owner = crate::inspection::Owner::snapshot(
+                    registry.responsibility.clone(),
+                    self.installation.clone(),
+                    health,
+                    watches,
+                );
+                if owner.state(now_ms()) != "healthy" {
+                    return Ok(Response::HandoffRefused);
+                }
+                if !self.attempts.is_empty() {
+                    // Completions still take the normal durable path. A lost
+                    // controller must not leave scheduling paused indefinitely.
+                    self.quiesce_until = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    return Ok(Response::Draining {
+                        in_flight: self.attempts.len(),
+                    });
+                }
+                self.stopping = true;
+                Ok(Response::Stopping)
+            }
             Command::Shutdown => {
                 self.stopping = true;
                 Ok(Response::Stopping)

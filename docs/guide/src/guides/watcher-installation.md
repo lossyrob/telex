@@ -386,6 +386,24 @@ load a bridge. Preparing fallback is not delivery proof; a completed wait needs
 inspection, processing and explicit re-arm. Keep the modes and their evidence
 distinct. See [Copilot delivery](copilot-push.md).
 
+## Preflight a staged version
+
+For a managed installation, use `telex watcher preflight --version <tag>`
+after staging a complete bundle with `telex upgrade --no-switch`. Use the
+same `--record` as for normal watch management. The check needs the approved
+launch environment but never executes a credential command, starts or stops
+the owner, updates the record, or selects the candidate.
+
+Telex verifies the installed pair, build IDs, handoff and detector protocols,
+registry schema and backend/authentication support. With a running owner it
+requires a healthy matching runtime. With a stopped owner it takes the
+physical file lock, opens the original registry read-only and checks the
+bound identity, tables and pending-operation evidence. A missing or altered
+file, unknown peer or incompatible schema is a refusal, not permission to
+reinitialize. A successful preflight is a snapshot, not a reservation or
+proof that an upgrade has happened. In particular, a staged version can be
+compatible even when operator policy pins the current Watcher.
+
 ## Shutdown, rollback and existing installations
 
 Stop exactly this registry owner with its recorded binary:
