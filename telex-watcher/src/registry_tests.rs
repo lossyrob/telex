@@ -945,6 +945,38 @@ fn macos_whole_file_flock_blocks_sqlite_until_owner_descriptor_closes() {
 }
 
 #[test]
+fn handoff_summary_preserves_pending_evidence_and_refuses_incompatible_storage() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    let staged = fixture.staged(&mut registry, "active", false);
+    registry
+        .register(fixture.registration("paused"), 1000)
+        .unwrap();
+    registry.change("paused", Change::Pause, 1001).unwrap();
+    let binding = ManagedRegistry::new(
+        registry.responsibility.clone(),
+        crate::ownership::physical_identity(&fixture.path()).unwrap(),
+    )
+    .unwrap();
+    drop(registry);
+    let original = std::fs::read(fixture.path()).unwrap();
+    let state = Registry::handoff_summary(&fixture.path(), &binding).unwrap();
+    assert_eq!((state.active, state.paused, state.pending), (1, 1, 1));
+    assert_eq!(std::fs::read(fixture.path()).unwrap(), original);
+    let registry = fixture.open();
+    let op = registry.operation(&staged.operation_id).unwrap().unwrap();
+    assert_eq!(op.envelope_hash, staged.envelope_hash);
+    registry
+        .connection
+        .execute("UPDATE watcher_v2_meta SET version=4", [])
+        .unwrap();
+    drop(registry);
+    let newer = std::fs::read(fixture.path()).unwrap();
+    assert!(Registry::handoff_summary(&fixture.path(), &binding).is_err());
+    assert_eq!(std::fs::read(fixture.path()).unwrap(), newer);
+}
+
+#[test]
 fn physical_registry_lock_rejects_same_path_and_hard_link_without_mutation() {
     let fixture = Fixture::new();
     let mut registry = fixture.open();

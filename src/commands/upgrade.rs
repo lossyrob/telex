@@ -17,6 +17,12 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
     let daemon_metadata = crate::daemon::daemon_version_metadata();
     let out = json!({
         "version": info,
+        "watcherHandoff": {
+            "version": 1,
+            "sqlite": cfg!(feature = "sqlite"),
+            "postgres": cfg!(feature = "postgres"),
+            "entra": cfg!(feature = "entra"),
+        },
         "daemon_metadata": daemon_metadata,
         "copilot": {
             "bridge_protocol": crate::commands::copilot::COPILOT_BRIDGE_PROTOCOL,

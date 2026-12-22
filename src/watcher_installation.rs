@@ -4,7 +4,52 @@
 use crate::{bundle, config, daemon, daemon_bootstrap as bootstrap, platform_fs, profiles};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// A handoff command is valid for one observed owner and registry revision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandoffTarget {
+    pub installation: String,
+    pub registry_id: String,
+    pub runtime_id: String,
+    pub registry_revision: u64,
+    pub build_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandoffCapabilities {
+    pub version: u32,
+    pub build_id: String,
+    pub protocol: u16,
+    pub registration_schema: u32,
+    pub registry_schema: u32,
+    pub sqlite: bool,
+    pub postgres: bool,
+    pub entra: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegistrySummary {
+    pub registry_id: String,
+    pub registry_revision: u64,
+    pub active: usize,
+    pub paused: usize,
+    pub pending: usize,
+    pub in_flight: usize,
+    pub profiles: BTreeSet<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandoffState {
+    pub installation: String,
+    pub runtime_id: Option<String>,
+    pub summary: RegistrySummary,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -36,6 +36,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if matches!(args.action, Some(Action::HandoffInfo)) {
+        return finish(telex_watcher::managed::handoff_info(), args.json);
+    }
+    if let Some(Action::HandoffStatus { record }) = &args.action {
+        return finish(
+            telex_watcher::managed::handoff_status(&args, record.as_deref()).await,
+            args.json,
+        );
+    }
     if let Some(Action::Ensure { record }) = &args.action {
         return finish(
             telex_watcher::managed::ensure(&args, record.as_deref()).await,

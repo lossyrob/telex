@@ -96,6 +96,33 @@ async fn inspection_observes_the_new_revision_without_persisting_a_health_refres
 }
 
 #[tokio::test]
+async fn handoff_does_not_cancel_an_attempt_or_permanently_pause_an_abandoned_owner() {
+    let fixture = Fixture::new();
+    let (mut runtime, _management) = fixture.owner();
+    runtime.installation = Some("fixture".into());
+    runtime.reconciled_registry_revision = Some(0);
+    runtime.clients.reconciliation_needed = false;
+    let target = telex::watcher_installation::HandoffTarget {
+        installation: "fixture".into(),
+        registry_id: lock(&runtime.registry).unwrap().responsibility.clone(),
+        registry_revision: 0,
+        runtime_id: runtime.id.clone(),
+        build_id: telex::install::BUILD_ID.into(),
+    };
+    runtime.attempts.spawn(std::future::pending());
+    tokio::time::pause();
+    let response = runtime.manage(Command::Handoff(target)).await.unwrap();
+    assert!(matches!(response, Response::Draining { in_flight: 1 }));
+    assert!(!runtime.stopping);
+    runtime.launch_due().unwrap();
+    assert!(runtime.quiesce_until.is_some());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    runtime.launch_due().unwrap();
+    assert!(runtime.quiesce_until.is_none());
+    assert_eq!(runtime.attempts.len(), 1);
+}
+
+#[tokio::test]
 async fn shutdown_retains_stderr_captured_by_a_drained_attempt() {
     for failed_process in [false, true] {
         let fixture = Fixture::new();

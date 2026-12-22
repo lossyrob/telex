@@ -95,6 +95,7 @@ pub enum Command {
     Backup {
         path: PathBuf,
     },
+    Handoff(telex::watcher_installation::HandoffTarget),
     Shutdown,
 }
 
@@ -121,6 +122,7 @@ impl Command {
             Self::RemovedEvidence { .. } => "removed-evidence",
             Self::Compact => "compact",
             Self::Backup { .. } => "backup",
+            Self::Handoff(_) => "handoff",
             Self::Shutdown => "shutdown",
         }
     }
@@ -146,6 +148,8 @@ pub enum Response {
     ReceiptEvidence(Vec<ReceiptEvidence>),
     Compaction(CompactionReport),
     Backup(BackupReport),
+    Draining { in_flight: usize },
+    HandoffRefused,
     Stopping,
 }
 

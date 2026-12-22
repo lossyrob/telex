@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use telex::install;
+use telex::watcher_installation::RegistrySummary;
 
 /// Allowlist only: never transport raw registrations, state, or client errors.
 #[derive(Debug, Serialize, Deserialize)]
@@ -18,7 +19,9 @@ pub struct Owner {
     pub(crate) registry_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) installation: Option<String>,
-    runtime_id: String,
+    pub(crate) runtime_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff: Option<RegistrySummary>,
     pub(crate) pid: u32,
     watcher_version: String,
     pub(crate) build_id: String,
@@ -45,9 +48,13 @@ impl Owner {
         health: RuntimeHealth,
         watches: Vec<Watch>,
     ) -> Self {
+        let handoff = installation
+            .as_ref()
+            .map(|_| summary(&registry_id, health.registry_revision, &watches));
         Self {
             registry_id,
             installation,
+            handoff,
             runtime_id: health.runtime_id,
             pid: health.pid,
             watcher_version: env!("CARGO_PKG_VERSION").into(),
@@ -82,6 +89,34 @@ impl Owner {
         } else {
             "healthy"
         }
+    }
+}
+
+pub(crate) fn summary(id: &str, revision: u64, watches: &[Watch]) -> RegistrySummary {
+    RegistrySummary {
+        registry_id: id.into(),
+        registry_revision: revision,
+        active: watches
+            .iter()
+            .filter(|w| w.lifecycle == Lifecycle::Active)
+            .count(),
+        paused: watches
+            .iter()
+            .filter(|w| w.lifecycle == Lifecycle::Paused)
+            .count(),
+        pending: watches
+            .iter()
+            .filter(|w| w.pending_operation_id.is_some())
+            .count(),
+        in_flight: watches
+            .iter()
+            .filter(|w| w.running_attempt_id.is_some())
+            .count(),
+        profiles: watches
+            .iter()
+            .filter(|w| w.lifecycle != Lifecycle::Removed || w.pending_operation_id.is_some())
+            .filter_map(|w| w.registration.as_ref().map(|r| r.backend_profile.clone()))
+            .collect(),
     }
 }
 

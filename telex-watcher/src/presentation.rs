@@ -132,6 +132,9 @@ impl Envelope {
             ),
             Response::Compaction(report) => ("compaction", json!(report)),
             Response::Backup(report) => ("backup", json!(report)),
+            Response::Draining { in_flight } => ("draining", json!({"inFlight":in_flight})),
+            Response::HandoffRefused => return Self::error(command, "handoff-refused",
+                "owner identity, registry revision or readiness changed; inspect again before attempting handoff"),
             Response::Stopping => ("stopping", json!({"stopping":true})),
         };
         Self {

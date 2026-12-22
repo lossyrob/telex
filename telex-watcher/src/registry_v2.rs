@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use telex::application_client::OperationReconciliation;
-use telex::watcher_installation::ManagedRegistry;
+use telex::watcher_installation::{ManagedRegistry, RegistrySummary};
 use uuid::Uuid;
 
 #[path = "backup.rs"]
@@ -19,6 +19,7 @@ pub mod maintenance;
 pub(crate) const MAX_GRANT: u32 = 100;
 pub(crate) const MAX_GRANT_SECONDS: u64 = 86400;
 pub(crate) const MAX_QUERY: u32 = 1000;
+pub(crate) const MANAGED_SCHEMA: u32 = 3;
 
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -115,7 +116,77 @@ pub(crate) struct Registry {
     compaction_cursor: Option<String>,
 }
 
+fn validate_managed(
+    connection: &Connection,
+    ownership: &Ownership,
+    binding: &ManagedRegistry,
+) -> Result<u64> {
+    anyhow::ensure!(
+        crate::ownership::physical_identity(&ownership.path)? == binding.file_identity,
+        "registry file changed"
+    );
+    let (version, id, revision): (u32, String, u64) = connection.query_row(
+        "SELECT version,responsibility,revision FROM watcher_v2_meta WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    anyhow::ensure!(
+        version == MANAGED_SCHEMA && id == binding.registry_id,
+        "managed registry identity or schema mismatch"
+    );
+    for table in [
+        "watches",
+        "revisions",
+        "attempts",
+        "operations",
+        "audits",
+        "operation_evidence",
+        "runtimes",
+        "compaction",
+    ] {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [format!("watcher_v2_{table}")],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "managed registry is incomplete");
+    }
+    Ok(revision)
+}
+
 impl Registry {
+    /// Offline handoff evidence is read only after acquiring the same physical
+    /// lock as startup. Never migrate, initialize or repair while inspecting.
+    pub(crate) fn handoff_summary(
+        path: &Path,
+        binding: &ManagedRegistry,
+    ) -> Result<RegistrySummary> {
+        let ownership = Ownership::acquire_existing(path, &binding.file_identity)?;
+        let connection = Connection::open_with_flags(
+            &ownership.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let revision = validate_managed(&connection, &ownership, binding)?;
+        backup::check_startup(&connection)?;
+        let watches: Vec<Watch> =
+            read_many(&connection, "SELECT data FROM watcher_v2_watches", [])?;
+        for watch in &watches {
+            if let Some(id) = &watch.pending_operation_id {
+                let op = get_operation(&connection, id)?.context("missing pending operation")?;
+                anyhow::ensure!(
+                    op.watch_id == watch.id,
+                    "pending operation belongs to another watch"
+                );
+                crate::staging::verify(&op)?;
+            }
+        }
+        Ok(crate::inspection::summary(
+            &binding.registry_id,
+            revision,
+            &watches,
+        ))
+    }
+
     pub fn open(path: &Path, warning_rows: u64, warning_bytes: u64) -> Result<Self> {
         Self::open_checked(path, warning_rows, warning_bytes, None)
     }
@@ -160,36 +231,7 @@ impl Registry {
         )?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         if let Some(binding) = expected {
-            anyhow::ensure!(
-                crate::ownership::physical_identity(&ownership.path)? == binding.file_identity,
-                "registry file changed"
-            );
-            let (version, id): (u32, String) = connection.query_row(
-                "SELECT version,responsibility FROM watcher_v2_meta WHERE singleton=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            anyhow::ensure!(
-                version == 3 && id == binding.registry_id,
-                "managed registry identity or schema mismatch"
-            );
-            for table in [
-                "watches",
-                "revisions",
-                "attempts",
-                "operations",
-                "audits",
-                "operation_evidence",
-                "runtimes",
-                "compaction",
-            ] {
-                let exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [format!("watcher_v2_{table}")],
-                    |row| row.get(0),
-                )?;
-                anyhow::ensure!(exists, "managed registry is incomplete");
-            }
+            validate_managed(&connection, &ownership, binding)?;
         }
         let has_version: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='watcher_v2_meta')",

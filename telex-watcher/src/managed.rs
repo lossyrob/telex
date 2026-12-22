@@ -19,7 +19,9 @@ use std::process::Command;
 use std::process::{Child as ManagedChild, Stdio};
 use std::time::Duration;
 use telex::platform_fs::{self, FsError};
-use telex::watcher_installation::{Installation, ManagedRegistry};
+use telex::watcher_installation::{
+    HandoffCapabilities, HandoffState, Installation, ManagedRegistry,
+};
 use tokio::time::{sleep, timeout};
 
 fn success(command: &str, value: Value) -> Envelope {
@@ -33,6 +35,93 @@ fn success(command: &str, value: Value) -> Envelope {
         }),
         error: None,
     }
+}
+
+pub fn handoff_info() -> Envelope {
+    success(
+        "handoff-info",
+        json!(HandoffCapabilities {
+            version: 1,
+            build_id: telex::install::BUILD_ID.into(),
+            protocol: crate::transport::PROTOCOL_VERSION,
+            registration_schema: protocol_v2::SCHEMA_VERSION,
+            registry_schema: crate::registry_v2::MANAGED_SCHEMA,
+            sqlite: cfg!(feature = "sqlite"),
+            postgres: cfg!(feature = "postgres"),
+            entra: cfg!(feature = "entra"),
+        }),
+    )
+}
+
+pub async fn handoff_status(args: &Cli, path: Option<&Path>) -> Envelope {
+    let command = "handoff-status";
+    let Ok(installation) = Installation::read(path) else {
+        return Envelope::error(
+            command,
+            "installation-invalid",
+            "verify the original record, selection, and program pins",
+        );
+    };
+    let Some(binding) = &installation.record.managed else {
+        return Envelope::error(
+            command,
+            "externally-managed",
+            "external installations require operator coordination",
+        );
+    };
+    if matches_installation(
+        &installation,
+        args.registry.as_deref(),
+        args.install_root.as_deref(),
+    )
+    .is_err()
+    {
+        return Envelope::error(
+            command,
+            "installation-mismatch",
+            "use the original registry and recorded Watcher",
+        );
+    }
+    let registry = &installation.record.watcher_registry;
+    let (runtime_id, summary) = match probe(registry).await {
+        Ok(Observation::Owner(owner))
+            if compatible(&owner, &installation) && owner.state(now_ms()) == "healthy" =>
+        {
+            let Some(summary) = owner.handoff else {
+                return Envelope::error(
+                    command,
+                    "handoff-unsupported",
+                    "the current owner cannot provide handoff evidence",
+                );
+            };
+            (Some(owner.runtime_id), summary)
+        }
+        Ok(Observation::Unowned) => match Registry::handoff_summary(registry, binding) {
+            Ok(summary) => (None, summary),
+            Err(_) => {
+                return Envelope::error(
+                    command,
+                    "registry-unverified",
+                    "verify registry identity, schema and pending operations",
+                )
+            }
+        },
+        _ => {
+            return Envelope::error(
+                command,
+                "owner-unverified",
+                "owner missing, incompatible or not ready; inspect before handoff",
+            )
+        }
+    };
+    success(
+        command,
+        json!(HandoffState {
+            installation: installation.fingerprint,
+            runtime_id,
+            summary
+        }),
+    )
 }
 
 /// Called by operator bootstrap only. Publish the installation record last.
@@ -257,6 +346,7 @@ async fn ensure_inner(args: &Cli, installation: &Installation) -> Envelope {
     }
     let registry = &installation.record.watcher_registry;
     let mut child: Option<ManagedChild> = None;
+    let mut reconciling_since = None;
     loop {
         match probe(registry).await {
             Ok(Observation::Owner(owner)) => {
@@ -273,14 +363,29 @@ async fn ensure_inner(args: &Cli, installation: &Installation) -> Envelope {
                         json!({"started":started,"owner":owner,"registry":registry}),
                     );
                 }
-                if child.is_none() && !owner.reconciling() {
-                    return refusal(
-                        "owner-not-ready",
-                        "the existing owner is not ready; check health before retrying",
-                    );
+                if child.is_none() {
+                    if !owner.reconciling() {
+                        return refusal(
+                            "owner-not-ready",
+                            "the existing owner is not ready; check health before retrying",
+                        );
+                    }
+                    let since = reconciling_since.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() >= Duration::from_secs(5) {
+                        return refusal(
+                            "owner-reconciling",
+                            "existing owner is reconciling senders; check health and retry shortly",
+                        );
+                    }
                 }
             }
             Ok(Observation::Unowned) if child.is_none() => {
+                if reconciling_since.is_some() {
+                    return refusal(
+                        "owner-changed",
+                        "the observed owner stopped during reconciliation; inspect before retrying",
+                    );
+                }
                 if installation.preflight().is_err() {
                     return refusal(
                         "preflight-failed",

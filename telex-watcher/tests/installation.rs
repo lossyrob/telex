@@ -171,6 +171,38 @@ impl Fixture {
         assert_eq!(reply["ok"], output.code == Some(0), "{output:?}");
         reply
     }
+
+    fn bundle(&self) -> PathBuf {
+        use telex::bundle::{self, BundleManifest, BundleMember};
+        let root = self.isolation.root.join("candidate-bundle");
+        std::fs::create_dir(&root).unwrap();
+        let mut members = Vec::new();
+        for name in bundle::member_names() {
+            let source = if name == telex::install::exe_name() {
+                self.isolation.current_binary()
+            } else {
+                self.watcher.with_file_name(name)
+            };
+            let dest = root.join(name);
+            std::fs::copy(source, &dest).unwrap();
+            members.push(BundleMember {
+                name: name.into(),
+                sha256: bundle::file_sha256(&dest).unwrap(),
+                build_id: telex::install::BUILD_ID.into(),
+            });
+        }
+        let manifest = BundleManifest {
+            schema_version: 1,
+            build_id: telex::install::BUILD_ID.into(),
+            members,
+        };
+        std::fs::write(
+            root.join(bundle::MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        root
+    }
 }
 
 #[test]
@@ -512,6 +544,85 @@ fn telex_registers_two_routes_and_retries_without_duplicate_delivery() {
         bodies.sort();
         assert_eq!(bodies, expected);
     }
+}
+
+#[test]
+fn preflight_checks_installed_pair_and_only_the_exact_owner_can_quiesce() {
+    let fixture = ManagedFixture::new();
+    let f = &fixture.0;
+    let original = f.isolation.current_binary();
+    let mut command = f.process(&original);
+    command.arg("upgrade").arg("--from").arg(f.bundle()).args([
+        "--version",
+        "candidate",
+        "--no-switch",
+    ]);
+    run_with_timeout(command, Duration::from_secs(120))
+        .assert_success("stage complete local bundle");
+    let preflight = || f.telex_watcher(&["preflight", "--version", "candidate"]);
+    let before = std::fs::read(&f.registry).unwrap();
+    let offline = preflight();
+    assert_eq!(offline["ok"], true, "{offline}");
+    assert!(offline["result"]["value"]["state"]["runtimeId"].is_null());
+    assert_eq!(std::fs::read(&f.registry).unwrap(), before);
+    assert_eq!(f.isolation.current_binary(), original);
+    let ensure = f.telex_watcher(&["ensure"]);
+    assert_eq!(ensure["ok"], true, "{ensure}");
+    let owner = &ensure["result"]["value"]["owner"];
+    let active = preflight();
+    assert_eq!(active["ok"], true, "{active}");
+    assert_eq!(
+        active["result"]["value"]["state"]["runtimeId"],
+        owner["runtimeId"]
+    );
+    let target = json!({
+        "installation":owner["installation"],"runtimeId":owner["runtimeId"],
+        "registryId":owner["registryId"],"registryRevision":owner["registryRevision"],
+        "buildId":owner["buildId"]
+    });
+    for field in [
+        "installation",
+        "runtimeId",
+        "registryId",
+        "registryRevision",
+        "buildId",
+    ] {
+        let mut wrong = target.clone();
+        wrong[field] = if field == "registryRevision" {
+            json!(42)
+        } else {
+            json!("other")
+        };
+        let refused = f.management(&["handoff", &wrong.to_string()]);
+        assert_eq!(refused["error"]["code"], "handoff-refused", "{refused}");
+    }
+    let candidate = f
+        .isolation
+        .layout()
+        .versions_dir
+        .join("candidate")
+        .join(telex::bundle::WATCHER_DIRECTORY)
+        .join(telex::bundle::watcher_name());
+    std::fs::write(&candidate, b"damaged candidate").unwrap();
+    assert_eq!(preflight()["error"]["code"], "handoff-incompatible");
+    assert_eq!(f.isolation.current_binary(), original);
+    assert_eq!(
+        f.management(&["status"])["result"]["value"]["runtimeId"],
+        owner["runtimeId"]
+    );
+    let stopped = f.management(&["handoff", &target.to_string()]);
+    assert_eq!(stopped["result"]["type"], "stopping", "{stopped}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while f.management(&["inspect"])["result"]["value"]["state"] != "unowned" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let summary = f.management(&["handoff-status"]);
+    assert_eq!(
+        summary["result"]["value"]["summary"]["registryId"],
+        owner["registryId"]
+    );
+    assert!(summary["result"]["value"]["runtimeId"].is_null());
 }
 
 #[test]

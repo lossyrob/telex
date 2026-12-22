@@ -22,6 +22,11 @@ pub struct WatcherArgs {
 enum Action {
     /// Compare the selected and running builds without starting an owner.
     Inspect,
+    /// Check a complete installed successor without switching or stopping the owner.
+    Preflight {
+        #[arg(long)]
+        version: String,
+    },
     /// Reuse a ready managed owner or start it if authorized.
     Ensure,
     /// Register a watch. Managed installations start on demand and accept exact retries.
@@ -74,6 +79,7 @@ impl Action {
     fn verb(&self) -> &'static str {
         match self {
             Self::Inspect => "inspect",
+            Self::Preflight { .. } => "preflight",
             Self::Ensure => "ensure",
             Self::Register { .. } => "register",
             Self::List { .. } => "list",
@@ -93,7 +99,7 @@ impl Action {
     fn forward(&self, command: &mut Command, installation: &Installation) {
         command.arg(self.verb());
         match self {
-            Self::Inspect => {}
+            Self::Inspect | Self::Preflight { .. } => {}
             Self::Ensure => {
                 command.arg("--record").arg(&installation.path);
             }
@@ -178,6 +184,32 @@ pub async fn run(ctx: &Ctx, args: WatcherArgs) -> Result<i32> {
         return fail("installation-invalid", "verify the installation record, build selection and program pins; do not substitute another registry");
     };
     let record = &installation.record;
+    if let Action::Preflight { version } = &args.action {
+        if record.managed.is_none() {
+            return fail(
+                "externally-managed",
+                "external installations require operator coordination",
+            );
+        }
+        let plan = match super::watcher_handoff::preflight(&installation, version).await {
+            Ok(plan) => plan,
+            Err(error) => return fail("handoff-incompatible", &error.to_string()),
+        };
+        output::emit(
+            ctx.fmt,
+            &json!({
+                "schemaVersion":1,"command":"preflight","ok":true,
+                "result":{"type":"preflight","value":plan}
+            }),
+            || {
+                println!(
+                    "compatible candidate {} for registry {} revision {}; no changes made",
+                    version, plan.state.summary.registry_id, plan.state.summary.registry_revision
+                )
+            },
+        );
+        return Ok(0);
+    }
     let mut command = Command::new(&record.watcher_executable);
     command
         .arg("--registry")
