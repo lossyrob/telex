@@ -347,9 +347,14 @@ then `owner-reconciling` rather than a new launch. Check `health` before
 retrying. This is distinct from a newly launched child that has not yet
 confirmed readiness.
 
-An unpinned managed bundle follows compatible Telex selector changes. Telex
-rechecks the exact target and original registry under selector admission
-and releases that admission before starting a successor. A single private
+An unpinned managed bundle follows compatible Telex selector changes.
+Watcher preflight and stop hold the per-record writer and **shared** selector
+admission: the sender's Application Client also needs shared admission for
+reconciliation and detach. An owner with temporary sender diagnostics gets
+one 35-second window to report healthy under the same identity.
+Telex reacquires exclusive admission and rechecks the predecessor selection
+token, target file and manifest, record, and stopped registry before daemon
+drain and selector publication. It releases that admission before starting a successor. A single private
 handoff marker permits [explicit recovery](guide/src/guides/watcher-installation.md#interrupted-switch)
 without a database copy. An unconfirmed stop aborts the switch. Do not
 retry a stop by PID or bypass a schema refusal.

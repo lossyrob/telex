@@ -36,6 +36,19 @@ pub struct Owner {
 }
 
 impl Owner {
+    pub(crate) fn waiting_for_senders(&self) -> bool {
+        self.state(chrono::Utc::now().timestamp_millis()) == "degraded"
+            && !self.diagnostics.is_empty()
+            && self.diagnostics.iter().all(|diagnostic| {
+                matches!(
+                    diagnostic,
+                    RuntimeDiagnostic::SenderUnready
+                        | RuntimeDiagnostic::PartialMembership
+                        | RuntimeDiagnostic::MembershipReconciliationPending
+                )
+            })
+    }
+
     pub(crate) fn reconciling(&self) -> bool {
         self.diagnostics
             .contains(&RuntimeDiagnostic::MembershipReconciliationPending)

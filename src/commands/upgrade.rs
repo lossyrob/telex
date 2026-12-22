@@ -263,7 +263,7 @@ async fn perform_upgrade(
     // Serialize candidate installation as well as selector publication. A
     // same-tag install can overwrite the currently selected target, so taking
     // admission only around drain/switch would leave active readers exposed.
-    let selector_admission =
+    let mut selector_admission =
         crate::daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
             .await
             .map_err(|error| {
@@ -358,17 +358,15 @@ async fn perform_upgrade(
             )),
         };
     }
-    let watcher = if args.no_switch {
+    let reservation = if args.no_switch {
         None
     } else {
-        match Switch::plan(
+        match Switch::reserve(
             layout,
             &plan.tag,
             args.watcher_record.as_deref(),
             args.skip_drain,
-        )
-        .await
-        {
+        ) {
             Ok(watcher) => watcher,
             Err(error) => {
                 install::remove_rejected_candidate(layout, &plan.tag).context(
@@ -378,21 +376,33 @@ async fn perform_upgrade(
             }
         }
     };
+    let watcher = if let Some(reservation) = reservation {
+        let (exclusive, switch) = reservation
+            .quiesce(
+                layout,
+                selector_admission,
+                selected_predecessor.as_ref(),
+                args.drain_timeout_ms,
+            )
+            .await
+            .context(HANDOFF_RECOVERY)?;
+        selector_admission = exclusive;
+        Some(switch)
+    } else {
+        None
+    };
     let installed_binary = PathBuf::from(&installed.binary);
     if installed.watcher.is_some() && watcher.is_none() {
         installed.warnings.push(
             "Watcher files installed only; any installation record remains pinned and requires explicit cutover after a Telex selector change. No Watcher runtime was changed.".into(),
         );
     }
-    installed
-        .warnings
-        .extend(install::refresh_launcher(layout, &installed_binary)?);
-    if let Some(watcher) = &watcher {
-        watcher
-            .stop(args.drain_timeout_ms)
-            .await
-            .context(HANDOFF_RECOVERY)?;
-    }
+    let launcher = install::refresh_launcher(layout, &installed_binary);
+    installed.warnings.extend(if watcher.is_some() {
+        launcher.context(HANDOFF_RECOVERY)?
+    } else {
+        launcher?
+    });
     let drain = if args.no_switch || args.skip_drain {
         json!({"skipped": true})
     } else {
@@ -568,7 +578,7 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     let canonical_root = crate::daemon_bootstrap::validate_install_root_for_switch(&layout.root)
         .map_err(|error| anyhow!("validate install root before rollback: {error}"))?;
     let layout = install::layout_for_root(canonical_root);
-    let selector_admission =
+    let mut selector_admission =
         crate::daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
             .await
             .map_err(|error| {
@@ -590,19 +600,27 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     install::validate_manifest_for_current(&manifest)?;
     crate::daemon_bootstrap::validate_installed_target_for_switch(&layout, &target)
         .map_err(|error| anyhow!("rollback target is not safe for installed-current: {error}"))?;
-    let watcher = Switch::plan(
+    let reservation = Switch::reserve(
         &layout,
         &target,
         args.watcher_record.as_deref(),
         args.skip_drain,
-    )
-    .await?;
-    if let Some(watcher) = &watcher {
-        watcher
-            .stop(args.drain_timeout_ms)
+    )?;
+    let watcher = if let Some(reservation) = reservation {
+        let (exclusive, switch) = reservation
+            .quiesce(
+                &layout,
+                selector_admission,
+                selected_predecessor.as_ref(),
+                args.drain_timeout_ms,
+            )
             .await
             .context(HANDOFF_RECOVERY)?;
-    }
+        selector_admission = exclusive;
+        Some(switch)
+    } else {
+        None
+    };
     let drain = if args.skip_drain {
         json!({"skipped": true})
     } else {

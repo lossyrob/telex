@@ -83,37 +83,56 @@ pub async fn handoff_status(args: &Cli, path: Option<&Path>) -> Envelope {
         );
     }
     let registry = &installation.record.watcher_registry;
-    let (runtime_id, summary) = match probe(registry).await {
-        Ok(Observation::Owner(owner))
-            if compatible(&owner, &installation) && owner.state(now_ms()) == "healthy" =>
-        {
-            let Some(summary) = owner.handoff else {
+    let (runtime_id, summary) =
+        match probe(registry).await {
+            Ok(Observation::Owner(mut owner)) if compatible(&owner, &installation) => {
+                // A long candidate install can span the owner's 30s membership
+                // check. Give this exact owner one reconciliation under shared
+                // admission. Never turn a failed follow-up into an offline probe.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+                while owner.waiting_for_senders() && tokio::time::Instant::now() < deadline {
+                    sleep(Duration::from_millis(500)).await;
+                    let Ok(Ok(Observation::Owner(next))) =
+                        tokio::time::timeout_at(deadline, probe(registry)).await
+                    else {
+                        break;
+                    };
+                    if next.runtime_id != owner.runtime_id || !compatible(&next, &installation) {
+                        break;
+                    }
+                    owner = next;
+                }
+                if owner.state(now_ms()) != "healthy" {
+                    return Envelope::error(command, "owner-unverified",
+                    "the original owner did not regain readiness; inspect health before handoff");
+                }
+                let Some(summary) = owner.handoff else {
+                    return Envelope::error(
+                        command,
+                        "handoff-unsupported",
+                        "the current owner cannot provide handoff evidence",
+                    );
+                };
+                (Some(owner.runtime_id), summary)
+            }
+            Ok(Observation::Unowned) => match Registry::handoff_summary(registry, binding) {
+                Ok(summary) => (None, summary),
+                Err(_) => {
+                    return Envelope::error(
+                        command,
+                        "registry-unverified",
+                        "verify registry identity, schema and pending operations",
+                    )
+                }
+            },
+            _ => {
                 return Envelope::error(
                     command,
-                    "handoff-unsupported",
-                    "the current owner cannot provide handoff evidence",
-                );
-            };
-            (Some(owner.runtime_id), summary)
-        }
-        Ok(Observation::Unowned) => match Registry::handoff_summary(registry, binding) {
-            Ok(summary) => (None, summary),
-            Err(_) => {
-                return Envelope::error(
-                    command,
-                    "registry-unverified",
-                    "verify registry identity, schema and pending operations",
+                    "owner-unverified",
+                    "owner missing, incompatible or not ready; inspect before handoff",
                 )
             }
-        },
-        _ => {
-            return Envelope::error(
-                command,
-                "owner-unverified",
-                "owner missing, incompatible or not ready; inspect before handoff",
-            )
-        }
-    };
+        };
     success(
         command,
         json!(HandoffState {

@@ -416,9 +416,17 @@ already installed complete version. **For an explicit installation, pass
 the default record; it cannot discover unrelated explicit records. Use
 separate install roots for independent managed installations.
 
-Telex verifies the candidate and the exact owner and registry revision,
-lets in-flight attempts finish, then briefly stops the old owner and drains
-the daemon. New attempts pause for two seconds per drain request. The stop
+Telex stages the candidate under exclusive selector admission. Watcher
+preflight and graceful stop use shared admission so the owner can reconcile
+senders, finish in-flight sends and detach. A verified owner with temporary
+sender diagnostics has up to 35 seconds to regain readiness. An unhealthy
+owner is never accepted. Telex then reacquires exclusive admission and
+rechecks the original selection, candidate, stopped registry and revision
+before daemon drain and publication. If preflight leaves a complete version
+staged, correct the reported condition and use `rollback --version TAG` to
+select it rather than installing over it.
+
+New attempts pause for two seconds per drain request. The stop
 request loop uses `--drain-timeout-ms` (default 10 seconds); the entire
 Watcher drain and ownership-release wait is capped at 60 seconds. A stale
 target, lost stop reply or busy registry cannot authorize a switch.

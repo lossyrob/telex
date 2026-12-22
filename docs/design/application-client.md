@@ -569,8 +569,13 @@ Lock behavior MUST distinguish:
   captured non-secret selection token against a fresh installed-current
   resolution and its own process image, and holds that lease through
   endpoint, capability, and readiness publication before releasing.
-- **Upgrade and rollback exclusive.** Upgrade and rollback hold the
-  exclusive lease across candidate validation, matching-daemon drain,
+- **Upgrade and rollback exclusive.** Candidate installation is exclusive.
+  A managed Watcher handoff may use a separate shared phase before final
+  validation so its Application Client can reconcile, finish sends and
+  detach. This phase holds the installation's switch lock and cannot mutate
+  the selector. Reacquisition must verify the same predecessor selection
+  token, candidate identity and manifest, and stopped registry. Upgrade and
+  rollback hold the exclusive lease across final candidate validation, matching-daemon drain,
   predecessor exit, atomic `previous`/`current` switch, and selector
   publication. The drain operates inside that exclusive context and
   MUST NOT reacquire the shared lease.

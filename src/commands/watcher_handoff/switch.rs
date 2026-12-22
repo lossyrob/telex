@@ -32,6 +32,83 @@ pub(in crate::commands) struct Switch {
     _guard: platform_fs::OwnerPrivateAdvisoryLock,
 }
 
+pub(in crate::commands) struct Reservation {
+    installation: Installation,
+    from: String,
+    to: String,
+    guard: platform_fs::OwnerPrivateAdvisoryLock,
+}
+
+impl Reservation {
+    /// Sender reconciliation, completion of in-flight sends and detach all
+    /// need shared InstalledCurrent admission. Do not hold their writer lock
+    /// while waiting for those operations. The per-record writer stays held.
+    pub(in crate::commands) async fn quiesce(
+        self,
+        layout: &install::InstallLayout,
+        exclusive: daemon_bootstrap::SelectorAdmission,
+        predecessor: Option<&daemon_bootstrap::SelectionToken>,
+        timeout_ms: u64,
+    ) -> Result<(daemon_bootstrap::SelectorAdmission, Switch)> {
+        let predecessor = predecessor.context("managed handoff needs a selected predecessor")?;
+        let manifest = install::read_manifest(layout, &self.to)?;
+        let expected_hash = platform_fs::sha256_hex(&serde_json::to_vec(&manifest)?);
+        let target = layout.versions_dir.join(&self.to).join(install::exe_name());
+        let identity = daemon_bootstrap::file_identity(&target)
+            .map_err(|_| anyhow::anyhow!("cannot bind candidate executable"))?;
+        let verify = || -> Result<()> {
+            let selected = daemon_bootstrap::resolve_installed_current(&layout.root)
+                .map_err(|_| anyhow::anyhow!("cannot revalidate selected predecessor"))?;
+            let current = daemon_bootstrap::file_identity(&target)
+                .map_err(|_| anyhow::anyhow!("cannot revalidate candidate executable"))?;
+            ensure!(
+                &selected == predecessor && current == identity,
+                "selector or candidate changed across Watcher admission"
+            );
+            Ok(())
+        };
+        drop(exclusive);
+        let shared = daemon_bootstrap::SelectorAdmission::shared_async(layout.root.clone())
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot acquire shared Watcher preflight admission"))?;
+        verify()?;
+        let plan = preflight(&self.installation, &self.to).await?;
+        ensure!(
+            expected_hash == plan.manifest_hash,
+            "candidate changed before Watcher preflight"
+        );
+        let candidate = replacement(&self.installation, &self.to)?;
+        let pending = Pending {
+            version: 1,
+            from: self.from,
+            to: self.to,
+            before: self.installation.fingerprint.clone(),
+            after: platform_fs::sha256_hex(&candidate),
+            manifest_hash: plan.manifest_hash,
+            registry_id: plan.state.summary.registry_id,
+            revision: plan.state.summary.registry_revision,
+            runtime_id: plan.state.runtime_id,
+        };
+        let switch = Switch {
+            installation: self.installation,
+            pending,
+            _guard: self.guard,
+        };
+        switch.stop(timeout_ms).await?;
+        drop(shared);
+        let exclusive = daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot reacquire selector writer after Watcher stop"))?;
+        verify()?;
+        daemon_bootstrap::validate_installed_target_for_switch(layout, &switch.pending.to)
+            .map_err(|_| anyhow::anyhow!("candidate failed exclusive switch admission"))?;
+        switch
+            .confirm_selection_target(layout, &switch.pending.to)
+            .await?;
+        Ok((exclusive, switch))
+    }
+}
+
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -107,12 +184,12 @@ impl Switch {
 
     /// Caller holds exclusive selector admission. An explicit record cannot
     /// silently strand a different default managed registry on the same root.
-    pub(in crate::commands) async fn plan(
+    pub(in crate::commands) fn reserve(
         layout: &install::InstallLayout,
         tag: &str,
         explicit: Option<&Path>,
         skip_drain: bool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Reservation>> {
         Self::check_pending(layout, explicit)?;
         let path = Installation::path(explicit)?;
         let default = Installation::path(None)?;
@@ -141,23 +218,11 @@ impl Switch {
         let guard =
             platform_fs::try_acquire_owner_private_advisory_lock(&sibling(&path, ".switch.lock"))
                 .context("another Watcher switch is in progress or its lock is unavailable")?;
-        let plan = preflight(&installation, tag).await?;
-        let candidate = replacement(&installation, tag)?;
-        let pending = Pending {
-            version: 1,
+        Ok(Some(Reservation {
+            installation,
             from,
             to: tag.into(),
-            before: installation.fingerprint.clone(),
-            after: platform_fs::sha256_hex(&candidate),
-            manifest_hash: plan.manifest_hash,
-            registry_id: plan.state.summary.registry_id,
-            revision: plan.state.summary.registry_revision,
-            runtime_id: plan.state.runtime_id,
-        };
-        Ok(Some(Self {
-            installation,
-            pending,
-            _guard: guard,
+            guard,
         }))
     }
 
@@ -207,7 +272,7 @@ impl Switch {
         Ok(())
     }
 
-    pub(in crate::commands) async fn stop(&self, timeout_ms: u64) -> Result<()> {
+    async fn stop(&self, timeout_ms: u64) -> Result<()> {
         let observed = state(&self.installation).await?;
         self.check_revision(&observed)?;
         ensure!(

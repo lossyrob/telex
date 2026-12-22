@@ -623,8 +623,39 @@ fn managed_upgrade_and_rollback_keep_receipts_pause_and_detector_state() {
         }
     };
     observed("paused", true, 1);
-    assert_eq!(f.management(&["pause", "paused"])["ok"], true);
     observed("active", true, 1);
+    // Force the sender reconciliation triggered by pause to overlap a
+    // selector writer, without relying on a particular host's hashing speed.
+    let writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.isolation.install_root.join(".telex-selector.lock"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while fs2::FileExt::try_lock_exclusive(&writer).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "could not acquire fixture selector writer"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(f.management(&["pause", "paused"])["ok"], true);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let health = f.management(&["status"]);
+        if health["result"]["value"]["diagnostics"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "sender-unready"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sender reconciliation did not overlap writer: {health}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(writer);
     let initial = f.management(&["inspect"])["result"]["value"]["owner"].clone();
     let receipt = f.management(&["events", "active"])["result"]["value"][0]["receipt"].clone();
     assert!(receipt.is_object());
