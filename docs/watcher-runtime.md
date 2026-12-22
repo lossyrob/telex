@@ -5,8 +5,13 @@ fixed Telex route. The detector owns provider policy and an opaque cursor.
 Watcher owns scheduling, execution bounds, identities, and the transaction
 between that cursor and durable Telex acceptance.
 
+For an [operator-authorized managed installation](guide/src/guides/watcher-installation.md#reuse-or-start-a-managed-owner),
+run `telex-watcher ensure` from the recorded build. Use `ensure --record PATH`
+for an explicit installation. The command reuses a healthy matching process
+or starts one if authorized. Do not start a private copy per agent.
+
 The Rust crate exposes `Runtime`, `RuntimeConfig`, and
-`management::LocalManagement`. Start the ordinary per-user runtime process:
+`management::LocalManagement`. To start an externally managed per-user runtime:
 
 ```text
 telex-watcher --registry <absolute-registry-path> --install-root <trusted-install-root> run
@@ -177,6 +182,10 @@ lock as described below. Explicit `restore` is the sole offline maintenance
 exception described below. Ordinary commands return `runtime-not-running` for
 a missing registry, absent listener, or stale endpoint. This can also mean a
 connection deadline expired; it does not authorize starting a replacement.
+If an already-connected peer disappears during verification, the transport
+reports `io`, not a missing listener. A lock conflict while probing an existing
+registry is not an authorization failure, even on macOS where the lock call
+can return `EACCES`.
 Shutdown removes or invalidates the endpoint before
 releasing the registry lock. Hosts embedding the library must retain the opaque
 `Runtime::retain_registry_ownership()` guard until endpoint teardown completes.
@@ -254,12 +263,15 @@ state changed.
 
 ## Commands and output
 
-All commands accept `--registry PATH` or `TELEX_WATCHER_REGISTRY` and `--json`.
+Commands accept `--registry PATH` or `TELEX_WATCHER_REGISTRY` and `--json`.
+`ensure` takes its registry and install root from the record and rejects
+conflicting overrides.
 Human output and JSON use the same safe typed projection. Management commands
 require a running owner; `run` (or no command) starts that owner.
 
 | Command | Purpose |
 | --- | --- |
+| `ensure [--record PATH]` | Reuse or start the authorized managed owner. On success `result.value` contains `started`, `registry` and the ready `owner` snapshot. |
 | `inspect [--install-root ROOT]` | Check owner identity, readiness and active watch IDs without refreshing persisted health. Optionally compare the selected bundle. |
 | `register FILE` | Validate one v2 registration and capture the current absolute directory when omitted. |
 | `list [FILTERS]`, `show ID [FILTERS]` | Inspect effective policy, revision, lifecycle, sequence high-water marks, pending identity, recurrence, and attempt summary. |
@@ -279,6 +291,25 @@ require a running owner; `run` (or no command) starts that owner.
 | `backup FILE` | Publish an owner-only, marked, consistent snapshot at a new absolute path. |
 | `restore FILE` | Offline only: preserve the original, restore in place, fence each non-terminal watch. |
 | `shutdown` (alias `stop`) | Gracefully stop the owner and detach its known senders. |
+
+### Managed admission
+
+Only an explicit `create -Managed` at operator bootstrap prepares a v2
+installation. Clients hold shared Telex selector admission and serialize on
+an owner-private `startup.lock` beside the record. The lock file stays in
+place; never delete a lock to recover a failed client. Each client verifies
+the installation again under admission before inspecting the owner. An
+existing owner must match the installation fingerprint, executable, build,
+registry ID, fresh heartbeat and reconciled revision. External processes
+are never adopted or shut down.
+
+Only `unowned` permits launch. The child receives the recorded environment
+names plus OS launch variables, not the full invoking session environment.
+It verifies the record again, retries a transient inspection lock for up to
+500 ms, then checks file and registry identity and schema under exclusive
+ownership without SQLite create permission. A client starts at most one
+child. Its 60-second admission/readiness deadline does not cancel or replace
+an owner. If startup is uncertain, inspect the original installation.
 
 ### Inspect before starting a process
 

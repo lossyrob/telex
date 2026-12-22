@@ -13,6 +13,7 @@ param(
     [string]$InstallRoot,
     [string]$BackendProfile,
     [string]$Sender,
+    [switch]$Managed,
     [ValidateRange(1, 86400)][int]$PollIntervalSeconds = 30,
     [string[]]$EnvironmentNames = @('TELEX_HOME')
 )
@@ -20,6 +21,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not ($IsWindows -or $IsLinux -or $IsMacOS)) { throw 'Watcher bootstrap supports Windows, Linux and macOS only.' }
+if ($Managed -and $Action -ne 'create') { throw '-Managed is an operator opt-in for new installations only.' }
 
 function Assert-Absolute([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path) -or -not [IO.Path]::IsPathFullyQualified($Path)) {
@@ -180,21 +182,38 @@ function Get-ProcessGuardHash([string]$Watcher) {
     (Get-FileHash -LiteralPath $guard -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Assert-ManagedBinding($Record) {
+    $binding = $Record.managed
+    if ($binding -isnot [System.Collections.IDictionary] -or $binding.Keys.Count -ne 4 -or
+        @($binding.Keys | Where-Object { $_ -cnotin @('registryId','fileIdentity','configPath','runDir') }).Count -ne 0 -or
+        $binding.registryId -isnot [string] -or $binding.registryId -cnotmatch '^watcher:[a-f0-9-]+$' -or
+        $binding.fileIdentity -isnot [string] -or $binding.fileIdentity -cnotmatch '^(windows|unix):[0-9]+:[0-9a-f]+$') {
+        throw 'Invalid managed registry binding.'
+    }
+    $null = Assert-Absolute $binding.configPath
+    $null = Assert-Absolute $binding.runDir
+    Assert-Private $Record.watcherRegistry
+}
+
 function Assert-Record($Record, [switch]$Installed) {
     $keys = @('schemaVersion', 'configRoot', 'telexExecutable', 'watcherExecutable',
         'watcherRegistry', 'installRoot', 'backendProfile', 'sender', 'pollIntervalSeconds',
         'environmentNames', 'telexBuildId', 'watcherSha256', 'verificationToolSha256', 'processGuardSha256')
+    if ($Record -is [System.Collections.IDictionary] -and $Record.Contains('schemaVersion') -and $Record.schemaVersion -eq 2) {
+        $keys += 'managed'
+    }
     if ($Record -isnot [System.Collections.IDictionary] -or
         @($Record.Keys).Count -ne $keys.Count -or
         @($Record.Keys | Where-Object { $_ -cnotin $keys }).Count -ne 0 -or
         ($Record.schemaVersion -isnot [int] -and $Record.schemaVersion -isnot [long]) -or
-        $Record.schemaVersion -ne 1) {
+        $Record.schemaVersion -notin @(1, 2)) {
         throw 'Invalid or unsupported installation record; use the Watcher bootstrap guide.'
     }
     foreach ($key in @('configRoot', 'telexExecutable', 'watcherExecutable', 'watcherRegistry', 'installRoot')) {
         if ($Record[$key] -isnot [string]) { throw "Record path must be a string: $key" }
         $null = Assert-Absolute $Record[$key]
     }
+    if ($Record.schemaVersion -eq 2) { Assert-ManagedBinding $Record }
     if ($Record.configRoot -ne $configRoot) { throw 'Record configRoot does not match the current TELEX_HOME/home.' }
     if ($Record.verificationToolSha256 -isnot [string] -or $Record.verificationToolSha256 -cnotmatch '^[0-9a-f]{64}$') {
         throw 'Invalid verification tool hash in installation record.'
@@ -340,6 +359,16 @@ if ($Action -ne 'create') {
     Assert-Record $record
     Assert-LaunchEnvironment $record
     New-PrivateDirectory $directory
+    if ($Managed) {
+        New-PrivateDirectory (Split-Path -Parent $WatcherRegistry)
+        $prepared = Read-JsonCommand $WatcherExecutable @('--registry', $WatcherRegistry, '--json', 'initialize-managed')
+        if (-not $prepared.ok -or $prepared.result.type -cne 'initialize-managed') {
+            throw 'Managed registry initialization failed; preserve any existing files.'
+        }
+        $record.schemaVersion = 2
+        $record.managed = $prepared.result.value
+        Assert-ManagedBinding $record
+    }
     Write-PrivateFileExclusive $verificationTool $toolBytes
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Depth 4))
     Write-PrivateFileExclusive $RecordPath $bytes

@@ -4,7 +4,8 @@ Watcher is a separate per-user process. Telex release bundles install it on
 Windows x64/ARM64, Linux x64 and macOS Apple Silicon/Intel; Unix bundles include
 the matching adjacent process guard. Native SQLite/PostgreSQL runtime coverage is not a clean-host field-soak
 or universal App acceptance claim. This procedure
-creates a discoverable installation record, then starts the ordinary runtime.
+creates a discoverable installation record. For a new installation the operator
+can authorize shared startup once; otherwise the operator runs the process.
 It requires **PowerShell 7.4 or newer**. It does not install a service or restart
 supervisor.
 
@@ -23,8 +24,9 @@ path supplied by the operator. Its trust basis is the same private Telex config
 root that already holds profile configuration and credential commands.
 `verify` checks authority, tool hash, paths, selected Telex build, Watcher hash,
 backend and authentication features without requiring credential-variable values.
-`preflight` additionally checks the launch environment. No action starts
-the runtime, connects to the backend, changes a profile or upgrades a binary.
+`preflight` additionally checks the launch environment. Only `create -Managed`
+initializes a new registry. No tool action starts the runtime, connects to
+the backend, changes a profile or upgrades a binary.
 The tool prints the record path on stderr and the JSON record on stdout.
 
 ## Prepare binaries and the backend
@@ -129,13 +131,32 @@ reported failure explicitly; bootstrap will not overwrite that copy on retry.
 There is no `--force` path. If preparation fails, repair its reported condition;
 do not start the runtime or quietly substitute paths.
 
-### Record schema v1
+### Opt in to shared startup for a new installation
+
+For a **new** installation, add `-Managed` to the `-Action create` command
+above. This is an operator decision, not something an agent should infer from
+an idle endpoint. Use a build with `telex-watcher ensure --help` and a new
+registry in a private local directory. The registry directory may be new if
+its parent exists. Existing records and registries are never adopted.
+
+Managed bootstrap initializes the empty registry **before** publishing a
+schema v2 record. It adds `managed.registryId`, `managed.fileIdentity`,
+`managed.configPath` and `managed.runDir` to the fields below. These bind
+startup to this database, physical file, profile configuration path and daemon
+rendezvous. A failure can leave a new registry or companion without a record.
+Preserve those files and investigate; do not retry by deleting or replacing
+the registry. The grant covers startup, not automatic upgrades or supervision.
+
+Without `-Managed`, `create` produces the existing schema v1 record, leaves
+the registry untouched and grants **no** startup authority.
+
+### Installation record fields
 
 The record contains only these fields:
 
 | Field | Meaning |
 | --- | --- |
-| `schemaVersion` | `1`; unknown versions are refused. |
+| `schemaVersion` | `1` for external management, `2` for a managed installation with the binding above. Other versions are refused. |
 | `configRoot` | Effective absolute Telex home. |
 | `telexExecutable` | Exact trusted selected versioned Telex path. |
 | `watcherExecutable` | Trusted retained Watcher path. |
@@ -189,7 +210,33 @@ $sender = $installation.sender
 $pollSeconds = $installation.pollIntervalSeconds
 ```
 
-## Preflight and start
+## Reuse or start a managed owner
+
+For a verified v2 installation, each session runs the same command. Use the
+record's launch environment and the exact verified binary from discovery:
+
+```powershell
+$ready = & $watcher --json ensure --record $recordPath | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw $ready.error.message }
+$ready.result.value.owner.runtimeId
+```
+
+Omit `--record` for the default installation. `started: false` means a healthy
+matching owner was reused. Both outcomes leave the owner running independently
+of the client. Use the same registry for management. **Do not run `run` or
+`shutdown` when a session starts or ends.** Retire only your own watch.
+An empty ready owner does not yet prove that a registered sender can deliver.
+
+If the owner is different, stale, unreachable, or the result is uncertain,
+use `inspect` and `health` and check the installation with the operator.
+Never replace an owner to recover a lost reply. For an invalid or changed
+record, verify the selected build, executable and guard pins, configuration
+and original registry. A missing registry or even a byte-identical copy with
+different file identity requires operator recovery. `ensure` will not invent
+an empty replacement. Hosts must permit independent processes; this is not
+a system service and cannot escape an enclosing host's termination policy.
+
+## Preflight and start an externally managed owner
 
 In the runtime's launch shell, restore all `environmentNames` from the existing
 approved profile and credential setup. Do not copy secret values into an agent

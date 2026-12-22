@@ -50,6 +50,8 @@ pub mod registry;
 pub mod session_watch;
 /// Durable, host-local, owner-private station-intent records (ADR 0052).
 pub mod station_intent;
+/// Verified, local Watcher installation records shared by the two CLIs.
+pub mod watcher_installation;
 /// Strict provider-neutral Watcher v2 envelopes, shared with binary-owned detectors.
 pub mod watcher_protocol;
 

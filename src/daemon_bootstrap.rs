@@ -2038,7 +2038,7 @@ fn ensure_contained(root: &Path, target: &Path) -> Result<(), DaemonBootstrapFai
     Ok(())
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         let na = a

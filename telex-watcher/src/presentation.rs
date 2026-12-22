@@ -157,6 +157,18 @@ impl Envelope {
         if let Some(result) = &self.result {
             match result.r#type.as_str() {
                 "inspection" => lines.extend(crate::inspection::human(&result.value)),
+                "ensure" => {
+                    let action = if result.value["started"] == true {
+                        "started"
+                    } else {
+                        "reused"
+                    };
+                    let owner = &result.value["owner"];
+                    lines.push(format!(
+                        "{action} managed Watcher {} (pid {}), ready at revision {}",
+                        owner["runtimeId"], owner["pid"], owner["registryRevision"]
+                    ));
+                }
                 "mutation" => {
                     if let Some(item) = result.value.get("watch").filter(|item| !item.is_null()) {
                         lines.extend(human_watch(item));
