@@ -59,11 +59,11 @@ async function until(read, reason, timeout = 60000, interval = 250) {
   throw Error(reason);
 }
 
-async function startWatch(args, timeout = 35000) {
+async function startWatch(args, timeout = 35000, watchEnv = env) {
   let diagnostics = "";
   let child;
   const stopped = new Promise((ok, fail) => {
-    child = execFile(telexExe, ["--json", ...args], { env, cwd: work, timeout },
+    child = execFile(telexExe, ["--json", ...args], { env: watchEnv, cwd: work, timeout },
       (error, stdout, stderr) => error ? fail(Object.assign(error, {stdout, stderr})) : ok(stdout));
     child.stderr.on("data", chunk => { diagnostics += chunk; });
   });
@@ -74,7 +74,8 @@ async function startWatch(args, timeout = 35000) {
     return diagnostics.includes(text);
   }, `Missing watch diagnostic: ${text}`, timeout);
   await expect("Watching authenticated");
-  return { stopped, expect, pid: child.pid, get diagnostics() { return diagnostics; } };
+  return { stopped, expect, pid: child.pid, get diagnostics() { return diagnostics; },
+    get running() { return child.exitCode === null && child.signalCode === null; } };
 }
 
 async function acknowledgePushedTurn(session, messageId, store = backend, body = nonce) {
@@ -128,7 +129,10 @@ async function upgradeOwnerLoss(session, firstPid) {
     for (const store of stores) {
       cmd(...args(store), ...attach);
       assert.equal(status(store).attended_push, true);
-      guards.push(await startWatch(watch(store), 150000));
+    }
+    for (const store of stores) {
+      if (guards.length) await sleep(120);
+      guards.push(await startWatch(watch(store), 150000, { ...env, TELEX_TEST_CAP_PUBLICATION_DELAY_MS: "1500" }));
     }
     telex("--address", "sdk:seed", "copilot", "detach", "--session", sessionId);
     const mismatch = () => JSON.parse(execFileSync(telexExe, ["--json", "copilot", "drain"], {
@@ -144,6 +148,7 @@ async function upgradeOwnerLoss(session, firstPid) {
     await exited;
     // No Telex command or SDK event between job close and fresh watch proof.
     await Promise.all(guards.map(g => g.expect("Verified fresh push watch")));
+    assert(guards.every(g => g.running), "An original watch exited during recovery");
     const replacement = cmd("daemon", "status").instance_id;
     assert(replacement && replacement !== original.instance_id);
     assert.equal(await pid(), firstPid);
@@ -162,6 +167,7 @@ async function upgradeOwnerLoss(session, firstPid) {
       const ack = await acknowledgePushedTurn(session, sent.id, store, body);
       console.log(JSON.stringify({store, pushed: true, ack: ack.state, freshWatch: true}));
     }
+    assert(guards.every(g => g.running), "An original watch exited during delivery");
     cmd("daemon", "stop", "--drain");
     for (const guard of guards) await assert.rejects(guard.stopped, /copilot push-status/);
     assert.equal(cmd("copilot", "drain", "--session", sessionId).drain, false);

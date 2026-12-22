@@ -4888,6 +4888,123 @@ fn station_intent_turn_stop_refuses_mismatched_hooks_and_recovers_unchanged_brid
 }
 
 #[cfg(windows)]
+fn start_watch_host(
+    env: &ProcessEnv,
+    runtime: &tokio::runtime::Runtime,
+    session: &str,
+) -> telex::intent_test_support::FakeProducer {
+    let secret = "b".repeat(64);
+    let bridge = runtime.block_on(
+        telex::intent_test_support::FakeProducer::start_copilot_bridge(session, &secret, || {}),
+    );
+    let registry = serde_json::json!({
+        "sessionId": session, "pid": std::process::id(), "lifecyclePid": std::process::id(),
+        "protocol": 2, "secret": secret
+    });
+    telex::platform_fs::write_owner_only_file_atomic(
+        &copilot_bridge_registry_path(&env.home, session),
+        registry.to_string().as_bytes(),
+    )
+    .unwrap();
+    bridge
+}
+
+#[cfg(windows)]
+fn watch_command(env: &ProcessEnv, session: &str, address: &str, log: &Path) -> Command {
+    let mut cmd = env.command_with_session(session);
+    configure_copilot_home(&mut cmd, &env.home);
+    cmd.env("COPILOT_AGENT_SESSION_ID", session)
+        .args(["--json", "--address", address, "copilot", "watch-bridge"])
+        .stderr(std::fs::File::create(log).unwrap())
+        .stdout(Stdio::null());
+    cmd
+}
+
+#[cfg(windows)]
+fn expect_watch(child: &mut std::process::Child, log: &Path, text: &str, seconds: u64) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let output = std::fs::read_to_string(log).unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{}: missing {text} or exited: {output}",
+            log.display()
+        );
+        if output.contains(text) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[test]
+fn station_intent_watch_followers_retain_exclusivity_across_delayed_publication() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut env = ProcessEnv::new("watch-followers");
+    env.liveness_window_secs = 15;
+    let session = format!("watch-followers-{}", std::process::id());
+    let addresses = ["addr:watch-one", "addr:watch-two"];
+    for address in addresses {
+        bridge_command(&env, &session, address, &["attach", "--copilot-bridge"])
+            .assert_success("attach");
+    }
+    let _bridge = start_watch_host(&env, &runtime, &session);
+    let marker = env.root.join("endpoint-bound");
+    let mut watches = Vec::new();
+    for address in addresses {
+        let log = env.root.join(format!("watch-{}.log", watches.len()));
+        let mut child = watch_command(&env, &session, address, &log)
+            .env("TELEX_TEST_CAP_PUBLICATION_DELAY_MS", "1500")
+            .env("TELEX_TEST_CAP_PUBLICATION_DELAY_MARKER", &marker)
+            .spawn()
+            .unwrap();
+        expect_watch(&mut child, &log, "Watching authenticated", 12);
+        watches.push((address, child, log));
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    assert!(!env
+        .cap_path()
+        .unwrap()
+        .with_extension("recovery.lock")
+        .exists());
+    let predecessor = env.cap_json()["instance_id"].clone();
+    terminate_pid(env.daemon_pid());
+    wait_until_path_exists(&marker, Duration::from_secs(8));
+    for (_, child, log) in &mut watches {
+        expect_watch(child, log, "watch coverage suspended", 3);
+    }
+    assert_eq!(env.cap_json()["instance_id"], predecessor);
+    for (_, child, log) in &mut watches {
+        expect_watch(child, log, "Verified fresh push watch", 45);
+    }
+    let cap = env.cap_json();
+    assert_ne!(cap["instance_id"], predecessor);
+    assert_eq!(cap["recovery"]["Ready"]["predecessor"], predecessor);
+    for (address, child, _) in &mut watches {
+        assert!(child.try_wait().unwrap().is_none());
+        let duplicate = bridge_command(
+            &env,
+            &session,
+            address,
+            &["watch-bridge", "--for-secs", "1"],
+        );
+        assert_eq!(duplicate.code, Some(1), "{duplicate:?}");
+        assert!(
+            duplicate.stderr.contains("exclusive bridge watch"),
+            "{duplicate:?}"
+        );
+    }
+    assert!(env.stop_daemon_best_effort());
+    for (_, child, _) in watches {
+        assert_eq!(
+            wait_status_with_timeout(child, Duration::from_secs(12)),
+            (Some(1), false)
+        );
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn station_intent_watch_recovers_only_unexpected_loss_with_current_authority() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -4898,49 +5015,14 @@ fn station_intent_watch_recovers_only_unexpected_loss_with_current_authority() {
         let address = "addr:watch-loss";
         bridge_command(&env, &session, address, &["attach", "--copilot-bridge"])
             .assert_success("attach");
-        let secret = "b".repeat(64);
-        let _bridge = runtime.block_on(
-            telex::intent_test_support::FakeProducer::start_copilot_bridge(
-                &session,
-                &secret,
-                || {},
-            ),
-        );
-        let registry = serde_json::json!({
-            "sessionId": session, "pid": std::process::id(), "lifecyclePid": std::process::id(),
-            "protocol": 2, "secret": secret
-        });
-        telex::platform_fs::write_owner_only_file_atomic(
-            &copilot_bridge_registry_path(&env.home, &session),
-            registry.to_string().as_bytes(),
-        )
-        .unwrap();
-        let mut cmd = env.command_with_session(&session);
-        configure_copilot_home(&mut cmd, &env.home);
+        let _bridge = start_watch_host(&env, &runtime, &session);
         let log = env.root.join("watch.log");
-        cmd.env("COPILOT_AGENT_SESSION_ID", &session)
-            .args(["--json", "--address", address, "copilot", "watch-bridge"])
-            .stderr(std::fs::File::create(&log).unwrap())
-            .stdout(Stdio::null());
+        let mut cmd = watch_command(&env, &session, address, &log);
         if case == "timed" {
             cmd.args(["--for-secs", "30"]);
         }
         let mut child = cmd.spawn().unwrap();
-        let mut expect = |text: &str, seconds| {
-            let deadline = Instant::now() + Duration::from_secs(seconds);
-            loop {
-                let output = std::fs::read_to_string(&log).unwrap();
-                if output.contains(text) {
-                    return;
-                }
-                assert!(
-                    child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                    "{case}: missing {text}: {output}"
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
-        expect("Watching authenticated", 12);
+        expect_watch(&mut child, &log, "Watching authenticated", 12);
         let original = env.cap_json();
         if case == "drain" {
             assert!(env.stop_daemon_best_effort());
@@ -4966,7 +5048,7 @@ fn station_intent_watch_recovers_only_unexpected_loss_with_current_authority() {
             }
         }
         if case == "loss" {
-            expect("Verified fresh push watch", 45);
+            expect_watch(&mut child, &log, "Verified fresh push watch", 45);
             assert_ne!(env.cap_json()["instance_id"], original["instance_id"]);
             let info =
                 bridge_command(&env, &session, address, &["push-status"]).json("push status");

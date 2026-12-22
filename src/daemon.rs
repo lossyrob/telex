@@ -2106,7 +2106,15 @@ pub async fn connect_existing(store_key: &str) -> Result<DaemonClient> {
 async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClient> {
     let paths = DaemonPaths::current()?;
     let cap = read_cap_file(&paths.cap_path)?;
-    let (server_pid, server_start_time) = cap_required_peer_identity(&cap)?;
+    connect_with_cap(paths, &cap, hello).await
+}
+
+async fn connect_with_cap(
+    paths: DaemonPaths,
+    cap: &CapFile,
+    hello: &proto::Hello,
+) -> Result<DaemonClient> {
+    let (server_pid, server_start_time) = cap_required_peer_identity(cap)?;
     let conn = platform::connect(&paths.endpoint).await?;
     let expected_exe = canonical_current_exe()?;
     platform::verify_server_peer(
@@ -2723,12 +2731,28 @@ pub(crate) async fn recover_after_exit(store_key: &str, predecessor: &str) -> Re
     }
     let deadline = Instant::now() + READINESS_TIMEOUT;
     loop {
-        match connect_existing(store_key).await {
-            Err(DaemonError::NotRunning(_)) if Instant::now() < deadline => {
-                tokio::time::sleep(BACKOFF_INITIAL).await;
+        // The new pipe can be bound before its capability is published.
+        // Don't dial it with the predecessor's PID or retry peer mismatches.
+        let cap = recovery_cap(&paths)?;
+        match &cap.recovery {
+            Some(DaemonRecovery::Ready { .. }) if cap.instance_id == predecessor => {}
+            Some(DaemonRecovery::Ready {
+                predecessor: Some(id),
+            }) if id == predecessor => {
+                return connect_with_cap(paths, &cap, &proto::client_hello(store_key)).await;
             }
-            other => return other,
+            _ => {
+                return Err(DaemonError::Unauthorized(
+                    "daemon was drained or replaced independently".into(),
+                ));
+            }
         }
+        if Instant::now() >= deadline {
+            return Err(DaemonError::Timeout(
+                "waiting for recovery successor".into(),
+            ));
+        }
+        tokio::time::sleep(BACKOFF_INITIAL).await;
     }
 }
 
