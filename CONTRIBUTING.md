@@ -212,13 +212,28 @@ real App root confirm/ring and background-shell cases; see the
 
 ## Native macOS CI coverage
 
-Routine PRs and pushes to `main` keep Windows/Linux CI and run the native
-Mac proofs on `macos-26` (Apple Silicon). The two `macos-latest` check names
-are historical names for individual proofs on that pinned host. Changes to
-native process, filesystem, installation, toolchain or CI paths selected in
-[the routing script](.github/scripts/mac_matrix.py) also run containment on
-`macos-15` (ARM64) and `macos-15-intel` (x86_64). Dispatch **CI** on the
-pushed ref to force the full matrix, including for unanticipated native risk.
+Linux and Windows run on every PR. [The planner](.github/scripts/mac_matrix.py)
+compares the PR head with its merge base, counting both sides of renames.
+Docs, Windows-only files and known portable changes need no Mac. Credential,
+station, Copilot and Watcher management changes select the short proofs;
+daemon and Application Client changes select bootstrap. Mixed changes combine
+proofs. Native hints in added **or removed** code, compatibility, installation,
+containment, toolchain and CI changes, unknown code and unavailable diffs
+request all proofs, including containment on `macos-26`, `macos-15` (ARM64)
+and `macos-15-intel` (x86_64).
+
+Agents and maintainers: when in doubt, run `gh pr edit <number> --add-label ci:macos`
+for all proofs on `macos-26` (Apple Silicon), or use `ci:full` to include both
+older hosts. Adding a label reruns CI; only the two opt-ins expand coverage.
+Neither overrides a stronger automatic selection. Removing a label does not
+cancel a run. A new run supersedes only runs for the same PR.
+
+Require **Native macOS coverage**, not conditional job names. It verifies
+the planner and every selected result, including the four short-proof checks;
+only unselected jobs may be skipped. The two `macos-latest` names are historical
+aliases on the pinned host. Run `python3 .github/scripts/test_mac_matrix.py`
+to test the policy. Pushes to `main` retain at least the `macos-26` suite.
+Dispatch **CI** on the pushed ref to force full coverage.
 Each native job verifies its OS major and process architecture. These images
 describe test coverage, not the set of supported hosts.
 
@@ -228,8 +243,7 @@ successful `main` push, CI dispatch or nightly already ran all three native
 legs successfully at that SHA. A missed night, failure, cancellation, routine
 green run or skipped job is not full-matrix evidence. See the planning job's
 summary for the prior run link when no suite was scheduled; the skipped suite
-is not new evidence. Require routine checks, not the two conditional matrix
-names, in any future branch protection.
+is not new evidence.
 
 ## Windows CI bounds and execution evidence
 
