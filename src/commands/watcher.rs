@@ -27,6 +27,8 @@ enum Action {
         #[arg(long)]
         version: String,
     },
+    /// Reconcile an interrupted managed switch to the already selected version.
+    Recover,
     /// Reuse a ready managed owner or start it if authorized.
     Ensure,
     /// Register a watch. Managed installations start on demand and accept exact retries.
@@ -80,6 +82,7 @@ impl Action {
         match self {
             Self::Inspect => "inspect",
             Self::Preflight { .. } => "preflight",
+            Self::Recover => "recover",
             Self::Ensure => "ensure",
             Self::Register { .. } => "register",
             Self::List { .. } => "list",
@@ -99,7 +102,7 @@ impl Action {
     fn forward(&self, command: &mut Command, installation: &Installation) {
         command.arg(self.verb());
         match self {
-            Self::Inspect | Self::Preflight { .. } => {}
+            Self::Inspect | Self::Preflight { .. } | Self::Recover => {}
             Self::Ensure => {
                 command.arg("--record").arg(&installation.path);
             }
@@ -175,6 +178,20 @@ pub async fn run(ctx: &Ctx, args: WatcherArgs) -> Result<i32> {
             "installation-absent",
             "no Watcher record here; check --record or ask the operator to bootstrap Watcher",
         );
+    }
+    if matches!(args.action, Action::Recover) {
+        let Ok(result) = super::watcher_handoff::recover(&path).await else {
+            return fail("recovery-unconfirmed", "verify the original record, handoff evidence, selected bundle and registry; do not create a replacement");
+        };
+        output::emit(
+            ctx.fmt,
+            &json!({
+                "schemaVersion":1,"command":"recover","ok":true,
+                "result":{"type":"recovery","value":result}
+            }),
+            || println!("verified Watcher handoff: {result}"),
+        );
+        return Ok(0);
     }
     let installation = match args.action {
         Action::Inspect => Installation::for_inspection(Some(&path)),

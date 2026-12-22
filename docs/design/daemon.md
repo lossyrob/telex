@@ -2270,7 +2270,11 @@ an unexpected build or capability set fails closed. `admin_cap` and
 per-session capability policy remain unchanged.
 
 **Upgrade and rollback flow.** Upgrade installs and validates a
-candidate under the exclusive selector lease. It then authenticates and
+candidate under the exclusive selector lease. Managed Watcher preflight
+and stop require shared admission for sender reconciliation and detach.
+After this phase the writer must reacquire exclusive admission and revalidate
+the complete predecessor token, candidate identity, manifest and stopped
+registry before continuing. It then authenticates and
 drains the currently selected daemon
 ([§16](#16-minimal-upgrade-floor)), waits for predecessor exit, revalidates
 the candidate selection against the same tag/manifest/build/executable

@@ -204,7 +204,10 @@ schema v2 record. It adds `managed.registryId`, `managed.fileIdentity`,
 startup to this database, physical file, profile configuration path and daemon
 rendezvous. A failure can leave a new registry or companion without a record.
 Preserve those files and investigate; do not retry by deleting or replacing
-the registry. The grant covers startup, not automatic upgrades or supervision.
+the registry. A managed Watcher from the selected bundle follows compatible
+Telex upgrades by default. Add `-PinWatcher` with `-Managed` to prevent
+automatic replacement. A separately retained Watcher is already pinned.
+Neither option installs a supervisor.
 
 Without `-Managed`, `create` produces the existing schema v1 record, leaves
 the registry untouched and grants **no** startup authority.
@@ -404,6 +407,75 @@ reinitialize. A successful preflight is a snapshot, not a reservation or
 proof that an upgrade has happened. In particular, a staged version can be
 compatible even when operator policy pins the current Watcher.
 
+## Upgrade or roll back a managed bundle
+
+Use the installed launcher and the approved launch environment. Run
+`telex upgrade` normally, or `telex rollback --version TAG` to select an
+already installed complete version. **For an explicit installation, pass
+`--watcher-record PATH` on every switch.** With no flag, Telex checks only
+the default record; it cannot discover unrelated explicit records. Use
+separate install roots for independent managed installations.
+
+Telex stages the candidate under exclusive selector admission. Watcher
+preflight and graceful stop use shared admission so the owner can reconcile
+senders, finish in-flight sends and detach. A verified owner with temporary
+sender diagnostics has up to 35 seconds to regain readiness. An unhealthy
+owner is never accepted. Telex then reacquires exclusive admission and
+rechecks the original selection, candidate, stopped registry and revision
+before daemon drain and publication. If preflight leaves a complete version
+staged, correct the reported condition and use `rollback --version TAG` to
+select it rather than installing over it.
+
+New attempts pause for two seconds per drain request. The stop
+request loop uses `--drain-timeout-ms` (default 10 seconds); the entire
+Watcher drain and ownership-release wait is capped at 60 seconds. A stale
+target, lost stop reply or busy registry cannot authorize a switch.
+
+Telex selects the candidate, atomically replaces the record's executable
+pins and verifies the successor on the **same registry**. A switch does not
+start an initially stopped installation, but another client may start it
+with `ensure` or `register` once selector admission is released. Check
+`watcher_handoff.verified` in
+the JSON result and `telex watcher inspect`. Compare watch IDs, paused
+state, event sequence and receipts; check actual delivery after a trigger.
+Rollback follows the same admission checks. It does not restore a database
+snapshot or undo schema changes.
+
+`--no-switch` stages files only. `--skip-drain` cannot bypass a managed
+handoff. Explicitly pinned or standalone managed installations refuse a
+selector change before stopping anything. External v1 records and processes
+are not managed or rewritten. Older owners without a compatible handoff
+contract and incompatible registry schemas require explicit operator
+reconfiguration; keep the original files and evidence. There is no automatic
+legacy database conversion.
+
+### Interrupted switch
+
+Keep the private `.handoff` file beside the record. It records the two
+versions, fingerprints, original registry identity, revision and prior
+runtime ID, not credentials or detector state. Do not remove the lock or
+marker to force a retry. With the original configuration and launch
+environment, run the following before retrying, including after a drain
+timeout or refusal that left a marker:
+
+```text
+telex watcher inspect
+telex watcher recover
+```
+
+For a non-default installation use `telex watcher --record PATH recover`.
+Recovery follows the existing selector. Before publication it verifies or
+restarts the original owner if needed; after publication it completes the
+verified record update and checks the successor. It never issues another
+stop or switches versions. If another client started a previously idle
+owner, recovery verifies it against the selected record, build, registry
+and revision instead of stopping it. Only verified recovery clears the marker. If
+recovery fails, retain both bundles, the original registry and any SQLite
+journal, WAL and SHM files together. Offline verification may be blocked
+by a concurrent owner or a database needing journal recovery. Resolve those
+conditions with the operator rather than deleting evidence or substituting
+an empty registry.
+
 ## Shutdown, rollback and existing installations
 
 Stop exactly this registry owner with its recorded binary:
@@ -446,7 +518,7 @@ Ordinary bundle-aware `gc` retains both old and new bundles even with `--force`.
 For explicit named cleanup and the **pre-bundle/RC3 gc hazard**, follow the
 [operating guide](operating.md#retain-and-remove-a-bundled-version).
 
-For a forward upgrade that preserves the existing registry, stop its exact owner
+For a **manual** cutover that preserves the existing registry, stop its exact owner
 and preserve an owner-only compatible registry snapshot, the old executable(s),
 installation record and logs before first candidate startup. Start the new binary
 against that same registry only after the approved cutover; verify the retained
@@ -469,7 +541,7 @@ Rollback does **not** downgrade the backend schema: notably v0.1.2 cannot read a
 schema-3 store. Retaining an old executable does not make its rollback safe.
 The [operating guide](operating.md) documents those compatibility limits.
 
-After an approved selector change, retain the old record as evidence and create
+For an **external** installation after an approved selector change, retain the old record as evidence and create
 a reviewed candidate record for the new exact executable; verification of the
 old record must fail while its selector differs. Only after explicit cutover,
 with the old owner stopped and its evidence preserved, may the operator move the

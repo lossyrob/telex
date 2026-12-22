@@ -128,11 +128,12 @@ complete bundle metadata exists. A damaged selected bundle reports a null path p
 valid predecessor or upgrade to a new version remain available. Selecting or
 completing that damaged immutable bundle still refuses.
 
-File installation never edits a Watcher
-installation record, registry, profile, credentials, sender or running process.
-Existing records remain pinned to their exact binaries; a changed Telex selector
-makes old record verification refuse until an explicit reviewed cutover. See
-[Watcher installation and launch](watcher-installation.md).
+Staging files alone does not change a Watcher owner. On a selector change,
+a managed Watcher from the current bundle follows a compatible upgrade or
+rollback. The owner briefly stops and restarts on its original registry.
+Pass `--watcher-record PATH` for an explicit installation. A pin or an
+incompatible managed candidate blocks the switch; external owners remain
+operator-controlled. See [managed handoff and interruption recovery](watcher-installation.md#upgrade-or-roll-back-a-managed-bundle).
 
 ### Retain and remove a bundled version
 
