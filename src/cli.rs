@@ -577,6 +577,9 @@ pub struct VersionArgs {
 
 #[derive(Args)]
 pub struct UpgradeArgs {
+    /// Use this absolute Watcher record instead of the default for this installation.
+    #[arg(long)]
+    pub watcher_record: Option<PathBuf>,
     /// Local telex binary or complete bundle directory to install (manual/local
     /// upgrade path). Omit to discover, download, verify, and install the latest
     /// compatible public GitHub release.
@@ -616,6 +619,9 @@ pub struct UpgradeArgs {
 
 #[derive(Args)]
 pub struct RollbackArgs {
+    /// Use this absolute Watcher record instead of the default for this installation.
+    #[arg(long)]
+    pub watcher_record: Option<PathBuf>,
     /// Installed version tag to switch to (default: previous).
     #[arg(long)]
     pub version: Option<String>,

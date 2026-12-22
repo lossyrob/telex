@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use super::watcher_handoff::Switch;
 use crate::cli::{Ctx, GcArgs, RollbackArgs, UpgradeArgs, VersionArgs};
 use crate::daemon::DaemonError;
 use crate::daemon_ipc::{
@@ -11,6 +12,8 @@ use crate::daemon_ipc::{
 };
 use crate::install;
 use crate::output::emit;
+
+const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; inspect the original installation and use `telex watcher recover` with the same record if handoff evidence exists";
 
 pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
     let info = install::version_info(args.root)?;
@@ -65,6 +68,9 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
 
 pub async fn upgrade(ctx: &Ctx, args: UpgradeArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root.clone())?;
+    if !args.no_switch {
+        Switch::check_pending(&layout, args.watcher_record.as_deref())?;
+    }
     match args.from.clone() {
         Some(from) => upgrade_local(ctx, &args, &layout, &from).await,
         None => upgrade_release(ctx, &args, &layout).await,
@@ -352,8 +358,28 @@ async fn perform_upgrade(
             )),
         };
     }
+    let watcher = if args.no_switch {
+        None
+    } else {
+        match Switch::plan(
+            layout,
+            &plan.tag,
+            args.watcher_record.as_deref(),
+            args.skip_drain,
+        )
+        .await
+        {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                install::remove_rejected_candidate(layout, &plan.tag).context(
+                    "Watcher preflight refused and the rejected candidate could not be removed",
+                )?;
+                return Err(error.context("Watcher preflight refused before selector switch"));
+            }
+        }
+    };
     let installed_binary = PathBuf::from(&installed.binary);
-    if installed.watcher.is_some() {
+    if installed.watcher.is_some() && watcher.is_none() {
         installed.warnings.push(
             "Watcher files installed only; any installation record remains pinned and requires explicit cutover after a Telex selector change. No Watcher runtime was changed.".into(),
         );
@@ -361,10 +387,21 @@ async fn perform_upgrade(
     installed
         .warnings
         .extend(install::refresh_launcher(layout, &installed_binary)?);
+    if let Some(watcher) = &watcher {
+        watcher
+            .stop(args.drain_timeout_ms)
+            .await
+            .context(HANDOFF_RECOVERY)?;
+    }
     let drain = if args.no_switch || args.skip_drain {
         json!({"skipped": true})
     } else {
-        drain_daemon(ctx, args.drain_timeout_ms, selected_predecessor.as_ref()).await?
+        let result = drain_daemon(ctx, args.drain_timeout_ms, selected_predecessor.as_ref()).await;
+        if watcher.is_some() {
+            result.context(HANDOFF_RECOVERY)?
+        } else {
+            result?
+        }
     };
     for warning in &installed.warnings {
         eprintln!("warning: {warning}");
@@ -372,9 +409,10 @@ async fn perform_upgrade(
     let switched = if args.no_switch {
         None
     } else {
-        Some(install::switch_to(layout, &plan.tag)?)
+        Some(switch_with_watcher(layout, &plan.tag, watcher.as_ref()).await?)
     };
     drop(selector_admission);
+    let handoff = finish_watcher(watcher).await;
     // Post-switch successor (ADR 0052 decision 14c): spawn the daemon this switch just installed
     // and wait, bounded, for a reconcile pass, so an idle attached session regains push without
     // the user running anything. Skipped when nothing was drained or nothing is recoverable.
@@ -394,9 +432,11 @@ async fn perform_upgrade(
             "reason": "no switch performed",
         }),
     };
+    let handoff = handoff?;
     let out = json!({
         "upgrade": true,
         "installed": installed,
+        "watcher_handoff": handoff,
         "drain": drain,
         "switch": switched,
         "release": plan.release,
@@ -416,9 +456,36 @@ async fn perform_upgrade(
         if let Some(watcher) = &installed.watcher {
             println!("watcher {watcher}");
         }
+        if let Some(handoff) = &handoff {
+            println!("verified Watcher handoff: {handoff}");
+        }
         print_station_intent_summary(&drain, &reconcile);
     });
     Ok(0)
+}
+
+async fn switch_with_watcher(
+    layout: &install::InstallLayout,
+    tag: &str,
+    watcher: Option<&Switch>,
+) -> Result<install::SwitchResult> {
+    let Some(watcher) = watcher else {
+        return install::switch_to(layout, tag);
+    };
+    watcher
+        .confirm_selection_target(layout, tag)
+        .await
+        .context(HANDOFF_RECOVERY)?;
+    let switched = install::switch_to(layout, tag).context(HANDOFF_RECOVERY)?;
+    watcher.publish().context(HANDOFF_RECOVERY)?;
+    Ok(switched)
+}
+
+async fn finish_watcher(watcher: Option<Switch>) -> Result<Option<serde_json::Value>> {
+    match watcher {
+        Some(watcher) => Ok(Some(watcher.finish().await.context(HANDOFF_RECOVERY)?)),
+        None => Ok(None),
+    }
 }
 
 /// Emit progress to stderr in text mode only (JSON consumers get the structured result).
@@ -523,13 +590,32 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     install::validate_manifest_for_current(&manifest)?;
     crate::daemon_bootstrap::validate_installed_target_for_switch(&layout, &target)
         .map_err(|error| anyhow!("rollback target is not safe for installed-current: {error}"))?;
+    let watcher = Switch::plan(
+        &layout,
+        &target,
+        args.watcher_record.as_deref(),
+        args.skip_drain,
+    )
+    .await?;
+    if let Some(watcher) = &watcher {
+        watcher
+            .stop(args.drain_timeout_ms)
+            .await
+            .context(HANDOFF_RECOVERY)?;
+    }
     let drain = if args.skip_drain {
         json!({"skipped": true})
     } else {
-        drain_daemon(ctx, args.drain_timeout_ms, selected_predecessor.as_ref()).await?
+        let result = drain_daemon(ctx, args.drain_timeout_ms, selected_predecessor.as_ref()).await;
+        if watcher.is_some() {
+            result.context(HANDOFF_RECOVERY)?
+        } else {
+            result?
+        }
     };
-    let switched = install::switch_to(&layout, &target)?;
+    let switched = switch_with_watcher(&layout, &target, watcher.as_ref()).await?;
     drop(selector_admission);
+    let handoff = finish_watcher(watcher).await;
     // Rollback gets the same pre-flight report as upgrade, plus an explicit warning: a target
     // binary that predates station-intent reconciliation cannot restore these intents, and the
     // documented consequence is a return to manual `telex copilot resume`. Intents are never
@@ -547,8 +633,10 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
         &layout.root,
     )
     .await;
+    let handoff = handoff?;
     let out = json!({
         "rollback": true,
+        "watcher_handoff": handoff,
         "drain": drain,
         "switch": switched,
         "station_intent_reconcile": reconcile,
@@ -556,6 +644,9 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     emit(ctx.fmt, &out, || {
         println!("current {}", switched.switched_to);
         println!("binary {}", switched.current_binary);
+        if let Some(handoff) = &handoff {
+            println!("verified Watcher handoff: {handoff}");
+        }
         print_station_intent_summary(&drain, &reconcile);
         if recoverable_intent_count(&drain).unwrap_or(0) > 0 {
             println!(

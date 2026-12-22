@@ -51,7 +51,7 @@ pub struct HandoffState {
     pub summary: RegistrySummary,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
     schema_version: u32,
@@ -64,20 +64,22 @@ pub struct Record {
     pub sender: String,
     pub poll_interval_seconds: u32,
     pub environment_names: Vec<String>,
-    telex_build_id: String,
+    pub(crate) telex_build_id: String,
     watcher_sha256: String,
     verification_tool_sha256: String,
     process_guard_sha256: Option<String>,
     pub managed: Option<ManagedRegistry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedRegistry {
     pub registry_id: String,
     pub file_identity: String,
     config_path: PathBuf,
     run_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_watcher: Option<bool>,
 }
 
 impl ManagedRegistry {
@@ -93,6 +95,7 @@ impl ManagedRegistry {
             file_identity,
             config_path,
             run_dir,
+            pin_watcher: None,
         })
     }
 }
@@ -127,6 +130,59 @@ fn verify_program(path: &Path, digest: &str) -> Result<()> {
 }
 
 impl Record {
+    pub(crate) fn for_bundle(&self, tag: &str) -> Result<Self> {
+        let layout = crate::install::layout_for_root(&self.install_root);
+        let manifest = crate::install::read_manifest(&layout, tag)?;
+        ensure!(manifest.tag == tag, "bundle tag mismatch");
+        let bundle = manifest
+            .bundle
+            .context("a complete Watcher bundle is required")?;
+        let directory = layout.versions_dir.join(tag);
+        bundle.verify(&directory, &manifest.build_id, true)?;
+        let digest = |name: &str| {
+            bundle
+                .members
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.sha256.clone())
+                .context("missing bundle member")
+        };
+        let mut record = self.clone();
+        record.telex_build_id = manifest.build_id;
+        record.telex_executable = directory.join(crate::install::exe_name());
+        record.watcher_executable = directory
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name());
+        record.watcher_sha256 = digest(bundle::watcher_name())?;
+        #[cfg(unix)]
+        {
+            record.process_guard_sha256 = Some(digest("watcher_process_guard")?);
+        }
+        Ok(record)
+    }
+
+    pub(crate) fn follows_bundle(&self, current: &str) -> Result<bool> {
+        if self
+            .managed
+            .as_ref()
+            .is_none_or(|managed| managed.pin_watcher == Some(true))
+        {
+            return Ok(false);
+        }
+        let expected = crate::install::layout_for_root(&self.install_root)
+            .versions_dir
+            .join(current)
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name());
+        if !bootstrap::same_path(&self.watcher_executable, &expected) {
+            return Ok(false);
+        }
+        let installed = self.for_bundle(current)?;
+        Ok(self.telex_build_id == installed.telex_build_id
+            && self.watcher_sha256 == installed.watcher_sha256
+            && self.process_guard_sha256 == installed.process_guard_sha256)
+    }
+
     pub(crate) fn check_selection(&self) -> Result<()> {
         let selected = bootstrap::resolve_installed_current(&self.install_root)
             .map_err(|_| anyhow::anyhow!("cannot verify current Telex selection"))?;
@@ -140,6 +196,20 @@ impl Record {
 }
 
 impl Installation {
+    pub(crate) fn record_at(path: &Path) -> Result<(Record, String)> {
+        trusted_file(path)?;
+        let bytes = platform_fs::read_owner_only_file(path, 65536)?;
+        let record: Record = serde_json::from_slice(&bytes).context("invalid Watcher record")?;
+        ensure!(
+            matches!(
+                (record.schema_version, &record.managed),
+                (1, None) | (2, Some(_))
+            ),
+            "unsupported Watcher record"
+        );
+        Ok((record, platform_fs::sha256_hex(&bytes)))
+    }
+
     pub fn path(path: Option<&Path>) -> Result<PathBuf> {
         Ok(match path {
             Some(path) => path.to_path_buf(),
@@ -163,16 +233,7 @@ impl Installation {
     pub fn for_inspection(path: Option<&Path>) -> Result<Self> {
         let home = config::telex_home()?;
         let path = Self::path(path)?;
-        trusted_file(&path)?;
-        let bytes = platform_fs::read_owner_only_file(&path, 65536)?;
-        let record: Record = serde_json::from_slice(&bytes).context("invalid Watcher record")?;
-        ensure!(
-            matches!(
-                (record.schema_version, &record.managed),
-                (1, None) | (2, Some(_))
-            ),
-            "unsupported Watcher record"
-        );
+        let (record, fingerprint) = Self::record_at(&path)?;
         ensure!(
             home.is_absolute() && bootstrap::same_path(&home, &record.config_root),
             "wrong config root"
@@ -233,7 +294,7 @@ impl Installation {
         Ok(Self {
             path,
             record,
-            fingerprint: platform_fs::sha256_hex(&bytes),
+            fingerprint,
         })
     }
 

@@ -257,7 +257,29 @@ struct ManagedFixture(Fixture);
 
 impl ManagedFixture {
     fn new() -> Self {
+        Self::prepare(Fixture::new(), false)
+    }
+
+    fn bundled(pin: bool) -> (Self, PathBuf) {
         let mut fixture = Fixture::new();
+        let bundle = fixture.bundle();
+        let mut command = fixture.process(&fixture.isolation.current_binary());
+        command
+            .args(["--json", "--backend", "fixture", "upgrade", "--from"])
+            .arg(&bundle)
+            .args(["--version", "before"]);
+        run_with_timeout(command, Duration::from_secs(180)).assert_success("select initial bundle");
+        fixture.watcher = fixture
+            .isolation
+            .current_binary()
+            .parent()
+            .unwrap()
+            .join(telex::bundle::WATCHER_DIRECTORY)
+            .join(telex::bundle::watcher_name());
+        (Self::prepare(fixture, pin), bundle)
+    }
+
+    fn prepare(mut fixture: Fixture, pin: bool) -> Self {
         fixture.registry = fixture
             .isolation
             .home
@@ -265,6 +287,7 @@ impl ManagedFixture {
             .join("managed.sqlite");
         let mut parameters = fixture.parameters();
         parameters["Managed"] = json!(true);
+        parameters["PinWatcher"] = json!(pin);
         let output = fixture.tool(parameters);
         output.assert_success("operator prepares managed registry");
         let record: Value = serde_json::from_str(&output.stdout).unwrap();
@@ -276,6 +299,21 @@ impl ManagedFixture {
             "unowned"
         );
         Self(fixture)
+    }
+
+    fn switch(&self, source: Option<&Path>) -> CliOutput {
+        let mut command = self.0.process(&self.0.isolation.current_binary());
+        command.args(["--json", "--backend", "fixture"]);
+        if let Some(source) = source {
+            command
+                .arg("upgrade")
+                .arg("--from")
+                .arg(source)
+                .args(["--version", "after"]);
+        } else {
+            command.args(["rollback", "--version", "before"]);
+        }
+        run_with_timeout(command, Duration::from_secs(300))
     }
 
     fn stop(&self) {
@@ -544,6 +582,237 @@ fn telex_registers_two_routes_and_retries_without_duplicate_delivery() {
         bodies.sort();
         assert_eq!(bodies, expected);
     }
+}
+
+#[test]
+fn managed_upgrade_and_rollback_keep_receipts_pause_and_detector_state() {
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let detector = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("v2")
+        .join("file-json.ps1");
+    let condition = f.isolation.home.join("condition.json");
+    let set_ready = |ready| std::fs::write(&condition, json!({"ready":ready}).to_string()).unwrap();
+    set_ready(true);
+    for id in ["paused", "active"] {
+        let file = f.isolation.home.join(format!("{id}.json"));
+        std::fs::write(&file, json!({
+            "schemaVersion":2,"id":id,"command":["pwsh","-NoProfile","-NonInteractive","-File",detector],
+            "intervalSeconds":1,"timeoutSeconds":20,"target":format!("agent:{id}"),
+            "parameters":{"path":condition}
+        }).to_string()).unwrap();
+        let reply = f.telex_watcher(&["register", file.to_str().unwrap()]);
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let observed = |id: &str, ready: bool, sequence: u64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let hash = telex::watcher_protocol::hash_value(&json!({"ready":ready})).unwrap();
+        loop {
+            let response = f.management(&["show", id]);
+            let watch = &response["result"]["value"];
+            if watch["stateHash"] == hash && watch["lastCommittedEventSequence"] == sequence {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{response}\n{}",
+                f.management(&["attempts", id, "--limit", "2"])
+            );
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    observed("paused", true, 1);
+    assert_eq!(f.management(&["pause", "paused"])["ok"], true);
+    observed("active", true, 1);
+    let initial = f.management(&["inspect"])["result"]["value"]["owner"].clone();
+    let receipt = f.management(&["events", "active"])["result"]["value"][0]["receipt"].clone();
+    assert!(receipt.is_object());
+    let mut legacy = f.process(&f.isolation.current_binary());
+    legacy.args([
+        "--json",
+        "--backend",
+        "fixture",
+        "rollback",
+        "--version",
+        &f.isolation.tag,
+    ]);
+    let refusal = run_with_timeout(legacy, Duration::from_secs(120));
+    assert!(
+        !refusal.timed_out
+            && refusal.code == Some(1)
+            && refusal.stderr.contains("complete Watcher bundle"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        f.management(&["status"])["result"]["value"]["runtimeId"],
+        initial["runtimeId"]
+    );
+    let upgrade = fixture.switch(Some(&bundle));
+    upgrade.assert_success("coordinated managed upgrade");
+    let result: Value = serde_json::from_str(&upgrade.stdout).unwrap();
+    let handoff = &result["watcher_handoff"];
+    assert_eq!(handoff["verified"], true, "{result}");
+    assert_eq!(handoff["previousRuntimeId"], initial["runtimeId"]);
+    assert_ne!(handoff["runtimeId"], initial["runtimeId"]);
+    assert_eq!(handoff["registryId"], initial["registryId"]);
+    f.tool(json!({"Action":"verify"}))
+        .assert_success("successor record verifies");
+    assert_eq!(
+        f.telex_watcher(&["show", "paused"])["result"]["value"]["lifecycle"],
+        "paused"
+    );
+    observed("active", true, 1);
+    set_ready(false);
+    observed("active", false, 1);
+    set_ready(true);
+    observed("active", true, 2);
+    let rollback = fixture.switch(None);
+    rollback.assert_success("coordinated compatible rollback");
+    let rolled_back: Value = serde_json::from_str(&rollback.stdout).unwrap();
+    assert_eq!(
+        rolled_back["watcher_handoff"]["previousRuntimeId"],
+        handoff["runtimeId"]
+    );
+    assert_eq!(
+        rolled_back["watcher_handoff"]["registryId"],
+        initial["registryId"]
+    );
+    f.tool(json!({"Action":"verify"}))
+        .assert_success("rollback record verifies");
+    set_ready(false);
+    observed("active", false, 2);
+    let events = f.telex_watcher(&["events", "active"]);
+    let events = events["result"]["value"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events
+        .iter()
+        .any(|event| event["receipt"] == receipt && event["eventSequence"] == 1));
+    assert!(events
+        .iter()
+        .any(|event| event["status"] == "accepted" && event["eventSequence"] == 2));
+    assert_eq!(
+        f.management(&["show", "paused"])["result"]["value"]["lifecycle"],
+        "paused"
+    );
+    let mut inbox = f.process(&f.isolation.current_binary());
+    inbox.args([
+        "--json",
+        "--backend",
+        "fixture",
+        "--address",
+        "agent:active",
+        "inbox",
+        "--all",
+    ]);
+    let output = run_with_timeout(inbox, Duration::from_secs(30));
+    output.assert_success("read active watch deliveries");
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.stdout).unwrap()["count"],
+        2
+    );
+}
+
+#[test]
+fn interrupted_record_publication_recovers_to_selected_bundle_without_starting_an_idle_owner() {
+    use telex::platform_fs::{sha256_hex, write_owner_only_file_exact};
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let path = f.record_path();
+    let marker = path.with_file_name("installation.json.handoff");
+    let before = std::fs::read(&path).unwrap();
+    let registry = std::fs::read(&f.registry).unwrap();
+    let result = fixture.switch(Some(&bundle));
+    result.assert_success("switch an idle installation");
+    let report: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(report["watcher_handoff"]["verified"], true);
+    assert!(report["watcher_handoff"]["runtimeId"].is_null());
+    let after = std::fs::read(&path).unwrap();
+    let manifest = telex::install::read_manifest(&f.isolation.layout(), "after").unwrap();
+    let pending = json!({
+        "version":1, "from":"before", "to":"after", "before":sha256_hex(&before), "after":sha256_hex(&after),
+        "manifestHash":sha256_hex(&serde_json::to_vec(&manifest).unwrap()),
+        "registryId":report["watcher_handoff"]["registryId"], "revision":0, "runtimeId":null
+    });
+    // Simulate loss of the upgrader after selector publication but before
+    // replacement of the record, using the exact bytes from both sides.
+    std::fs::write(&path, &before).unwrap();
+    write_owner_only_file_exact(&marker, &serde_json::to_vec(&pending).unwrap()).unwrap();
+    assert_eq!(
+        f.telex_watcher(&["inspect"])["result"]["value"]["installation"]["selectionMatches"],
+        false
+    );
+    let refused = fixture.switch(None);
+    assert!(
+        !refused.timed_out && refused.code == Some(1) && refused.stderr.contains("recover"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut mismatched = pending.clone();
+    mismatched["manifestHash"] = json!("different");
+    std::fs::write(&marker, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    assert_eq!(f.telex_watcher(&["recover"])["ok"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&marker, serde_json::to_vec(&pending).unwrap()).unwrap();
+    let recovered = f.telex_watcher(&["recover"]);
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    assert_eq!(std::fs::read(&f.registry).unwrap(), registry);
+    assert!(!marker.exists());
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["state"],
+        "unowned"
+    );
+    assert_eq!(f.telex_watcher(&["recover"])["ok"], false);
+}
+
+#[test]
+fn legacy_external_record_and_registry_are_not_adopted_by_upgrade() {
+    let f = Fixture::new();
+    f.tool(f.parameters())
+        .assert_success("create external record");
+    let original = std::fs::read(f.record_path()).unwrap();
+    let mut command = f.process(&f.isolation.current_binary());
+    command
+        .args(["--json", "--backend", "fixture", "upgrade", "--from"])
+        .arg(f.bundle())
+        .args(["--version", "after"]);
+    let output = run_with_timeout(command, Duration::from_secs(180));
+    output.assert_success("upgrade Telex without adopting the external installation");
+    let report: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert!(report["watcher_handoff"].is_null());
+    assert_eq!(std::fs::read(f.record_path()).unwrap(), original);
+    assert!(!f.registry.exists());
+    let inspection = f.telex_watcher(&["inspect"]);
+    assert_eq!(
+        inspection["result"]["value"]["installation"]["management"],
+        "external"
+    );
+    assert_eq!(
+        inspection["result"]["value"]["installation"]["selectionMatches"],
+        false
+    );
+}
+
+#[test]
+fn managed_pin_refuses_switch_before_disrupting_a_running_owner() {
+    let (fixture, bundle) = ManagedFixture::bundled(true);
+    let f = &fixture.0;
+    let owner = f.telex_watcher(&["ensure"]);
+    assert_eq!(owner["ok"], true, "{owner}");
+    let before = std::fs::read(f.record_path()).unwrap();
+    let selected = f.isolation.current_binary();
+    let refused = fixture.switch(Some(&bundle));
+    assert!(
+        !refused.timed_out && refused.code == Some(1) && refused.stderr.contains("pinned"),
+        "{refused:?}"
+    );
+    assert_eq!(f.isolation.current_binary(), selected);
+    assert_eq!(std::fs::read(f.record_path()).unwrap(), before);
+    assert_eq!(
+        f.management(&["status"])["result"]["value"]["runtimeId"],
+        owner["result"]["value"]["owner"]["runtimeId"]
+    );
 }
 
 #[test]

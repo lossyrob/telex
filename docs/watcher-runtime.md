@@ -22,7 +22,7 @@ telex-watcher --registry <absolute-registry-path> --install-root <trusted-instal
 Omitting `run` preserves the original runtime-host invocation. In another
 process, use the same `--registry` with the management commands below. Only
 runtime startup requires `--install-root`; management never connects a sender.
-Service installation, supervision, and automatic upgrades remain separate work.
+Service installation and continuous supervision remain separate work.
 For the Windows-first installation record, required authentication
 features and launch/rollback procedure, start with
 [Watcher installation and launch](guide/src/guides/watcher-installation.md).
@@ -346,6 +346,13 @@ An existing owner reconciling sender membership gets a short retry window,
 then `owner-reconciling` rather than a new launch. Check `health` before
 retrying. This is distinct from a newly launched child that has not yet
 confirmed readiness.
+
+An unpinned managed bundle follows compatible Telex selector changes. Telex
+rechecks the exact target and original registry under selector admission
+and releases that admission before starting a successor. A single private
+handoff marker permits [explicit recovery](guide/src/guides/watcher-installation.md#interrupted-switch)
+without a database copy. An unconfirmed stop aborts the switch. Do not
+retry a stop by PID or bypass a schema refusal.
 
 ### Inspect before starting a process
 

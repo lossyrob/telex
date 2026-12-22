@@ -11,11 +11,15 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+mod switch;
+pub(super) use switch::{recover, Switch};
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Plan {
     pub state: HandoffState,
     pub candidate: HandoffCapabilities,
+    pub manifest_hash: String,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +178,7 @@ pub(super) async fn preflight(installation: &Installation, tag: &str) -> Result<
     let layout = install::layout_for_root(&record.install_root);
     let manifest =
         install::read_manifest(&layout, tag).context("select a valid installed version")?;
+    let manifest_hash = crate::platform_fs::sha256_hex(&serde_json::to_vec(&manifest)?);
     ensure!(
         manifest.tag == tag
             && manifest.application_bootstrap_admission_version
@@ -244,7 +249,11 @@ pub(super) async fn preflight(installation: &Installation, tag: &str) -> Result<
             );
         }
     }
-    Ok(Plan { state, candidate })
+    Ok(Plan {
+        state,
+        candidate,
+        manifest_hash,
+    })
 }
 
 #[cfg(test)]

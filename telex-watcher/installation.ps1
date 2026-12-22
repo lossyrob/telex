@@ -14,6 +14,7 @@ param(
     [string]$BackendProfile,
     [string]$Sender,
     [switch]$Managed,
+    [switch]$PinWatcher,
     [ValidateRange(1, 86400)][int]$PollIntervalSeconds = 30,
     [string[]]$EnvironmentNames = @('TELEX_HOME')
 )
@@ -22,6 +23,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not ($IsWindows -or $IsLinux -or $IsMacOS)) { throw 'Watcher bootstrap supports Windows, Linux and macOS only.' }
 if ($Managed -and $Action -ne 'create') { throw '-Managed is an operator opt-in for new installations only.' }
+if ($PinWatcher -and -not $Managed) { throw '-PinWatcher requires -Managed at creation.' }
 
 function Assert-Absolute([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path) -or -not [IO.Path]::IsPathFullyQualified($Path)) {
@@ -184,8 +186,13 @@ function Get-ProcessGuardHash([string]$Watcher) {
 
 function Assert-ManagedBinding($Record) {
     $binding = $Record.managed
-    if ($binding -isnot [System.Collections.IDictionary] -or $binding.Keys.Count -ne 4 -or
-        @($binding.Keys | Where-Object { $_ -cnotin @('registryId','fileIdentity','configPath','runDir') }).Count -ne 0 -or
+    $keys = @('registryId','fileIdentity','configPath','runDir')
+    if ($binding -is [System.Collections.IDictionary] -and $binding.Contains('pinWatcher')) {
+        if ($binding.pinWatcher -isnot [bool]) { throw 'Invalid Watcher pin.' }
+        $keys += 'pinWatcher'
+    }
+    if ($binding -isnot [System.Collections.IDictionary] -or $binding.Keys.Count -ne $keys.Count -or
+        @($binding.Keys | Where-Object { $_ -cnotin $keys }).Count -ne 0 -or
         $binding.registryId -isnot [string] -or $binding.registryId -cnotmatch '^watcher:[a-f0-9-]+$' -or
         $binding.fileIdentity -isnot [string] -or $binding.fileIdentity -cnotmatch '^(windows|unix):[0-9]+:[0-9a-f]+$') {
         throw 'Invalid managed registry binding.'
@@ -367,6 +374,7 @@ if ($Action -ne 'create') {
         }
         $record.schemaVersion = 2
         $record.managed = $prepared.result.value
+        if ($PinWatcher) { $record.managed.pinWatcher = $true }
         Assert-ManagedBinding $record
     }
     Write-PrivateFileExclusive $verificationTool $toolBytes
