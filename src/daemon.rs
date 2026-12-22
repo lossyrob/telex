@@ -2722,6 +2722,7 @@ fn try_recovery_leadership(
 
 #[cfg(windows)]
 pub(crate) async fn recover_after_exit(store_key: &str, predecessor: &str) -> Result<DaemonClient> {
+    let deadline = tokio::time::Instant::now() + READINESS_TIMEOUT;
     let paths = DaemonPaths::current()?;
     // One launcher across bindings and hooks. Contenders may connect, never
     // queue another launch if the winner times out or loses its own host.
@@ -2729,31 +2730,29 @@ pub(crate) async fn recover_after_exit(store_key: &str, predecessor: &str) -> Re
     {
         return connect_or_spawn_inner(store_key, Some(predecessor)).await;
     }
-    let deadline = Instant::now() + READINESS_TIMEOUT;
-    loop {
+    tokio::time::timeout_at(deadline, async {
         // The new pipe can be bound before its capability is published.
         // Don't dial it with the predecessor's PID or retry peer mismatches.
-        let cap = recovery_cap(&paths)?;
-        match &cap.recovery {
-            Some(DaemonRecovery::Ready { .. }) if cap.instance_id == predecessor => {}
-            Some(DaemonRecovery::Ready {
-                predecessor: Some(id),
-            }) if id == predecessor => {
-                return connect_with_cap(paths, &cap, &proto::client_hello(store_key)).await;
+        let successor = loop {
+            let cap = recovery_cap(&paths)?;
+            match &cap.recovery {
+                Some(DaemonRecovery::Ready { .. }) if cap.instance_id == predecessor => {
+                    tokio::time::sleep(BACKOFF_INITIAL).await;
+                }
+                Some(DaemonRecovery::Ready {
+                    predecessor: Some(id),
+                }) if id == predecessor => break cap,
+                _ => {
+                    return Err(DaemonError::Unauthorized(
+                        "daemon was drained or replaced independently".into(),
+                    ));
+                }
             }
-            _ => {
-                return Err(DaemonError::Unauthorized(
-                    "daemon was drained or replaced independently".into(),
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(DaemonError::Timeout(
-                "waiting for recovery successor".into(),
-            ));
-        }
-        tokio::time::sleep(BACKOFF_INITIAL).await;
-    }
+        };
+        connect_with_cap(paths, &successor, &proto::client_hello(store_key)).await
+    })
+    .await
+    .map_err(|_| DaemonError::Timeout("waiting for recovery successor and HelloAck".into()))?
 }
 
 async fn connect_or_spawn_inner(

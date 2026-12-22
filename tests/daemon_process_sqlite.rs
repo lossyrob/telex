@@ -4939,6 +4939,72 @@ fn expect_watch(child: &mut std::process::Child, log: &Path, text: &str, seconds
 
 #[cfg(all(windows, debug_assertions))]
 #[test]
+fn station_intent_watch_follower_bounds_publication_and_hello_ack_together() {
+    use telex::platform_fs::try_acquire_owner_private_advisory_lock;
+    use telex::station_intent::{IntentId, IntentStore};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut env = ProcessEnv::new("watch-stall");
+    env.liveness_window_secs = 15;
+    let session = format!("watch-stall-{}", std::process::id());
+    let address = "addr:watch-stall";
+    bridge_command(&env, &session, address, &["attach", "--copilot-bridge"])
+        .assert_success("attach");
+    let _bridge = start_watch_host(&env, &runtime, &session);
+    let log = env.root.join("watch.log");
+    let mut watch = watch_command(&env, &session, address, &log)
+        .spawn()
+        .unwrap();
+    expect_watch(&mut watch, &log, "Watching authenticated", 12);
+
+    let cap = env.cap_json();
+    let store = IntentStore::open(&env.run_dir, cap["singleton_hash"].as_str().unwrap()).unwrap();
+    let id = IntentId::derive(&station_intent_store_key(&env), &session, address);
+    let watch_lock = store.root().join(format!("{id}.bridge-watch.lock"));
+    assert!(watch_lock.exists() && try_acquire_owner_private_advisory_lock(&watch_lock).is_err());
+
+    // Act as the elected launcher so this watch can only take the follower path.
+    let _leader = try_acquire_owner_private_advisory_lock(
+        &env.cap_path().unwrap().with_extension("recovery.lock"),
+    )
+    .unwrap();
+    terminate_pid(env.daemon_pid());
+    expect_watch(&mut watch, &log, "watch coverage suspended", 6);
+    let start = Instant::now();
+    let marker = env.root.join("waiting-for-ack");
+    let mut successor = env
+        .command_with_session(&session)
+        .args(["daemon", "serve"])
+        .env(
+            "TELEX_DAEMON_RECOVERY_FROM",
+            cap["instance_id"].as_str().unwrap(),
+        )
+        .env("TELEX_TEST_CAP_PUBLICATION_DELAY_MS", "2000")
+        .env("TELEX_TEST_HELLO_ACK_DELAY_MS", "20000")
+        .env("TELEX_TEST_HELLO_ACK_DELAY_MARKER", &marker)
+        .spawn()
+        .unwrap();
+    let budget = telex::daemon::READINESS_TIMEOUT + Duration::from_millis(1500);
+    let exit = wait_status_with_timeout(watch, budget.saturating_sub(start.elapsed()));
+    let elapsed = start.elapsed();
+    successor.kill().unwrap();
+    successor.wait().unwrap();
+    let output = std::fs::read_to_string(&log).unwrap();
+    assert!(marker.exists(), "follower never sent Hello: {output}");
+    assert_eq!(exit, (Some(1), false), "{elapsed:?}: {output}");
+    assert!(
+        output.contains("waiting for recovery successor and HelloAck"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Check addr:watch-stall on") && output.contains("copilot push-status"),
+        "{output}"
+    );
+    let _released = try_acquire_owner_private_advisory_lock(&watch_lock).unwrap();
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[test]
 fn station_intent_watch_followers_retain_exclusivity_across_delayed_publication() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut env = ProcessEnv::new("watch-followers");

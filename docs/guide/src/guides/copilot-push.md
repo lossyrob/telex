@@ -243,6 +243,11 @@ hook can launch the replacement using normal bootstrap. The replacement
 inherits its launcher's host restrictions; Telex does not escape a Windows
 job or install a service. Keep the original task running.
 
+Other watches have five seconds total to wait for the direct successor to
+publish its identity and complete the handshake. A watch that times out
+reports the affected binding and releases its lock. Push can still recover
+on that binding without the watch.
+
 Normal reconciliation waits for the old lease to expire rather than stealing
 it. The task accepts only the direct recovery successor, and prints
 `Verified fresh push watch` only after independently verifying the new
@@ -664,8 +669,9 @@ daemon exited.
 `--owner-loss` uses the same disposable stores plus x64 Python on Windows.
 It runs a local upgrade in a kill-on-close job, checks the successor while
 the job stays open, then closes the job. No hook, prompt or Telex command
-initiates recovery. It verifies fresh exclusive watch coverage, a separate
-pushed turn and ACK on each store, and no restart after a deliberate drain.
+initiates recovery. It verifies that both original watches retain exclusive
+coverage, that each store gets a separate pushed turn and ACK, and that a
+deliberate drain does not trigger a restart.
 This exercises Windows job semantics, not Desktop's decision to unload a host.
 `--watch-rotation-refusals` checks a descriptor change before process exit, a
 timed watch, no successor, a foreign session, stale lease, supersession and
