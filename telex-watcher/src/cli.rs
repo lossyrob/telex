@@ -15,6 +15,10 @@ pub struct Cli {
     pub registry: Option<PathBuf>,
     #[arg(long, env = "TELEX_INSTALL_ROOT", global = true)]
     pub install_root: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "expected_installation")]
+    pub managed_record: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "managed_record")]
+    pub expected_installation: Option<String>,
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), global = true)]
     pub concurrency: u8,
     /// Emit the versioned, safe management envelope.

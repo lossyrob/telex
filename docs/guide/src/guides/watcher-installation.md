@@ -29,6 +29,65 @@ initializes a new registry. No tool action starts the runtime, connects to
 the backend, changes a profile or upgrades a binary.
 The tool prints the record path on stderr and the JSON record on stdout.
 
+## Use an existing installation from Telex
+
+```text
+telex --json watcher inspect
+telex watcher register watch.json
+telex watcher list --active
+telex watcher show my-watch
+telex watcher health my-watch
+telex watcher attempts my-watch --limit 5
+telex watcher events my-watch --limit 5
+```
+
+To use an explicit record, put `--record <absolute-path>` after `watcher`
+on **every** invocation. The default is the single record under Telex home.
+Telex verifies the record, companion tool and program pins before invoking
+the recorded Watcher. It does not select a substitute from PATH.
+`inspect` does not start anything. `result.value.installation.management`
+is the record policy; `result.value.management` describes the answering
+process, if any. A false `installation.selectionMatches` means the recorded
+Telex no longer matches the verified selection. Resolve that before changing
+watches. A missing or invalid record is not permission to create a new one.
+
+For `managed` installations, `register` starts the shared owner on demand
+and fills omitted `backendProfile`, `sender` and `intervalSeconds` from the
+record. A minimal registration for a trusted detector looks like this:
+
+```json
+{
+  "schemaVersion": 2,
+  "id": "my-watch",
+  "command": ["python", "my_detector.py"],
+  "timeoutSeconds": 20,
+  "target": "agent:project/recipient"
+}
+```
+
+Register from the detector's directory or specify its canonical absolute
+`workingDirectory`. Set `environmentAllowlist` explicitly if the detector
+needs launch variables. `--address`, `--db` and `--backend` do not redirect
+the record or the registration. For `external` installations supply a full
+v2 registration and use the operator's existing owner. Older clients without
+`inspect` may support `telex watcher status` instead.
+
+Use `telex watcher ensure` to request readiness separately. On an uncertain
+launch a detached child may still become ready: inspect the runtime ID,
+executable and registry before retrying, and never replace an owner by PID.
+An accepted registration is not proof of delivery: verify the route, sender
+health, committed event receipt and the target's Telex inbox.
+
+If registration loses its reply, use `telex watcher show my-watch`. An
+identical managed retry returns `audit.action: register-match` without
+resetting state or resuming a paused or terminal watch. Reusing an ID with
+a different registration fails. To change a watch, use `telex watcher pause
+my-watch`, `telex watcher update my-watch watch.json`, then `telex watcher
+resume my-watch`. `update` preserves committed detector state unless you
+explicitly pass `--state-file`. `telex watcher remove my-watch` retires
+only that subscription and permanently reserves its ID. Do not stop the
+shared process when a client or session ends.
+
 ## Prepare binaries and the backend
 
 Choose and record the exact trusted binaries before running bootstrap:

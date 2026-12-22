@@ -644,6 +644,7 @@ pub fn transport_error_message(code: &str) -> &'static str {
         "unauthorized" => "local management requires the runtime's OS user",
         "invalid-request" => "the runtime rejected the local management request",
         "incompatible-response" => "the owner returned an unsupported inspection reply",
+        "different-owner" => "the owner does not match this installation; inspect before retrying",
         "busy" => "the local management admission limit is busy; retry later",
         "response-too-large" => {
             "the command completed but its safe result exceeds the limit; inspect with show/status ID, list filters, or a smaller history --limit before retrying mutations"

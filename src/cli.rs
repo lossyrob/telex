@@ -60,6 +60,8 @@ pub enum Command {
     Status,
     /// Show telex binary, launcher, protocol, and install metadata.
     Version(VersionArgs),
+    /// Inspect a verified Watcher installation and manage durable local watches.
+    Watcher(crate::commands::watcher::WatcherArgs),
     /// Install a versioned telex binary and optionally switch current to it.
     Upgrade(UpgradeArgs),
     /// Switch current back to a previously installed version.
@@ -1053,6 +1055,7 @@ pub async fn run() -> i32 {
         Command::Init => crate::commands::init::run(&ctx).await,
         Command::Status => crate::commands::status::run(&ctx).await,
         Command::Version(a) => crate::commands::upgrade::version(&ctx, a).await,
+        Command::Watcher(a) => crate::commands::watcher::run(&ctx, a).await,
         Command::Upgrade(a) => crate::commands::upgrade::upgrade(&ctx, a).await,
         Command::Rollback(a) => crate::commands::upgrade::rollback(&ctx, a).await,
         Command::Gc(a) => crate::commands::upgrade::gc(&ctx, a).await,

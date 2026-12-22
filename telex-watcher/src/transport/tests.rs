@@ -163,6 +163,7 @@ fn byte_array_transport_admits_two_mib_and_preserves_duplicate_keys() {
     let frame = RequestFrame {
         version: PROTOCOL_VERSION,
         filters: None,
+        expected_installation: None,
         command: Command::Register {
             json: bytes.clone(),
             working_directory: std::env::current_dir().unwrap(),
@@ -446,7 +447,7 @@ async fn inspection_distinguishes_received_incompatible_replies_from_disconnects
 #[tokio::test]
 async fn incompatible_reply_after_mutation_still_means_outcome_unknown() {
     let (client, mut server) = tokio::io::duplex(4096);
-    let request = encode_request(Command::Pause { id: "watch".into() }, None).unwrap();
+    let request = encode_request(Command::Pause { id: "watch".into() }, None, None).unwrap();
     let serve = async {
         assert!(matches!(
             read_request(&mut server).await.unwrap().command,
@@ -461,6 +462,25 @@ async fn incompatible_reply_after_mutation_still_means_outcome_unknown() {
     };
     let (result, ()) = tokio::join!(exchange(client, &request, false, testing_limits()), serve);
     assert_eq!(result.unwrap_err().code(), "outcome-unknown");
+}
+
+#[tokio::test]
+async fn installation_guard_refuses_a_changed_owner_before_admission() {
+    let fixture = Fixture::new();
+    let (mut management, mut requests) = LocalManagement::channel();
+    management.installation = Some("different".into());
+    let server = tokio::spawn(Server::bind(&fixture.registry, management).unwrap().run());
+    let result = execute_for_installation(
+        &fixture.registry,
+        Command::Remove { id: "watch".into() },
+        None,
+        Some("expected".into()),
+    )
+    .await;
+    assert_eq!(result.unwrap_err().code(), "different-owner");
+    assert!(requests.try_recv().is_err());
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -579,6 +599,7 @@ async fn native_admitted_command_survives_disconnect_and_timeout() {
             &RequestFrame {
                 version: PROTOCOL_VERSION,
                 filters: None,
+                expected_installation: None,
                 command: Command::Remove {
                     id: "admitted".into(),
                 },
@@ -739,7 +760,7 @@ async fn client_response_deadline_reports_outcome_unknown() {
     let client = tokio::spawn(async move {
         let mut limits = testing_limits();
         limits.response = Duration::from_millis(100);
-        execute_with_limits(&registry, Command::Health, None, limits).await
+        execute_with_limits(&registry, Command::Health, None, None, limits).await
     });
     let request = timeout(Duration::from_secs(3), requests.recv())
         .await

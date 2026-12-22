@@ -49,6 +49,7 @@ const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 pub enum TransportErrorCode {
     RuntimeNotRunning,
     IncompatibleResponse,
+    DifferentOwner,
     Timeout,
     OutcomeUnknown,
     Unauthorized,
@@ -64,6 +65,7 @@ impl TransportErrorCode {
         match self {
             Self::RuntimeNotRunning => "runtime-not-running",
             Self::IncompatibleResponse => "incompatible-response",
+            Self::DifferentOwner => "different-owner",
             Self::Timeout => "timeout",
             Self::OutcomeUnknown => "outcome-unknown",
             Self::Unauthorized => "unauthorized",
@@ -125,6 +127,8 @@ struct RequestFrame {
     command: Command,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filters: Option<Filters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_installation: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -218,17 +222,34 @@ pub async fn execute(
     command: Command,
     filters: Option<Filters>,
 ) -> Result<Envelope, TransportError> {
-    execute_with_limits(registry, command, filters, Limits::default()).await
+    execute_for_installation(registry, command, filters, None).await
+}
+
+pub async fn execute_for_installation(
+    registry: &Path,
+    command: Command,
+    filters: Option<Filters>,
+    expected_installation: Option<String>,
+) -> Result<Envelope, TransportError> {
+    execute_with_limits(
+        registry,
+        command,
+        filters,
+        expected_installation,
+        Limits::default(),
+    )
+    .await
 }
 
 async fn execute_with_limits(
     registry: &Path,
     command: Command,
     filters: Option<Filters>,
+    expected_installation: Option<String>,
     limits: Limits,
 ) -> Result<Envelope, TransportError> {
     let inspecting = matches!(command, Command::Inspect);
-    let bytes = encode_request(command, filters)?;
+    let bytes = encode_request(command, filters, expected_installation)?;
     let key = endpoint_key(registry)?;
     let connection = connect(&key, TransportErrorCode::RuntimeNotRunning).await?;
     exchange(connection, &bytes, inspecting, limits).await
@@ -247,7 +268,7 @@ pub(crate) async fn inspect_owner(registry: &Path) -> Result<Option<Envelope>, T
         }
         Err(error) => return Err(error),
     };
-    let bytes = encode_request(Command::Inspect, None)?;
+    let bytes = encode_request(Command::Inspect, None, None)?;
     exchange(connection, &bytes, true, Limits::default())
         .await
         .map(Some)
@@ -279,11 +300,16 @@ async fn connect(
     Ok(connection)
 }
 
-fn encode_request(command: Command, filters: Option<Filters>) -> Result<Vec<u8>, TransportError> {
+fn encode_request(
+    command: Command,
+    filters: Option<Filters>,
+    expected_installation: Option<String>,
+) -> Result<Vec<u8>, TransportError> {
     let frame = RequestFrame {
         version: PROTOCOL_VERSION,
         command,
         filters,
+        expected_installation,
     };
     encode(&frame, MAX_REQUEST_BYTES).map_err(|_| {
         TransportError::new(
@@ -354,6 +380,15 @@ where
     let mut stopping = false;
     let result = match request {
         Err(error) => Err(error),
+        Ok(frame)
+            if frame.expected_installation.is_some()
+                && frame.expected_installation != management.installation =>
+        {
+            Err(TransportError::new(
+                TransportErrorCode::DifferentOwner,
+                "The owner does not match the requested installation.",
+            ))
+        }
         Ok(frame) => {
             let name = frame.command.name();
             match timeout(limits.execute, management.execute(frame.command)).await {

@@ -587,6 +587,29 @@ To end fallback without returning to push, run
 `station stop` and do not prepare another run. Never wrap fallback launchers or
 `telex wait` in an infinite shell loop.
 
+## Monitor a PR or other durable condition
+
+Start with `telex --json watcher inspect`, not a new runtime. For an explicit
+installation put `--record PATH` after `watcher` on every command. Check
+`result.value.installation.management` and `result.value.state`. On a managed
+installation, `telex watcher register FILE` handles authorized startup and
+reuse. An externally managed installation needs its existing operator-run
+owner. If verification fails, report it rather than starting another copy.
+
+Use one stable watch ID per subscription and your own Telex address as
+`target`. See `telex skill` for registration fields. For a PR include CI
+failures, submitted reviews, top-level comments, inline threads and merge;
+do not filter out attributed reviews posted through the author's account.
+Keep credentials out of registrations. Check `telex watcher show ID`,
+`health ID`, `attempts ID`, `events ID` and actual inbox delivery. A durable
+watch does not replace the bridge or pull delivery path for the recipient.
+
+After an uncertain registration, inspect by ID and retry the identical
+managed registration, not a new watch. Use `telex watcher pause ID`,
+`update ID FILE` and `resume ID` for changes. Keep monitoring through merge,
+then `telex watcher remove ID` for your watch only. Never shut down the shared
+owner as part of session cleanup.
+
 ## Watch a local session group for stalls
 
 Use one ordinary Watcher v2 watch to wake a group's root when its active members

@@ -20,6 +20,7 @@ pub mod station;
 pub mod status;
 pub mod upgrade;
 pub mod wait;
+pub mod watcher;
 
 /// Resolve a message body from the mutually exclusive `--body` (inline), `--body-file`,
 /// and `--body-stdin` options. Exactly one must be supplied.

@@ -33,6 +33,12 @@ pub struct Owner {
 }
 
 impl Owner {
+    pub(crate) fn reconciling(&self) -> bool {
+        self.diagnostics
+            .contains(&RuntimeDiagnostic::MembershipReconciliationPending)
+            && self.state(chrono::Utc::now().timestamp_millis()) == "degraded"
+    }
+
     pub(crate) fn snapshot(
         registry_id: String,
         installation: Option<String>,

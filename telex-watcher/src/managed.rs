@@ -3,11 +3,12 @@
 
 use crate::cli::Cli;
 use crate::inspection::{probe, Observation, Owner};
-use crate::management::LocalManagement;
+use crate::management::{Command as Request, LocalManagement};
 use crate::ownership::physical_identity;
 use crate::presentation::{Envelope, ProjectedResult, OUTPUT_SCHEMA_VERSION};
 #[cfg(windows)]
 use crate::process::ManagedChild;
+use crate::protocol_v2;
 use crate::registry_v2::{now_ms, Registry};
 use crate::{Runtime, RuntimeConfig};
 use anyhow::{ensure, Context, Result};
@@ -190,7 +191,17 @@ fn compatible(owner: &Owner, installation: &Installation) -> bool {
 }
 
 pub async fn ensure(args: &Cli, path: Option<&Path>) -> Envelope {
-    match timeout(Duration::from_secs(60), ensure_inner(args, path)).await {
+    let Ok(installation) = Installation::read(path) else {
+        return refusal(
+            "installation-invalid",
+            "verify the private installation record, selected build and registry before retrying",
+        );
+    };
+    ensure_verified(args, &installation).await
+}
+
+async fn ensure_verified(args: &Cli, installation: &Installation) -> Envelope {
+    match timeout(Duration::from_secs(60), ensure_inner(args, installation)).await {
         Ok(result) => result,
         Err(_) => refusal(
             "startup-uncertain",
@@ -199,13 +210,7 @@ pub async fn ensure(args: &Cli, path: Option<&Path>) -> Envelope {
     }
 }
 
-async fn ensure_inner(args: &Cli, path: Option<&Path>) -> Envelope {
-    let Ok(installation) = Installation::read(path) else {
-        return refusal(
-            "installation-invalid",
-            "verify the private installation record, selected build and registry before retrying",
-        );
-    };
+async fn ensure_inner(args: &Cli, installation: &Installation) -> Envelope {
     if installation.record.managed.is_none() {
         return refusal(
             "externally-managed",
@@ -213,7 +218,7 @@ async fn ensure_inner(args: &Cli, path: Option<&Path>) -> Envelope {
         );
     }
     if matches_installation(
-        &installation,
+        installation,
         args.registry.as_deref(),
         args.install_root.as_deref(),
     )
@@ -255,7 +260,7 @@ async fn ensure_inner(args: &Cli, path: Option<&Path>) -> Envelope {
     loop {
         match probe(registry).await {
             Ok(Observation::Owner(owner)) => {
-                if !compatible(&owner, &installation) {
+                if !compatible(&owner, installation) {
                     return refusal(
                         "different-owner",
                         "a different owner answered; leave it running and check the installation",
@@ -268,7 +273,7 @@ async fn ensure_inner(args: &Cli, path: Option<&Path>) -> Envelope {
                         json!({"started":started,"owner":owner,"registry":registry}),
                     );
                 }
-                if child.is_none() {
+                if child.is_none() && !owner.reconciling() {
                     return refusal(
                         "owner-not-ready",
                         "the existing owner is not ready; check health before retrying",
@@ -282,7 +287,7 @@ async fn ensure_inner(args: &Cli, path: Option<&Path>) -> Envelope {
                         "restore the approved launch environment and backend profile",
                     );
                 }
-                match launch(&installation, args.concurrency) {
+                match launch(installation, args.concurrency) {
                     Ok(process) => child = Some(process),
                     Err(_) => {
                         return refusal(
@@ -317,4 +322,94 @@ async fn ensure_inner(args: &Cli, path: Option<&Path>) -> Envelope {
         }
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Managed registration fills only omitted fields. An explicit conflicting
+/// route is not a request to silently redirect a detector.
+fn complete_registration(
+    bytes: &mut Vec<u8>,
+    cwd: &Path,
+    installation: &Installation,
+) -> Result<()> {
+    let record = &installation.record;
+    let mut value = protocol_v2::parse_json(bytes)?;
+    let fields = value
+        .as_object_mut()
+        .context("registration must be an object")?;
+    fields
+        .entry("backendProfile")
+        .or_insert_with(|| json!(record.backend_profile));
+    fields
+        .entry("sender")
+        .or_insert_with(|| json!(record.sender));
+    fields
+        .entry("intervalSeconds")
+        .or_insert_with(|| json!(record.poll_interval_seconds));
+    let completed = serde_json::to_vec(&value)?;
+    let parsed = protocol_v2::parse_registration(&completed, cwd)?;
+    ensure!(
+        parsed.backend_profile == record.backend_profile && parsed.sender == record.sender,
+        "conflicting installation route"
+    );
+    *bytes = completed;
+    Ok(())
+}
+
+pub async fn prepare(args: &Cli, mut command: Request) -> Result<Request, Box<Envelope>> {
+    let Some(path) = args.managed_record.as_deref() else {
+        return Ok(command);
+    };
+    let (bytes, cwd) = match &mut command {
+        Request::Register {
+            json,
+            working_directory,
+        }
+        | Request::Update {
+            json,
+            working_directory,
+            ..
+        } => (json, working_directory),
+        _ => return Ok(command),
+    };
+    let mismatch = || {
+        Envelope::error(
+            args.command_name(),
+            "installation-mismatch",
+            "verify the requested managed record and its pinned paths before retrying",
+        )
+    };
+    let installation = Installation::read(Some(path)).map_err(|_| mismatch())?;
+    if args.expected_installation.as_ref() != Some(&installation.fingerprint)
+        || matches_installation(
+            &installation,
+            args.registry.as_deref(),
+            args.install_root.as_deref(),
+        )
+        .is_err()
+    {
+        return Err(Box::new(mismatch()));
+    }
+    complete_registration(bytes, cwd, &installation).map_err(|_| {
+        Envelope::error(
+            args.command_name(),
+            "invalid-registration",
+            "check the v2 registration, backend profile and sender against this installation",
+        )
+    })?;
+    if let Request::Register {
+        json,
+        working_directory,
+    } = command
+    {
+        let mut ready = ensure_verified(args, &installation).await;
+        if !ready.ok {
+            ready.command = args.command_name().into();
+            return Err(Box::new(ready));
+        }
+        return Ok(Request::RegisterOrMatch {
+            json,
+            working_directory,
+        });
+    }
+    Ok(command)
 }

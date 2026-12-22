@@ -153,12 +153,16 @@ session plugin, or Station-specific sender is needed. Station installs separatel
 ## Watcher runtime
 
 `telex-watcher` runs trusted local detectors and sends receipt-gated events.
-**Windows x86_64 is the initial supported Watcher distribution**: its release
-archive includes the separate executable. The single-binary Telex installer
-does not install or supervise Watcher. Linux has automated SQLite/PostgreSQL
-runtime coverage and requires a same-build `watcher_process_guard`; that test
-scope is not a clean-host production-soak claim. macOS Watcher is unsupported
-and refuses detector launch; macOS/Windows ARM archives do not include it.
+Use `telex watcher inspect` to check the configured installation. With a
+managed record, `telex watcher register FILE` starts or reuses its shared
+owner and accepts an exact retry. Use `telex watcher list --active` and
+`telex watcher events ID` to check delivery; `telex watcher remove ID`
+retires only that watch.
+
+Complete Telex bundles include Watcher on Windows x64/ARM64, Linux x64 and
+macOS Apple Silicon/Intel. Unix detector execution requires the adjacent
+same-build `watcher_process_guard`. Installing files alone does not authorize
+startup or install a supervisor.
 See [installation](docs/guide/src/guides/watcher-installation.md) and the
 [recovery, capacity and backup runbook](docs/watcher-runtime.md).
 
