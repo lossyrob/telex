@@ -1123,6 +1123,15 @@ Inspection distinguishes incompatible complete replies from lost responses.
 Additive owner fields are ignored on input and never copied to the client
 projection. An unsupported reply to a mutation still means `outcome-unknown`.
 
+Managed admission is local bootstrap, not a wire command. An explicit new
+installation binds the startup grant to a pre-initialized registry, including
+both physical identity and durable responsibility. The client serializes
+first use under selector and installation admission and re-inspects. The
+child independently acquires the same physical ownership lock as a manual
+host and validates the grant before scheduling; no managed start can create
+a registry. Ambiguous owner, readiness or transport evidence never grants
+authority to replace or stop another process.
+
 Requests have byte, timeout, and concurrent-client bounds. Once a mutation is
 admitted to `LocalManagement`, client disconnection does not roll it back.
 Timeout or lost response is not proof that mutation failed: inspect the watch

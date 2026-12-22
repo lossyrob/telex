@@ -211,6 +211,166 @@ impl Drop for Host {
     }
 }
 
+struct ManagedFixture(Fixture);
+
+impl ManagedFixture {
+    fn new() -> Self {
+        let mut fixture = Fixture::new();
+        fixture.registry = fixture
+            .isolation
+            .home
+            .join("runtime")
+            .join("managed.sqlite");
+        let mut parameters = fixture.parameters();
+        parameters["Managed"] = json!(true);
+        let output = fixture.tool(parameters);
+        output.assert_success("operator prepares managed registry");
+        let record: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(record["schemaVersion"], 2);
+        assert!(record["managed"]["registryId"].is_string());
+        assert!(fixture.registry.is_file());
+        assert_eq!(
+            fixture.management(&["inspect"])["result"]["value"]["state"],
+            "unowned"
+        );
+        Self(fixture)
+    }
+
+    fn stop(&self) {
+        let stopped = self.0.management(&["shutdown"]);
+        assert_eq!(stopped["ok"], true, "{stopped}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.0.management(&["inspect"])["result"]["value"]["state"] != "unowned" {
+            assert!(Instant::now() < deadline, "managed owner did not stop");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ManagedFixture {
+    fn drop(&mut self) {
+        if self.0.registry.is_file() && self.0.management(&["status"])["ok"] == true {
+            self.stop();
+        }
+    }
+}
+
+#[test]
+fn managed_first_use_converges_and_restart_preserves_the_registry() {
+    let fixture = ManagedFixture::new();
+    fixture
+        .0
+        .tool(json!({"Action":"preflight"}))
+        .assert_success("preflight managed record");
+    let (sent, capture) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let mut client = fixture.0.process(&fixture.0.watcher);
+        client.args(["--json", "ensure"]);
+        let sent = sent.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(client.output().unwrap());
+        });
+    }
+    let results = [0, 1].map(|_| {
+        let output = capture
+            .recv_timeout(Duration::from_secs(75))
+            .expect("ensure client did not close its capture pipes");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{reply}");
+        reply["result"]["value"].clone()
+    });
+    assert_ne!(results[0]["started"], results[1]["started"]);
+    let owner = &results[0]["owner"];
+    assert_eq!(owner["runtimeId"], results[1]["owner"]["runtimeId"]);
+    assert_eq!(owner["pid"], results[1]["owner"]["pid"]);
+    assert_eq!(owner["productionReady"], true);
+    let inspected = fixture.0.management(&["inspect"]);
+    assert_eq!(inspected["result"]["value"]["management"], "managed");
+    assert_eq!(
+        inspected["result"]["value"]["owner"]["runtimeId"],
+        owner["runtimeId"]
+    );
+    fixture.stop();
+    let next = fixture.0.management(&[
+        "ensure",
+        "--record",
+        fixture.0.record_path().to_str().unwrap(),
+    ]);
+    assert_eq!(next["ok"], true, "{next}");
+    let restarted = &next["result"]["value"]["owner"];
+    assert_ne!(restarted["runtimeId"], owner["runtimeId"]);
+    assert_eq!(restarted["registryId"], owner["registryId"]);
+}
+
+#[test]
+fn managed_start_never_recreates_replaced_or_unbound_data() {
+    let fixture = ManagedFixture::new();
+    let registry = &fixture.0.registry;
+    let saved = registry.with_extension("saved");
+    std::fs::rename(registry, &saved).unwrap();
+    let missing = fixture.0.management(&["ensure"]);
+    assert_eq!(missing["ok"], false);
+    assert!(!registry.exists());
+    std::fs::copy(&saved, registry).unwrap();
+    let replaced = fixture.0.management(&["ensure"]);
+    assert_eq!(replaced["ok"], false);
+    assert_eq!(
+        std::fs::read(&saved).unwrap(),
+        std::fs::read(registry).unwrap()
+    );
+    std::fs::remove_file(registry).unwrap();
+    std::fs::rename(saved, registry).unwrap();
+    let connection = rusqlite::Connection::open(registry).unwrap();
+    connection
+        .execute("UPDATE watcher_v2_meta SET responsibility='different'", [])
+        .unwrap();
+    drop(connection);
+    let before = std::fs::read(registry).unwrap();
+    let changed = fixture.0.management(&["ensure"]);
+    assert_eq!(changed["ok"], false, "{changed}");
+    assert_eq!(std::fs::read(registry).unwrap(), before);
+}
+
+#[test]
+fn managed_start_refuses_wrong_installation_and_leaves_external_owner_alone() {
+    let fixture = ManagedFixture::new();
+    let wrong = fixture.0.isolation.home.join("another.sqlite");
+    let mut client = fixture.0.process(&fixture.0.watcher);
+    client
+        .arg("--registry")
+        .arg(&wrong)
+        .args(["--json", "ensure"]);
+    let reply = run_with_timeout(client, Duration::from_secs(30));
+    let reply: Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "installation-mismatch");
+    assert!(!wrong.exists());
+    let mut host = Host(
+        fixture
+            .0
+            .process(&fixture.0.watcher)
+            .arg("--registry")
+            .arg(&fixture.0.registry)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fixture.0.management(&["status"])["ok"] != true {
+        assert!(host.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let refusal = fixture.0.management(&["ensure"]);
+    assert_eq!(refusal["error"]["code"], "different-owner", "{refusal}");
+    assert_eq!(
+        fixture.0.management(&["status"])["result"]["value"]["pid"],
+        host.0.id()
+    );
+    fixture.stop();
+}
+
 #[test]
 fn record_creation_discovery_verification_and_refusals() {
     let fixture = Fixture::new();
@@ -219,6 +379,8 @@ fn record_creation_discovery_verification_and_refusals() {
     created.assert_success("create default installation record");
     let record: Value = serde_json::from_str(&created.stdout).unwrap();
     assert_eq!(record["schemaVersion"], 1);
+    let refused = fixture.management(&["ensure"]);
+    assert_eq!(refused["error"]["code"], "externally-managed", "{refused}");
     assert_eq!(record["configRoot"], json!(fixture.isolation.home));
     assert_eq!(record["watcherRegistry"], json!(fixture.registry));
     #[cfg(windows)]

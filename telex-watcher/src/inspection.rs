@@ -15,11 +15,13 @@ use telex::install;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Owner {
-    registry_id: String,
+    pub(crate) registry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installation: Option<String>,
     runtime_id: String,
-    pid: u32,
+    pub(crate) pid: u32,
     watcher_version: String,
-    build_id: String,
+    pub(crate) build_id: String,
     management_protocol: u16,
     heartbeat_at: String,
     status: RuntimeStatus,
@@ -33,11 +35,13 @@ pub struct Owner {
 impl Owner {
     pub(crate) fn snapshot(
         registry_id: String,
+        installation: Option<String>,
         health: RuntimeHealth,
         watches: Vec<Watch>,
     ) -> Self {
         Self {
             registry_id,
+            installation,
             runtime_id: health.runtime_id,
             pid: health.pid,
             watcher_version: env!("CARGO_PKG_VERSION").into(),
@@ -57,7 +61,7 @@ impl Owner {
         }
     }
 
-    fn state(&self, now_ms: i64) -> &'static str {
+    pub(crate) fn state(&self, now_ms: i64) -> &'static str {
         let age = chrono::DateTime::parse_from_rfc3339(&self.heartbeat_at)
             .ok()
             .map(|t| now_ms.saturating_sub(t.timestamp_millis()));
@@ -108,13 +112,13 @@ fn selection(root: &Path) -> anyhow::Result<Selection> {
     })
 }
 
-enum Observation {
+pub(crate) enum Observation {
     Absent,
     Unowned,
-    Owner(Owner),
+    Owner(Box<Owner>),
 }
 
-async fn probe(registry: &Path) -> Result<Observation, TransportErrorCode> {
+pub(crate) async fn probe(registry: &Path) -> Result<Observation, TransportErrorCode> {
     match std::fs::symlink_metadata(registry) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Observation::Absent)
@@ -128,7 +132,7 @@ async fn probe(registry: &Path) -> Result<Observation, TransportErrorCode> {
     else {
         return Ok(Observation::Unowned);
     };
-    decode_owner(reply).map(Observation::Owner)
+    decode_owner(reply).map(Box::new).map(Observation::Owner)
 }
 
 fn decode_owner(reply: Envelope) -> Result<Owner, TransportErrorCode> {
@@ -202,7 +206,7 @@ fn report(
         value: json!({
             "registry":registry.to_string_lossy(),
             "state":state,
-            "management":owner.map(|_| "external"),
+            "management":owner.map(|o| if o.installation.is_some() { "managed" } else { "external" }),
             "owner":owner,
             "selected":selected,
             "buildMatches":matches,
@@ -288,7 +292,7 @@ mod tests {
         health.status = RuntimeStatus::Running;
         health.production_ready = true;
         health.reconciled_registry_revision = Some(health.registry_revision);
-        let owner = Owner::snapshot("registry".into(), health, vec![]);
+        let owner = Owner::snapshot("registry".into(), None, health, vec![]);
         assert_eq!(owner.state(HEARTBEAT_STALE_AFTER_MS), "healthy");
         assert_eq!(owner.state(HEARTBEAT_STALE_AFTER_MS + 1), "stale");
         let mut reply = Envelope::from_response(

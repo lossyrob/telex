@@ -450,6 +450,9 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 }
 
 #[cfg(windows)]
+pub(crate) use platform::{spawn_managed, ManagedChild};
+
+#[cfg(windows)]
 mod platform {
     use super::*;
     use std::fs::File;
@@ -603,6 +606,74 @@ mod platform {
         quoted.extend(std::iter::repeat_n('\\', slashes * 2));
         quoted.push('"');
         quoted
+    }
+
+    pub(crate) struct ManagedChild {
+        pid: u32,
+        process: Handle,
+    }
+
+    impl ManagedChild {
+        pub(crate) fn id(&self) -> u32 {
+            self.pid
+        }
+
+        pub(crate) fn running(&self) -> bool {
+            unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
+        }
+    }
+
+    // Redirection doesn't prevent Windows from inheriting the *original*
+    // capture pipes. A long-lived owner must inherit no handles from its caller.
+    pub(crate) fn spawn_managed(command: &std::process::Command) -> anyhow::Result<ManagedChild> {
+        let program = wide(command.get_program())?;
+        let args = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| {
+                arg.to_str()
+                    .map(quote)
+                    .ok_or_else(|| anyhow::anyhow!("invalid managed argument"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut line = wide(OsStr::new(&args.join(" ")))?;
+        let mut env = Vec::new();
+        for (name, value) in command.get_envs() {
+            if let Some(value) = value {
+                let mut entry = name.to_os_string();
+                entry.push("=");
+                entry.push(value);
+                env.extend(wide(&entry)?);
+            }
+        }
+        env.push(0);
+        if env.len() == 1 {
+            env.push(0);
+        }
+        let mut startup: STARTUPINFOW = unsafe { zeroed() };
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                program.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                FALSE,
+                CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                env.as_ptr() as *const _,
+                null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        drop(Handle(info.hThread));
+        Ok(ManagedChild {
+            pid: info.dwProcessId,
+            process: Handle(info.hProcess),
+        })
     }
 
     fn executable(

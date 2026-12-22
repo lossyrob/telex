@@ -8,6 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use telex::application_client::OperationReconciliation;
+use telex::watcher_installation::ManagedRegistry;
 use uuid::Uuid;
 
 #[path = "backup.rs"]
@@ -116,12 +117,80 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub fn open(path: &Path, warning_rows: u64, warning_bytes: u64) -> Result<Self> {
+        Self::open_checked(path, warning_rows, warning_bytes, None)
+    }
+
+    pub(crate) fn initialize_managed(path: &Path) -> Result<ManagedRegistry> {
+        telex::platform_fs::write_owner_only_file_exact(path, b"")?;
+        let identity = crate::ownership::physical_identity(path)?;
+        let ownership = Ownership::acquire_existing(path, &identity)?;
+        anyhow::ensure!(
+            ownership.path.metadata()?.len() == 0,
+            "registry already initialized"
+        );
+        let registry = Self::open_owned(ownership, 100_000, 256 * 1024 * 1024, None)?;
+        ManagedRegistry::new(registry.responsibility.clone(), identity)
+    }
+
+    pub(crate) fn open_checked(
+        path: &Path,
+        warning_rows: u64,
+        warning_bytes: u64,
+        expected: Option<&ManagedRegistry>,
+    ) -> Result<Self> {
         if warning_rows == 0 || warning_bytes == 0 {
             bail!("retention warning thresholds must be positive");
         }
-        let ownership = Ownership::acquire(path)?;
-        let mut connection = Connection::open(&ownership.path)?;
+        let ownership = match expected {
+            Some(binding) => Ownership::acquire_existing(path, &binding.file_identity)?,
+            None => Ownership::acquire(path)?,
+        };
+        Self::open_owned(ownership, warning_rows, warning_bytes, expected)
+    }
+
+    fn open_owned(
+        ownership: Ownership,
+        warning_rows: u64,
+        warning_bytes: u64,
+        expected: Option<&ManagedRegistry>,
+    ) -> Result<Self> {
+        let mut connection = Connection::open_with_flags(
+            &ownership.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        if let Some(binding) = expected {
+            anyhow::ensure!(
+                crate::ownership::physical_identity(&ownership.path)? == binding.file_identity,
+                "registry file changed"
+            );
+            let (version, id): (u32, String) = connection.query_row(
+                "SELECT version,responsibility FROM watcher_v2_meta WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                version == 3 && id == binding.registry_id,
+                "managed registry identity or schema mismatch"
+            );
+            for table in [
+                "watches",
+                "revisions",
+                "attempts",
+                "operations",
+                "audits",
+                "operation_evidence",
+                "runtimes",
+                "compaction",
+            ] {
+                let exists: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [format!("watcher_v2_{table}")],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(exists, "managed registry is incomplete");
+            }
+        }
         let has_version: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='watcher_v2_meta')",
             [], |row| row.get(0))?;

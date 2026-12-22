@@ -41,6 +41,7 @@ type SharedRegistry = Arc<Mutex<Registry>>;
 pub struct Runtime {
     registry: SharedRegistry,
     id: String,
+    installation: Option<String>,
     clients: Clients,
     requests: mpsc::Receiver<Request>,
     concurrency: usize,
@@ -87,15 +88,36 @@ fn lock(registry: &SharedRegistry) -> Result<MutexGuard<'_, Registry>> {
 
 impl Runtime {
     pub fn open(config: RuntimeConfig) -> Result<(Self, LocalManagement)> {
+        Self::open_inner(config, None)
+    }
+
+    pub(crate) fn open_inner(
+        config: RuntimeConfig,
+        installation: Option<&telex::watcher_installation::Installation>,
+    ) -> Result<(Self, LocalManagement)> {
         anyhow::ensure!(
             (1..=16).contains(&config.concurrency),
             "concurrency must be 1..16"
         );
-        let registry = Registry::open(
-            &config.registry,
-            config.retention_warning_rows,
-            config.retention_warning_bytes,
-        )
+        let registry = match installation {
+            Some(installation) => Registry::open_checked(
+                &config.registry,
+                config.retention_warning_rows,
+                config.retention_warning_bytes,
+                Some(
+                    installation
+                        .record
+                        .managed
+                        .as_ref()
+                        .context("managed installation required")?,
+                ),
+            ),
+            None => Registry::open(
+                &config.registry,
+                config.retention_warning_rows,
+                config.retention_warning_bytes,
+            ),
+        }
         .context("registry open")?;
         let id = format!("watcher-runtime-{}", Uuid::new_v4());
         let containment_directory = registry.containment_directory();
@@ -105,6 +127,7 @@ impl Runtime {
             Self {
                 registry: Arc::new(Mutex::new(registry)),
                 id,
+                installation: installation.map(|i| i.fingerprint.clone()),
                 clients,
                 requests,
                 concurrency: config.concurrency,
@@ -693,6 +716,7 @@ impl Runtime {
                 let health = self.current_health(&registry, &watches)?;
                 Ok(Response::Owner(crate::inspection::Owner::snapshot(
                     registry.responsibility.clone(),
+                    self.installation.clone(),
                     health,
                     watches,
                 )))

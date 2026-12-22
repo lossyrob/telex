@@ -9,6 +9,27 @@ pub(crate) struct Ownership {
 }
 
 impl Ownership {
+    pub(crate) fn acquire_existing(path: &Path, identity: &str) -> anyhow::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            match lock(&file, Mode::Exclusive) {
+                Ok(()) => break,
+                // A momentary shared inspection can race the last admission check.
+                Err(e) if conflict(&e) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(lock_error(e)),
+            }
+        }
+        let path = std::fs::canonicalize(path)?;
+        anyhow::ensure!(
+            file_identity(&file)? == identity && physical_identity(&path)? == identity,
+            "managed registry changed"
+        );
+        Ok(Self { _file: file, path })
+    }
+
     pub fn acquire(path: &Path) -> anyhow::Result<Self> {
         let path = if path.is_absolute() {
             path.to_path_buf()
@@ -49,12 +70,27 @@ pub(crate) fn probe_unowned(path: &Path, expected_identity: &str) -> std::io::Re
     if file_identity(&file)? != expected_identity {
         return Err(std::io::Error::other("registry changed during inspection"));
     }
-    lock(&file, Mode::SharedProbe)
+    lock(&file, Mode::SharedProbe).map_err(|e| {
+        if conflict(&e) {
+            std::io::Error::from(std::io::ErrorKind::WouldBlock)
+        } else {
+            e
+        }
+    })
+}
+
+fn conflict(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    return matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES));
+    #[cfg(windows)]
+    return error.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return error.kind() == std::io::ErrorKind::WouldBlock;
 }
 
 fn lock_error(error: std::io::Error) -> anyhow::Error {
-    #[cfg(target_os = "macos")]
-    if !matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
+    if !conflict(&error) {
         return error.into();
     }
     anyhow::Error::new(error).context("registry-already-owned")

@@ -36,6 +36,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(Action::Ensure { record }) = &args.action {
+        return finish(
+            telex_watcher::managed::ensure(&args, record.as_deref()).await,
+            args.json,
+        );
+    }
     let Some(registry) = args.registry.as_ref() else {
         print_envelope(
             &Envelope::error(
@@ -50,6 +56,8 @@ async fn main() -> ExitCode {
     let command_name = args.command_name();
     let envelope = if matches!(args.action, Some(Action::Inspect)) {
         telex_watcher::inspection::inspect(registry, args.install_root.as_deref()).await
+    } else if matches!(args.action, Some(Action::InitializeManaged)) {
+        telex_watcher::managed::initialize(registry)
     } else if let Some(Action::Restore { file }) = &args.action {
         match telex_watcher::backup::restore(registry, file) {
             Ok(report) => Envelope {
@@ -100,12 +108,16 @@ async fn main() -> ExitCode {
             }
         }
     };
+    finish(envelope, args.json)
+}
+
+fn finish(envelope: Envelope, json: bool) -> ExitCode {
     let exit = if envelope.ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     };
-    print_envelope(&envelope, args.json);
+    print_envelope(&envelope, json);
     exit
 }
 
@@ -132,7 +144,19 @@ async fn run_host(args: &Cli) -> Result<(), InputError> {
         install_root,
     );
     config.concurrency = usize::from(args.concurrency);
-    host(config).await.map_err(host_error)
+    let registry = config.registry.clone();
+    let (runtime, management) = match &args.action {
+        Some(Action::RunManaged {
+            record,
+            fingerprint,
+        }) => telex_watcher::managed::open(config, record, fingerprint).await,
+        _ => Runtime::open(config),
+    }
+    .context("runtime open")
+    .map_err(host_error)?;
+    host(&registry, runtime, management)
+        .await
+        .map_err(host_error)
 }
 
 fn host_error(error: anyhow::Error) -> InputError {
@@ -163,12 +187,14 @@ fn host_error(error: anyhow::Error) -> InputError {
     }
 }
 
-async fn host(config: RuntimeConfig) -> anyhow::Result<()> {
-    let registry = config.registry.clone();
-    let (runtime, management) = Runtime::open(config).context("runtime open")?;
+async fn host(
+    registry: &std::path::Path,
+    runtime: Runtime,
+    management: telex_watcher::management::LocalManagement,
+) -> anyhow::Result<()> {
     let ownership = runtime.retain_registry_ownership();
     // Binding must follow ownership acquisition, never create an offline management owner.
-    let server = transport::Server::bind(&registry, management.clone()).context("endpoint bind")?;
+    let server = transport::Server::bind(registry, management.clone()).context("endpoint bind")?;
     let mut server = tokio::spawn(server.run());
     let mut owner = tokio::spawn(runtime.run());
     let mut server_finished = false;

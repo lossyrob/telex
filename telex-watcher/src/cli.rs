@@ -69,6 +69,19 @@ pub enum Action {
     Run,
     /// Inspect the owner without starting it. Supply --install-root to compare the selected bundle.
     Inspect,
+    /// Reuse or start the owner authorized by a managed installation record.
+    Ensure {
+        /// Absolute record path; defaults to the Watcher record in Telex home.
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    InitializeManaged,
+    #[command(hide = true)]
+    RunManaged {
+        record: PathBuf,
+        fingerprint: String,
+    },
     /// Register a trusted-local v2 registration file.
     Register {
         file: PathBuf,
@@ -264,13 +277,19 @@ pub struct InputError {
 
 impl Cli {
     pub fn is_runtime(&self) -> bool {
-        matches!(self.action, None | Some(Action::Run))
+        matches!(
+            self.action,
+            None | Some(Action::Run | Action::RunManaged { .. })
+        )
     }
 
     pub fn command_name(&self) -> &'static str {
         match &self.action {
             None | Some(Action::Run) => "run",
             Some(Action::Inspect) => "inspect",
+            Some(Action::Ensure { .. }) => "ensure",
+            Some(Action::InitializeManaged) => "initialize-managed",
+            Some(Action::RunManaged { .. }) => "run-managed",
             Some(Action::Register { .. }) => "register",
             Some(Action::List { .. }) => "list",
             Some(Action::Show { .. }) => "show",
@@ -314,6 +333,12 @@ impl Cli {
                 })
             }
             Some(Action::Inspect) => Command::Inspect,
+            Some(Action::Ensure { .. } | Action::InitializeManaged | Action::RunManaged { .. }) => {
+                return Err(InputError {
+                    code: "invalid-command",
+                    message: "installation operations cannot be sent to a runtime",
+                })
+            }
             Some(Action::Register { file }) => Command::Register {
                 json: read_file(file, MAX_REGISTRATION_FILE_BYTES, "registration-file")?,
                 working_directory: current_directory()?,
