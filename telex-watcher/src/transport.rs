@@ -48,6 +48,7 @@ const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 #[serde(rename_all = "kebab-case")]
 pub enum TransportErrorCode {
     RuntimeNotRunning,
+    IncompatibleResponse,
     Timeout,
     OutcomeUnknown,
     Unauthorized,
@@ -62,6 +63,7 @@ impl TransportErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RuntimeNotRunning => "runtime-not-running",
+            Self::IncompatibleResponse => "incompatible-response",
             Self::Timeout => "timeout",
             Self::OutcomeUnknown => "outcome-unknown",
             Self::Unauthorized => "unauthorized",
@@ -225,29 +227,80 @@ async fn execute_with_limits(
     filters: Option<Filters>,
     limits: Limits,
 ) -> Result<Envelope, TransportError> {
+    let inspecting = matches!(command, Command::Inspect);
+    let bytes = encode_request(command, filters)?;
+    let key = endpoint_key(registry)?;
+    let connection = connect(&key, TransportErrorCode::RuntimeNotRunning).await?;
+    exchange(connection, &bytes, inspecting, limits).await
+}
+
+/// Only a missing listener followed by a successful probe of the same
+/// physical file is evidence of an unowned registry. Never probe after send.
+pub(crate) async fn inspect_owner(registry: &Path) -> Result<Option<Envelope>, TransportError> {
+    let identity = crate::ownership::physical_identity(registry).map_err(|e| connect_error(&e))?;
+    let key = hash_key(identity.as_bytes());
+    let connection = match connect(&key, TransportErrorCode::Timeout).await {
+        Ok(connection) => connection,
+        Err(error) if error.code == TransportErrorCode::RuntimeNotRunning => {
+            crate::ownership::probe_unowned(registry, &identity).map_err(|e| connect_error(&e))?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let bytes = encode_request(Command::Inspect, None)?;
+    exchange(connection, &bytes, true, Limits::default())
+        .await
+        .map(Some)
+}
+
+async fn connect(
+    key: &str,
+    deadline_code: TransportErrorCode,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin, TransportError> {
+    let connection = timeout(CONNECT_TIMEOUT, platform::connect(key))
+        .await
+        .map_err(|_| {
+            TransportError::new(
+                deadline_code,
+                "No reachable owning runtime answered within the connection deadline.",
+            )
+        })??;
+    platform::verify_server(&connection).map_err(|error| {
+        // A disappearing peer during verification is not a missing listener.
+        if error.code == TransportErrorCode::RuntimeNotRunning {
+            TransportError::new(
+                TransportErrorCode::Io,
+                "The connected peer could not be verified.",
+            )
+        } else {
+            error
+        }
+    })?;
+    Ok(connection)
+}
+
+fn encode_request(command: Command, filters: Option<Filters>) -> Result<Vec<u8>, TransportError> {
     let frame = RequestFrame {
         version: PROTOCOL_VERSION,
         command,
         filters,
     };
-    let bytes = encode(&frame, MAX_REQUEST_BYTES).map_err(|_| {
+    encode(&frame, MAX_REQUEST_BYTES).map_err(|_| {
         TransportError::new(
             TransportErrorCode::InvalidRequest,
             "The command cannot be encoded within the management request limit.",
         )
-    })?;
-    let key = endpoint_key(registry)?;
-    let mut connection = timeout(CONNECT_TIMEOUT, platform::connect(&key))
-        .await
-        .map_err(|_| {
-            TransportError::new(
-                TransportErrorCode::RuntimeNotRunning,
-                "No reachable owning runtime answered within the connection deadline.",
-            )
-        })??;
-    platform::verify_server(&connection)?;
+    })
+}
+
+async fn exchange(
+    mut connection: impl AsyncRead + AsyncWrite + Unpin,
+    request: &[u8],
+    inspecting: bool,
+    limits: Limits,
+) -> Result<Envelope, TransportError> {
     // After the first write, an absent reply cannot prove non-admission.
-    timeout(limits.write, write_frame(&mut connection, &bytes))
+    timeout(limits.write, write_frame(&mut connection, request))
         .await
         .map_err(|_| TransportError::outcome_unknown())?
         .map_err(|_| TransportError::outcome_unknown())?;
@@ -258,21 +311,29 @@ async fn execute_with_limits(
     .await
     .map_err(|_| TransportError::outcome_unknown())?
     .map_err(|_| TransportError::outcome_unknown())?;
-    let response: ResponseFrame = serde_json::from_slice(&bytes).map_err(|_| {
-        TransportError::new(
-            TransportErrorCode::OutcomeUnknown,
-            "The runtime reply was invalid; inspect the command result before retrying.",
-        )
-    })?;
+    let incompatible = || {
+        if inspecting {
+            TransportError::new(
+                TransportErrorCode::IncompatibleResponse,
+                "The owner returned an unsupported inspection reply.",
+            )
+        } else {
+            TransportError::outcome_unknown()
+        }
+    };
+    let response: ResponseFrame = serde_json::from_slice(&bytes).map_err(|_| incompatible())?;
     if response.version != PROTOCOL_VERSION {
-        return Err(TransportError::new(
-            TransportErrorCode::OutcomeUnknown,
-            "The runtime reply version is unsupported; inspect before retrying.",
-        ));
+        return Err(incompatible());
     }
-    let result = response.result?;
+    let result = response.result.map_err(|error| {
+        if !inspecting && error.code == TransportErrorCode::IncompatibleResponse {
+            TransportError::outcome_unknown()
+        } else {
+            error
+        }
+    })?;
     if result.schema_version != OUTPUT_SCHEMA_VERSION {
-        return Err(TransportError::outcome_unknown());
+        return Err(incompatible());
     }
     Ok(result)
 }

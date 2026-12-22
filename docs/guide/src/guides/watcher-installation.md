@@ -205,9 +205,15 @@ Preflight repeats verification and rejects missing launch variables. It does not
 connect to the backend or start a process; it must succeed in the environment
 actually inherited by the detached launch.
 
-Check that `status` reports `runtime-not-running` before launching. A responsive
-existing owner is not an invitation to start a replacement. A lost management
-reply is not proof the owner is absent; inspect before retrying.
+On builds with `inspect`, run
+`& $watcher --registry $registry --install-root $installation.installRoot --json inspect`.
+Check `result.value.state` even on exit zero. Expect `absent` only for an
+approved new registry. After a clean stop, expect `unowned` for the existing
+registry. This is a momentary lock observation, not proof the file is valid
+or permission to start. Reuse a healthy owner. If the owner is busy, retry;
+if unreachable or incompatible, investigate rather than replacing it. On
+older builds, `status` reporting `runtime-not-running` alone cannot distinguish
+a stopped owner from a lost connection. Confirm shutdown independently.
 
 Launch the ordinary process **outside the agent's lifetime** with the host's
 detached-process facility. For a Copilot task runner, launch this command once

@@ -338,7 +338,7 @@ async fn native_alias_and_hard_link_reach_the_same_owner() {
 
 #[tokio::test]
 async fn native_missing_owner_is_typed_bounded_and_never_creates_registry() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     for registry in [&fixture.registry, &fixture.root.join("missing.sqlite")] {
         let error = timeout(
             Duration::from_secs(3),
@@ -356,6 +356,111 @@ async fn native_missing_owner_is_typed_bounded_and_never_creates_registry() {
         );
     }
     assert!(!fixture.root.join("missing.sqlite").exists());
+
+    let alias = fixture.root.join("alias.sqlite");
+    std::fs::hard_link(&fixture.registry, &alias).unwrap();
+    let state = |envelope: Envelope| envelope.result.unwrap().value["state"].clone();
+    // The file is locked, but no listener is running.
+    assert_eq!(
+        state(crate::inspection::inspect(&alias, None).await),
+        "unreachable"
+    );
+    let identity = crate::ownership::physical_identity(&alias).unwrap();
+    drop(fixture.ownership.take());
+    assert_eq!(
+        state(crate::inspection::inspect(&alias, None).await),
+        "unowned"
+    );
+    let replacement = fixture.root.join("replacement.sqlite");
+    std::fs::write(&replacement, b"other file").unwrap();
+    assert!(crate::ownership::probe_unowned(&replacement, &identity).is_err());
+    let missing = fixture.root.join("missing.sqlite");
+    assert!(crate::ownership::probe_unowned(&missing, &identity).is_err());
+    assert!(!missing.exists());
+    // The snapshot can't reserve the registry or prevent a subsequent start.
+    fixture.ownership = Some(Ownership::acquire(&fixture.registry).unwrap());
+    assert_eq!(
+        state(crate::inspection::inspect(&alias, None).await),
+        "unreachable"
+    );
+}
+
+#[tokio::test]
+async fn inspection_distinguishes_received_incompatible_replies_from_disconnects() {
+    let mut fixture = Fixture::new();
+    let mut listener = platform::Listener::bind(&endpoint_key(&fixture.registry).unwrap()).unwrap();
+    drop(fixture.ownership.take());
+    for (reply, expected) in [
+        (
+            Some(
+                json!({"version":1,"result":{"Err":{"code":"invalid-request","message":"older owner"}}}),
+            ),
+            "incompatible",
+        ),
+        (
+            Some(
+                json!({"version":2,"result":{"Ok":{"schemaVersion":1,"command":"inspect","ok":true}}}),
+            ),
+            "incompatible",
+        ),
+        (
+            Some(
+                json!({"version":1,"result":{"Ok":{"schemaVersion":2,"command":"inspect","ok":true}}}),
+            ),
+            "incompatible",
+        ),
+        (
+            Some(
+                json!({"version":1,"result":{"Ok":{"schemaVersion":1,"command":"inspect","ok":true,"result":{"type":"owner","value":{}}}}}),
+            ),
+            "incompatible",
+        ),
+        (
+            Some(json!({"version":1,"result":{"Err":{"code":"busy","message":"retry"}}})),
+            "busy",
+        ),
+        (None, "unreachable"),
+    ] {
+        let serve = async {
+            let mut stream = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_request(&mut stream).await.unwrap().command,
+                Command::Inspect
+            ));
+            if let Some(frame) = reply {
+                write_frame(&mut stream, &serde_json::to_vec(&frame).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (report, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(crate::inspection::inspect(&fixture.registry, None), serve)
+        })
+        .await
+        .unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.result.unwrap().value["state"], expected);
+    }
+}
+
+#[tokio::test]
+async fn incompatible_reply_after_mutation_still_means_outcome_unknown() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let request = encode_request(Command::Pause { id: "watch".into() }, None).unwrap();
+    let serve = async {
+        assert!(matches!(
+            read_request(&mut server).await.unwrap().command,
+            Command::Pause { .. }
+        ));
+        write_frame(
+            &mut server,
+            br#"{"version":2,"result":{"Ok":{"schemaVersion":1,"command":"pause","ok":true}}}"#,
+        )
+        .await
+        .unwrap();
+    };
+    let (result, ()) = tokio::join!(exchange(client, &request, false, testing_limits()), serve);
+    assert_eq!(result.unwrap_err().code(), "outcome-unknown");
 }
 
 #[tokio::test]
