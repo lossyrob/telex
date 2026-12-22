@@ -26,6 +26,8 @@ class Routing(unittest.TestCase):
             (["src/commands/copilot.rs", "tests/watcher_macos_management.ps1"], plan(short=True)),
             (["src/daemon.rs", "tests/application_client_conformance.rs"], plan(bootstrap=True)),
             (["src/daemon.rs", "src/credential.rs"], plan(True, True)),
+            (["src/backend/postgres.rs", "telex-watcher/tests/cli_v2.rs"], plan(labels=ROUTINE)),
+            (["telex-watcher/src/registry_v2.rs"], plan(short=True, labels=ROUTINE)),
         ]:
             git.side_effect = ["".join(p + "\0" for p in paths).encode(), b"@@ -1 +1 @@ macos\n-old\n+new"]
             self.assertEqual(select("pull_request", request()), expected, paths)
@@ -35,6 +37,15 @@ class Routing(unittest.TestCase):
                      "telex-watcher/tests/macos/conformance.rs", ".github/workflows/ci.yml", "unknown"]:
             git.side_effect = [path.encode() + b"\0"]
             self.assertEqual(select("pull_request", request("ci:macos")), ALL, path)
+
+    @patch("mac_matrix.diff")
+    def test_platform_guard_outside_patch(self, git):
+        for path in ["telex-watcher/src/transport/darwin.rs", "telex-watcher/src/transport/new.rs",
+                     "src/commands/copilot/new.rs", "telex-watcher/src/ownership.rs"]:
+            git.side_effect = [path.encode() + b"\0", b"@@ -1 +1 @@\n-l_start: 0,\n+l_start: 1,"]
+            self.assertEqual(select("pull_request", request()), ALL, path)
+        git.side_effect = [b"telex-watcher/src/transport/windows.rs\0"]
+        self.assertEqual(select("pull_request", request()), plan())
 
     @patch("mac_matrix.diff")
     def test_labels_only_expand(self, git):
@@ -50,6 +61,10 @@ class Routing(unittest.TestCase):
         for output in [error, b"", b"\xff\0", b"src/output.rs"]:
             git.side_effect = [output]
             self.assertEqual(select("pull_request", request()), ALL)
+        git.side_effect = [b"telex-watcher/src/registry_v2.rs\0", b"-attempt.containment = None;"]
+        self.assertEqual(select("pull_request", request()), ALL)
+        git.side_effect = [b"src/commands/copilot.rs\0", b"+std::fs::remove_dir_all(dir).unwrap();"]
+        self.assertEqual(select("pull_request", request()), plan(short=True))
         for change in [error, b"", b"Binary files a and b differ", b"-#[cfg(unix)]",
                        b"+#[cfg(target_os = \"macos\")]", b"-darwin", b"+std::os::unix"]:
             git.side_effect = [b"src/output.rs\0", change]
@@ -105,7 +120,7 @@ class Routing(unittest.TestCase):
                 for bad in {"failure", "cancelled", "skipped", "success"} - {data["result"]}:
                     with self.assertRaises(ValueError):
                         validate({**needs, job: {**data, "result": bad}})
-            for malformed in ["", "{}", '{"labels":[]}']:
+            for malformed in ["", "{}", '{"labels":[]}', json.dumps(plan(labels=FULL))]:
                 needs["macos-coverage"]["outputs"]["plan"] = malformed
                 with self.assertRaises(ValueError):
                     validate(needs)

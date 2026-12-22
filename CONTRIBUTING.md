@@ -216,11 +216,16 @@ Linux and Windows run on every PR. [The planner](.github/scripts/mac_matrix.py)
 compares the PR head with its merge base, counting both sides of renames.
 Docs, Windows-only files and known portable changes need no Mac. Credential,
 station, Copilot and Watcher management changes select the short proofs;
-daemon and Application Client changes select bootstrap. Mixed changes combine
-proofs. Native hints in added **or removed** code, compatibility, installation,
-containment, toolchain and CI changes, unknown code and unavailable diffs
-request all proofs, including containment on `macos-26`, `macos-15` (ARM64)
-and `macos-15-intel` (x86_64).
+daemon and Application Client changes select bootstrap. The containment job
+also tests native SQLite/Postgres sender parity and Watcher CLI behavior.
+Changes limited to those concerns need just its `macos-26` leg. Mixed changes
+combine proofs.
+
+**Full coverage is mandatory** for changes to process containment, ownership locks, guard
+fixtures, Watcher runtime, installation, release compatibility, shared build
+inputs or CI policy. Native or containment hints in added **or removed** code,
+unknown code (even in a known transport directory) and unavailable diffs also request all proofs, including
+containment on `macos-26`, `macos-15` (ARM64) and `macos-15-intel` (x86_64).
 
 Agents and maintainers: when in doubt, run `gh pr edit <number> --add-label ci:macos`
 for all proofs on `macos-26` (Apple Silicon), or use `ci:full` to include both

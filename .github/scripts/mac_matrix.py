@@ -61,30 +61,50 @@ WINDOWS = {
 PORTABLE = {
     "src/cli.rs", "src/output.rs", "src/model.rs", "src/handler_kinds.rs",
     "src/commands/mod.rs", "src/commands/disposition.rs", "src/commands/read.rs",
+    "src/commands/address.rs", "src/commands/reply.rs", "src/commands/send.rs",
     "src/commands/inbox.rs", "src/commands/status.rs", "src/commands/skill.rs",
     "src/backend/observer_sql.rs", "src/application_client/observer.rs",
     "telex-watcher/src/presentation.rs", "telex-watcher/src/cli.rs",
     "tests/copilot_plugin.rs", "tests/application_client_observer.rs", "SKILL.md",
     "copilot/plugin/skills/telex/SKILL.md",
+    "tests/conformance.rs", "tests/fixtures/attendance_receipts.rs", "tests/fixtures/pg_latency_proxy.rs",
 }
 SHORT = {
     "src/commands/copilot.rs", "src/commands/attach.rs", "src/commands/station.rs",
     "src/station_intent.rs", "src/intent_test_support.rs", "src/credential.rs",
     "src/profiles.rs", "src/session_watch.rs", "src/commands/watcher.rs",
     "telex-watcher/src/diagnostics.rs", "telex-watcher/src/inspection.rs",
-    "telex-watcher/src/management.rs", "telex-watcher/src/ownership.rs",
+    "telex-watcher/src/management.rs", "telex-watcher/src/transport/tests.rs",
     "telex-watcher/src/registry_v2.rs", "telex-watcher/src/registry_tests.rs",
     "telex-watcher/src/transport.rs", "telex-watcher/tests/runtime_diagnostics.rs",
     "tests/watcher_macos_management.ps1", "tests/station_intent.rs",
+    "src/commands/copilot/session_state.rs", "src/commands/copilot/stall_detect.rs",
+    "src/commands/copilot/stall_detect_tests.rs", "src/profiles/password_command/mod.rs",
+    "copilot/bridge/extension.mjs", "copilot/bridge/busy-state.mjs", "copilot/bridge/busy-state.test.mjs",
+    "copilot/bridge/probe-protocol.mjs", "copilot/bridge/probe-protocol.test.mjs", "copilot/bridge/push.mjs",
+    "tests/credential_command.rs", "tests/credential_command_process.rs", "tests/copilot_sdk_cold_resume.mjs",
+    "tests/copilot_session_state.rs", "tests/copilot_stall_detect.rs", "tests/fixtures/station_intent/v1/live.intent.json",
 }
 BOOTSTRAP = {
     "src/daemon.rs", "src/daemon_ipc.rs", "src/daemon_lifecycle.rs",
     "src/daemon_reconcile.rs", "src/commands/daemon.rs", "src/ipc.rs",
     "src/application_client.rs", "tests/boot_identity.rs",
+    "tests/application_client_binding.rs", "tests/application_client_conformance.rs",
+    "tests/application_client_core.rs", "tests/application_client_fixture.rs",
+    "tests/daemon_core_postgres.rs", "tests/daemon_core_sqlite.rs", "tests/daemon_process_sqlite.rs",
+}
+# The containment job also runs cli_v2 and native SQLite/Postgres sender
+# parity. Exercise those on one host unless the change affects compatibility.
+PARITY = {
+    "src/backend/mod.rs", "src/backend/postgres.rs", "src/backend/sqlite.rs",
+    "telex-watcher/tests/cli_v2.rs", "telex-watcher/src/runtime_management_tests.rs",
+    "telex-watcher/src/management.rs", "telex-watcher/src/transport.rs",
+    "telex-watcher/src/registry_v2.rs",
 }
 NATIVE = re.compile(
     rb"macos|darwin|apple|\bunix\b|libc|std::os::|target_(os|arch|family|vendor)|"
-    rb"not\s*\(\s*windows|/private/|launchctl|kqueue|core_foundation|mach_o", re.I
+    rb"not\s*\(\s*windows|/private/|launchctl|kqueue|core_foundation|mach_o|"
+    rb"containment|process_guard|process_group|pgid|symlink|set_permissions|unsafe\s*\{", re.I
 )
 
 
@@ -96,28 +116,21 @@ def diff(span, *options, paths=()):
 
 
 def pr_plan(paths, span, labels):
-    short = bootstrap = False
+    short = bootstrap = parity = False
     inspect_paths = []
     for path in paths:
         if (path in WINDOWS or path.startswith(("docs/", ".streamliner/", "telex-station/"))
                 or path in {"LICENSE", ".gitignore", ".github/workflows/docs.yml"}
                 or (path.endswith(".md") and Path(path).name != "SKILL.md")):
             continue
+        # A parent module can guard an entire file; the patch need not
+        # contain a platform token. Never inherit a sibling's reduced plan.
+        if path not in PORTABLE and path not in SHORT and path not in BOOTSTRAP and path not in PARITY:
+            return ALL
         inspect_paths.append(path)
-        if path in PORTABLE:
-            continue
-        if path.endswith(("/unix.rs", "/macos.rs", "_macos.rs")):
-            return ALL
-        if path in SHORT or path.startswith((
-            "src/commands/copilot/", "src/profiles/password_command/", "copilot/bridge/",
-            "telex-watcher/src/transport/", "tests/credential_command", "tests/copilot_",
-            "tests/fixtures/station_intent/",
-        )):
-            short = True
-        elif path in BOOTSTRAP or path.startswith(("tests/application_client_", "tests/daemon_")):
-            bootstrap = True
-        else:
-            return ALL
+        short |= path in SHORT
+        bootstrap |= path in BOOTSTRAP
+        parity |= path in PARITY
     if inspect_paths:
         # Exclude documentation and Windows-only files even on mixed PRs.
         patch = diff(span, "--unified=0", paths=inspect_paths)
@@ -126,7 +139,7 @@ def pr_plan(paths, span, labels):
         for line in patch.splitlines():
             if line.startswith((b"+", b"-")) and not line.startswith((b"+++ ", b"--- ")) and NATIVE.search(line):
                 return ALL
-    return STANDARD if "ci:macos" in labels else plan(short, bootstrap)
+    return STANDARD if "ci:macos" in labels else plan(short, bootstrap, ROUTINE if parity else [])
 
 
 def select(event, payload):
@@ -163,7 +176,9 @@ def validate(needs):
     if planner["result"] != "success":
         raise ValueError("Native coverage planning did not succeed")
     selected = json.loads(planner["outputs"]["plan"])
-    if selected not in [plan(), plan(True), plan(False, True), plan(True, True), STANDARD, ALL]:
+    if (set(selected) != {"short", "bootstrap", "labels"}
+            or not isinstance(selected["short"], bool) or not isinstance(selected["bootstrap"], bool)
+            or (selected["labels"] not in ([], ROUTINE) and selected != ALL)):
         raise ValueError(f"Invalid native coverage plan: {selected}")
     for job, required in {
         "macos-short-proofs": selected["short"],
