@@ -28,6 +28,10 @@
   },
   "cases": [
     {"name": "registration-minimal", "model": "registration", "schemaValid": true, "protocolValid": true},
+    {"name": "registration-shared", "model": "registration", "set": {"/sharedObservation": {"sourceId":"project","semantics":"v1","credentialScope":"account","visibilityScope":"team","eventKinds":["review"]}}, "schemaValid": true, "protocolValid": true},
+    {"name": "registration-independent-unknown-scope", "model": "registration", "set": {"/sharedObservation": {"sourceId":"project","semantics":"v1","visibilityScope":null}}, "schemaValid": true, "protocolValid": true},
+    {"name": "registration-empty-filter", "model": "registration", "set": {"/sharedObservation": {"sourceId":"project","semantics":"v1","eventKinds":[]}}, "schemaValid": false, "protocolValid": false},
+    {"name": "registration-duplicate-kind", "model": "registration", "set": {"/sharedObservation": {"sourceId":"project","semantics":"v1","eventKinds":["a","a"]}}, "schemaValid": false, "protocolValid": false},
     {"name": "registration-default-overrides", "model": "registration", "set": {"/attention": "fyi", "/requiresDisposition": false, "/environmentAllowlist": ["GH_CONFIG_DIR"], "/parameters": ["opaque", null], "/initialState": {"cursor": 1}}, "schemaValid": true, "protocolValid": true},
     {"name": "registration-empty-argument-is-argv", "model": "registration", "set": {"/command": ["python", ""]}, "schemaValid": true, "protocolValid": true},
     {"name": "registration-v1", "model": "registration", "set": {"/schemaVersion": 1}, "schemaValid": false, "protocolValid": false},

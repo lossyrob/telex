@@ -168,6 +168,7 @@ bounds, backend selection, and fixed routing:
 | `requiresDisposition` | no | Defaults to `true`. |
 | `workingDirectory` | no | Registration command's current absolute directory is captured, validated, and persisted when omitted. |
 | `environmentAllowlist` | no | Inherited environment variable names. Defaults to `[]`. |
+| `sharedObservation` | no | Opt into a subscriber-neutral detector request and optional exact event-kind routing. Omit for ordinary independent execution. |
 | `parameters` | no | Opaque detector parameters. Defaults to `{}`. |
 | `initialState` | no | Initial opaque committed state. Defaults to `null`. |
 
@@ -199,9 +200,42 @@ Every successful update increments `registrationRevision`. `id`,
 watch ID. Changing backend or route requires a new watch ID and the explicit
 state-migration decision described below. Updates may change command, working
 directory, cadence, timeout, attention, disposition, environment names,
-parameters, or committed state only when no pending operation exists. A pending
+parameters, sharing policy, or committed state only when no pending operation exists. A pending
 operation rejects registration update and retains its captured revision, route,
 policy, and payload until it is resolved or retained by removal.
+
+### Opt-in shared observations
+
+Each subscription is a normal registration with its own ID and target. A
+`sharedObservation` object requires `sourceId` and `semantics` (the adapter's
+behavior version). These and the optional `credentialScope` and
+`visibilityScope` use the watch ID syntax. All four must be **non-secret**.
+The trusted adapter or operator must establish equivalent credentials and
+payload visibility. Watcher cannot verify these assertions with the provider.
+Omitted or null scopes, or `unknown`, `dynamic` or `recipient-dependent` in
+any label, require separate reads. Never use a token as a label.
+
+Within one owner, up to 16 due, eligible, sender-ready watches may share a
+contained process. Require identical labels, bound logical store, backend
+profile, sender, argv, canonical directory, environment name list, interval,
+timeout, and wire representations of parameters and committed state. Do not
+cache results, join a running read, or wait for another watch. Pending sends
+and running attempts exclude their watches. A diverged cursor gets a separate
+read until it matches again.
+
+The optional `eventKinds` list contains 1-64 distinct, case-sensitive kind
+strings with the detector kind limits. Omit it for all events. Match the
+whole kind, never a prefix. This selects notifications, not access: every
+member must be allowed to see the entire result. After result validation,
+a nonmatch commits the proposed cursor as an eventless success, preserving
+terminal status. It allocates no event sequence. Each match stages a separate
+immutable operation and commits only on its own durable acceptance. One
+recipient's retry never advances another cursor. Source failures advance none.
+
+Persist a distinct attempt per member with the same `observationId` and
+containment evidence. Recheck each member before commit. Pause, update or
+remove discards that member's result, cancelling the child only when no
+participant remains. Restart reconciles each attempt and operation separately.
 
 ### Command and working-directory semantics
 
@@ -238,7 +272,8 @@ These concerns are absent from v2 registration and runtime semantics:
 
 - manifests or template descriptors;
 - script digests, pinning, or follow-path modes;
-- event-kind allowlists or allowed prefixes;
+- provider vocabulary validation or allowed prefixes (opt-in routing does not
+  reject detector results);
 - provider preflight;
 - provider cursor/downtime declarations;
 - provider fixtures or provider conformance suites; and
@@ -353,6 +388,13 @@ the first successful evaluation commits. It advances to
 commits, or an eventless/accepted terminal result commits. Detector degradation,
 process failure, pending/unknown send outcomes, and rejected sends do not
 advance it. Explicit resume does not clear it.
+
+For `sharedObservation`, even a lone or incompatible subscriber uses the
+same v2 request shape with `attempt.id` set to the observation ID, `watch.id`
+set to `sourceId`, `watch.activatedAt` set to `attempt.now`, and
+`watch.lastSuccessAt` set to `null`. Individual activation and success times
+remain in the registry. Do not opt in a detector that needs those fields or
+the subscriber ID; keep replay timing in the opaque cursor instead.
 
 All request timestamps are RFC 3339 UTC values ending in `Z`, with whole-second
 or millisecond precision. They are wall-clock evidence, not a monotonic clock;
@@ -693,7 +735,7 @@ The runtime provides:
 - bounded global detector concurrency;
 - single-flight execution per watch;
 - configured cadence within product bounds;
-- deterministic per-watch jitter;
+- deterministic per-watch jitter, or a source-specific phase for known shared scopes;
 - bounded stdout/stderr draining;
 - bounded execution timeout;
 - process-tree termination on timeout and graceful shutdown;
@@ -709,6 +751,12 @@ overlap: due ticks while an attempt is running coalesce into at most one due
 attempt after the current attempt and applicable backoff complete. Health
 exposes latest attempt duration and `suppressedDueCount` so effective cadence
 loss is visible.
+
+Known shared sources still run immediately on first use and restart. Subsequent
+polls align to the first source slot at least one requested interval after
+dispatch. Slots are spaced one interval plus one scheduler tick (200 ms)
+apart. Alignment can add up to one slot, including after backoff. It never
+pulls a poll forward to match another subscriber.
 
 Catch-up and downtime correctness belong to detector policy. The request exposes
 activation time, last successful evaluation time, current time, parameters, and

@@ -22,6 +22,7 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
         "version": info,
         "watcherHandoff": {
             "version": 1,
+            "sharedObservations": true,
             "sqlite": cfg!(feature = "sqlite"),
             "postgres": cfg!(feature = "postgres"),
             "entra": cfg!(feature = "entra"),

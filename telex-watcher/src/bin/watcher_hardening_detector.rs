@@ -33,6 +33,11 @@ fn main() {
     });
     let output = serde_json::to_vec(&event).unwrap();
     match mode.as_str() {
+        "rounds" => {
+            let cursor = request.state.as_u64().unwrap();
+            let response = std::fs::read(root.join(format!("round-{cursor}.json"))).unwrap();
+            std::io::stdout().write_all(&response).unwrap();
+        }
         "terminal" | "event" | "coalescing" => {
             let followup = mode == "coalescing" && request.state == 1;
             let barrier = if followup {

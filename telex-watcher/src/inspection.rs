@@ -60,10 +60,16 @@ impl Owner {
         installation: Option<String>,
         health: RuntimeHealth,
         watches: Vec<Watch>,
+        requires_shared_observations: bool,
     ) -> Self {
-        let handoff = installation
-            .as_ref()
-            .map(|_| summary(&registry_id, health.registry_revision, &watches));
+        let handoff = installation.as_ref().map(|_| {
+            summary(
+                &registry_id,
+                health.registry_revision,
+                &watches,
+                requires_shared_observations,
+            )
+        });
         Self {
             registry_id,
             installation,
@@ -105,8 +111,14 @@ impl Owner {
     }
 }
 
-pub(crate) fn summary(id: &str, revision: u64, watches: &[Watch]) -> RegistrySummary {
+pub(crate) fn summary(
+    id: &str,
+    revision: u64,
+    watches: &[Watch],
+    requires_shared_observations: bool,
+) -> RegistrySummary {
     RegistrySummary {
+        requires_shared_observations,
         registry_id: id.into(),
         registry_revision: revision,
         active: watches
@@ -346,7 +358,7 @@ mod tests {
         health.status = RuntimeStatus::Running;
         health.production_ready = true;
         health.reconciled_registry_revision = Some(health.registry_revision);
-        let owner = Owner::snapshot("registry".into(), None, health, vec![]);
+        let owner = Owner::snapshot("registry".into(), None, health, vec![], false);
         assert_eq!(owner.state(HEARTBEAT_STALE_AFTER_MS), "healthy");
         assert_eq!(owner.state(HEARTBEAT_STALE_AFTER_MS + 1), "stale");
         let mut reply = Envelope::from_response(

@@ -154,7 +154,20 @@ fn validate_managed(
     Ok(revision)
 }
 
+// Revisions survive updates and retirement. An older reader must not start
+// on a registry whose retained operations may contain the opt-in extension.
+fn has_shared_history(connection: &Connection) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM watcher_v2_revisions WHERE json_type(data,'$.sharedObservation')='object')",
+        [], |row| row.get(0),
+    )?)
+}
+
 impl Registry {
+    pub(crate) fn requires_shared_observations(&self) -> Result<bool> {
+        has_shared_history(&self.connection)
+    }
+
     /// Offline handoff evidence is read only after acquiring the same physical
     /// lock as startup. Never migrate, initialize or repair while inspecting.
     pub(crate) fn handoff_summary(
@@ -184,6 +197,7 @@ impl Registry {
             &binding.registry_id,
             revision,
             &watches,
+            has_shared_history(&connection)?,
         ))
     }
 
@@ -728,7 +742,7 @@ impl Registry {
                 let missed = ((now - watch.next_due_ms) / period + 1) as u64;
                 watch.suppressed_due_count = watch.suppressed_due_count.saturating_add(missed);
                 watch.coalesced_due = true;
-                watch.next_due_ms = now.saturating_add(period);
+                watch.next_due_ms = next_poll_ms(&watch, now);
                 save_watch(&tx, &watch)?;
             }
         }
@@ -736,9 +750,37 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn begin_attempt(&mut self, id: &str, runtime: &str, now: i64) -> Result<(Watch, Attempt)> {
+        self.begin_observation(&[id], runtime, now, None)?
+            .pop()
+            .context("missing attempt")
+    }
+
+    pub(crate) fn begin_observation(
+        &mut self,
+        ids: &[&str],
+        runtime: &str,
+        now: i64,
+        observation_id: Option<&str>,
+    ) -> Result<Vec<(Watch, Attempt)>> {
         let tx = self.connection.transaction()?;
-        let mut watch = require_watch(&tx, id)?;
+        let mut members = Vec::with_capacity(ids.len());
+        for id in ids {
+            members.push(Self::begin_member(&tx, id, runtime, now, observation_id)?);
+        }
+        tx.commit()?;
+        Ok(members)
+    }
+
+    fn begin_member(
+        tx: &Transaction<'_>,
+        id: &str,
+        runtime: &str,
+        now: i64,
+        observation_id: Option<&str>,
+    ) -> Result<(Watch, Attempt)> {
+        let mut watch = require_watch(tx, id)?;
         if watch.lifecycle != Lifecycle::Active
             || watch.eligibility != Eligibility::Eligible
             || watch.running_attempt_id.is_some()
@@ -754,6 +796,7 @@ impl Registry {
         let attempt = Attempt {
             schema_version: 2,
             id: format!("attempt-{}", Uuid::new_v4()),
+            observation_id: observation_id.map(str::to_owned),
             watch_id: id.to_owned(),
             runtime_id: runtime.to_owned(),
             registration_revision: watch.registration_revision,
@@ -772,23 +815,29 @@ impl Registry {
         };
         watch.running_attempt_id = Some(attempt.id.clone());
         watch.running_cancelled = false;
+        watch.next_due_ms = next_poll_ms(&watch, now);
         watch.last_attempt_id = Some(attempt.id.clone());
         watch.coalesced_due = false;
-        watch.next_due_ms = now.saturating_add(cadence_ms(&watch));
-        save_attempt(&tx, &attempt)?;
-        save_watch(&tx, &watch)?;
-        tx.commit()?;
+        save_attempt(tx, &attempt)?;
+        save_watch(tx, &watch)?;
         Ok((watch, attempt))
     }
 
+    #[cfg(test)]
     pub fn containment(&mut self, attempt_id: &str, containment: Value) -> Result<()> {
+        self.bind_containment(&[attempt_id.into()], containment)
+    }
+
+    pub(crate) fn bind_containment(&mut self, ids: &[String], containment: Value) -> Result<()> {
         let tx = self.connection.transaction()?;
-        let mut attempt = require_attempt(&tx, attempt_id)?;
-        if attempt.outcome != AttemptOutcome::Running {
-            bail!("attempt no longer running");
+        for id in ids {
+            let mut attempt = require_attempt(&tx, id)?;
+            if attempt.outcome != AttemptOutcome::Running {
+                bail!("attempt no longer running");
+            }
+            attempt.containment = Some(containment.clone());
+            save_attempt(&tx, &attempt)?;
         }
-        attempt.containment = Some(containment);
-        save_attempt(&tx, &attempt)?;
         tx.commit()?;
         Ok(())
     }
@@ -1564,16 +1613,44 @@ fn update_recurrence(watch: &mut Watch, op: &Operation, now: i64) {
     r.last_identical_event_sequence = Some(op.event_sequence);
 }
 
+fn source_id(watch: &Watch) -> Option<&str> {
+    watch
+        .registration
+        .as_ref()?
+        .shared_observation
+        .as_ref()
+        .filter(|shared| shared.has_known_scopes())
+        .map(|shared| shared.source_id.as_str())
+}
+
+fn jitter(id: &str) -> u64 {
+    id.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
 pub(crate) fn cadence_ms(watch: &Watch) -> i64 {
     let interval = watch
         .registration
         .as_ref()
         .map_or(1, |r| r.interval_seconds)
         * 1000;
-    let hash = watch.id.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    });
-    (interval + hash % (interval / 10 + 1)) as i64
+    if source_id(watch).is_some() {
+        return interval as i64 + crate::runtime::SCHEDULER_TICK_MS;
+    }
+    (interval + jitter(&watch.id) % (interval / 10 + 1)) as i64
+}
+
+fn next_poll_ms(watch: &Watch, now: i64) -> i64 {
+    let period = cadence_ms(watch);
+    let Some(source) = source_id(watch) else {
+        return now.saturating_add(period);
+    };
+    // Allow one scheduler tick of dispatch latency. A late launch (including
+    // after backoff) skips a slot rather than polling before its interval.
+    let phase = (jitter(source) % period as u64) as i64;
+    let earliest = now.saturating_add(period - crate::runtime::SCHEDULER_TICK_MS);
+    earliest.saturating_add((phase - earliest.rem_euclid(period)).rem_euclid(period))
 }
 
 fn backoff_ms(failures: u32) -> i64 {

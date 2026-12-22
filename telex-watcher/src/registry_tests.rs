@@ -945,6 +945,92 @@ fn macos_whole_file_flock_blocks_sqlite_until_owner_descriptor_closes() {
 }
 
 #[test]
+fn shared_attempts_start_atomically_and_restart_with_the_same_containment_proof() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    for id in ["first", "second"] {
+        let mut registration = fixture.registration(id);
+        registration.shared_observation = Some(serde_json::from_value(json!({
+            "sourceId":"feed","semantics":"v1","visibilityScope":"team","credentialScope":"account"
+        })).unwrap());
+        registry.register(registration, 1000).unwrap();
+        registry.bind_store(id, "store").unwrap();
+    }
+    assert!(registry
+        .begin_observation(&["first", "missing"], "old", 1000, Some("failed"))
+        .is_err());
+    assert!(registry.attempts("first", 10).unwrap().is_empty());
+    let members = registry
+        .begin_observation(&["first", "second"], "old", 1000, Some("read"))
+        .unwrap();
+    assert_eq!(members[0].0.next_due_ms, members[1].0.next_due_ms);
+    let late = members[0].0.next_due_ms + 900;
+    assert!(next_poll_ms(&members[0].0, late) >= late + 1000);
+    let ids: Vec<_> = members.iter().map(|(_, a)| a.id.clone()).collect();
+    let proof = json!({"fixture":"shared-child"});
+    registry.bind_containment(&ids, proof.clone()).unwrap();
+    drop(registry);
+    let mut registry = fixture.open();
+    registry
+        .start_runtime("new", 2000, |evidence| {
+            assert_eq!(evidence, Some(&proof));
+            false
+        })
+        .unwrap();
+    for (original, _) in members {
+        let watch = registry.get(&original.id).unwrap().unwrap();
+        assert_eq!(watch.state, original.state);
+        assert_eq!(
+            watch.blocked_reason,
+            Some(BlockedReason::OrphanContainmentUnproven)
+        );
+        assert_eq!(
+            registry.attempts(&watch.id, 1).unwrap()[0].outcome,
+            AttemptOutcome::Interrupted
+        );
+    }
+}
+
+#[test]
+fn shared_registration_history_survives_update_and_retirement_for_rollback_checks() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    let ordinary = fixture.registration("subscriber");
+    let mut shared = ordinary.clone();
+    shared.shared_observation = Some(
+        serde_json::from_value(json!({
+            "sourceId":"shared","semantics":"v1","visibilityScope":"same","credentialScope":"none"
+        }))
+        .unwrap(),
+    );
+    assert!(!registry.requires_shared_observations().unwrap());
+    registry.register(shared, 1000).unwrap();
+    registry
+        .change(
+            "subscriber",
+            Change::Update {
+                registration: Box::new(ordinary),
+                state: None,
+            },
+            1100,
+        )
+        .unwrap();
+    registry.change("subscriber", Change::Remove, 1200).unwrap();
+    assert!(registry.requires_shared_observations().unwrap());
+    let binding = ManagedRegistry::new(
+        registry.responsibility.clone(),
+        crate::ownership::physical_identity(&fixture.path()).unwrap(),
+    )
+    .unwrap();
+    drop(registry);
+    assert!(
+        Registry::handoff_summary(&fixture.path(), &binding)
+            .unwrap()
+            .requires_shared_observations
+    );
+}
+
+#[test]
 fn handoff_summary_preserves_pending_evidence_and_refuses_incompatible_storage() {
     let fixture = Fixture::new();
     let mut registry = fixture.open();

@@ -801,6 +801,7 @@ fn registration() -> Registration {
         requires_disposition: true,
         working_directory: std::env::current_dir().unwrap(),
         environment_allowlist: vec!["API_TOKEN".into()],
+        shared_observation: None,
         parameters: json!({"anything":SECRET}),
         initial_state: json!({"anything":SECRET}),
     }
@@ -970,6 +971,7 @@ fn safe_projection_omits_all_opaque_policy_state_attempt_and_operation_fields() 
     let value = assert_safe(Response::Attempts(vec![Attempt {
         schema_version: 2,
         id: "attempt".into(),
+        observation_id: None,
         watch_id: "watch".into(),
         runtime_id: "runtime".into(),
         registration_revision: 5,

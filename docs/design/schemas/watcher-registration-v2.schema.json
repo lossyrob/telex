@@ -77,6 +77,24 @@
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
       }
     },
+    "sharedObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceId", "semantics"],
+      "properties": {
+        "sourceId": { "$ref": "#/$defs/watchId" },
+        "semantics": { "$ref": "#/$defs/watchId" },
+        "credentialScope": { "anyOf": [{ "$ref": "#/$defs/watchId" }, { "type": "null" }] },
+        "visibilityScope": { "anyOf": [{ "$ref": "#/$defs/watchId" }, { "type": "null" }] },
+        "eventKinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonControlString" }
+        }
+      }
+    },
     "parameters": {
       "default": {}
     },

@@ -52,6 +52,41 @@ fn req(value: &Value) -> Result<DetectorRequest, ProtocolError> {
 }
 
 #[test]
+fn sharing_requires_explicit_authority_and_exact_kind_matches() {
+    let mut value = registration();
+    let ordinary = reg(&value).unwrap();
+    assert!(serde_json::to_value(ordinary)
+        .unwrap()
+        .get("sharedObservation")
+        .is_none());
+    value["sharedObservation"] =
+        json!({"sourceId":"source","semantics":"snapshot-v1","eventKinds":["review"]});
+    let unknown = reg(&value).unwrap().shared_observation.unwrap();
+    assert!(!unknown.has_known_scopes());
+    assert!(unknown.accepts("review"));
+    assert!(!unknown.accepts("Review") && !unknown.accepts("review.updated"));
+    value["sharedObservation"]["credentialScope"] = json!("github-account");
+    value["sharedObservation"]["visibilityScope"] = json!("team");
+    assert!(reg(&value)
+        .unwrap()
+        .shared_observation
+        .unwrap()
+        .has_known_scopes());
+    for invalid in [
+        Value::Null,
+        json!({"sourceId":"source"}),
+        json!({"sourceId":"source","semantics":"v1","eventKinds":["a","a"]}),
+        json!({"sourceId":"source","semantics":"v1","eventKinds":[]}),
+        json!({"sourceId":"source","semantics":"v1","eventKinds":[""]}),
+        json!({"sourceId":"source","semantics":"v1","credentialScope":"unsafe name"}),
+        json!({"sourceId":"source","semantics":"v1","extra":true}),
+    ] {
+        value["sharedObservation"] = invalid;
+        assert!(reg(&value).is_err(), "{value}");
+    }
+}
+
+#[test]
 fn request_transport_preserves_admitted_numbers_without_changing_canonical_hashes() {
     for number in [
         "1e20",

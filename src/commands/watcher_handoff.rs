@@ -26,6 +26,8 @@ pub(super) struct Plan {
 #[serde(rename_all = "camelCase")]
 struct TelexFeatures {
     version: u32,
+    #[serde(default)]
+    shared_observations: bool,
     sqlite: bool,
     postgres: bool,
     entra: bool,
@@ -222,6 +224,10 @@ pub(super) async fn preflight(installation: &Installation, tag: &str) -> Result<
         "candidate Telex does not match its bundle or handoff contract"
     );
     let state = state(installation).await?;
+    ensure!(
+        !state.summary.requires_shared_observations || features.shared_observations,
+        "candidate cannot read retained shared observation registrations"
+    );
     for name in state
         .summary
         .profiles

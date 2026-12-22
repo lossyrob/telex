@@ -244,7 +244,7 @@ fn human_watch(item: &Value) -> Vec<String> {
 }
 
 fn registration(item: &Registration) -> Value {
-    json!({
+    let mut value = json!({
         "schemaVersion":item.schema_version,
         "id":item.id,
         "executable":item.command.first(),
@@ -258,7 +258,14 @@ fn registration(item: &Registration) -> Value {
         "attention":item.attention,
         "requiresDisposition":item.requires_disposition,
         "environmentAllowlist":item.environment_allowlist,
-    })
+    });
+    if let Some(shared) = &item.shared_observation {
+        value["sharedObservation"] = json!({
+            "sourceId":shared.source_id, "semantics":shared.semantics,
+            "scopesKnown":shared.has_known_scopes(), "eventKinds":shared.event_kinds,
+        });
+    }
+    value
 }
 
 fn watch(item: &Watch) -> Value {
@@ -312,7 +319,7 @@ fn watch(item: &Watch) -> Value {
 }
 
 fn attempt(item: &Attempt) -> Value {
-    json!({
+    let mut value = json!({
         "schemaVersion":item.schema_version,
         "id":item.id,
         "watchId":item.watch_id,
@@ -331,7 +338,11 @@ fn attempt(item: &Attempt) -> Value {
         "stderrExcerpt":item.stderr_excerpt,
         "containmentEvidencePresent":item.containment.is_some(),
         "stateCommitted":item.state_committed,
-    })
+    });
+    if let Some(id) = &item.observation_id {
+        value["observationId"] = json!(id);
+    }
+    value
 }
 
 fn operation(item: &Operation) -> Value {
