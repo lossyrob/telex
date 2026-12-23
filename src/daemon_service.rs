@@ -218,6 +218,11 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
         }
         return Ok(());
     }
+    if state.exhausted && state.pending.is_some() {
+        verify_activation(&paths, id)?;
+        super::handoff::recover(&paths).await?;
+        state = read(&paths)?;
+    }
     if state.exhausted {
         verify_activation(&paths, id)?;
         let login = platform::login_time_ms(session)?;
@@ -270,12 +275,24 @@ pub(super) fn check_handoff_entry(
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, state)?;
     entry.verify_image()?;
+    let caller = canonical_current_exe()?;
+    ensure!(
+        caller == state.selection.target_exe || caller == entry.entry.target_exe,
+        "use the selected CLI or the pinned service entry for managed handoff"
+    );
+    Ok((entry.entry == *target).then_some(entry.manifest_digest))
+}
+
+pub(super) fn verify_recovery_task(paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    entry.verify_scope(paths, state)?;
+    entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered
             && entry.task()?.apply(Operation::Inspect)? == State::Enabled,
         "the independent recovery task is not ready"
     );
-    Ok((entry.entry == *target).then_some(entry.manifest_digest))
+    Ok(())
 }
 
 pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {

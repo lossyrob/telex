@@ -461,6 +461,48 @@ async fn managed_staging_rejects_untrusted_sources_before_probe_or_disruption() 
 }
 
 #[tokio::test]
+async fn managed_rollback_without_receipt_is_a_preflight_refusal() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-unapproved");
+    let _env = iso.apply_env();
+    iso.install_tag("pre-enrollment", true);
+    iso.install_tag("entry", true);
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    let hash = telex::daemon::DaemonPaths::current()
+        .unwrap()
+        .singleton_hash;
+    let record = iso
+        .home
+        .join("managed-runtime")
+        .join(hash)
+        .join("enrollment.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    state["running"] = true.into();
+    state["enabled"] = true.into();
+    let before = serde_json::to_vec(&state).unwrap();
+    std::fs::write(&record, &before).unwrap();
+    let selected = iso.current_binary();
+    let launcher = iso.layout().bin_dir.join("telex.exe");
+    let digest = telex::bundle::file_sha256(&launcher).unwrap();
+    for args in [
+        vec!["rollback"],
+        vec!["rollback", "--version", "pre-enrollment"],
+    ] {
+        let result = iso.run_cli(&args, LIMIT);
+        assert_eq!(result.code, Some(1));
+        assert!(
+            result.stderr.contains("refused before disruption")
+                && result.stderr.contains("no trusted managed release receipt")
+                && !result.stderr.contains("not confirmed"),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        assert_eq!(iso.current_binary(), selected);
+        assert_eq!(telex::bundle::file_sha256(&launcher).unwrap(), digest);
+    }
+}
+
+#[tokio::test]
 async fn managed_index_fences_missing_scope_before_spawn_and_after_bind() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-index");

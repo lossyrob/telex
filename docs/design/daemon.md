@@ -263,6 +263,27 @@ do not require the lost image to run. While enrolled,
 the preview refuses GC, unverified sources and incompatible selector changes.
 Only the authenticated managed handoff may upgrade or roll back.
 
+**Selector handoff.** The enrollment version remains the fixed recovery
+entry, separate from the selected daemon. It must be retained. Changes to
+the enrollment record, launcher, managed IPC or Watcher grant contract
+require a new `managedRuntime.version`; a candidate must advertise the
+entry's exact contract and support both explicit drain and Watcher grants.
+The updater verifies the archive's GitHub release workflow, ref and digest
+before extraction, checks Windows trust on each held program, and binds
+the immutable installed manifest to its private receipt before switching.
+
+The requester durably publishes `pending_switch` before draining either role,
+under a single writer lock. `ManagedHandoff` is authenticated and addressed
+to that operation and child, not a withdrawal. `current` is the commit point.
+On requester death the OS releases the writer lock. The foreground owner
+or the next authorized activation reconciles either the original selection
+or the approved target, including the original Watcher registry and pins.
+It does not switch a second time. `last_switch.committed` reports that
+decision, not readiness. An explicit stop supersedes activation on either
+side. When the runtime is exhausted, an explicit compatible rollback may
+take the vacant election and endpoint, settle pins offline and preserve
+exhaustion. It never starts a process as a substitute for the login task.
+
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory
 Task Scheduler XML; automated tests do not register a task. Standard-user

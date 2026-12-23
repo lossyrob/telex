@@ -15,6 +15,8 @@ use crate::output::emit;
 
 #[cfg(all(windows, feature = "self-update"))]
 mod managed_release;
+#[cfg(windows)]
+use crate::daemon::managed::handoff::Intent;
 
 const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; a failed drain can leave a marker. Inspect the original installation and run `telex watcher recover` with the same record before retrying if the marker exists";
 
@@ -39,7 +41,8 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
     #[cfg(windows)]
     let out = {
         let mut report = out;
-        report["managedRuntime"] = json!({"version": 1, "explicitDrain": true});
+        report["managedRuntime"] = json!({"version": crate::daemon::managed::CONTRACT_VERSION,
+            "explicitDrain":true, "watcherGrant":true});
         report
     };
     emit(ctx.fmt, &out, || {
@@ -427,7 +430,7 @@ async fn perform_upgrade(
                 &plan.tag,
                 args.watcher_record.as_deref(),
                 args.drain_timeout_ms,
-                false,
+                Intent::Upgrade,
             )
             .await;
         }
@@ -661,15 +664,20 @@ async fn managed_switch(
     tag: &str,
     watcher: Option<&Path>,
     timeout_ms: u64,
-    rollback: bool,
+    intent: Intent,
 ) -> Result<i32> {
-    let evidence =
-        crate::daemon::managed::handoff::execute(layout, selector, tag, watcher, timeout_ms)
-            .await
-            .context("managed switch not confirmed; inspect service status before retrying")?;
+    let evidence = crate::daemon::managed::handoff::execute(
+        layout, selector, tag, watcher, timeout_ms, intent,
+    )
+    .await?;
+    let rollback = intent != Intent::Upgrade;
     let out = json!({"upgrade": !rollback, "rollback":rollback,"managed_handoff":evidence});
     emit(ctx.fmt, &out, || {
-        println!("Managed runtime authenticated on {tag}")
+        if evidence["authenticated"] == true {
+            println!("Managed runtime authenticated on {tag}")
+        } else {
+            println!("Selected {tag} offline; restart remains exhausted. Inspect the cause before service start.")
+        }
     });
     Ok(0)
 }
@@ -688,6 +696,12 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before rollback resolution: {error}")
             })?;
+    #[cfg(windows)]
+    let intent = if args.version.is_some() {
+        Intent::ExplicitRollback
+    } else {
+        Intent::Previous
+    };
     let target = match args.version {
         Some(tag) => tag,
         None => install::version_info(Some(layout.root.clone()))?
@@ -705,7 +719,7 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             &target,
             args.watcher_record.as_deref(),
             args.drain_timeout_ms,
-            true,
+            intent,
         )
         .await;
     }
@@ -904,14 +918,25 @@ fn source_metadata(source: &Path, root: &Path, managed: bool) -> Result<install:
             source.display()
         )
     })?;
+    #[cfg(windows)]
     if managed {
-        anyhow::ensure!(
-            value["managedRuntime"]["version"] == 1
-                && value["managedRuntime"]["explicitDrain"] == true,
-            "candidate predates managed handoff and explicit service withdrawal"
-        );
+        require_managed_contract(&value)?;
     }
+    #[cfg(not(windows))]
+    debug_assert!(!managed);
     parse_source_metadata(&value)
+}
+
+#[cfg(windows)]
+fn require_managed_contract(value: &serde_json::Value) -> Result<()> {
+    let contract = &value["managedRuntime"];
+    anyhow::ensure!(
+        contract["version"] == crate::daemon::managed::CONTRACT_VERSION
+            && contract["explicitDrain"] == true
+            && contract["watcherGrant"] == true,
+        "candidate is incompatible with the pinned entry's enrollment, drain or Watcher grant contract"
+    );
+    Ok(())
 }
 
 fn parse_source_metadata(value: &serde_json::Value) -> Result<install::SourceMetadata> {
@@ -1682,6 +1707,24 @@ fn print_station_intent_summary(drain: &serde_json::Value, reconcile: &serde_jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_switch_requires_the_anchor_contract_before_staging() {
+        for contract in [
+            json!(null),
+            json!({"version":2, "explicitDrain":true,"watcherGrant":true}),
+            json!({"version":1, "explicitDrain":false,"watcherGrant":true}),
+            json!({"version":1, "explicitDrain":true}),
+        ] {
+            assert!(require_managed_contract(&json!({"managedRuntime":contract})).is_err());
+        }
+        require_managed_contract(&json!({"managedRuntime":{
+            "version":crate::daemon::managed::CONTRACT_VERSION,
+            "explicitDrain":true,"watcherGrant":true
+        }}))
+        .unwrap();
+    }
 
     /// When a foreign-executable daemon (started by a different telex binary) owns the store, the
     /// IPC auth check returns DaemonError::Unauthorized before the drain request is even sent.

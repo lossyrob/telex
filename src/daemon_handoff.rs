@@ -13,6 +13,13 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Intent {
+    Upgrade,
+    Previous,
+    ExplicitRollback,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
@@ -42,6 +49,7 @@ impl Pending {
 #[serde(deny_unknown_fields)]
 struct Receipt {
     version: u32,
+    managed_runtime: u32,
     tag: String,
     archive_sha256: String,
     manifest_sha256: String,
@@ -90,13 +98,13 @@ fn approved_digest(
     let digest = match service::check_handoff_entry(paths, state, pin)? {
         Some(initial) => initial,
         None => {
-            let receipt: Receipt = serde_json::from_slice(&fs::read_owner_only_file(
-                &directory.join("managed-release.json"),
-                4096,
-            )?)
-            .context("missing compatible managed release receipt")?;
+            let bytes = fs::read_owner_only_file(&directory.join("managed-release.json"), 4096)
+                .context("no trusted managed release receipt for this version")?;
+            let receipt: Receipt =
+                serde_json::from_slice(&bytes).context("incompatible managed release receipt")?;
             ensure!(
                 receipt.version == 1
+                    && receipt.managed_runtime == super::CONTRACT_VERSION
                     && receipt.tag == pin.tag
                     && receipt.archive_sha256.len() == 64
                     && receipt
@@ -179,8 +187,8 @@ pub(super) async fn drain(
     .context("managed handoff drain deadline expired")?
 }
 
-/// The transaction lock is released by process death. Only the elected
-/// owner calls this routine; an abandoned request never increments `current`.
+/// A live writer keeps priority. Recovery follows the last committed selector
+/// and never runs an unapproved helper or changes the selector itself.
 pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     let state = read(paths)?;
     let root = &state.selection.trusted_root;
@@ -269,12 +277,16 @@ pub(crate) async fn execute(
     tag: &str,
     explicit: Option<&Path>,
     timeout_ms: u64,
+    intent: Intent,
 ) -> Result<Value> {
     let paths = DaemonPaths::current()?;
     let writer =
         fs::try_acquire_owner_private_advisory_lock(&layout.root.join("managed-switch.lock"))?;
     let state = read(&paths)?;
-    active(&state, state.generation)?;
+    let offline = state.exhausted && intent == Intent::ExplicitRollback;
+    if !offline {
+        active(&state, state.generation)?;
+    }
     let from = &state.selection;
     ensure!(
         from.trusted_root == layout.root
@@ -282,14 +294,36 @@ pub(crate) async fn execute(
             && bootstrap::resolve_installed_current(&layout.root)? == *from,
         "managed predecessor differs from the selected installation"
     );
-    let owner = state.supervisor.context("no active service supervisor")?;
-    ensure!(
-        session_watch::capture_process_start_time(owner.0) == Some(owner.1),
-        "supervisor unavailable"
-    );
-    let target = bootstrap::managed_target(layout, tag)?;
-    let before_digest = approved_digest(&paths, &state, from)?;
-    let after_digest = approved_digest(&paths, &state, &target)?;
+    let target = bootstrap::managed_target(layout, tag)
+        .context("managed switch refused before disruption: incompatible target")?;
+    let after_digest = approved_digest(&paths, &state, &target)
+        .context("managed switch refused before disruption: target not approved")?;
+    let before_digest = approved_digest(&paths, &state, from)
+        .context("managed switch refused before disruption: predecessor not approved")?;
+    if state.registration.is_some() {
+        service::verify_recovery_task(&paths, &state)
+            .context("managed switch refused before disruption: activation cannot be verified")?;
+    }
+    // Only an explicitly named rollback can proceed with no service owner.
+    // Keep both exclusions until reconciliation; do not touch a live peer.
+    let _offline_guards = if offline {
+        ensure!(state.enabled && state.running && state.pending.is_none()
+            && state.permit.is_none() && state.child.as_ref().is_none_or(|child|
+                session_watch::process_exited_with_start_time(child.pid, child.started))
+            && state.watcher.as_ref().is_none_or(|role| role.stopped()),
+            "offline rollback needs an enabled, exhausted and quiescent scope; verify Watcher shutdown");
+        Some((
+            super::lock(&paths, "owner.lock")?,
+            daemon::platform::Listener::bind(&paths.endpoint)?,
+        ))
+    } else {
+        let (pid, started) = state.supervisor.context("no active service supervisor")?;
+        ensure!(
+            session_watch::capture_process_start_time(pid) == Some(started),
+            "supervisor unavailable"
+        );
+        None
+    };
     let _cli = bootstrap::open_windows_witness(&target.target_exe)?;
     let _watcher = bootstrap::open_windows_witness(
         &layout
@@ -310,7 +344,7 @@ pub(crate) async fn execute(
         (None, None) => None,
         (Some(reserved), Some(role)) => {
             ensure!(
-                if role.desired {
+                if role.desired && !offline {
                     role.confirmed()
                 } else {
                     role.stopped()
@@ -320,7 +354,7 @@ pub(crate) async fn execute(
             let expected = role
                 .child
                 .as_ref()
-                .filter(|_| role.desired)
+                .filter(|_| role.desired && !offline)
                 .map(|c| c.instance.clone());
             Some(reserved.bind_enrolled(&role.fingerprint, expected)?)
         }
@@ -330,9 +364,15 @@ pub(crate) async fn execute(
     {
         let _transition = transition(&paths)?;
         let mut now = read(&paths)?;
-        active(&now, state.generation)?;
         ensure!(
-            now.selection == *from && now.supervisor == Some(owner) && now.permit.is_none(),
+            now.selection == *from
+                && now.supervisor == state.supervisor
+                && now.permit.is_none()
+                && now.running
+                && now.enabled
+                && now.exhausted == offline
+                && now.generation == state.generation
+                && now.pending.is_none(),
             "owner changed before managed handoff"
         );
         now.pending = Some(Pending {
@@ -354,13 +394,15 @@ pub(crate) async fn execute(
     } else {
         None
     };
-    drain(
-        &paths,
-        from,
-        Drain::Switch(&id),
-        Duration::from_millis(timeout_ms.clamp(1, 60_000)),
-    )
-    .await?;
+    if !offline {
+        drain(
+            &paths,
+            from,
+            Drain::Switch(&id),
+            Duration::from_millis(timeout_ms.clamp(1, 60_000)),
+        )
+        .await?;
+    }
     if let Some(switch) = &watcher {
         switch.confirm_selection_target(layout, tag).await?;
     }
@@ -388,6 +430,21 @@ pub(crate) async fn execute(
     drop(watcher);
     drop(selector);
     drop(writer);
+    if offline {
+        recover(&paths)
+            .await
+            .context("selector committed; offline pin recovery unconfirmed")?;
+        let current = read(&paths)?;
+        ensure!(
+            current.selection == target
+                && current.exhausted
+                && current.generation == state.generation,
+            "offline rollback superseded; inspect service status"
+        );
+        return Ok(json!({"operation":id,"selected":tag,"authenticated":false,
+            "reason":"restart_exhausted","activation_required":true,
+            "watcher":current.watcher.as_ref().map(|r| r.status())}));
+    }
     let deadline = Instant::now() + Duration::from_secs(100);
     loop {
         let current = read(&paths)?;

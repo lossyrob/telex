@@ -428,7 +428,10 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
     )
     .await
     .unwrap();
-    assert_eq!(f.telex_watcher(&["ensure"])["ok"], false);
+    assert_eq!(
+        f.telex_watcher(&["ensure"])["error"]["code"],
+        "watcher_owner_required"
+    );
     assert_eq!(
         f.management(&["inspect"])["result"]["value"]["state"],
         "unowned"
@@ -585,12 +588,69 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
             .unwrap();
     assert_eq!(rollback["selected"], "before");
     fixture.stop();
-    assert_eq!(f.telex_watcher(&["ensure"])["ok"], false);
+    assert_eq!(
+        f.telex_watcher(&["ensure"])["error"]["code"],
+        "watcher_stopped"
+    );
     let status = iso.run_cli(["--json", "daemon", "status"], Duration::from_secs(10));
     status.assert_success("daemon still ready after Watcher stop");
     let report: Value = serde_json::from_str(&status.stdout).unwrap();
     assert_eq!(report["managed"]["watcher"]["desired"], false);
     assert!(report["instance_id"].is_string(), "{report}");
+
+    // A crash loop must not require a healthy daemon to escape the selected
+    // build. Induce real exits, then require both election and pipe exclusion.
+    let mut previous = None;
+    for _ in 0..telex::daemon::CRASHLOOP_MAX {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let pid = loop {
+            if host.0.try_wait().unwrap().is_some() {
+                break None;
+            }
+            if let Some(pid) = iso.daemon_pid().filter(|p| Some(*p) != previous) {
+                let view = iso.run_cli(["--json", "daemon", "status"], Duration::from_secs(5));
+                if view.code == Some(0)
+                    && serde_json::from_str::<Value>(&view.stdout).unwrap()["managed"]
+                        ["supervisor_pid"]
+                        == host.0.id()
+                {
+                    break Some(pid);
+                }
+            }
+            assert!(Instant::now() < deadline, "no replacement or exhaustion");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let Some(pid) = pid else { break };
+        isolation::terminate_process(pid);
+        previous = Some(pid);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while host.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    let unrelated = telex::daemon::test_support::bind_listener(&paths).unwrap();
+    let switch = || telex::daemon::test_support::switch_managed_fixture(&iso.install_root, "after");
+    assert!(switch().await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(iso.layout().current_path)
+            .unwrap()
+            .trim(),
+        "before"
+    );
+    drop(unrelated);
+    let offline = switch().await.unwrap();
+    assert_eq!(offline["selected"], "after");
+    assert_eq!(offline["authenticated"], false);
+    assert_eq!(offline["activation_required"], true);
+    let out = iso.run_cli(["--json", "daemon", "status"], Duration::from_secs(10));
+    out.assert_success("offline rollback status");
+    let offline: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(offline["running"], false);
+    assert_eq!(offline["managed"]["desired"], "running");
+    assert_eq!(offline["managed"]["restart_exhausted"], true);
+    assert_eq!(offline["managed"]["watcher"]["desired"], false);
 }
 
 #[test]

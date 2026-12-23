@@ -211,7 +211,8 @@ impl Authenticated {
             .bundle
             .verify(&directory, &manifest.build_id, true)?;
         let receipt = serde_json::json!({
-            "version":1, "tag":tag, "archive_sha256":self.archive.digest,
+            "version":1, "managed_runtime":crate::daemon::managed::CONTRACT_VERSION,
+            "tag":tag, "archive_sha256":self.archive.digest,
             "manifest_sha256":bundle::file_sha256(&directory.join("manifest.json"))?,
         });
         platform_fs::write_owner_only_file_exact(
@@ -225,6 +226,40 @@ impl Authenticated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    #[ignore = "requires a local signed v0.3.2 archive, network and an authenticated system GitHub CLI"]
+    async fn managed_release_attestation_and_native_signatures_without_execution() -> Result<()> {
+        let archive = std::fs::read(
+            std::env::var_os("TELEX_TEST_SIGNED_ARCHIVE")
+                .context("provide the official Windows x64 v0.3.2 archive")?,
+        )?;
+        release::verify_checksum(
+            &archive,
+            "35b6ac8616f211b03684353303d521311cc41b9ea890270c5c3359ab183bdfac",
+        )?;
+        let root = std::env::temp_dir().join(format!(
+            "telex-attestation-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        std::fs::create_dir(&root)?;
+        let staging = super::super::Staging { path: root };
+        let proof = verify_archive(
+            &staging.path,
+            &archive,
+            "v0.3.2",
+            "telex-v0.3.2-x86_64-pc-windows-msvc.zip",
+        )
+        .await?;
+        let source =
+            release::safe_extract_bundle(release::ArchiveKind::Zip, &archive, &staging.path)?;
+        let verified = proof.bind(&staging.path)?;
+        verified.check_source(&source, "v0.3.2")?;
+        assert!(verified.check_source(&source, "v0.3.3").is_err());
+        Ok(())
+    }
 
     #[test]
     fn managed_staging_refuses_mirrors_and_unsigned_images() {

@@ -277,7 +277,9 @@ $pollSeconds = $installation.pollIntervalSeconds
 The Windows service preview is a separate opt-in, not a consequence of
 installing a managed registry. For a registry explicitly selected with
 `service install --watcher-record PATH`, `ensure` and `register` can reuse
-a ready owner but cannot start one. Inspect `service status` and the
+a ready owner but cannot start one. `watcher_owner_required`, `watcher_stopped`
+and `watcher_exhausted` are not instructions to spawn another runtime.
+Inspect `service status` and the
 `managed.watcher` fields. Only the operator's `service watcher-start` resets
 an exhausted Watcher role. Daemon start and login renewal do not do so.
 `service watcher-stop` withdraws the role without retiring any route. A

@@ -16,6 +16,8 @@ pub(crate) mod watcher;
 
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
+// Bump for incompatible enrollment, launcher, Watcher grant or drain changes.
+pub(crate) const CONTRACT_VERSION: u32 = 1;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

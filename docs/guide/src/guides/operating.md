@@ -107,6 +107,17 @@ Only the original entry bundle or an authenticated managed release with a
 matching private receipt qualifies. A previous portable tag alone is not proof.
 GC remains disabled while enrolled; reserve disk space for retained versions.
 
+For an exhausted target, use the pinned enrollment CLI directly and name a
+known compatible version with `rollback --version TAG`. Do not use the `bin`
+launcher to reach a broken selection. The service must still be enabled
+and desired running. If necessary, withdraw only the Watcher with `service
+watcher-stop`. Recovery requires a vacant owner lock, proven child exits
+and an exclusive endpoint. A foreign listener, missing receipt or unverified
+bundle is a refusal, not permission to terminate or re-enable anything.
+An offline rollback reports `authenticated: false` and `activation_required:
+true`. It changes the selection, not the exhausted budget. Inspect the cause
+before an explicit `service start`. There is no automatic downgrade.
+
 The managed result uses `upgrade`, `rollback` and `managed_handoff` with
 `operation`, `selected`, `authenticated` and `watcher`, not the portable
 drain and reconcile report. Check `pending_switch` and `last_switch` under

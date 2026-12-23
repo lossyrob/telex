@@ -421,11 +421,20 @@ async fn ensure_inner(args: &Cli, installation: &Installation) -> Envelope {
                 }
                 match launch(installation, args.concurrency) {
                     Ok(process) => child = Some(process),
-                    Err(_) => {
+                    Err(_error) => {
+                        #[cfg(windows)]
+                        if let Some(telex::daemon::DaemonError::Managed { reason, .. }) =
+                            _error.downcast_ref::<telex::daemon::DaemonError>()
+                        {
+                            return refusal(
+                                reason,
+                                "inspect service status; only the service can launch this Watcher",
+                            );
+                        }
                         return refusal(
                             "launch-failed",
                             "could not launch the recorded Watcher; check executable permissions",
-                        )
+                        );
                     }
                 }
             }

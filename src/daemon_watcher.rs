@@ -129,11 +129,12 @@ impl WatcherGrant {
             }
             return Ok(None);
         }
-        let Some(role) = read(&paths)?.watcher else {
+        let Some(role) = super::read_record(&paths)?.watcher else {
             return Ok(None);
         };
         if same_path(registry, &role.registry)
             || (registry.try_exists()?
+                && role.registry.try_exists()?
                 && registry.canonicalize()? == role.registry.canonicalize()?)
         {
             Ok(Some(paths))
@@ -156,18 +157,27 @@ impl WatcherGrant {
         let state = read(&paths)?;
         active(&state, state.generation)?;
         let role = state.watcher.context("Watcher enrollment disappeared")?;
-        let permit = role
-            .permit
-            .as_ref()
-            .context("Watcher startup belongs to the service")?;
+        if !role.desired {
+            return Err(super::refusal("watcher_stopped", "Watcher permission withdrawn").into());
+        }
+        if role.starts >= CRASHLOOP_MAX && role.stopped() {
+            return Err(
+                super::refusal("watcher_exhausted", "Watcher restart budget exhausted").into(),
+            );
+        }
+        let permit = role.permit.as_ref().ok_or_else(|| {
+            super::refusal(
+                "watcher_owner_required",
+                "Watcher startup belongs to the service",
+            )
+        })?;
         permit.check()?;
-        ensure!(
-            role.matches(installation)
-                && role.desired
-                && !role.live()
-                && token.as_deref() == Some(permit.nonce.as_ref()),
-            "Watcher launch denied"
-        );
+        if !role.matches(installation)
+            || role.live()
+            || token.as_deref() != Some(permit.nonce.as_ref())
+        {
+            return Err(super::refusal("watcher_owner_required", "Watcher launch denied").into());
+        }
         Ok(())
     }
 

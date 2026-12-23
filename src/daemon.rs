@@ -15843,6 +15843,7 @@ pub mod test_support {
             tag,
             None,
             10000,
+            managed::handoff::Intent::ExplicitRollback,
         )
         .await
     }
