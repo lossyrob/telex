@@ -115,10 +115,11 @@ available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
-Before replacing a validation build with an earlier enrollment contract
-or one that registered automatic triggers,
-use its original trusted CLI and scope to run `service disable` and then
+Before replacing a validation build that registered automatic triggers
+or predates the `offline-rescue-v2` journal (even if it reports v2), use
+its original trusted CLI and scope to run `service disable` and then
 `service remove --restore-portable`. Confirm removal before replacing it.
+Do not upgrade an older debug registration in place.
 The demand-only preview refuses older task definitions and records. If the
 old CLI or ownership evidence is missing, do not force-delete a named task.
 
@@ -172,8 +173,15 @@ with the exact private backup for that version. This restores only the
 manifest after checking the recorded digest, independent approval, selected
 image and bundle. It cannot replace damaged programs or change the selector.
 `selection_unverified` means the selection could not be verified, not
-that a foreign daemon answered. `watcher_unverified` means Watcher record
-or executable verification failed. `peer_mismatch` concerns the peer.
+that a foreign daemon answered. `peer_mismatch` concerns the peer.
+
+`telex --json service status` reports Watcher damage separately under
+`managed.watcher.reason: watcher_unverified`. The exit code and top-level
+`reason` still describe the daemon. Ordinary attach and guarded daemon
+startup remain available when otherwise eligible. Do not depend on
+monitoring or launch the unverified Watcher. A changed installation record
+or verification tool requires manual repair from a trusted matching backup;
+do not use executable rescue to bypass that evidence.
 
 Without that backup, or if the selected Watcher executable is damaged,
 keep the service stopped. From the intact **original pinned entry**, use

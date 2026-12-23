@@ -2290,6 +2290,8 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
     store_key: &str,
     policy: &crate::daemon_bootstrap::BootstrapPolicy,
 ) -> Result<DaemonClient> {
+    #[cfg(windows)]
+    managed::check_registration()?;
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
@@ -2714,6 +2716,8 @@ fn bootstrap_spawn_env(
 }
 
 pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
+    #[cfg(windows)]
+    managed::check_registration()?;
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
@@ -15854,8 +15858,8 @@ pub mod test_support {
 
     #[cfg(all(windows, debug_assertions))]
     pub use managed::service::{
-        fixture_service_status, register_disabled_fixture, remove_disabled_fixture,
-        set_fixture_intent, wait_fixture_ready,
+        fixture_service_status, guarded_fixture_start, register_disabled_fixture,
+        remove_disabled_fixture, set_fixture_intent, wait_fixture_ready,
     };
 
     #[cfg(all(windows, debug_assertions))]

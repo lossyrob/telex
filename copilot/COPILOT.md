@@ -331,8 +331,11 @@ recovery; reinstalling is not a drop-in replacement for reload.
    Do not loop on attach or repeat the upgrade.
    If stopped or disabled, keep it offline. An authorized maintainer can
    run `telex service settle` after both roles exit, without starting either.
-   For `selection_unverified`, `watcher_unverified` or `repair_required`,
-   do not attach or start. Report the failure. If
+   For `selection_unverified` or `repair_required`, do not attach or start.
+   Report the failure. A separate `managed.watcher.reason` of
+   `watcher_unverified` means monitoring is degraded. Report it, avoid
+   Watcher startup and do not rely on wakes. It does not prevent normal
+   verified attach or guarded daemon recovery. If
    `managed.pending_switch.offline_rescue` is true, only an authorized
    maintainer may retry `rollback --version TAG` for the recorded
    `target` from the intact pinned entry while stopped. Record or verification

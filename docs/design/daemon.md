@@ -363,6 +363,13 @@ withdraws its restart permission. Service stop suspends both roles and leaves
 the per-role choice intact. A Watcher receipt proves durable acceptance, not
 an attended bridge, a delivered turn or a recipient ACK.
 
+After enrollment, an unavailable optional Watcher is a role fault, not
+a daemon refusal. `service status` reports `managed.watcher.verified` and
+`managed.watcher.reason` separately. An unverified role cannot claim
+startup or spend a Watcher launch charge. The daemon still requires the
+approved manifest, exact selected image, generation and native authority.
+Do not relax full-bundle verification at enrollment or for a switch.
+
 **Pull recovery qualification.** In a Windows development checkout, build
 the matching debug CLI and enrollment fixture, then run:
 
@@ -437,7 +444,9 @@ It verifies process images, start times and identities in the private
 scope before inducing owner loss and checking guarded adoption. It then
 removes the fixture owner and child, checks `activation_due` and releases
 two gated attach callers inside one kill-on-close job. Both must observe
-one authenticated daemon and supervisor outside that job. After job closure,
+one authenticated daemon and supervisor outside that job. This checks
+convergence, not simultaneous native calls. Record contention as inconclusive
+unless independent evidence shows overlapping demand calls. After job closure,
 another client must exchange a fresh message and ACK on the same instance.
 It verifies withdrawal and stale guarded refusal before an intentional
 operator restart, then disables and removes the task. If teardown cannot
