@@ -258,9 +258,15 @@ guarded start once. Do not repeat the upgrade or loop on attach.
 For a stopped or disabled scope with a pending switch, leave it offline.
 An authorized maintainer can use `telex service settle` after both roles
 exit. This verifies the selected side without starting or enabling anything.
-On `selection_unverified`, `watcher_unverified` or `repair_required`, do
-not attach or start. Report the damaged selection or Watcher to the
-operator. If `managed.pending_switch.offline_rescue` is true, only the
+On `selection_unverified` or `repair_required`, do not attach or start.
+Report the damaged selection to the operator. If only
+`managed.watcher.reason` is `watcher_unverified`, monitoring is degraded:
+report it and do not start the Watcher. You can still attach to a verified
+daemon or request eligible guarded daemon recovery. Do not rely on wakes.
+Service status exit 0 alone does not verify monitoring. Missing
+`managed.watcher.verified` during a switch means unknown. Use the read-only
+`managed.watcher.detail` check, not `watcher-start`, to diagnose a failure.
+If `managed.pending_switch.offline_rescue` is true, only the
 recorded `target` can be retried with explicit `rollback --version TAG`
 from the intact pinned entry while stopped. A changed record, verification
 tool or uncertain identity requires manual repair, not a forced rollback.

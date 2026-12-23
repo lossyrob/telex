@@ -417,7 +417,11 @@ fn verify_launchers(
     Err(anyhow::anyhow!("managed launcher missing from PATH"))
 }
 
-fn verify_consumers(selection: &SelectionToken, anchor: &SelectionToken) -> Result<()> {
+fn verify_consumers(
+    selection: &SelectionToken,
+    anchor: &SelectionToken,
+    enrolled: Option<&watcher::Role>,
+) -> Result<()> {
     require_background_profiles(&crate::profiles::load()?)?;
     ensure!(
         selection.build_id == crate::install::BUILD_ID,
@@ -430,6 +434,11 @@ fn verify_consumers(selection: &SelectionToken, anchor: &SelectionToken) -> Resu
         &std::env::var_os("PATH").context("missing PATH")?,
     )?;
     let record = crate::watcher_installation::Installation::path(None)?;
+    // An enrolled role verifies its own record and program before launch.
+    // A separate default registry still needs the legacy consumer check.
+    if enrolled.is_some_and(|role| bootstrap::same_path(&role.path, &record)) {
+        return Ok(());
+    }
     if !std::fs::symlink_metadata(&record).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
         let installation = crate::watcher_installation::Installation::read(Some(&record))?;
@@ -454,7 +463,7 @@ async fn install(paths: &DaemonPaths, root: &Path, record: Option<PathBuf>) -> R
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
-    verify_consumers(&entry.entry, &entry.entry)?;
+    verify_consumers(&entry.entry, &entry.entry, None)?;
     let watcher = match record {
         Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
         None => None,
@@ -632,6 +641,7 @@ pub(super) fn demand(
         };
         let now = read(paths)?;
         active(&now, state.generation)?;
+        verify_selection(&now)?;
         demand_task(paths, &now).map_err(|e| super::refusal("conflicting_enrollment", e))?
     };
     // The scheduled entry rechecks withdrawal under the election and
@@ -643,15 +653,34 @@ pub(super) fn demand(
     Ok(true)
 }
 
+pub(super) fn verify_selection(state: &Enrollment) -> crate::daemon::Result<()> {
+    let pin = &state.selection;
+    let selected = bootstrap::resolve_installed_current(&pin.trusted_root)
+        .map_err(|e| super::refusal("selection_unverified", e))?;
+    let manifest = pin
+        .trusted_root
+        .join("versions")
+        .join(&pin.tag)
+        .join("manifest.json");
+    if selected != *pin
+        || crate::bundle::file_sha256(&manifest)
+            .map_err(|e| super::refusal("selection_unverified", e))?
+            != state.selected_digest
+    {
+        return Err(super::refusal(
+            "selection_unverified",
+            "installed selection changed",
+        ));
+    }
+    Ok(())
+}
+
 fn demand_task(paths: &DaemonPaths, state: &Enrollment) -> Result<Task> {
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, state)?;
     entry.verify_image()?;
     ensure!(
-        state.enabled
-            && entry.phase == Phase::Registered
-            && bootstrap::resolve_installed_current(&state.selection.trusted_root)?
-                == state.selection,
+        state.enabled && entry.phase == Phase::Registered,
         "verify the enabled registration and selected version before activation"
     );
     entry.task()
@@ -664,15 +693,7 @@ pub(super) async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
         let _admission = SelectorAdmission::shared_async(selection.trusted_root.clone())
             .await
             .map_err(|e| super::refusal("selection_unverified", e))?;
-        if &bootstrap::resolve_installed_current(&selection.trusted_root)
-            .map_err(|e| super::refusal("selection_unverified", e))?
-            != selection
-        {
-            return Err(super::refusal(
-                "selection_unverified",
-                "installed selection changed",
-            ));
-        }
+        verify_selection(state)?;
         crate::daemon::connect_existing_with_selection("managed", selection).await?;
         Ok(())
     })
@@ -716,13 +737,6 @@ async fn report(
     };
     let failure = if !verified_image || *phase != Phase::Registered {
         Some("conflicting_enrollment")
-    } else if state.pending.is_none()
-        && state.watcher.as_ref().is_some_and(|role| {
-            !crate::watcher_installation::Installation::for_inspection(Some(&role.path))
-                .is_ok_and(|i| i.fingerprint == role.fingerprint)
-        })
-    {
-        Some("watcher_unverified")
     } else {
         native_failure(&native, state.enabled)
             .or_else(|| state.pending.as_ref().map(super::handoff::Pending::reason))
@@ -735,12 +749,24 @@ async fn report(
         && !state.exhausted
         && state.pending.is_none()
         && live_supervisor(state).is_none();
+    let mut managed = super::describe(state);
+    if let Some(role) = &state.watcher {
+        if state.pending.is_none() {
+            let check = role.installation();
+            managed["watcher"]["verified"] = json!(check.is_ok());
+            if let Err(component) = check {
+                managed["watcher"]["reason"] = json!("watcher_unverified");
+                managed["watcher"]["detail"] = json!(component);
+                managed["watcher"]["startup_confirmed"] = json!(false);
+            }
+        }
+    }
     (
         json!({
             "mode":"managed", "reason":failure.or_else(|| super::launch_blocker(state)).or(due.then_some("activation_due")),
             "activation_due":due,
             "task":task, "registration":phase, "entry_verified":verified_image,
-            "managed":super::describe(state), "readiness":readiness,
+            "managed":managed, "readiness":readiness,
             "authenticated":readiness == "authenticated",
         }),
         exit,
@@ -837,6 +863,32 @@ fn check_agent_start(state: &Enrollment, cmd: &ServiceCmd) -> Result<()> {
     Ok(())
 }
 
+fn verify_start_candidate(state: &Enrollment, anchor: &SelectionToken) -> Result<()> {
+    verify_selection(state)?;
+    verify_consumers(&state.selection, anchor, state.watcher.as_ref())
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub async fn guarded_fixture_start(
+    generation: u64,
+    demand: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    let state = read(&paths)?;
+    ensure!(
+        state.registration.is_none() && state.anchor == state.selection.target_exe,
+        "not a primary-selection test fixture"
+    );
+    check_agent_start(
+        &state,
+        &ServiceCmd::Start {
+            expect_generation: Some(generation),
+        },
+    )?;
+    verify_start_candidate(&state, &state.selection)?;
+    wait_ready(&paths, generation, demand).await
+}
+
 fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, cmd: &ServiceCmd) -> Result<u64> {
     let enable = matches!(cmd, ServiceCmd::Enable);
     entry.verify_image()?;
@@ -845,11 +897,7 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, cmd: &ServiceCm
         "remove the incomplete enrollment before trying again"
     );
     require_activation_environment()?;
-    ensure!(
-        bootstrap::resolve_installed_current(&state.selection.trusted_root)? == state.selection,
-        "installed selection changed"
-    );
-    verify_consumers(&state.selection, &entry.entry)?;
+    verify_start_candidate(state, &entry.entry)?;
     let task = entry.task()?;
     let observed = task.apply(Operation::Inspect)?;
     if enable && observed == State::Disabled {
@@ -1130,6 +1178,12 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 ServiceCmd::WatcherStart | ServiceCmd::WatcherStop => {
                     let desired = matches!(cmd, ServiceCmd::WatcherStart);
                     if desired {
+                        state
+                            .watcher
+                            .as_ref()
+                            .context("no Watcher enrolled")?
+                            .installation()
+                            .map_err(|e| super::refusal("watcher_unverified", e))?;
                         ensure!(
                             entry.task()?.apply(Operation::Inspect)? == State::Enabled,
                             "task disabled"
@@ -1147,6 +1201,12 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     emit(ctx.fmt, &out, || {
                         println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
                             out["task"], entry.phase, out["entry_verified"], state.running, out["readiness"], state.exhausted);
+                        if out["managed"]["watcher"]["reason"] == "watcher_unverified" {
+                            println!(
+                                "Watcher unverified ({}); monitoring is degraded.",
+                                out["managed"]["watcher"]["detail"]
+                            );
+                        }
                     });
                     return Ok(exit);
                 }
@@ -1380,6 +1440,25 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(requests, 1);
+        // A missing optional installation must not block a verified task.
+        state.watcher = Some(serde_json::from_value(json!({
+            "path": home.join("missing-record.json"), "registry":home.join("watch.sqlite"),
+            "fingerprint":"unavailable", "desired":true, "starts":0,
+            "child":null, "permit":null, "ready":false
+        }))?);
+        save(&paths, &state)?;
+        assert!(demand(&paths, &state, |_| {
+            requests += 1;
+            Ok(())
+        })?);
+        assert_eq!(requests, 2);
+        let manifest = root.join("versions").join("v1").join("manifest.json");
+        let original = std::fs::read(&manifest)?;
+        std::fs::write(&manifest, b"invalid")?;
+        assert!(demand(&paths, &state, |_| panic!("invalid selection")).is_err());
+        std::fs::write(&manifest, original)?;
+        state.watcher = None;
+        save(&paths, &state)?;
         let elect = || super::super::elect(&paths, enabled, Some(&entry.id));
         assert!(demand(&paths, &state, |_| {
             let _maintenance = lock(&paths, "owner.lock")?;

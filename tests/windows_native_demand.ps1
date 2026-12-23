@@ -293,6 +293,8 @@ try {
             [RequestJob]::Contains($job,$before.owner.Handle) -or [RequestJob]::Contains($job,$before.child.Handle)) {
             throw 'Concurrent attaches did not share an independent supervised instance'
         }
+        # One caller may have reused the other's already-published peer.
+        Write-Host 'Two attach replies agree. Native demand contention: inconclusive (Run overlap not measured).'
     }
     [RequestJob]::Close($job)
     $job = [IntPtr]::Zero

@@ -272,6 +272,7 @@ pub(super) fn awaiting_owner(
     }
     let state = read(&paths)?;
     active(&state, state.generation)?;
+    service::verify_selection(&state)?;
     if Instant::now() >= deadline {
         let starting = state.permit.as_ref().is_some_and(|p| p.check().is_ok())
             || service::live_supervisor(&state).is_some();
@@ -306,6 +307,18 @@ pub(super) fn check_attendance(paths: &DaemonPaths) -> Result<()> {
                 "managed daemon unavailable; inspect service status",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Launch-capable clients must also check a surviving peer's selected
+/// version. Withdrawal and diagnostic probes use their own admission.
+pub(super) fn check_registration() -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    if enrolled(&paths)? {
+        let state = read(&paths)?;
+        active(&state, state.generation)?;
+        service::verify_selection(&state)?;
     }
     Ok(())
 }
@@ -637,6 +650,7 @@ async fn ensure(
 ) -> Result<ProcessExitWatch> {
     let state = read(paths)?;
     active(&state, generation)?;
+    service::verify_selection(&state)?;
     let resolved = resolve_managed_selection(state.selection, &state.anchor).await?;
     let result = paths
         .run_dir

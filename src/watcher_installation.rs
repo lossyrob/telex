@@ -275,8 +275,13 @@ impl Installation {
     }
 
     pub(crate) fn record_and_tool(path: &Path) -> Result<(Record, String)> {
-        let home = config::telex_home()?;
         let (record, fingerprint) = Self::record_at(path)?;
+        Self::verify_tool(path, &record)?;
+        Ok((record, fingerprint))
+    }
+
+    fn verify_tool(path: &Path, record: &Record) -> Result<()> {
+        let home = config::telex_home()?;
         ensure!(
             home.is_absolute() && bootstrap::same_path(&home, &record.config_root),
             "wrong config root"
@@ -292,7 +297,31 @@ impl Installation {
             platform_fs::sha256_hex(&script) == record.verification_tool_sha256,
             "installation tool changed"
         );
-        Ok((record, fingerprint))
+        Ok(())
+    }
+
+    /// Identify the first unverified component without running a helper or
+    /// following a path from a record that no longer matches enrollment.
+    #[cfg(windows)]
+    pub(crate) fn enrolled(path: &Path, expected: &str) -> std::result::Result<Self, &'static str> {
+        let (record, fingerprint) = Self::record_at(path).map_err(|_| "record")?;
+        if fingerprint != expected {
+            return Err("record");
+        }
+        Self::verify_tool(path, &record).map_err(|_| "verification_tool")?;
+        let installation =
+            Self::validate_record(path.to_owned(), record, fingerprint).map_err(|_| "record")?;
+        let record = &installation.record;
+        let binding = record.managed.as_ref().ok_or("record")?;
+        record.check_selection().map_err(|_| "selection")?;
+        verify_program(&record.watcher_executable, &record.watcher_sha256)
+            .map_err(|_| "program")?;
+        trusted_file(&record.watcher_registry).map_err(|_| "registry")?;
+        let registry = std::fs::File::open(&record.watcher_registry).map_err(|_| "registry")?;
+        if registry_file_identity(&registry).map_err(|_| "registry")? != binding.file_identity {
+            return Err("registry");
+        }
+        Ok(installation)
     }
 
     fn validate_record(path: PathBuf, record: Record, fingerprint: String) -> Result<Self> {

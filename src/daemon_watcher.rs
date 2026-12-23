@@ -83,6 +83,37 @@ impl Role {
         })
     }
 
+    pub(super) fn installation(&self) -> std::result::Result<Installation, &'static str> {
+        let installation = Installation::enrolled(&self.path, &self.fingerprint)?;
+        if !self.matches(&installation) {
+            return Err("record");
+        }
+        Ok(installation)
+    }
+
+    fn verified_program(
+        &self,
+        pin: &bootstrap::SelectionToken,
+    ) -> Result<(Installation, bootstrap::WindowsExecutableWitness)> {
+        let program = pin
+            .trusted_root
+            .join("versions")
+            .join(&pin.tag)
+            .join(crate::bundle::WATCHER_DIRECTORY)
+            .join(crate::bundle::watcher_name());
+        // Hold the selected file against replacement before hashing it,
+        // through the status probe or launch.
+        let witness = bootstrap::open_windows_witness(&program)?;
+        let installation = self
+            .installation()
+            .map_err(|part| anyhow::anyhow!("unverified Watcher {part}"))?;
+        ensure!(
+            same_path(&program, &installation.record.watcher_executable),
+            "Watcher program is not the selected bundle member"
+        );
+        Ok((installation, witness))
+    }
+
     fn matches(&self, installation: &Installation) -> bool {
         self.fingerprint == installation.fingerprint
             && same_path(&self.path, &installation.path)
@@ -331,8 +362,7 @@ async fn reconcile(paths: &DaemonPaths, generation: u64, id: Option<&str>) -> Re
             return Ok(());
         }
         let watch = ProcessExitWatch::open(child.pid, child.started).map_err(anyhow::Error::msg)?;
-        let installation = Installation::read(Some(&role.path))?;
-        ensure!(role.matches(&installation), "Watcher record changed");
+        let (installation, _witness) = role.verified_program(&state.selection)?;
         let observed = watcher_handoff::state(&installation).await?;
         ensure!(
             observed.runtime_id.as_deref() == Some(&child.instance),
@@ -370,9 +400,7 @@ async fn reconcile(paths: &DaemonPaths, generation: u64, id: Option<&str>) -> Re
             "no registered entry"
         );
     }
-    let installation = Installation::read(Some(&role.path))?;
-    ensure!(role.matches(&installation), "Watcher record changed");
-    let _witness = bootstrap::open_windows_witness(&installation.record.watcher_executable)?;
+    let (installation, _witness) = role.verified_program(&state.selection)?;
     installation.preflight()?;
     let nonce = random_token("watcher")?;
     {

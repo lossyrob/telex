@@ -283,7 +283,14 @@ Watcher readiness before relying on wakes. For a registry explicitly selected wi
 a ready owner but cannot start one. `watcher_owner_required`, `watcher_stopped`
 and `watcher_exhausted` are not instructions to spawn another runtime.
 Inspect `service status` and the
-`managed.watcher` fields. Only the operator's `service watcher-start` resets
+`managed.watcher` fields. Exit 0 alone does not prove monitoring. If
+`verified` is absent during a switch, treat it as unknown. Use the
+read-only `managed.watcher.detail` check, not `service watcher-start`, to
+identify the unverified component. `verified: false` with `reason: watcher_unverified`
+means monitoring is degraded even if the daemon is authenticated. Do not
+run the suspect program. Keep using the verified daemon for messaging and
+report the role for [manual repair](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
+Only the operator's `service watcher-start` resets
 an exhausted Watcher role. Daemon start and signing in do not do so.
 `service watcher-stop` withdraws the role without retiring any route. A
 verified handoff restores only roles still requested on the original registry.
