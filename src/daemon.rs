@@ -78,6 +78,10 @@ pub mod reconcile;
 mod lifecycle;
 
 #[cfg(windows)]
+#[path = "daemon_managed.rs"]
+pub(crate) mod managed;
+
+#[cfg(windows)]
 const WINDOWS_ELEVATION_MISMATCH_HINT: &str = "On Windows, this usually means the telex daemon and this process are running at different elevations (Administrator vs non-Administrator), so they cannot authenticate over the daemon named pipe. Stop the existing daemon from a matching-elevation terminal, or restart/attach from the same elevation as this session (for an elevated session, start telex from an Administrator terminal).";
 
 fn daemon_handshake_eof_message() -> String {
@@ -2052,6 +2056,8 @@ async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClien
         Some(server_pid),
         Some(server_start_time),
     )?;
+    #[cfg(windows)]
+    managed::check_peer(&paths, &cap)?;
     handshake_connected(conn, paths, hello).await
 }
 
@@ -2151,6 +2157,8 @@ pub(crate) async fn connect_existing_with_selection(
         exe_witness,
     };
     verify_cap_bootstrap_evidence(&cap, &paths, &resolved).map_err(bootstrap_error_from_peer)?;
+    #[cfg(windows)]
+    managed::check_peer(&paths, &cap)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     verify_helloack_against_selection(&client.ack, selection)?;
@@ -2224,6 +2232,8 @@ async fn connect_existing_against_resolved(
     })?;
     verify_cap_bootstrap_evidence(&cap, &paths, resolved)
         .map_err(|error| bootstrap_error_from_connected_peer(&conn, error))?;
+    #[cfg(windows)]
+    managed::check_peer(&paths, &cap)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     if let Some(sel) = resolved.selection.as_ref() {
@@ -2325,6 +2335,8 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         if let Some(path) = &bootstrap_result {
             let _ = std::fs::remove_file(path);
         }
+        #[cfg(windows)]
+        managed::require_portable(&DaemonPaths::current()?)?;
         spawn_daemon_process_bootstrap(
             resolved.spawn_executable(),
             &bootstrap_spawn_env(resolved.selection.as_ref(), bootstrap_result.as_deref()),
@@ -2410,6 +2422,39 @@ impl ResolvedBootstrap {
             &self.expected_exe
         }
     }
+}
+
+/// Managed startup requires a strict selection. Never run a compatibility
+/// probe on an unrecognized candidate before checking the enrolled pin.
+#[cfg(windows)]
+async fn resolve_managed_selection(
+    enrolled: crate::daemon_bootstrap::SelectionToken,
+) -> Result<ResolvedBootstrap> {
+    use crate::daemon_bootstrap as bootstrap;
+    let admission = bootstrap::SelectorAdmission::shared_async(enrolled.trusted_root.clone())
+        .await
+        .map_err(DaemonError::Bootstrap)?;
+    let token = bootstrap::resolve_installed_current(&enrolled.trusted_root)
+        .map_err(DaemonError::Bootstrap)?;
+    if token != enrolled || !same_canonical_path(&canonical_current_exe()?, &token.target_exe) {
+        return Err(DaemonError::Incompatible(
+            "managed daemon: supervisor is not the enrolled selection".into(),
+        ));
+    }
+    let exe_witness =
+        bootstrap::open_windows_witness(&token.target_exe).map_err(DaemonError::Bootstrap)?;
+    if exe_witness.identity != token.file_identity {
+        return Err(DaemonError::Bootstrap(
+            bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
+        ));
+    }
+    Ok(ResolvedBootstrap {
+        expected_exe: token.target_exe.clone(),
+        expected_identity: token.file_identity,
+        selection: Some(token),
+        admission: Some(admission),
+        exe_witness,
+    })
 }
 
 /// Resolve the bootstrap policy into a concrete peer-image path, expected
@@ -2726,6 +2771,8 @@ impl Drop for AdmittedSpawn {
 }
 
 async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
+    #[cfg(windows)]
+    managed::require_portable(&DaemonPaths::current()?)?;
     let exe = canonical_current_exe()?;
     let inferred_root = crate::install::active_tag_from_exe(&exe)
         .and_then(|_| crate::install::infer_install_root_from_exe(&exe));
@@ -3158,6 +3205,8 @@ pub async fn serve() -> Result<()> {
         .as_ref()
         .map(crate::daemon_bootstrap::ChildBootstrapAdmission::evidence);
     let paths = DaemonPaths::current()?;
+    #[cfg(windows)]
+    let publication = managed::Publication::admit(&paths, bootstrap_evidence)?;
     let mut listener = platform::Listener::bind(&paths.endpoint)?;
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("TELEX_TEST_CAP_PUBLICATION_DELAY_MS") {
@@ -3168,7 +3217,12 @@ pub async fn serve() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))).await;
         }
     }
-    let cap = publish_capability(&paths, bootstrap_evidence)?;
+    let cap = publish_capability(
+        &paths,
+        bootstrap_evidence,
+        #[cfg(windows)]
+        publication,
+    )?;
     let state = Arc::new(new_state(paths, cap.instance_id, cap.admin_cap));
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let heartbeat_task = tokio::spawn(heartbeat_loop(state.clone()));
@@ -3243,6 +3297,7 @@ pub async fn serve() -> Result<()> {
 fn publish_capability(
     paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
+    #[cfg(windows)] publication: Option<managed::Publication>,
 ) -> Result<CapFile> {
     let cap = CapFile {
         instance_id: random_token("inst")?,
@@ -3256,6 +3311,8 @@ fn publish_capability(
         startup_executable_file_identity: bootstrap_evidence
             .map(|evidence| evidence.startup_executable_file_identity.into()),
     };
+    #[cfg(windows)]
+    let _publication = publication.map(|p| p.publish(paths, &cap)).transpose()?;
     write_cap_file(&paths.cap_path, &cap)?;
     Ok(cap)
 }
@@ -5050,6 +5107,13 @@ async fn handle_request_with_capabilities(
         Request::Drain { proof } => {
             if let Err(response) = state.check_admin_cap(proof.as_deref()) {
                 return (response, ClientAction::Continue);
+            }
+            #[cfg(windows)]
+            if let Err(error) = managed::withdraw(&state.paths, Some(&state.instance_id)) {
+                return (
+                    proto::unsupported(error.to_string()),
+                    ClientAction::Continue,
+                );
             }
             #[cfg(windows)]
             if let Some(history) = state.lifecycle_history.get() {
@@ -15662,6 +15726,11 @@ mod p3_tests {
 pub mod test_support {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(all(windows, debug_assertions))]
+    pub fn enroll_managed_fixture(root: &Path) -> Result<()> {
+        managed::enroll_fixture(root)
+    }
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

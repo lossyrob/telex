@@ -2970,3 +2970,27 @@ pushed.
 This docs decision does not ship macOS support. The runtime remains fail-closed
 on macOS until the #172 product PR is accepted, implements this contract and
 updates the shipping documentation. The docs PR closes #252, not #172.
+
+## 0058 - Separate managed daemon ownership from station attendance
+
+**Status:** Core implemented for Windows (#335). User enrollment and OS
+registration are not available in this increment. See #334 for qualification.
+
+**Context.** The owner of a client process can disappear with the client.
+In isolated headless Windows trials a scheduled action survived its requester's
+job, but neither demand nor timer starts reliably retried failed actions. A
+supervisor can also die while its child keeps serving. A launch result, PID or
+task state alone cannot distinguish these cases.
+
+**Decision.** Keep portable launch as the default (0028). For an enrolled scope
+only the elected supervisor can authorize launch. Reuse the installed-current
+proofs (0053), endpoint exclusion (0018), OS process identity and authenticated
+status. A replacement supervisor adopts a verified surviving daemon. Revoke
+launch authority before deliberate drain. Bound repeated failures across owner
+turnover. See [the lifecycle contract](daemon.md#24-managed-ownership).
+
+**Consequences.** This changes neither lease epochs nor producer proof (0052).
+An authenticated successor may still have no restored stations. Native adapters
+must supply an independent activation source and must not turn a missing or
+disabled registration into permission to start locally. Watcher enrollment and
+coordinated selector changes are separate work, not implied by daemon ownership.

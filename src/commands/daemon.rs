@@ -17,6 +17,11 @@ pub async fn run(ctx: &Ctx, cmd: DaemonCmd) -> Result<i32> {
             crate::daemon::serve().await?;
             Ok(0)
         }
+        #[cfg(windows)]
+        DaemonCmd::Supervise { generation } => {
+            crate::daemon::managed::supervise(generation, &ctx.store_key()?).await?;
+            Ok(0)
+        }
         DaemonCmd::Status => status(ctx).await,
         DaemonCmd::Version => version(ctx),
         DaemonCmd::Reset(args) => reset(ctx, args).await,
@@ -206,6 +211,8 @@ async fn session_end(ctx: &Ctx, args: DaemonSessionEndArgs) -> Result<i32> {
 
 async fn status(ctx: &Ctx) -> Result<i32> {
     let paths = crate::daemon::DaemonPaths::current()?;
+    #[cfg(windows)]
+    let managed = crate::daemon::managed::status(&paths)?;
     let store_key = ctx.store_key()?;
     for attempt in 0..2 {
         match crate::daemon::connect_existing(&store_key).await {
@@ -220,7 +227,10 @@ async fn status(ctx: &Ctx) -> Result<i32> {
                     .await?;
                 match response {
                     Response::StatusReport { status } => {
-                        emit(ctx.fmt, &status, || {
+                        let report = serde_json::to_value(&status)?;
+                        #[cfg(windows)]
+                        let report = with_management(report, managed.as_ref());
+                        emit(ctx.fmt, &report, || {
                             println!("daemon  running");
                             if status.daemon_host_contained == Some(true) {
                                 println!("{}", crate::daemon::HOST_CONTAINMENT_WARNING);
@@ -228,6 +238,8 @@ async fn status(ctx: &Ctx) -> Result<i32> {
                             println!("version {}", status.daemon_version);
                             println!("instance {}", status.instance_id);
                             println!("singleton {}", status.singleton_key);
+                            #[cfg(windows)]
+                            print_management(managed.as_ref());
                         });
                         return Ok(0);
                     }
@@ -242,18 +254,44 @@ async fn status(ctx: &Ctx) -> Result<i32> {
             }
             Err(crate::daemon::DaemonError::NotRunning(_)) => {
                 let info = crate::daemon::local_status_metadata(&paths);
+                #[cfg(windows)]
+                let info = with_management(info, managed.as_ref());
                 emit(ctx.fmt, &info, || {
                     println!("daemon  unverified (no authenticated status)");
                     println!("endpoint {}", paths.endpoint.display());
                     println!("cap      {}", paths.cap_path.display());
+                    #[cfg(windows)]
+                    print_management(managed.as_ref());
                 });
                 return Ok(0);
             }
+
             Err(crate::daemon::DaemonError::Unauthorized(_)) if attempt == 0 => continue,
             Err(e) => return Err(e.into()),
         }
     }
     Err(anyhow!("daemon status failed after retry"))
+}
+
+#[cfg(windows)]
+fn with_management(
+    mut status: serde_json::Value,
+    managed: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(managed) = managed {
+        status["managed"] = managed.clone();
+    }
+    status
+}
+
+#[cfg(windows)]
+fn print_management(managed: Option<&serde_json::Value>) {
+    if let Some(m) = managed {
+        println!(
+            "managed  desired={} generation={} restart_exhausted={}",
+            m["desired"], m["generation"], m["restart_exhausted"]
+        );
+    }
 }
 
 /// Run one reconciliation pass on this store's daemon, spawning it if needed.
@@ -375,6 +413,14 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
         .checked_add(Duration::from_millis(timeout_ms.max(1)))
         .ok_or_else(|| anyhow!("--drain-timeout-ms {timeout_ms} is too large"))?;
     let paths = crate::daemon::DaemonPaths::current()?;
+    #[cfg(windows)]
+    if crate::daemon::managed::withdraw(&paths, None)? {
+        let out = serde_json::json!({"draining": false, "withdrawn": true, "exited": true});
+        emit(ctx.fmt, &out, || {
+            println!("managed daemon stopped; no active child")
+        });
+        return Ok(0);
+    }
     let cap = crate::daemon::read_cap_file(&paths.cap_path)?;
     let (Some(pid), Some(start_time)) = (cap.server_pid, cap.server_start_time) else {
         return Err(anyhow!(

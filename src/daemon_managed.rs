@@ -1,0 +1,383 @@
+//! Managed ownership is separate from attendance. Only an enrolled supervisor
+//! may issue a launch permit; the child consumes it at endpoint publication.
+use super::*;
+use crate::daemon_bootstrap::{self, SelectionToken};
+use crate::platform_fs::{self as fs, OwnerPrivateAdvisoryLock};
+use crate::session_watch::{self, ProcessExitWatch};
+
+const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
+const RECORD: &str = "enrollment.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Child {
+    pid: u32,
+    started: u64,
+    instance: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    version: u8,
+    host: String,
+    scope: String,
+    run_dir: PathBuf,
+    config: PathBuf,
+    selection: SelectionToken,
+    generation: u64,
+    running: bool,
+    // Charge before launching, including launches that never publish. A
+    // replacement supervisor must not reset the failure budget.
+    starts: usize,
+    exhausted: bool,
+    permit: Option<String>,
+    child: Option<Child>,
+    supervisor: Option<(u32, u64)>,
+}
+
+fn refuse(reason: impl std::fmt::Display) -> DaemonError {
+    DaemonError::Incompatible(format!("managed daemon: {reason}"))
+}
+
+fn directory(paths: &DaemonPaths) -> PathBuf {
+    // An alternate run directory must not hide enrollment for the same pipe.
+    paths.singleton.config_root.join("managed-runtime")
+}
+
+fn enrolled(paths: &DaemonPaths) -> Result<bool> {
+    // A dangling junction is not evidence that a client is portable.
+    match std::fs::symlink_metadata(directory(paths)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_err("checking managed enrollment", error)),
+    }
+}
+
+fn read(paths: &DaemonPaths) -> Result<Enrollment> {
+    if !enrolled(paths)? {
+        return Err(refuse("not enrolled"));
+    }
+    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    let bytes = fs::read_owner_only_file(&dir.join(RECORD), 64 * 1024)?;
+    let state: Enrollment = serde_json::from_slice(&bytes)?;
+    if state.version != 1
+        || state.generation == 0
+        || state.host != fs::host_id()?
+        || state.scope != paths.singleton.material()
+        || state.run_dir != paths.run_dir
+        || state.config != crate::profiles::config_path().map_err(refuse)?
+        || state.starts > CRASHLOOP_MAX
+        || (state.child.is_some() && state.permit.is_some())
+    {
+        return Err(refuse("unknown or conflicting enrollment"));
+    }
+    Ok(state)
+}
+
+fn save(paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
+    fs::replace_owner_only_file_atomic(
+        &directory(paths).join(RECORD),
+        &serde_json::to_vec(state)?,
+    )?;
+    Ok(())
+}
+
+fn lock(paths: &DaemonPaths, name: &str) -> Result<OwnerPrivateAdvisoryLock> {
+    if !enrolled(paths)? {
+        return Err(refuse("not enrolled"));
+    }
+    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    fs::try_acquire_owner_private_advisory_lock(&dir.join(name)).map_err(Into::into)
+}
+
+fn transition(paths: &DaemonPaths) -> Result<OwnerPrivateAdvisoryLock> {
+    let deadline = Instant::now() + CONNECT_ATTEMPT_TIMEOUT;
+    loop {
+        match lock(paths, "transition.lock") {
+            Err(DaemonError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
+pub(super) fn require_portable(paths: &DaemonPaths) -> Result<()> {
+    if enrolled(paths)? {
+        return Err(refuse("client launch is disabled; inspect daemon status"));
+    }
+    Ok(())
+}
+
+pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
+    if !enrolled(paths)? {
+        return Ok(None);
+    }
+    let state = read(paths)?;
+    let supervisor = state.supervisor.and_then(|(pid, start)| {
+        (session_watch::capture_process_start_time(pid) == Some(start)).then_some(pid)
+    });
+    Ok(Some(serde_json::json!({
+        "generation": state.generation,
+        "desired": if state.running { "running" } else { "stopped" },
+        "restart_exhausted": state.exhausted,
+        "enrolled_version": state.selection.tag,
+        "supervisor_pid": supervisor,
+    })))
+}
+
+pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile) -> Result<()> {
+    if enrolled(paths)? {
+        let state = read(paths)?;
+        let child = state.child.ok_or_else(|| refuse("no admitted daemon"))?;
+        if cap.server_pid != Some(child.pid)
+            || cap.server_start_time != Some(child.started)
+            || cap.instance_id != child.instance
+        {
+            return Err(refuse("peer differs from enrolled instance"));
+        }
+    }
+    Ok(())
+}
+
+/// True only when withdrawal is durable and no admitted daemon remains to drain.
+pub(crate) fn withdraw(paths: &DaemonPaths, instance: Option<&str>) -> Result<bool> {
+    if !enrolled(paths)? {
+        return Ok(false);
+    }
+    let _lock = transition(paths)?;
+    let mut state = read(paths)?;
+    if let Some(instance) = instance {
+        if state.child.as_ref().map(|child| child.instance.as_str()) != Some(instance) {
+            return Err(refuse("drain addressed a different generation"));
+        }
+    }
+    if state.running {
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| refuse("generation overflow"))?;
+        state.running = false;
+        state.permit = None;
+        save(paths, &state)?;
+    }
+    Ok(state
+        .child
+        .as_ref()
+        .is_none_or(|c| session_watch::process_exited_with_start_time(c.pid, c.started)))
+}
+
+pub(super) struct Publication {
+    state: Enrollment,
+    _lock: OwnerPrivateAdvisoryLock,
+}
+
+impl Publication {
+    pub(super) fn admit(
+        paths: &DaemonPaths,
+        evidence: Option<daemon_bootstrap::ChildBootstrapEvidence>,
+    ) -> Result<Option<Self>> {
+        let permit = std::env::var_os(PERMIT);
+        std::env::remove_var(PERMIT);
+        if !enrolled(paths)? && permit.is_none() {
+            return Ok(None);
+        }
+        let permit = permit
+            .and_then(|p| p.into_string().ok())
+            .ok_or_else(|| refuse("no launch permit"))?;
+        let _lock = transition(paths)?;
+        let state = read(paths)?;
+        let evidence = evidence.ok_or_else(|| refuse("missing installed-current admission"))?;
+        if !state.running
+            || state.exhausted
+            || state.permit.as_ref() != Some(&permit)
+            || evidence.admission_version.is_none()
+            || evidence.startup_executable_file_identity != state.selection.file_identity
+            || daemon_bootstrap::resolve_installed_current(&state.selection.trusted_root)
+                .map_err(DaemonError::Bootstrap)?
+                != state.selection
+        {
+            return Err(refuse("withdrawn or stale launch"));
+        }
+        Ok(Some(Self { state, _lock }))
+    }
+
+    pub(super) fn publish(
+        mut self,
+        paths: &DaemonPaths,
+        cap: &CapFile,
+    ) -> Result<OwnerPrivateAdvisoryLock> {
+        let (pid, started) = cap_required_peer_identity(cap)?;
+        self.state.child = Some(Child {
+            pid,
+            started,
+            instance: cap.instance_id.clone(),
+        });
+        self.state.permit = None;
+        save(paths, &self.state)?;
+        Ok(self._lock)
+    }
+}
+
+fn active(state: &Enrollment, generation: u64) -> Result<()> {
+    if state.generation != generation || !state.running {
+        return Err(refuse("activation withdrawn"));
+    }
+    if state.exhausted {
+        return Err(refuse("restart budget exhausted"));
+    }
+    Ok(())
+}
+
+fn launch(
+    paths: &DaemonPaths,
+    generation: u64,
+    resolved: &ResolvedBootstrap,
+    result: &Path,
+) -> Result<()> {
+    let _lock = transition(paths)?;
+    let mut state = read(paths)?;
+    active(&state, generation)?;
+    if Some(&state.selection) != resolved.selection.as_ref() {
+        return Err(refuse("selected image changed"));
+    }
+    if let Some(child) = &state.child {
+        if !session_watch::process_exited_with_start_time(child.pid, child.started) {
+            return Err(refuse("prior daemon exit not proven"));
+        }
+    }
+    if state.starts >= CRASHLOOP_MAX {
+        state.exhausted = true;
+        state.permit = None;
+        save(paths, &state)?;
+        return Err(refuse("restart budget exhausted"));
+    }
+    let token = random_token("launch")?;
+    state.starts += 1;
+    state.child = None;
+    state.supervisor = None;
+    state.permit = Some(token.clone());
+    save(paths, &state)?;
+    let mut env = daemon_bootstrap::spawn_env(&state.selection, result);
+    env.push((PERMIT.into(), token.into()));
+    spawn_daemon_process_bootstrap(
+        resolved.spawn_executable(),
+        &env,
+        Some(&resolved.exe_witness),
+    )
+}
+
+async fn ensure(paths: &DaemonPaths, generation: u64, store: &str) -> Result<ProcessExitWatch> {
+    let state = read(paths)?;
+    active(&state, generation)?;
+    let resolved = resolve_managed_selection(state.selection).await?;
+    let result = paths
+        .run_dir
+        .join(format!("{}.json", random_token("managed-start")?));
+    let mut launched = false;
+    loop {
+        if let Some(error) = daemon_bootstrap::take_child_bootstrap_failure(&result) {
+            return Err(DaemonError::Bootstrap(error));
+        }
+        match connect_existing_against_resolved(store, &resolved).await {
+            Ok(mut client) => {
+                let cap = read_cap_file(&paths.cap_path)?;
+                let response = client
+                    .request(&Request::Status {
+                        store_key: None,
+                        detail: false,
+                        proof: Some(cap.admin_cap.clone()),
+                    })
+                    .await?;
+                if !matches!(response, Response::StatusReport { status } if status.instance_id == cap.instance_id)
+                {
+                    return Err(refuse("instance did not authenticate readiness"));
+                }
+                let (pid, started) = cap_required_peer_identity(&cap)?;
+                let watch = ProcessExitWatch::open(pid, started).map_err(refuse)?;
+                let _lock = transition(paths)?;
+                let mut current = read(paths)?;
+                active(&current, generation)?;
+                check_peer(paths, &cap)?;
+                current.supervisor = Some((
+                    std::process::id(),
+                    current_process_start_time_for_cap()?
+                        .ok_or_else(|| refuse("unknown supervisor identity"))?,
+                ));
+                save(paths, &current)?;
+                drop(client);
+                return Ok(watch);
+            }
+            Err(DaemonError::NotRunning(_)) if !launched => {
+                launch(paths, generation, &resolved, &result)?;
+                launched = true;
+            }
+            Err(DaemonError::NotRunning(_) | DaemonError::PeerCapabilityPending(_)) => {}
+            Err(error) => return Err(error),
+        }
+        active(&read(paths)?, generation)?;
+        tokio::time::sleep(BACKOFF_INITIAL).await;
+    }
+}
+
+pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    read(&paths)?;
+    let _owner = lock(&paths, "owner.lock")?;
+    loop {
+        let watch = tokio::time::timeout(READINESS_TIMEOUT, ensure(&paths, generation, store))
+            .await
+            .map_err(|_| refuse("authenticated readiness deadline expired"))??;
+        // Do not retain selector admission while waiting for a drain or exit.
+        let ready = Instant::now();
+        tokio::task::spawn_blocking(move || loop {
+            if watch.wait_until(Instant::now() + Duration::from_secs(60))? {
+                return Ok::<_, session_watch::ExitWatchError>(());
+            }
+        })
+        .await
+        .map_err(refuse)?
+        .map_err(refuse)?;
+        {
+            let _lock = transition(&paths)?;
+            let mut state = read(&paths)?;
+            if !state.running || state.generation != generation {
+                return Ok(());
+            }
+            // Downtime between OS activations never replenishes the budget.
+            if ready.elapsed() >= CRASHLOOP_WINDOW {
+                state.starts = 0;
+                save(&paths, &state)?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    let selection =
+        daemon_bootstrap::resolve_installed_current(root).map_err(DaemonError::Bootstrap)?;
+    let dir = fs::open_or_create_owner_private_dir(&directory(&paths))?;
+    let state = Enrollment {
+        version: 1,
+        host: fs::host_id()?,
+        scope: paths.singleton.material(),
+        run_dir: paths.run_dir,
+        config: crate::profiles::config_path().map_err(refuse)?,
+        selection,
+        generation: 1,
+        running: true,
+        starts: 0,
+        exhausted: false,
+        permit: None,
+        child: None,
+        supervisor: None,
+    };
+    fs::write_owner_only_file_exact(&dir.join(RECORD), &serde_json::to_vec(&state)?)?;
+    Ok(())
+}

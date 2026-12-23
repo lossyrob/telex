@@ -1,0 +1,199 @@
+#![cfg(all(windows, feature = "sqlite", debug_assertions))]
+
+#[path = "support/telex_isolation.rs"]
+mod isolation;
+
+use isolation::{Isolation, ENV_LOCK};
+use serde_json::Value;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+struct Owner(Child);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn owner_command(iso: &Isolation) -> Command {
+    let mut cmd = iso.command();
+    cmd.args(["daemon", "supervise", "--generation", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    cmd
+}
+
+fn status(iso: &Isolation) -> Value {
+    let reply = iso.run_cli(["--json", "daemon", "status"], LIMIT);
+    reply.assert_success("status");
+    serde_json::from_str(&reply.stdout).unwrap()
+}
+
+fn ready(iso: &Isolation, owner: &mut Owner, previous: Option<u32>) -> u32 {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        assert!(owner.0.try_wait().unwrap().is_none(), "supervisor exited");
+        // Observe only the capability file until the new daemon publishes.
+        if let Some(pid) = iso.daemon_pid().filter(|pid| Some(*pid) != previous) {
+            let view = status(iso);
+            if view["managed"]["supervisor_pid"] == owner.0.id() && view["instance_id"].is_string()
+            {
+                assert_eq!(view["instance_id"], iso.cap_json().unwrap()["instance_id"]);
+                return pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "no authenticated owner");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn refused(iso: &Isolation, args: &[&str]) {
+    let out = iso.run_cli(args, LIMIT);
+    assert!(
+        !out.timed_out && out.code.is_some_and(|code| code != 0),
+        "{args:?}: {out:?}"
+    );
+}
+
+fn enroll(iso: &Isolation) {
+    telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
+}
+
+#[tokio::test]
+async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_sticky() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-survivor");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    refused(&iso, &["daemon", "serve"]);
+    refused(&iso, &["--address", "addr:no-fallback", "attach"]);
+    let client = telex::application_client::ApplicationClient::connect_with_daemon(
+        telex::application_client::ApplicationClientConfig {
+            responsibility: telex::application_client::ApplicationResponsibility(
+                "managed-test".into(),
+            ),
+            backend: None,
+            db_override: Some(iso.db_path.to_string_lossy().into_owned()),
+        },
+        telex::application_client::ApplicationDaemonBootstrap::InstalledCurrent {
+            trusted_root: iso.trusted_root(),
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = client
+        .attach(&[telex::application_client::AddressSpec {
+            address: "addr:no-private-owner".into(),
+            capability: telex::application_client::ApplicationCapability::SendOnly,
+            description: None,
+            scope: None,
+            tags: None,
+        }])
+        .await;
+    assert!(!outcome.ready);
+    assert!(iso.cap_json().is_none());
+    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+    let first = ready(&iso, &mut owner, None);
+    let original = status(&iso);
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+    drop(owner);
+    let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
+    assert_eq!(ready(&iso, &mut replacement, None), first);
+    assert_eq!(status(&iso)["instance_id"], original["instance_id"]);
+    isolation::terminate_process(first);
+    let second = ready(&iso, &mut replacement, Some(first));
+    assert_ne!(status(&iso)["instance_id"], original["instance_id"]);
+    assert_ne!(first, second);
+    iso.run_cli(["--address", "addr:after-loss", "attach"], LIMIT)
+        .assert_success("reuse managed successor");
+    iso.stop_daemon();
+    let stopped = status(&iso);
+    assert_eq!(stopped["managed"]["desired"], "stopped");
+    assert_eq!(stopped["managed"]["generation"], 2);
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+    refused(&iso, &["daemon", "supervise", "--generation", "2"]);
+    refused(&iso, &["--address", "addr:no-resurrection", "attach"]);
+    assert_eq!(status(&iso)["running"], false);
+}
+
+#[tokio::test]
+async fn managed_withdrawal_revokes_an_unpublished_child() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-withdraw");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let marker = iso.root.join("pending");
+    let mut pending = Owner(
+        owner_command(&iso)
+            .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_DELAY_MS", "1500")
+            .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_MARKER", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + LIMIT;
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline && pending.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let start = telex::session_watch::capture_process_start_time(pid).unwrap();
+    let child = telex::session_watch::ProcessExitWatch::open(pid, start).unwrap();
+    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+        .assert_success("withdraw pending launch");
+    while pending.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        child.wait_until(deadline).unwrap(),
+        "pending child did not exit"
+    );
+    assert!(iso.cap_json().is_none(), "withdrawn child published");
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+    assert_eq!(status(&iso)["managed"]["generation"], 2);
+}
+
+#[tokio::test]
+async fn managed_crash_budget_survives_supervisor_replacement() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-exhausted");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+    let mut previous = None;
+    for _ in 0..telex::daemon::CRASHLOOP_MAX {
+        let pid = ready(&iso, &mut owner, previous);
+        isolation::terminate_process(pid);
+        previous = Some(pid);
+    }
+    let deadline = Instant::now() + LIMIT;
+    while owner.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(status(&iso)["managed"]["restart_exhausted"], true);
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+    assert_eq!(status(&iso)["running"], false);
+}
+
+#[tokio::test]
+async fn managed_rejects_changed_selector_and_missing_enrollment_record() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-changed");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    iso.install_tag("replacement", true);
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+    std::fs::remove_file(iso.home.join("managed-runtime").join("enrollment.json")).unwrap();
+    refused(&iso, &["--address", "addr:broken", "attach"]);
+    refused(&iso, &["daemon", "serve"]);
+    assert!(iso.cap_json().is_none());
+}

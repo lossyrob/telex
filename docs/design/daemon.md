@@ -127,6 +127,48 @@ recovery pass complete (see [§14.3](#143-crash-recovery-and-re-attach)), and th
 accept loop running. A connecting client treats "endpoint exists but Hello does not
 complete within the readiness window" as not-ready and retries within backoff.
 
+### 2.4 Managed ownership
+
+The auto-spawn path above is the **portable** default. The Windows core in
+ADR 0058 has no production enrollment command yet. Only the isolated debug
+test fixture provisions it. The internal supervisor entry is not an installer.
+No task is created, no login behavior is enabled and no installed files are
+adopted by upgrading Telex.
+
+The portable contract for future native adapters is:
+
+- **Enrollment is not liveness.** Bind a private record to the host, singleton,
+  config file, runtime directory and strict installed-current selection. A
+  missing record inside an enrollment directory, changed target or unverifiable
+  owner is a refusal. Clients may connect to a proven peer but never start a
+  private daemon as fallback. `daemon status` projects desired state, generation,
+  selected pin, observed supervisor PID and exhaustion separately from the
+  authenticated daemon response. No admin capability or launch permit is shown.
+- **Serialize and fence.** Elect a single supervisor with a process-held lock.
+  Under a separate transition lock, check generation and desired state, charge
+  an attempt and issue a single-use permit. The selected child independently
+  checks bootstrap admission and consumes that permit under the same transition
+  lock through endpoint publication. The existing endpoint and store locks
+  remain authoritative. Stop advances the generation and revokes pending launch
+  before drain, even if the drain fails. A failed drain requires inspection.
+- **Monitor the exact process.** On activation verify the selected image, OS
+  peer, HelloAck, instance and authenticated status before recording supervision.
+  Keep a PID/start-time-bound exit watch, not a selector lock. Loss of the
+  supervisor does not prove child death. Never replace an unresponsive live
+  owner or launch on ambiguous discovery.
+- **Bound recovery.** On proven exit, check withdrawal, wait 100 ms and recheck
+  under the lock. Allow three launches without a stable run; the next attempt
+  latches exhaustion. Only an observed run of at least ten seconds replenishes
+  the budget, not time spent offline. An activation has a five-second readiness
+  deadline. Supervisor exit requires an independent native activation, never a
+  station hook. These limits do not extend client reconnect or Watcher budgets.
+
+`tests/managed_runtime.rs` exercises these behaviors with real processes, a
+private versioned installation and no Task Scheduler registration. Future
+adapters must also prove independent login activation, deliberate disable,
+owner-loss reactivation and cleanup. Application readiness, delivery and
+restored attendance require their own evidence.
+
 ## 3. Lifecycle contract
 
 A normative state machine for the daemon process:
