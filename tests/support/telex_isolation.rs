@@ -508,14 +508,20 @@ impl Isolation {
         // deadline (fixtures may delay HelloAck past the 10s default), and the
         // outer watchdog keeps margin so the CLI's own result is returned.
         let drain_timeout_ms = timeout.as_millis().to_string();
-        command.args([
-            "--json",
-            "daemon",
-            "stop",
-            "--drain",
-            "--drain-timeout-ms",
-            &drain_timeout_ms,
-        ]);
+        // Only this harness owns the private tree. An ordinary client must
+        // never escalate a refused legacy drain into a service withdrawal.
+        if cfg!(windows) && self.home.join("managed-runtime").is_dir() {
+            command.args(["--json", "service", "stop"]);
+        } else {
+            command.args([
+                "--json",
+                "daemon",
+                "stop",
+                "--drain",
+                "--drain-timeout-ms",
+                &drain_timeout_ms,
+            ]);
+        }
         let _ = run_with_timeout(command, timeout + Duration::from_secs(10));
         self.wait_until_stopped(identity, timeout)
     }

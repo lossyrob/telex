@@ -4489,7 +4489,7 @@ dependencies = [
 
 [[package]]
 name = "telex"
-version = "0.3.2"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4515,6 +4515,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml 0.8.2",
+ "windows 0.62.2",
  "windows-sys 0.52.0",
 ]
 

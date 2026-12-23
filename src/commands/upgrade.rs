@@ -13,6 +13,11 @@ use crate::daemon_ipc::{
 use crate::install;
 use crate::output::emit;
 
+#[cfg(all(windows, feature = "self-update"))]
+mod managed_release;
+#[cfg(windows)]
+use crate::daemon::managed::handoff::Intent;
+
 const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; a failed drain can leave a marker. Inspect the original installation and run `telex watcher recover` with the same record before retrying if the marker exists";
 
 pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
@@ -33,6 +38,14 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
             "min_compatible_plugin_version": crate::commands::copilot::MIN_COMPATIBLE_PLUGIN_VERSION,
         }
     });
+    #[cfg(windows)]
+    let out = {
+        let mut report = out;
+        report["managedRuntime"] = json!({"version": crate::daemon::managed::CONTRACT_VERSION,
+            "journal":crate::daemon::managed::JOURNAL,
+            "explicitDrain":true, "watcherGrant":true});
+        report
+    };
     emit(ctx.fmt, &out, || {
         println!("telex {}", info.package_version);
         println!("build {}", info.build_id);
@@ -69,6 +82,12 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
 
 pub async fn upgrade(ctx: &Ctx, args: UpgradeArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root.clone())?;
+    #[cfg(windows)]
+    if crate::daemon::managed::service::managed_root(&layout.root)? {
+        anyhow::ensure!(args.from.is_none() && !args.force && !args.skip_drain
+            && args.repo == "lossyrob/telex",
+            "managed staging requires an official release; local, forced and skip-drain operations are not allowed");
+    }
     if !args.no_switch {
         Switch::check_pending(&layout, args.watcher_record.as_deref())?;
     }
@@ -90,6 +109,8 @@ struct InstallPlan {
     #[cfg_attr(not(feature = "self-update"), allow(dead_code))]
     expected_version: Option<String>,
     bundle_required: bool,
+    #[cfg(all(windows, feature = "self-update"))]
+    authenticated: Option<managed_release::Authenticated>,
 }
 
 /// Local/manual upgrade path (`telex upgrade --from <binary>`).
@@ -119,6 +140,8 @@ async fn upgrade_local(
         release: None,
         expected_version: None,
         bundle_required,
+        #[cfg(all(windows, feature = "self-update"))]
+        authenticated: None,
     };
     perform_upgrade(ctx, layout, plan, args).await
 }
@@ -147,6 +170,12 @@ async fn upgrade_release(
         )
     })?;
     let cfg = release::FetchConfig::from_repo(&args.repo);
+    #[cfg(windows)]
+    let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
+    #[cfg(windows)]
+    if managed {
+        managed_release::require_official_source(&cfg)?;
+    }
 
     progress(
         ctx,
@@ -212,7 +241,18 @@ async fn upgrade_release(
     // Stage the verified binary before promoting it through the versioned installer. `Staging`
     // cleans itself up on drop (including the early-return path below).
     let staging = staging_dir(layout)?;
+    #[cfg(windows)]
+    let proof = if managed {
+        Some(
+            managed_release::verify_archive(&staging.path, &archive, &tag, &selected.archive_name)
+                .await?,
+        )
+    } else {
+        None
+    };
     let staged = release::safe_extract_bundle(kind, &archive, &staging.path)?;
+    #[cfg(windows)]
+    let authenticated = proof.map(|proof| proof.bind(&staging.path)).transpose()?;
     let plan = InstallPlan {
         tag: tag.clone(),
         source: staged,
@@ -227,6 +267,8 @@ async fn upgrade_release(
         })),
         expected_version: Some(tag.clone()),
         bundle_required: true,
+        #[cfg(windows)]
+        authenticated,
     };
     perform_upgrade(ctx, layout, plan, args).await
     // `staging` is dropped here (after install copies the staged binary), removing the temp dir.
@@ -270,7 +312,26 @@ async fn perform_upgrade(
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before install/switch: {error}")
             })?;
-    let mut source_metadata = source_metadata(&plan.source, &layout.root)?;
+    #[cfg(all(windows, not(feature = "self-update")))]
+    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
+    #[cfg(all(windows, feature = "self-update"))]
+    {
+        let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
+        anyhow::ensure!(managed == plan.authenticated.is_some(),
+            "enrollment changed or authenticated release evidence missing; refusing source execution");
+        if let Some(proof) = &plan.authenticated {
+            proof.check_source(&plan.source, &plan.tag)?;
+            anyhow::ensure!(
+                !layout.versions_dir.join(&plan.tag).try_exists()?,
+                "managed targets are immutable"
+            );
+        }
+    }
+    #[cfg(all(windows, feature = "self-update"))]
+    let managed = plan.authenticated.is_some();
+    #[cfg(not(all(windows, feature = "self-update")))]
+    let managed = false;
+    let mut source_metadata = source_metadata(&plan.source, &layout.root, managed)?;
     if plan.bundle_required {
         let directory = plan
             .source
@@ -358,6 +419,31 @@ async fn perform_upgrade(
                 "{error}; additionally failed to remove rejected candidate: {cleanup_error}"
             )),
         };
+    }
+    #[cfg(all(windows, feature = "self-update"))]
+    if let Some(proof) = &plan.authenticated {
+        proof.record(layout, &plan.tag)?;
+        if !args.no_switch {
+            return managed_switch(
+                ctx,
+                layout,
+                selector_admission,
+                &plan.tag,
+                args.watcher_record.as_deref(),
+                args.drain_timeout_ms,
+                Intent::Upgrade,
+            )
+            .await;
+        }
+        let output = json!({"upgrade":true,"installed":installed,"release":plan.release,"runtime_changed":false,
+            "switch":null,"drain":{"skipped":true},"provenance_verified":true});
+        emit(ctx.fmt, &output, || {
+            println!(
+                "Verified and staged {}; launcher and runtime unchanged",
+                plan.tag
+            )
+        });
+        return Ok(0);
     }
     let reservation = if args.no_switch {
         None
@@ -571,6 +657,36 @@ fn sweep_stale_staging(base: &Path) {
     }
 }
 
+#[cfg(windows)]
+async fn managed_switch(
+    ctx: &Ctx,
+    layout: &install::InstallLayout,
+    selector: crate::daemon_bootstrap::SelectorAdmission,
+    tag: &str,
+    watcher: Option<&Path>,
+    timeout_ms: u64,
+    intent: Intent,
+) -> Result<i32> {
+    let evidence = crate::daemon::managed::handoff::execute(
+        layout, selector, tag, watcher, timeout_ms, intent,
+    )
+    .await?;
+    let rollback = intent != Intent::Upgrade;
+    let out = json!({"upgrade": !rollback, "rollback":rollback,"managed_handoff":evidence});
+    emit(ctx.fmt, &out, || {
+        if evidence["authenticated"] == true {
+            println!("Managed runtime authenticated on {tag}")
+        } else if evidence["repaired"] == true {
+            println!(
+                "Restored the approved selector {tag}; no roles started. Inspect service status."
+            );
+        } else {
+            println!("Selected {tag} offline; service intent and restart budget unchanged. Inspect service status.")
+        }
+    });
+    Ok(0)
+}
+
 pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root)?;
     if args.version.is_none() && !layout.root.exists() {
@@ -585,10 +701,11 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before rollback resolution: {error}")
             })?;
-    let selected_predecessor = if args.skip_drain {
-        None
+    #[cfg(windows)]
+    let intent = if args.version.is_some() {
+        Intent::ExplicitRollback
     } else {
-        preflight_selected_predecessor_for_drain(&layout)?
+        Intent::Previous
     };
     let target = match args.version {
         Some(tag) => tag,
@@ -596,6 +713,42 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .install
             .previous_tag
             .ok_or_else(|| anyhow!("no previous installed version recorded; pass --version"))?,
+    };
+    #[cfg(windows)]
+    if let Some(expected) = args.offline_from {
+        Switch::check_pending(&layout, None)?;
+        let switched = crate::daemon::managed::service::select_offline(
+            &layout,
+            &selector_admission,
+            &expected,
+            &target,
+        )?;
+        emit(ctx.fmt, &json!({"offline":true,"switch":switched}), || {
+            println!(
+                "Selected {} offline; launcher and service unchanged",
+                switched.switched_to
+            )
+        });
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    if crate::daemon::managed::service::managed_root(&layout.root)? {
+        anyhow::ensure!(!args.skip_drain, "cannot bypass a managed handoff");
+        return managed_switch(
+            ctx,
+            &layout,
+            selector_admission,
+            &target,
+            args.watcher_record.as_deref(),
+            args.drain_timeout_ms,
+            intent,
+        )
+        .await;
+    }
+    let selected_predecessor = if args.skip_drain {
+        None
+    } else {
+        preflight_selected_predecessor_for_drain(&layout)?
     };
     let manifest = install::read_manifest(&layout, &target)?;
     install::validate_manifest_for_current(&manifest)?;
@@ -689,6 +842,8 @@ pub async fn gc(ctx: &Ctx, args: GcArgs) -> Result<i32> {
         crate::daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
             .await
             .map_err(|error| anyhow!("acquire exclusive selector admission before gc: {error}"))?;
+    #[cfg(windows)]
+    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     let report = install::gc_with_bundle_removal(
         &layout,
         args.dry_run,
@@ -731,7 +886,7 @@ fn strip_sensitive_env(cmd: &mut Command) {
     }
 }
 
-fn source_metadata(source: &Path, root: &Path) -> Result<install::SourceMetadata> {
+fn source_metadata(source: &Path, root: &Path, managed: bool) -> Result<install::SourceMetadata> {
     if !source.is_file() {
         bail!("upgrade source is not a file: {}", source.display());
     }
@@ -785,7 +940,26 @@ fn source_metadata(source: &Path, root: &Path) -> Result<install::SourceMetadata
             source.display()
         )
     })?;
+    #[cfg(windows)]
+    if managed {
+        require_managed_contract(&value)?;
+    }
+    #[cfg(not(windows))]
+    debug_assert!(!managed);
     parse_source_metadata(&value)
+}
+
+#[cfg(windows)]
+fn require_managed_contract(value: &serde_json::Value) -> Result<()> {
+    let contract = &value["managedRuntime"];
+    anyhow::ensure!(
+        contract["version"] == crate::daemon::managed::CONTRACT_VERSION
+            && contract["journal"] == crate::daemon::managed::JOURNAL
+            && contract["explicitDrain"] == true
+            && contract["watcherGrant"] == true,
+        "candidate is incompatible with the pinned entry's enrollment, drain or Watcher grant contract"
+    );
+    Ok(())
 }
 
 fn parse_source_metadata(value: &serde_json::Value) -> Result<install::SourceMetadata> {
@@ -1556,6 +1730,29 @@ fn print_station_intent_summary(drain: &serde_json::Value, reconcile: &serde_jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_switch_requires_the_anchor_contract_before_staging() {
+        let version = crate::daemon::managed::CONTRACT_VERSION;
+        let journal = crate::daemon::managed::JOURNAL;
+        for contract in [
+            json!(null),
+            json!({"version":1, "explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version, "explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version + 1, "journal":journal,"explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version, "journal":journal,"explicitDrain":false,"watcherGrant":true}),
+            json!({"version":version, "journal":journal,"explicitDrain":true}),
+        ] {
+            assert!(require_managed_contract(&json!({"managedRuntime":contract})).is_err());
+        }
+        require_managed_contract(&json!({"managedRuntime":{
+            "version":crate::daemon::managed::CONTRACT_VERSION,
+            "journal":journal,
+            "explicitDrain":true,"watcherGrant":true
+        }}))
+        .unwrap();
+    }
 
     /// When a foreign-executable daemon (started by a different telex binary) owns the store, the
     /// IPC auth check returns DaemonError::Unauthorized before the drain request is even sent.

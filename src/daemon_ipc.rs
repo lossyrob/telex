@@ -77,6 +77,8 @@ pub const REQUIRED_CAPABILITIES: &[&str] = &[
 pub const ERROR_INCOMPATIBLE: &str = "Incompatible";
 pub const ERROR_UNAUTHORIZED: &str = "Unauthorized";
 pub const ERROR_NOT_RUNNING: &str = "DaemonNotRunning";
+#[cfg(windows)]
+pub const ERROR_MANAGED_STOP_REQUIRED: &str = "ManagedStopRequired";
 pub const ERROR_INTERNAL: &str = "Internal";
 pub const ERROR_NEEDS_ATTACH: &str = "NeedsAttach";
 pub const ERROR_AMBIGUOUS: &str = "Ambiguous";
@@ -428,6 +430,18 @@ pub enum Request {
     Drain {
         #[serde(default)]
         proof: Option<String>,
+    },
+    /// Complete an explicit, already durable service withdrawal. Never send
+    /// this as an optional field on Drain: older servers ignore unknown fields.
+    #[cfg(windows)]
+    ManagedDrain {
+        proof: String,
+        generation: u64,
+    },
+    #[cfg(windows)]
+    ManagedHandoff {
+        proof: String,
+        operation: String,
     },
     /// Idle-drain trigger (issue #65): clear the deferred-push skip for the session's on-deliver
     /// members and re-sweep their backlog, so messages deferred while the bridge was busy are

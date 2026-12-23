@@ -122,6 +122,11 @@ pub enum Command {
     #[command(hide = true, subcommand)]
     Daemon(DaemonCmd),
 
+    /// Control the per-user Windows runtime (preview).
+    #[cfg(windows)]
+    #[command(hide = true, subcommand)]
+    Service(ServiceCmd),
+
     /// Export messages and disposition history as JSON lines.
     Export(ExportArgs),
 }
@@ -443,9 +448,85 @@ pub struct ExportArgs {
 }
 
 #[derive(Subcommand)]
+#[cfg(windows)]
+pub enum ServiceCmd {
+    /// Inspect the demand-only action without registering a task.
+    Preview {
+        /// Check the selected RC, launcher and consumers for the normal user scope.
+        #[arg(long)]
+        existing_user: bool,
+    },
+    /// Windows RC maintenance: replace only the idle launcher from an approved installed image.
+    #[cfg(windows)]
+    RefreshLauncher {
+        /// The exact tag that must still be selected.
+        #[arg(long)]
+        expect_current: String,
+        /// The staged RC or the selected predecessor to restore.
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        expect_sha256: String,
+        #[arg(long)]
+        source_sha256: String,
+    },
+    /// Register a disabled task for this selected installation.
+    Install {
+        /// Opt into the Windows x64 RC daemon (isolated installation by default).
+        #[arg(long, conflicts_with = "watcher_record")]
+        experimental_windows: bool,
+        /// Include this user's ordinary installation and all its stations in the trial.
+        #[arg(long, requires = "experimental_windows")]
+        existing_user: bool,
+        /// Also supervise this stopped, bundled v2 Watcher installation.
+        #[arg(long)]
+        watcher_record: Option<PathBuf>,
+    },
+    /// Request startup of the enrolled Watcher without changing daemon intent.
+    WatcherStart,
+    /// Withdraw only the enrolled Watcher; preserve its registry and watches.
+    WatcherStop,
+    /// Enable the verified task and start the runtime.
+    Enable,
+    /// Request startup of an enabled task and verify daemon readiness.
+    Start {
+        /// Agent recovery: require this observed generation and still-running intent.
+        #[arg(long)]
+        expect_generation: Option<u64>,
+    },
+    /// Withdraw permission to restart and drain the daemon.
+    Stop,
+    /// Stop and disable the verified demand-only task.
+    Disable,
+    /// Settle an interrupted handoff with both roles offline, without starting either.
+    Settle,
+    /// Restore an exact approved manifest backup while the settled service is stopped.
+    RepairManifest {
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Remove the disabled registration and return this scope to portable use.
+    Remove {
+        #[arg(long, required = true)]
+        restore_portable: bool,
+    },
+    /// Show registration, desired state and authenticated readiness.
+    Status,
+}
+
+#[derive(Subcommand)]
 pub enum DaemonCmd {
     /// Run the daemon server loop.
     Serve,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long)]
+        generation: u64,
+    },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Activate { enrollment: String },
     /// Show daemon singleton status.
     Status,
     /// Show daemon/protocol version metadata.
@@ -462,7 +543,7 @@ pub enum DaemonCmd {
     Reconcile(DaemonReconcileArgs),
     /// Inspect or reclaim station intents offline on supported local storage.
     RecoverIntents(DaemonRecoverIntentsArgs),
-    /// Stop the daemon.
+    /// Drain a portable daemon. Not a station cleanup or managed service stop.
     Stop(DaemonStopArgs),
 }
 
@@ -619,6 +700,10 @@ pub struct UpgradeArgs {
 
 #[derive(Args)]
 pub struct RollbackArgs {
+    /// Windows RC cutover only: require this current tag and an idle endpoint. Never drain or start.
+    #[cfg(windows)]
+    #[arg(long, requires = "version", conflicts_with_all = ["skip_drain", "watcher_record"])]
+    pub offline_from: Option<String>,
     /// Use this absolute Watcher record instead of the default for this installation.
     #[arg(long)]
     pub watcher_record: Option<PathBuf>,
@@ -1085,12 +1170,25 @@ pub async fn run() -> i32 {
         Command::Backend(cmd) => crate::commands::backend::run(&ctx, cmd).await,
         Command::Copilot(cmd) => crate::commands::copilot::run(&ctx, cmd).await,
         Command::Daemon(cmd) => crate::commands::daemon::run(&ctx, cmd).await,
+        #[cfg(windows)]
+        Command::Service(cmd) => crate::daemon::managed::service::run(&ctx, cmd).await,
         Command::Export(a) => crate::commands::export::run(&ctx, a).await,
     };
 
     match result {
         Ok(code) => code,
         Err(e) => {
+            #[cfg(windows)]
+            if let Some(crate::daemon::DaemonError::Managed { reason, .. }) =
+                e.downcast_ref::<crate::daemon::DaemonError>()
+            {
+                if fmt == Format::Json {
+                    crate::output::print_json(&serde_json::json!({
+                        "ok":false, "mode": if *reason == "unverified_index" { "unknown" } else { "managed" }, "reason":reason,
+                        "retryable": crate::daemon::managed::retryable(reason),
+                    }));
+                }
+            }
             eprintln!("telex: {e:#}");
             1
         }

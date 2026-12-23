@@ -78,6 +78,21 @@ pub mod reconcile;
 mod lifecycle;
 
 #[cfg(windows)]
+#[path = "daemon_managed.rs"]
+pub(crate) mod managed;
+
+#[doc(hidden)]
+#[cfg(windows)]
+pub use managed::watcher::{WatcherGrant, WATCHER_PERMIT};
+
+/// Restore only the registered scope, before any runtime threads are created.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn prepare_managed_entry() -> anyhow::Result<()> {
+    managed::service::prepare_entry()
+}
+
+#[cfg(windows)]
 const WINDOWS_ELEVATION_MISMATCH_HINT: &str = "On Windows, this usually means the telex daemon and this process are running at different elevations (Administrator vs non-Administrator), so they cannot authenticate over the daemon named pipe. Stop the existing daemon from a matching-elevation terminal, or restart/attach from the same elevation as this session (for an elevated session, start telex from an Administrator terminal).";
 
 fn daemon_handshake_eof_message() -> String {
@@ -95,6 +110,11 @@ pub enum DaemonError {
     },
     Json(serde_json::Error),
     Incompatible(String),
+    #[cfg(windows)]
+    Managed {
+        reason: &'static str,
+        message: String,
+    },
     Unauthorized(String),
     NotRunning(String),
     AlreadyRunning(String),
@@ -153,6 +173,10 @@ impl fmt::Display for DaemonError {
             DaemonError::Io { action, source } => write!(f, "{action}: {source}"),
             DaemonError::Json(e) => write!(f, "JSON framing failed: {e}"),
             DaemonError::Incompatible(msg) => write!(f, "incompatible daemon IPC: {msg}"),
+            #[cfg(windows)]
+            DaemonError::Managed { reason, message } => {
+                write!(f, "managed daemon ({reason}): {message}")
+            }
             DaemonError::Unauthorized(msg) => write!(f, "unauthorized daemon IPC request: {msg}"),
             DaemonError::NotRunning(msg) => write!(f, "daemon is not running: {msg}"),
             DaemonError::AlreadyRunning(msg) => {
@@ -2040,6 +2064,17 @@ pub async fn connect_existing(store_key: &str) -> Result<DaemonClient> {
     connect_existing_with_hello(&proto::client_hello(store_key)).await
 }
 
+/// Wait and ACK retry existing peers only. Preserve permanent management
+/// refusals rather than reporting a generic reconnect timeout.
+pub(crate) async fn connect_for_attendance(store_key: &str) -> Result<DaemonClient> {
+    let result = connect_existing(store_key).await;
+    #[cfg(windows)]
+    if matches!(result, Err(DaemonError::NotRunning(_))) {
+        managed::check_attendance(&DaemonPaths::current()?)?;
+    }
+    result
+}
+
 async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClient> {
     let paths = DaemonPaths::current()?;
     let cap = read_cap_file(&paths.cap_path)?;
@@ -2052,6 +2087,8 @@ async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClien
         Some(server_pid),
         Some(server_start_time),
     )?;
+    #[cfg(windows)]
+    managed::check_peer(&paths, &cap, &expected_exe)?;
     handshake_connected(conn, paths, hello).await
 }
 
@@ -2151,6 +2188,8 @@ pub(crate) async fn connect_existing_with_selection(
         exe_witness,
     };
     verify_cap_bootstrap_evidence(&cap, &paths, &resolved).map_err(bootstrap_error_from_peer)?;
+    #[cfg(windows)]
+    managed::check_peer(&paths, &cap, &resolved.expected_exe)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     verify_helloack_against_selection(&client.ack, selection)?;
@@ -2224,6 +2263,8 @@ async fn connect_existing_against_resolved(
     })?;
     verify_cap_bootstrap_evidence(&cap, &paths, resolved)
         .map_err(|error| bootstrap_error_from_connected_peer(&conn, error))?;
+    #[cfg(windows)]
+    managed::check_peer(&paths, &cap, &resolved.expected_exe)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     if let Some(sel) = resolved.selection.as_ref() {
@@ -2249,11 +2290,15 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
     store_key: &str,
     policy: &crate::daemon_bootstrap::BootstrapPolicy,
 ) -> Result<DaemonClient> {
+    #[cfg(windows)]
+    managed::check_registration()?;
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
     let mut last_err: Option<DaemonError>;
     let existing_probe_deadline = Instant::now() + Duration::from_millis(250);
+    #[cfg(windows)]
+    let mut next_demand = existing_probe_deadline;
     let mut authenticated_peer_pending = false;
 
     loop {
@@ -2264,6 +2309,8 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         .await
         {
             Ok(Ok((client, _))) => return Ok(client),
+            #[cfg(windows)]
+            Ok(Err(e @ DaemonError::Managed { .. })) => return Err(e),
             Ok(Err(e @ (DaemonError::Unauthorized(_) | DaemonError::Incompatible(_)))) => {
                 return Err(e)
             }
@@ -2294,6 +2341,12 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
             continue;
         }
         if Instant::now() >= existing_probe_deadline {
+            #[cfg(windows)]
+            if managed::awaiting_owner(deadline, &mut next_demand, last_err.as_ref())? {
+                tokio::time::sleep(backoff).await;
+                backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
+                continue;
+            }
             break;
         }
         tokio::time::sleep(BACKOFF_INITIAL).await;
@@ -2325,6 +2378,8 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         if let Some(path) = &bootstrap_result {
             let _ = std::fs::remove_file(path);
         }
+        #[cfg(windows)]
+        managed::require_portable(&DaemonPaths::current()?, resolved.spawn_executable())?;
         spawn_daemon_process_bootstrap(
             resolved.spawn_executable(),
             &bootstrap_spawn_env(resolved.selection.as_ref(), bootstrap_result.as_deref()),
@@ -2410,6 +2465,40 @@ impl ResolvedBootstrap {
             &self.expected_exe
         }
     }
+}
+
+/// Managed startup requires a strict selection. Never run a compatibility
+/// probe on an unrecognized candidate before checking the enrolled pin.
+#[cfg(windows)]
+async fn resolve_managed_selection(
+    enrolled: crate::daemon_bootstrap::SelectionToken,
+    anchor: &Path,
+) -> Result<ResolvedBootstrap> {
+    use crate::daemon_bootstrap as bootstrap;
+    let admission = bootstrap::SelectorAdmission::shared_async(enrolled.trusted_root.clone())
+        .await
+        .map_err(DaemonError::Bootstrap)?;
+    let token = bootstrap::resolve_installed_current(&enrolled.trusted_root)
+        .map_err(DaemonError::Bootstrap)?;
+    if token != enrolled || !same_canonical_path(&canonical_current_exe()?, anchor) {
+        return Err(DaemonError::Incompatible(
+            "managed daemon: activation entry or enrolled selection changed".into(),
+        ));
+    }
+    let exe_witness =
+        bootstrap::open_windows_witness(&token.target_exe).map_err(DaemonError::Bootstrap)?;
+    if exe_witness.identity != token.file_identity {
+        return Err(DaemonError::Bootstrap(
+            bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
+        ));
+    }
+    Ok(ResolvedBootstrap {
+        expected_exe: token.target_exe.clone(),
+        expected_identity: token.file_identity,
+        selection: Some(token),
+        admission: Some(admission),
+        exe_witness,
+    })
 }
 
 /// Resolve the bootstrap policy into a concrete peer-image path, expected
@@ -2627,15 +2716,21 @@ fn bootstrap_spawn_env(
 }
 
 pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
+    #[cfg(windows)]
+    managed::check_registration()?;
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
     let mut last_err: Option<DaemonError>;
     let existing_probe_deadline = Instant::now() + Duration::from_millis(250);
+    #[cfg(windows)]
+    let mut next_demand = existing_probe_deadline;
 
     loop {
         match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, connect_existing(store_key)).await {
             Ok(Ok(client)) => return Ok(client),
+            #[cfg(windows)]
+            Ok(Err(e @ DaemonError::Managed { .. })) => return Err(e),
             Ok(Err(e @ (DaemonError::Unauthorized(_) | DaemonError::Incompatible(_)))) => {
                 return Err(e)
             }
@@ -2643,6 +2738,12 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
             Err(_) => last_err = Some(DaemonError::Timeout("connect attempt timed out".into())),
         }
         if Instant::now() >= existing_probe_deadline {
+            #[cfg(windows)]
+            if managed::awaiting_owner(deadline, &mut next_demand, last_err.as_ref())? {
+                tokio::time::sleep(backoff).await;
+                backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
+                continue;
+            }
             break;
         }
         tokio::time::sleep(BACKOFF_INITIAL).await;
@@ -2727,6 +2828,8 @@ impl Drop for AdmittedSpawn {
 
 async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
     let exe = canonical_current_exe()?;
+    #[cfg(windows)]
+    managed::require_portable(&DaemonPaths::current()?, &exe)?;
     let inferred_root = crate::install::active_tag_from_exe(&exe)
         .and_then(|_| crate::install::infer_install_root_from_exe(&exe));
     let explicit_root = std::env::var_os(crate::install::INSTALL_ROOT_ENV).map(PathBuf::from);
@@ -3158,7 +3261,19 @@ pub async fn serve() -> Result<()> {
         .as_ref()
         .map(crate::daemon_bootstrap::ChildBootstrapAdmission::evidence);
     let paths = DaemonPaths::current()?;
+    #[cfg(windows)]
+    let publication = managed::Publication::admit(&paths, bootstrap_evidence)?;
+    #[cfg(all(windows, debug_assertions))]
+    if publication.is_none() {
+        managed::test_barrier("TELEX_TEST_PORTABLE_BEFORE_BIND")?;
+    }
     let mut listener = platform::Listener::bind(&paths.endpoint)?;
+    #[cfg(windows)]
+    if publication.is_none() {
+        // Enrollment also binds this endpoint. It may have completed between
+        // a portable child's initial admission and its acquisition of the pipe.
+        managed::require_portable(&paths, &canonical_current_exe()?)?;
+    }
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("TELEX_TEST_CAP_PUBLICATION_DELAY_MS") {
         if let Ok(marker) = std::env::var("TELEX_TEST_CAP_PUBLICATION_DELAY_MARKER") {
@@ -3168,7 +3283,12 @@ pub async fn serve() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))).await;
         }
     }
-    let cap = publish_capability(&paths, bootstrap_evidence)?;
+    let cap = publish_capability(
+        &paths,
+        bootstrap_evidence,
+        #[cfg(windows)]
+        publication,
+    )?;
     let state = Arc::new(new_state(paths, cap.instance_id, cap.admin_cap));
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let heartbeat_task = tokio::spawn(heartbeat_loop(state.clone()));
@@ -3243,6 +3363,7 @@ pub async fn serve() -> Result<()> {
 fn publish_capability(
     paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
+    #[cfg(windows)] publication: Option<managed::Publication>,
 ) -> Result<CapFile> {
     let cap = CapFile {
         instance_id: random_token("inst")?,
@@ -3256,6 +3377,8 @@ fn publish_capability(
         startup_executable_file_identity: bootstrap_evidence
             .map(|evidence| evidence.startup_executable_file_identity.into()),
     };
+    #[cfg(windows)]
+    let _publication = publication.map(|p| p.publish(paths, &cap)).transpose()?;
     write_cap_file(&paths.cap_path, &cap)?;
     Ok(cap)
 }
@@ -4960,6 +5083,29 @@ async fn handle_request(state: Arc<DaemonState>, request: Request) -> (Response,
     handle_request_with_capabilities(state, request, true).await
 }
 
+async fn drain_authenticated(state: Arc<DaemonState>) -> (Response, ClientAction) {
+    #[cfg(windows)]
+    if let Some(history) = state.lifecycle_history.get() {
+        history.record(lifecycle::Observation::AuthenticatedDrainRequested);
+    }
+    // Capture the cached intent report before releasing any memberships.
+    let drain_intents = Some(state.drain_intent_report());
+    if let Err(response) = drain_members(state.clone()).await {
+        return (response, ClientAction::Continue);
+    }
+    (
+        Response::Ack {
+            message: Some("draining".to_string()),
+            delivery_outcome: None,
+            address: None,
+            message_id: None,
+            lease_epoch: None,
+            drain_intents,
+        },
+        ClientAction::Drain,
+    )
+}
+
 async fn handle_request_with_capabilities(
     state: Arc<DaemonState>,
     request: Request,
@@ -5052,27 +5198,43 @@ async fn handle_request_with_capabilities(
                 return (response, ClientAction::Continue);
             }
             #[cfg(windows)]
-            if let Some(history) = state.lifecycle_history.get() {
-                history.record(lifecycle::Observation::AuthenticatedDrainRequested);
+            if let Err(error) = managed::require_legacy_drain(&state.paths) {
+                return (
+                    proto::error_response(proto::ERROR_MANAGED_STOP_REQUIRED, error.to_string()),
+                    ClientAction::Continue,
+                );
             }
-            // Computed from in-memory members plus the cached intent index, *before* the
-            // lease-release loop, so it describes what a successor will find and cannot push the
-            // graceful drain past `--drain-timeout-ms`.
-            let drain_intents = Some(state.drain_intent_report());
-            if let Err(response) = drain_members(state.clone()).await {
+            return drain_authenticated(state).await;
+        }
+        #[cfg(windows)]
+        Request::ManagedHandoff { proof, operation } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
                 return (response, ClientAction::Continue);
             }
-            return (
-                Response::Ack {
-                    message: Some("draining".to_string()),
-                    delivery_outcome: None,
-                    address: None,
-                    message_id: None,
-                    lease_epoch: None,
-                    drain_intents,
-                },
-                ClientAction::Drain,
-            );
+            if let Err(error) =
+                managed::handoff::verify_drain(&state.paths, &state.instance_id, &operation)
+            {
+                return (
+                    proto::unauthorized(error.to_string()),
+                    ClientAction::Continue,
+                );
+            }
+            return drain_authenticated(state).await;
+        }
+        #[cfg(windows)]
+        Request::ManagedDrain { proof, generation } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            if let Err(error) =
+                managed::verify_withdrawal(&state.paths, &state.instance_id, generation)
+            {
+                return (
+                    proto::unauthorized(error.to_string()),
+                    ClientAction::Continue,
+                );
+            }
+            return drain_authenticated(state).await;
         }
         Request::ReconcileIntents { proof, scope } => {
             // Admin-proofed exactly like `Drain`: reconciliation arms delivery and spawns handler
@@ -15663,6 +15825,51 @@ pub mod test_support {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(all(windows, debug_assertions))]
+    pub fn enroll_managed_fixture(root: &Path) -> Result<()> {
+        managed::enroll_fixture(root, None)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn enroll_managed_watcher_fixture(root: &Path, path: PathBuf) -> anyhow::Result<()> {
+        let selected = crate::daemon_bootstrap::resolve_installed_current(root)?;
+        let watcher = managed::watcher::Role::enroll(path, root, &selected.tag).await?;
+        Ok(managed::enroll_fixture(root, Some(watcher))?)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn switch_managed_fixture(
+        root: &Path,
+        tag: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let root = crate::daemon_bootstrap::validate_install_root_for_switch(root)?;
+        let selector =
+            crate::daemon_bootstrap::SelectorAdmission::exclusive_async(root.clone()).await?;
+        managed::handoff::execute(
+            &crate::install::layout_for_root(root),
+            selector,
+            tag,
+            None,
+            10000,
+            managed::handoff::Intent::ExplicitRollback,
+        )
+        .await
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub use managed::service::{
+        fixture_service_status, guarded_fixture_start, register_disabled_fixture,
+        remove_disabled_fixture, set_fixture_intent, wait_fixture_ready,
+    };
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn connect_fixture(root: &Path) -> Result<DaemonClient> {
+        let policy =
+            crate::daemon_bootstrap::BootstrapPolicy::installed_current(root.to_path_buf())
+                .map_err(DaemonError::Bootstrap)?;
+        connect_existing_with_bootstrap("managed", &policy).await
+    }
+
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     pub async fn connect_with_hello(hello: &proto::Hello) -> Result<DaemonClient> {
@@ -17179,6 +17386,36 @@ mod platform {
     pub fn current_user_identity() -> Result<String> {
         let token = current_process_token()?;
         sid_string_from_token(token.0)
+    }
+
+    pub(super) fn require_interactive_user() -> Result<()> {
+        use windows_sys::Win32::Security::{TokenElevation, TokenSessionId};
+        let token = current_process_token()?;
+        let mut session = 0u32;
+        let mut elevated = 0u32;
+        for (kind, value) in [
+            (TokenSessionId, &mut session),
+            (TokenElevation, &mut elevated),
+        ] {
+            let mut written = 0;
+            // SAFETY: TokenSessionId and TOKEN_ELEVATION each return a single DWORD.
+            if unsafe {
+                GetTokenInformation(token.0, kind, (value as *mut u32).cast(), 4, &mut written)
+            } == 0
+                || written != 4
+            {
+                return Err(io_err(
+                    "checking interactive token",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+        }
+        if session == 0 || elevated != 0 {
+            return Err(DaemonError::Unauthorized(
+                "use a non-elevated signed-in user".into(),
+            ));
+        }
+        Ok(())
     }
 
     // Owner-private filesystem and process-identity primitives live in `crate::platform_fs` so the

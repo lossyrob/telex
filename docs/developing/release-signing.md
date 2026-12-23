@@ -8,8 +8,9 @@ own workflow; see [Operator Station](#operator-station).
 ## Before enabling tagged releases
 
 Set up the two protected environments below before cutting a release from this
-workflow. Every version tag, including an RC, requires both. There is no unsigned
-fallback. Configure a required maintainer reviewer, disable admin bypass and
+workflow. Every version tag requires both except [Windows x64 RC1](releasing.md#windows-x64-rc1),
+which requires `windows-signing` only. There is no unsigned fallback.
+Configure a required maintainer reviewer, disable admin bypass and
 select just the branch `main` and the tag pattern `v*` in each environment.
 Limit tag creation and changes to trusted release maintainers.
 
@@ -47,8 +48,9 @@ They check the architecture and exact file set without running the programs.
    `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`
    and `AZURE_SIGNING_PROFILE_EKU`.
 
-The x64 signer timestamps all four executables with SHA-256. SignTool warnings,
-a missing timestamp, invalid trust chain or unexpected EKU fail the job. A
+The x64 signer timestamps the CLI and Watcher for each selected Windows
+architecture with SHA-256. SignTool warnings, a missing timestamp, an invalid
+trust chain or an unexpected EKU fail the job. A
 fresh launcher must match the signed CLI. On an existing installation check
 the actual launcher separately because an old launcher can remain in place.
 
@@ -85,7 +87,9 @@ access because Apple [cannot staple tickets to standalone executables](https://d
 
 Run **Release** manually with `signing=none` to test packaging from a branch.
 On reviewed `main`, select `windows` or `macos` to test one provider, then
-`both` to rehearse the release. A signed rehearsal uses live identities.
+`both` to rehearse the release. These modes run the full matrix.
+For early Windows testing or the limited RC1, use the [Windows x64 rehearsal](#windows-x64-rehearsal).
+A signed rehearsal uses live identities.
 Workflow artifacts in a public repository are downloadable even without a
 GitHub Release. Only approve code suitable for public distribution.
 
@@ -93,7 +97,7 @@ GitHub Release. Only approve code suitable for public distribution.
 gh workflow run release.yml --ref main -f signing=both
 ```
 
-Check that both signer jobs succeeded, each native runner tested the signed
+For the full rehearsal, check that both signer jobs succeeded, each native runner tested the signed
 bundle, and all five targets and PostgreSQL proofs passed. Manual runs must skip
 `attest` and `publish`. A failure requires a new full run after repair. Keep
 the same tag immutable once published.
@@ -112,6 +116,128 @@ installer and self-updater still check SHA-256 and do not enforce publisher
 identity locally. Review trust settings before rotating the certificate profile
 or changing publishers. Renew Azure identity validation and Apple membership
 before expiry.
+
+### Windows x64 rehearsal
+
+For an early test bundle without waiting for Mac runners, run:
+
+```sh
+gh workflow run release.yml --repo lossyrob/telex --ref main -f signing=windows-x64
+```
+
+Before approving `windows-signing`, check the run ID, repository, workflow
+(`.github/workflows/release.yml`), `workflow_dispatch` event, `main` branch
+and exact reviewed commit. Stop if `main` moved to an unreviewed commit.
+Require a successful x64 compile, signing and native package job, including
+installation, upgrade, bridge and Watcher proofs. Mac jobs, Windows ARM,
+attestation and publication must not run.
+
+For `[package].version = "0.4.0-rc.1"` this same dispatch **also requires**
+Linux x64 compilation, native package proofs and the PostgreSQL upgrade job.
+Retain `proof-main-x86_64-unknown-linux-gnu`, `release-evidence-x86_64-unknown-linux-gnu`
+and `release-evidence-postgres`. Match both proof reports' candidate archive,
+sidecar and binary SHA-256 values to each other and the Linux bundle. Require
+`coverage.postgres` to be `executed` with both schema paths and cleanup.
+This Linux archive is for evidence only. Other package versions rehearse
+Windows x64 alone and skip PostgreSQL in this mode.
+
+Download only the final bundle and receipts from that successful run into
+an empty directory. Replace `RUN_ID` with its numeric ID:
+
+```sh
+gh run download RUN_ID --repo lossyrob/telex -n telex-main-x86_64-pc-windows-msvc -n release-evidence-x86_64-pc-windows-msvc
+```
+
+Before running either executable:
+
+1. Match `build.json` to the reviewed SHA, run ID, attempt and x64 target.
+   Match the ZIP name and SHA-256 to the `.sha256` sidecar and the archive
+   digest in `release-proof.json`. The ZIP name uses `main`, not a version tag.
+2. Check `telex.exe` and `telex-watcher.exe` against the hashes and build IDs
+   in `bundle.json` and `bundled-install-proof.json`. Verify both timestamped
+   Authenticode signatures and the [approved profile EKU](#windows).
+
+Reject missing, expired or mismatched artifacts. Never use the intermediate
+signer inputs or outputs as a bundle or install a rehearsal as an existing tag.
+This run never publishes or changes Latest. It replaces `signing=both` only
+for [Windows x64 RC1](releasing.md#windows-x64-rc1). The actual RC tag run
+must sign again and repeat the Linux/PostgreSQL proof before publication.
+
+### Verify the published Windows RC1
+
+Use PowerShell 7.4+, current `gh` and the Windows SDK from a clean checkout
+of the independently reviewed release commit. Replace the three placeholders
+from the approved publication record. Run in a fresh shell with access to
+the run artifacts and the protected environment variable. If unavailable,
+ask the release operator for the verified inventory; never derive the
+expected EKU from the download. This does not install or run either program.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$sha = 'REVIEWED_MAIN_SHA'
+$id = 'RELEASE_RUN_ID'
+$attempt = 'RELEASE_ATTEMPT'
+$repo = 'lossyrob/telex'
+$tag = 'v0.4.0-rc.1'
+$target = 'x86_64-pc-windows-msvc'
+$zip = "telex-$tag-$target.zip"
+$run = gh api "repos/$repo/actions/runs/$id" | ConvertFrom-Json
+if ((git rev-parse HEAD) -cne $sha -or (git status --porcelain) -or
+    $run.path -cne '.github/workflows/release.yml' -or $run.event -cne 'push' -or
+    $run.head_sha -cne $sha -or "$($run.run_attempt)" -ne $attempt -or
+    $run.conclusion -ne 'success') { throw 'Wrong checkout or Release run' }
+$release = gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
+if ($release.draft -or !$release.prerelease -or $release.tag_name -cne $tag -or
+    (Compare-Object @($zip,"$zip.sha256") $release.assets.name -CaseSensitive) -or
+    (gh api "repos/$repo/releases/latest" --jq .tag_name) -cne 'v0.3.2') { throw 'Unexpected release' }
+$env:PROFILE_EKU = gh api "repos/$repo/environments/windows-signing/variables/AZURE_SIGNING_PROFILE_EKU" --jq .value
+$verify = (Resolve-Path .\.github\scripts\verify-windows.ps1).Path
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "telex-$([guid]::NewGuid())")
+Push-Location $dir.FullName
+try {
+    gh run download $id -R $repo -n "draft-verification-$tag" -D proof
+    $v = Get-Content .\proof\draft-verification.json -Raw | ConvertFrom-Json
+    if ($v.status -cne 'verified' -or $v.source_sha -cne $sha -or $v.tag -cne $tag -or
+        "$($v.run_id)" -ne $id -or "$($v.attempt)" -ne $attempt -or
+        $v.release_id -ne $release.id) { throw 'Wrong verification receipt' }
+    gh release download $tag -R $repo -p "$zip*"
+    foreach ($asset in $release.assets) {
+        $file = $asset.name
+        $expected = $v.state.assets.$file
+        if ($expected.id -ne $asset.id -or $expected.sha256 -ne (Get-FileHash $file).Hash) {
+            throw "Public bytes or asset identity changed: $file"
+        }
+    }
+    if ((Get-Content "$zip.sha256" -Raw).TrimEnd() -cne "$($v.state.assets.$zip.sha256)  $zip") {
+        throw 'Wrong checksum or filename'
+    }
+    gh attestation verify $zip -R $repo --source-ref "refs/tags/$tag" --source-digest $sha `
+        --signer-workflow "$repo/.github/workflows/release.yml"
+    $bundle = Join-Path $dir.FullName "inputs\unsigned-$target"
+    Expand-Archive -LiteralPath $zip -DestinationPath $bundle
+    $manifest = Get-Content "$bundle\bundle.json" -Raw | ConvertFrom-Json
+    if ($manifest.build_id -cne $sha -or $manifest.members.Count -ne 2) { throw 'Wrong bundle' }
+    foreach ($exe in 'telex.exe','telex-watcher.exe') {
+        $member = @($manifest.members | Where-Object name -ceq $exe)
+        $hash = (Get-FileHash "$bundle\$exe").Hash.ToLowerInvariant()
+        $row = '| `{0}` | `{1}` | `{2}` |' -f $target,$exe,$hash
+        if ($member.Count -ne 1 -or $member[0].build_id -cne $sha -or
+            $member[0].sha256 -cne $hash -or !$release.body.Contains($row)) { throw "Wrong $exe" }
+    }
+    $env:X64_ONLY = 'true'
+    & $verify
+    $rcHash = (Get-FileHash "$bundle\telex.exe").Hash
+    $bundle
+    Get-FileHash $zip,"$zip.sha256","$bundle\telex.exe","$bundle\telex-watcher.exe" | Format-List
+} finally { Pop-Location }
+```
+
+Only after all checks pass, retain the hashes, `$bundle` and `$rcHash` in
+the approved inventory. `unsigned-` is the verification script's input
+directory convention, not a request for unsigned bytes. For an existing
+Desktop installation follow the tagged cutover instructions, not a normal
+upgrade. On failure see [failed RC1 tag run](releasing.md#failed-rc1-tag-run).
 
 ## Operator Station
 

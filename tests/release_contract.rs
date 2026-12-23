@@ -22,22 +22,14 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Extract every `- target: <triple>` value from the release workflow build matrix.
+/// Read the full target inventory shared by compile and native proof jobs.
 fn release_matrix_targets() -> Vec<String> {
-    let yml = read(".github/workflows/release.yml");
-    let mut targets = Vec::new();
-    for line in yml.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("- target:") {
-            targets.push(rest.trim().to_string());
-        }
-    }
-    assert!(
-        !targets.is_empty(),
-        "release.yml build matrix should declare at least one `- target:` entry; \
-         parser drift (e.g. a switch to YAML flow style) would zero this out"
-    );
-    targets
+    let matrix: Vec<Value> =
+        serde_json::from_str(&read(".github/scripts/release-targets.json")).unwrap();
+    matrix
+        .iter()
+        .map(|entry| entry["target"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 /// Extract `[package].version` from a Cargo.toml string, scoped to the `[package]`
@@ -986,6 +978,33 @@ fn version_json_exposes_the_upgrade_contract_surface() {
         v["copilot"]["min_compatible_plugin_version"].is_string(),
         "copilot.min_compatible_plugin_version must be a string"
     );
+}
+
+#[test]
+fn release_compile_and_proof_share_policy_and_only_public_artifacts_reach_attestation() {
+    let release = read(".github/workflows/release.yml");
+    let (policy, rest) = release.split_once("\n  compile:\n").unwrap();
+    let (compile, rest) = rest.split_once("\n  sign-windows:\n").unwrap();
+    let (signers, rest) = rest.split_once("\n  build:\n").unwrap();
+    let (build, rest) = rest.split_once("\n  postgres-proof:\n").unwrap();
+    let (postgres, rest) = rest.split_once("\n  attest:\n").unwrap();
+    let (attest, publish) = rest.split_once("\n  publish:\n").unwrap();
+    assert!(policy.contains("targets: ${{ steps.policy.outputs.targets }}"));
+    assert!(compile.contains("strategy: &release-matrix"));
+    assert!(compile.contains("include: ${{ fromJSON(needs.verify-version.outputs.targets) }}"));
+    assert!(build.contains("strategy: *release-matrix"));
+    assert!(signers.contains("if: needs.verify-version.outputs.macos == 'true'"));
+    assert!(build.contains("runner.os == 'Linux' && 'proof' || 'telex'"));
+    assert!(postgres.contains("needs.verify-version.outputs.limited_rc == 'true'"));
+    assert!(postgres.contains("'proof' || 'telex' }}-*-x86_64-unknown-linux-gnu"));
+    for job in [attest, publish] {
+        assert!(job.contains("needs.build.result == 'success'"));
+        assert!(job.contains("needs.postgres-proof.result == 'success'"));
+        assert!(job.contains("path: dist\n          pattern: telex-*"));
+    }
+    assert!(publish.contains("needs.attest.result == 'success'"));
+    assert!(publish.contains("path: native-evidence/linux-proof"));
+    assert!(publish.contains("dist/telex-${{ github.ref_name }}-*"));
 }
 
 #[test]

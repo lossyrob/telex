@@ -1939,8 +1939,8 @@ infinite loop. A launcher that never starts leaves push untouched; duplicate pre
 attempts converge on one run and cannot overwrite its terminal artifacts. Older daemons
 fail closed before a waiter can coexist with push. The agent still owns message-id dedupe,
 acknowledgement/disposition, terminal-artifact processing, and re-arming one run at a time.
-Targeted CI executes the generated launcher contract on macOS and Windows, while the normal
-Linux suite exercises the Unix path. Completed run directories remain as local operational
+Targeted CI executes the generated launcher contract on Windows and opt-in macOS, while the
+opt-in Linux suite exercises the Unix path. Completed run directories remain as local operational
 artifacts; automated retention/garbage collection is outside this decision.
 
 ## 0046 — Watcher runs provider-neutral trusted local detectors with receipt-gated state
@@ -2507,17 +2507,24 @@ mapping predicate; that remains inside the existing same-user exclusion.
 Unsupported or indeterminate identity never falls back to path, PID alone,
 or a successful handshake.
 
-One compatibility exception applies to the raw manifest shape produced
-when the published v0.2.1 updater installs a 0.3.x binary. The admission
-key must be absent, not explicit zero, malformed, duplicated, or set to
-another value. After releasing shared admission, the client takes
+This version-independent rule supersedes the 0.3.x restriction in the
+design-only [publication checkpoint](application-client.md). Older
+installers such as the published v0.2.1 updater omit the admission
+key even when the selected binary supports child admission. The writer's
+manifest format, not the target's release number, explains the omission.
+An otherwise valid manifest with a raw-absent key permits a probe, not
+startup. Explicit zero, malformed, duplicate and unsupported values are
+never eligible. After releasing shared admission, the client takes
 exclusive admission, holds the exact executable, and runs a bounded
-credential-stripped non-serving version probe. Exact admission-version-1
-and load-bearing metadata create only an in-memory completion. The
+credential-stripped non-serving version probe. Admission version 1 and
+exact agreement on the full package version, build, protocol, schema
+range and required capabilities create only an in-memory completion. The
 client writes no manifest, releases exclusive admission, reacquires
 shared admission, and revalidates unchanged selector, manifest bytes and
 identity, target path, and target identity. The child still performs
 independent admission and runtime proof.
+The distinct second-hop bundle completion adds only bundle metadata. It
+must not materialize a missing key as zero or persist a probed value.
 The same bounded compatibility outcome is required on macOS; installing
 into a new admission-aware manifest can be remediation but is not a waiver
 for the reachable missing-field shape or permission to edit an old manifest.
@@ -2541,8 +2548,11 @@ manifests and cached same-key completions are unaffected. Quarantine is not
 successful cleanup or native evidence. Path replacement is
 detected rather than prevented; this does not become Linux exec-link
 identity. Unavailable suspension, image identity or child ownership fails
-closed without an unsuspended fallback. Present-invalid keys, non-0.3.x
-targets and failed probes remain ineligible on all platforms.
+closed without an unsuspended fallback. Present-invalid keys and failed
+probes remain ineligible on all platforms. Drain-only resolution of an
+absent field requires the selected running caller's exact image and compiled
+metadata. It does not launch a probe and carries admission zero and no
+completion; it cannot authorize startup.
 
 These fields are compatibility and selection metadata. They do **not**
 provide an executable-content digest or hash, an executable-content
@@ -2970,3 +2980,66 @@ pushed.
 This docs decision does not ship macOS support. The runtime remains fail-closed
 on macOS until the #172 product PR is accepted, implements this contract and
 updates the shipping documentation. The docs PR closes #252, not #172.
+
+## 0058 - Separate managed daemon ownership from station attendance
+
+**Status:** Core implemented for Windows (#335). Windows registration (#337)
+and managed handoff (#336) are gated to validation builds. See #334 for qualification.
+
+**Context.** The owner of a client process can disappear with the client.
+In isolated headless Windows trials a scheduled action survived its requester's
+job, but neither demand nor timer starts reliably retried failed actions. A
+supervisor can also die while its child keeps serving. A launch result, PID or
+task state alone cannot distinguish these cases.
+
+**Decision.** Keep portable launch as the default (0028). For an enrolled scope
+only the elected supervisor can authorize launch. Reuse the installed-current
+proofs (0053), endpoint exclusion (0018), OS process identity and authenticated
+status. A replacement supervisor adopts a verified surviving daemon. Revoke
+launch authority before deliberate drain. Bound repeated failures across owner
+turnover. Legacy `Drain` must not change managed intent. Only explicit service
+withdrawal authorizes a generation-bound managed drain. This prevents accidental
+scope-wide shutdown by station cleanup; it is not an isolation boundary between
+same-user agents. See [the lifecycle contract](daemon.md#24-managed-ownership).
+
+Agents manage the exchange; Windows owns its lifetime outside the requesting
+job. Use a demand-only task, not logon or timer triggers. A reboot may leave
+Telex offline until the next agent needs it. An eligible attach can request
+the verified task without enabling it or changing intent. An explicit
+`service start` can restore supervision of a surviving child.
+
+Scheduling the daemon directly would remove a process but require another
+agent request after every crash. A foreground supervisor can observe the
+exact child exit and retry promptly. This does not promise continuous
+attendance or a three-second reconnect. A timeout is not proof of death.
+Failed launches and short-lived children consume a bounded budget. After
+exhaustion an agent must address the cause and explicitly request recovery.
+Polling, attaching, signing in and replacing the supervisor never reset it.
+
+The fixed enrollment entry also recovers a managed upgrade. The requester
+records both approved bundles and the Watcher pins before drain. Until
+`current` changes, loss of the requester leaves the original version
+selected. After that commit the owner completes the new selection, never a
+second switch. This avoids another scheduled worker or loading code from an
+unverified target to recover a failed upgrade. Retain the entry and require
+contract compatibility with it. If the selected bundle cannot be verified,
+only an operator can request restoration of the recorded, verified predecessor.
+
+The owner is infrastructure, not a particular session or necessarily a login
+manager. A future container could use a foreground entrypoint or sidecar.
+Neither an image nor a mounted home constitutes enrollment. Portable clients
+can use separate private roots. Durable delivery without a connected client
+does not imply a turn, ACK or restored attendance. Cross-host recovery still
+requires proven handoff or a backend-clock stale lease and a fresh fenced
+epoch, never a matching session ID alone.
+
+For platform handoff, prove that the native owner survives closure of the
+requesting job, that a second demand does not duplicate it and that an
+agent can restart it without reviving withdrawn roles or stations.
+Registration alone must not schedule automatic starts.
+
+**Consequences.** This changes neither lease epochs nor producer proof (0052).
+An authenticated successor may still have no restored stations. Native adapters
+must supply an independent activation source and must not turn a missing or
+disabled registration into permission to start locally. Watcher enrollment and
+coordinated selector changes are separate work, not implied by daemon ownership.

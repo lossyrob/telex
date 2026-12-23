@@ -91,11 +91,24 @@ compatibility and is intentionally not "aligned" with the Windows local-app-data
 
 ### 2.2 Auto-spawn (connect-or-spawn) and the spawn-lock
 
-`attach` performs **connect-or-spawn**. Other one-shot verbs (`wait`, `send`, `reply`, `ack`,
-`detach`, `station stop`) connect to an existing daemon and fail clearly if it is not running; the
-agent then re-runs `attach`, which is the only normal respawn/recovery verb. This prevents a
-detached waiter launched with the wrong environment/profile from silently creating a parallel
-singleton. The attach path is:
+Launch authority depends on the operation, not on whether it uses IPC.
+This matrix describes the **portable** client. In a managed scope, operations
+that could start a private daemon may instead request the verified Windows
+task on a missing peer. They must never start a private daemon, enable the
+task, undo withdrawal or replenish a spent budget. Existing-peer-only
+operations and inspection do not request activation.
+
+| Operation | Portable behavior |
+|---|---|
+| `attach`, `station takeover`, `daemon reconcile` | Connect or start. Takeover still needs transfer evidence; reconcile does not create an intent. |
+| Copilot attach/resume, push handler fencing, fallback registration | Can start through attach, fencing or registration. Status, detach and a deferred-push drain alone do not start. |
+| Windows session recovery at an enabled hook boundary | Can start only after a previously armed binding passes the recovery checks. A hook that also drains can therefore indirectly start a portable daemon. |
+| Application Client attach and authorized reconciliation | Application registration can start the selected daemon. Ordinary status, detach, send, reply and receive requests do not. `reconcile_and_send` can reach registration through reconciliation. |
+| `wait` and `ack` | Connect to an existing peer. After a disruption they can reconnect within grace and try a recovery registration against a replacement. The production connector does **not** spawn. |
+| `send`, `reply` | Existing peer only. An eligible `NeedsAttach` can cause a recovery registration and a retry, not a private launch. |
+| `detach`, `station stop`, daemon and station status, offline intent inventory | Do not start a daemon. A station stop only releases the addressed session's membership. |
+
+The portable attach path is:
 
 0. **Authenticate the server first.** On the connected endpoint handle, verify the server's
    process identity (client-side server-auth, [§7.2](#72-os-level-trust-boundary-mr5):
@@ -104,8 +117,8 @@ singleton. The attach path is:
    server that fails this check is rejected without disclosing `store_key`/`session_id`.
 1. Try to connect to the singleton endpoint and complete the [Hello handshake](#6-ipc-protocol).
 2. On success → use it.
-3. On failure (no endpoint, or stale endpoint that fails Hello) → acquire the
-   **spawn-lock**, then spawn the daemon and **retry connect-and-Hello** until `HelloAck`
+3. On an eligible failure (not a rejected identity or incompatible peer), try
+   to start the daemon and **retry connect-and-Hello** until `HelloAck`
    completes within the readiness window ([§2.3](#23-readiness-ack)) — this `HelloAck`
    **is** the readiness ACK; no out-of-band readiness signal exists. (The client-side
    server-auth of step 0 re-runs on each connect attempt, including against the
@@ -121,11 +134,362 @@ succeeds because the prior daemon died) is the normal respawn path.
 
 ### 2.3 Readiness ACK
 
-The spawning client must not race the daemon's startup. The daemon signals **readiness**
-only after: endpoint bound, backend(s) reachable for the requested store, durable
-recovery pass complete (see [§14.3](#143-crash-recovery-and-re-attach)), and the
-accept loop running. A connecting client treats "endpoint exists but Hello does not
+The spawning client must not race the daemon's startup. A successful authenticated
+`HelloAck` proves exchange connectivity, **not** backend reachability, completed
+reconciliation, attendance or delivery (see [§14.3](#143-crash-recovery-and-re-attach)).
+A connecting client treats "endpoint exists but Hello does not
 complete within the readiness window" as not-ready and retries within backoff.
+
+### 2.4 Managed ownership
+
+The auto-spawn path above is the **portable** default. The Windows implementation
+of ADR 0058 allows an [opt-in Windows x64 daemon trial](../guide/src/guides/operating.md#windows-x64-rc-trial)
+in numeric `rc.N` builds. Isolated paths are the default. The ordinary
+account layout additionally requires `--existing-user`. For migration,
+`rollback --offline-from TAG --version TARGET` holds exclusive selector
+admission and the endpoint through publication without draining or launching
+a peer. Enrollment reacquires the endpoint; a late owner blocks registration.
+Watcher enrollment and managed handoff still require
+validation builds. Upgrading Telex does not enroll a user, register a
+task or adopt a running daemon. Either the private scope directory or its
+matching install-root index prevents portable startup. The selected daemon
+image determines which index to check, even for a separate application client.
+Moving the directory aside is not an uninstall. A different home may still
+use the installation portably. The private record lives under
+`managed-runtime/<singleton hash>`; the hash includes SID, canonical home
+and protocol major. The install index is also compared against the major.
+The same installation root permits only one native enrollment.
+
+`daemon status` reports `mode` (`portable`, `managed` or `unknown`) on Windows. Managed
+refusals in JSON mode include `ok: false`, the mode and a stable `reason`:
+`managed_owner_required`, `managed_restarting`, `desired_stopped`, `restart_exhausted`,
+`conflicting_enrollment`, `peer_mismatch`, `managed_stop_required`, `switch_pending`,
+`repair_required`, `superseded` or `unverified_index`. An unverifiable index reports `mode: unknown`,
+not confirmed managed or portable ownership. `service status` can report
+`activation_due` when an enabled, desired-running task has no verified
+supervisor. This calls for agent action, not a scheduled retry. A portable
+`registration: records_absent` with `task: Unverified` does not rule out an
+orphaned native task.
+An unreadable enrollment is not permission to switch to portable mode.
+Attach-capable clients retry an existing peer within the readiness budget.
+`managed_restarting` follows bounded peer retries. `switch_pending` returns
+immediately; the caller may retry within its own deadline. A scheduler Run
+failure reports retryable `activation_unconfirmed`. An ineligible host
+(`activation_host_ineligible`) or unavailable background profile
+(`activation_profile_unavailable`) requires intervention. None of these
+reasons authorizes repeating an upgrade. Application Client registration
+reports a `RejectedBeforeAcceptance` with the same code and retryability.
+An eligible registration can request the verified task, never a private
+launch. For a permanent refusal, inspect the service before requesting
+recovery. A pre-acceptance refusal does not resolve an earlier uncertain send.
+With no existing daemon, an initial pull wait ordinarily exits 3. During a
+handoff it may reconnect within its own grace. Permanent managed refusals
+such as `desired_stopped` and `restart_exhausted` return exit 1 with a reason
+for wait and ACK. Neither operation starts a daemon or resolves an ambiguous ACK.
+
+**Scope-wide stop requires explicit intent.** Legacy `daemon stop --drain`
+and the generic admin-authenticated `Drain` cannot change managed intent, even
+if no daemon is running. The latter returns `ManagedStopRequired`. The service
+operator first persists withdrawal, revokes launch permission and advances
+the generation. For a live child, `ManagedDrain` requires the admin capability,
+that withdrawn generation and the admitted child instance. A new verb, not
+an optional `Drain` field, avoids an old peer silently treating this as a
+portable stop. There is no downgrade retry. This separates session cleanup
+from deliberate downtime, not mutually untrusted agents under the same SID.
+A selector handoff must preserve desired state and cannot borrow this stop.
+
+The portable contract for future native adapters is:
+
+- **Enrollment is not liveness.** Bind a private record to the host, singleton,
+  config file, runtime directory and strict installed-current selection. A
+  missing record inside an enrollment directory, changed target or unverifiable
+  owner is a refusal. Clients may connect to a proven peer but never start a
+  private daemon as fallback. `daemon status` projects desired state, generation,
+  selected pin, observed supervisor PID and exhaustion separately from the
+  authenticated daemon response. No admin capability or launch permit is shown.
+- **Serialize and fence.** Elect a single supervisor with a process-held lock.
+  Under a separate transition lock, check generation and desired state, charge
+  an attempt and issue a single-use permit. The selected child independently
+  checks bootstrap admission and consumes that permit under the same transition
+  lock through endpoint publication. The existing endpoint and store locks
+  remain authoritative. Stop advances the generation and revokes pending launch
+  before drain, even if the drain fails. A failed drain requires inspection.
+- **Monitor the exact process.** On activation verify the selected image, OS
+  peer, HelloAck, instance and authenticated status before recording supervision.
+  Keep a PID/start-time-bound exit watch, not a selector lock. Loss of the
+  supervisor does not prove child death. Never replace an unresponsive live
+  owner or launch on ambiguous discovery.
+- **Bound recovery.** On proven exit, check withdrawal, wait 100 ms and recheck
+  under the lock. Three unsuccessful launches or observed early exits latch
+  exhaustion. After ten seconds from authenticated readiness, the
+  supervisor must observe the same process handle still unsignaled before it
+  clears the durable charge count (`charged_starts`). A delayed exit observation
+  or time spent offline never restores credit. The last failure distinguishes
+  `observed_exit`, `startup_timeout` and `startup_unconfirmed`. A timeout
+  does not prove a crash or authorize replacing a live process. After fixing
+  the cause, an explicit `service start` clears the exhausted budget of an
+  enabled registration. Client retries, login and owner replacement never
+  reset the budget. A surviving child is adopted without a refund.
+  Native activation has a five-second readiness deadline. This does not
+  extend client reconnect or Watcher budgets.
+
+**Windows validation.** In a disposable non-elevated user account, use
+the selected versioned CLI and the same home, configuration and runtime paths
+for every command. `service preview` shows the action without registering it.
+Stop any portable owner before `service install`. Installation reserves the
+scope, then creates a disabled `Telex-<random ID>` task. `service enable`
+enables demand start and requests immediate startup. `service start` only
+starts an enabled registration. Both wait for authenticated readiness and a
+live supervisor of the requested generation. While the old task exits,
+`IgnoreNew` can discard a demand start. The CLI retries at one-second
+intervals within its 15-second startup window; a request is not proof of launch.
+Agents use `service start --expect-generation N` with the generation from
+`service status`. This rejects stopped, disabled or superseded intent before
+recovery and checks again after pending handoff reconciliation. An explicit
+unguarded start remains the intentional way to reverse a service stop.
+All agents share one guarded budget reset per unresolved crash loop.
+The same transition that advances the generation persists `agent_reset_used`.
+Another exhaustion refuses guarded start with `agent_recovery_exhausted`,
+even for a fresh observation. A verified stable run or explicit operator
+reset clears it. Contract v2 requires `journal: offline-rescue-v2` on
+enrollment, candidate metadata and managed receipts. Its pending record
+requires `offline_rescue` even when false. Earlier preview shapes are
+incompatible; use their original CLI for removal. An inaccessible task
+(`task_inspection_failed`), a scheduler
+outage (`activation_unconfirmed`) and an externally disabled task
+(`task_disabled`) are not proof of a corrupt enrollment.
+
+The action executes the fixed versioned CLI directly with an enrollment ID,
+not a shell command. It restores the private scope rather than a terminal's
+environment. Task Scheduler uses the user's interactive token without stored
+credentials, at least privilege, **only on demand**. Creation and subsequent
+inspection require zero triggers and no scheduler restart policy.
+The task ignores overlapping activations, requests priority 5 (normal),
+runs on battery, has no execution
+time limit and does not wake the computer. After a reboot or loss of the
+supervisor, an agent can request startup. There is no automatic login,
+post-logout or sleep guarantee.
+
+The owner rechecks the generation at least once per 500 ms wait interval, even
+after stability. If withdrawal is interrupted before drain, the old owner
+relinquishes its election and a new generation can adopt the surviving child.
+
+`service status` distinguishes the native task, registration phase, entry
+identity, desired state, exhaustion and peer authentication. A 500 ms peer
+probe timeout returns nonzero with the registration details and `timeout`,
+not a claim of absence. `service stop` withdraws restart
+permission across later client requests. `service disable` also disables the task.
+`service remove --restore-portable` requires a disabled, quiescent registration
+and preserves the installation and user data. A failed registration stays
+inert; inspect it and explicitly remove it before retrying. A missing or
+changed task is not automatically repaired. If ownership cannot be verified,
+inspect the discrepancy rather than deleting a same-named task. If the entry
+image is missing or changed, do not run the suspect launcher. From a trusted
+standalone CLI outside a versioned layout, set `TELEX_INSTALL_ROOT` to the
+original root and use the original private scope. Disable and removal still
+check the root identity, scope, task owner, permissions and definition; they
+do not require the lost image to run. While enrolled,
+the preview refuses GC, unverified sources and incompatible selector changes.
+Only the authenticated managed handoff may upgrade or roll back.
+
+**Selector handoff.** The enrollment version remains the fixed recovery
+entry, separate from the selected daemon. It must be retained. Changes to
+the enrollment record, launcher, managed IPC or Watcher grant contract
+require a new `managedRuntime.version`; a candidate must advertise the
+entry's exact contract and support both explicit drain and Watcher grants.
+The updater verifies the archive's GitHub release workflow, ref and digest
+before extraction, checks Windows trust on each held program, and binds
+the immutable installed manifest to its private receipt before switching.
+
+The requester durably publishes `pending_switch` before draining either role,
+under a single writer lock. `ManagedHandoff` is authenticated and addressed
+to that operation and child, not a withdrawal. `current` is the commit point.
+On requester death the OS releases the writer lock. The foreground owner
+or the next explicit `service start` reconciles either the original selection
+or the approved target, including the original Watcher registry and pins.
+It does not switch a second time. `last_switch.committed` reports that
+decision, not readiness. An explicit stop supersedes activation on either
+side. `service settle` can finish a pending handoff offline even after
+withdrawal. An explicitly named compatible rollback can also take a vacant
+election and endpoint when both roles are proven offline. Neither command
+changes desired state, task enablement or crash accounting, or starts a role.
+
+A confirmed maintenance drain retires only the current launch charge for
+each exact owner, never previous failures. The Watcher has its own budget.
+The supervisor checks the runtime identity and process start time before
+reporting `startup_confirmed`; this is not evidence of current delivery.
+An unconfirmed exit earns no credit.
+
+If recovery cannot verify the selected bundle, it persists `repair_required`
+instead of retrying indefinitely. Only explicit `rollback --version TAG`
+to the journal's exact predecessor can repair the selector. The pinned
+entry must verify the original approval, manifest digest, Watcher record,
+native registration and quiescence. The repair runs no target code and
+does not change desired state, enable the task or start either role.
+If the original evidence is missing, preserve the journal for manual repair.
+
+After settlement, keep the selected manifest digest with its pin. If the
+manifest later becomes unreadable, `service repair-manifest --from PATH`
+requires a stopped scope, no pending switch, independent index or release
+receipt, an exact private backup and unchanged image and bundle evidence.
+It restores that one file atomically without executing the damaged selection.
+This is separate from reversing a damaged pending handoff.
+
+If the settled bundle itself cannot be verified, explicit offline rollback
+can leave it without a manifest backup. Require a stopped scope, the original
+entry and independently approved target, and an exclusive handle to the
+same physical registry. Do not execute the damaged Watcher to inspect it.
+Record the exact target and replacement record digest before changing
+`current`. Interrupted rescue requires the same named rollback even when
+the selector has moved. Never substitute another target or restore startup.
+Stop and disable from the pinned entry authenticate the **selected** child,
+not a same-image peer of the entry. They still require the admitted instance,
+generation, OS process identity, mapped image and administrator capability.
+
+`tests/managed_runtime.rs` exercises the ownership contract with real processes
+and a private versioned installation. Native definition tests use in-memory
+Task Scheduler XML; automated tests do not register a task. Standard-user
+registration, demand start, lock, requester job closure, no-client delivery,
+clean stop and agent restart still require interactive qualification. Confirm
+that signing in alone does not start anything. Also verify that the foreground action
+does not leave a visible console and that an orphaned task can be diagnosed
+and removed with independent ownership evidence after loss of the home.
+There is no force-delete path. Application readiness, delivery and restored
+attendance require their own evidence.
+
+**Optional Watcher role (validation builds only).** `service install
+--watcher-record <absolute-path>` additionally binds one stopped v2 registry
+that follows the selected bundle. A pre-existing managed Watcher record alone
+does not opt in. The native supervisor uses the verified `ensure` path only
+after the daemon authenticates. A single-use launch ticket is checked before
+spawn and consumed at runtime admission. A client may reuse an existing healthy
+owner, but may not launch an enrolled Watcher. `service watcher-stop` and
+`service watcher-start` change only that role. Direct Watcher shutdown also
+withdraws its restart permission. Service stop suspends both roles and leaves
+the per-role choice intact. A Watcher receipt proves durable acceptance, not
+an attended bridge, a delivered turn or a recipient ACK.
+
+After enrollment, an unavailable optional Watcher is a role fault, not
+a daemon refusal. `service status` reports `managed.watcher.verified` and
+`managed.watcher.reason` separately. An unverified role cannot claim
+startup or spend a Watcher launch charge. The daemon still requires the
+approved manifest, exact selected image, generation and native authority.
+Do not relax full-bundle verification at enrollment or for a switch.
+
+**Pull recovery qualification.** In a Windows development checkout, build
+the matching debug CLI and enrollment fixture, then run:
+
+```powershell
+$fixture = cargo test --locked --test managed_runtime --no-run --message-format=json |
+    ConvertFrom-Json | Where-Object { $_.target.name -eq 'managed_runtime' -and $_.executable } |
+    Select-Object -ExpandProperty executable
+if ($LASTEXITCODE -ne 0 -or !$fixture) { throw 'Missing managed runtime test executable' }
+python -B tests\windows_pull_continuity.py --binary target\debug\telex.exe --managed-test $fixture
+python -B tests\windows_pull_continuity.py --binary target\debug\telex.exe --managed-test $fixture --owner-loss
+```
+
+Use PowerShell 7.4+ and Python 3. The test needs a new private directory
+at the drive root. Run each case again with `--pg-bin PATH` pointing to
+matching `initdb.exe`, `pg_ctl.exe` and `postgres.exe` for a new loopback
+cluster. Omit both managed options for the portable control. The fixture
+supplies the first activation and, only for `--owner-loss`, the returning
+agent's activation. It does not register a task. The PostgreSQL fixture
+supplies its own ephemeral credentials, not a scheduled profile.
+
+Both original pull waits must refuse the dead predecessor's fresh leases.
+The test sends work during that suspension and waits for backend-confirmed
+expiry before explicitly reattaching both addresses. It checks incremented
+epochs, an unchanged foreign lease, and matching ACKs for buffered and fresh
+messages. Do not call this seamless recovery: the original waiters exited.
+This does not exercise a bridge, a reboot, or an interactive desktop.
+
+### 2.5 Native owner qualification and macOS handoff
+
+Run the following only in a disposable, signed-in standard-user account.
+Use separate private install, home, configuration, runtime and database
+paths. Record the exact build and backend, original station and lease
+identities, owner process start times and outcomes. Never record secrets,
+launch permits or administrative capabilities. A skipped case is not a pass.
+
+| Boundary | Required observation |
+|---|---|
+| Enrollment and authority | Installation alone leaves the scope portable. Explicit enrollment creates a disabled, demand-only user registration. Verify the effective principal, action, ACL, priority and limits. Refuse a changed action, wrong account, unsupported host and partial registration without starting a private replacement. |
+| Caller lifetime | From a kill-on-close job, request startup concurrently with a second agent. Confirm one supervisor and one authenticated instance. Close the job, then the terminal and Desktop; another client must still exchange a fresh message. Check console visibility, battery operation and behavior while locked. |
+| No connected clients | Opt in a stopped bundled Watcher separately. Gate two detectors until both creators exit. Require two accepted receipts and exact inbox rows, not turns or ACKs. Withdraw one route, switch, then verify only the other delivers. Stop the role; daemon demand must not restart it. |
+| Loss and withdrawal | Kill the exact child, then separately lose the owner with the child surviving. Check bounded retries and same-child adoption. Repeat after exhaustion, stop and disable, including stale agent commands. Inspection must not change native last-run evidence. |
+| Returning agent | Reboot without a scheduled startup. Confirm no activation on sign-in. From a newly prompted agent, inspect, demand the verified task, check the supervisor and authenticated daemon, and re-arm only authorized stations. Check buffered work, a fresh exchange and recipient-specific ACKs independently on SQLite and PostgreSQL. |
+| Attendance | Lose the daemon during two waits. Distinguish original-waiter delivery from explicit re-arm. Include a live foreign lease, detach, transfer and expired authorization. For push require an actual unprompted turn on the loaded original bridge and the matching ACK; a probe or inbox row is insufficient. |
+| Maintenance and removal | Use two distinct compatible signed releases. Interrupt the requester on both sides of selector commit, then repeat with owner loss and withdrawal. Stop and disable from the original entry after switching. Refuse a foreign peer. Damage the settled manifest and separately the Watcher executable, then verify offline recovery, including a crash before pin publication. Remove only the exact disabled registration and check that data and portable operation survive. |
+
+**Supervisor upgrades.** A normal switch retains the enrollment entry.
+Test an older entry against a newer compatible target and reject a different
+`managedRuntime.version` before drain. To replace the entry itself, use the
+original trusted CLI to disable, settle and remove the old registration,
+then install the verified new version and explicitly enroll again. Never
+overwrite the task action, rewrite the contract number or issue a receipt
+manually to make a test pass.
+
+**Opt-in Windows exercise.** `tests\windows_native_demand.ps1` has no
+registration by default. `-JobControl` uses only an isolated requester and
+job object. Use `-Native` only in a disposable Windows VM with a supported
+private desktop route, a signed-in non-elevated test account, Windows
+PowerShell 5.1 or PowerShell 7, the matching runtime and permission to
+create an owner-private directory on the local volume. Do not run it on a
+shared workstation or in Session 0. Stage the trusted standalone test CLI
+and script first. Supply the expected machine name, user SID and SHA-256
+from the approved test plan, not by trusting a file found on PATH.
+
+```powershell
+powershell.exe -NoProfile -File .\tests\windows_native_demand.ps1 -Native `
+  -Computer <test-host> -UserSid <test-user-sid> -Binary <absolute-path-to-telex.exe> -Sha256 <approved-digest>
+```
+
+If the machine lacks the x64 runtime, supply `-RuntimeDll` and
+`-RuntimeSha256` together for a previously authenticated Microsoft
+`VCRUNTIME140.dll`. The script checks the approved digest at the source
+and beside the staging CLI, launcher and selected executable. It does
+not install a system runtime or qualify the Watcher.
+
+Observe the desktop during launch and answer the single console question.
+The script takes no screenshots and does not inspect other windows.
+Before registration it uses a separate portable home and run directory to
+verify that the portable daemon is inside the requester's kill-on-close job
+and exits with it. A failed control is inconclusive, not proof of a field cause.
+It verifies process images, start times and identities in the private
+scope before inducing owner loss and checking guarded adoption. It then
+removes the fixture owner and child, checks `activation_due` and releases
+two gated attach callers inside one kill-on-close job. Both must observe
+one authenticated daemon and supervisor outside that job. This checks
+convergence, not simultaneous native calls. Record contention as inconclusive
+unless independent evidence shows overlapping demand calls. Before job closure,
+the script checks a live, independent receiver PID outside that job. After
+closure, the same wait must receive a new message and ACK at the original
+lease epoch on the same daemon. This is SQLite pull, not a Copilot turn.
+It verifies withdrawal and stale guarded refusal before an intentional
+operator restart, then disables and removes the task. If teardown cannot
+verify removal, retain the printed
+private root and task identity for operator inspection. This exercise does
+not establish reboot, lock, bridge or cross-version behavior.
+
+Use `cargo build --locked --release --features entra --bin telex` for the
+Windows x64 RC rehearsal. Do not enable debug assertions. A local build
+does not substitute for the exact signed artifact. Build two real revisions separately to
+compare build IDs, member hashes and contract metadata, and run the
+single-build exercise against each. The nonpublishing release workflow
+dispatch does not produce the tag-only release attestation. These checks
+cannot replace a switch between two independently authenticated releases.
+
+For a future **macOS** adapter, evaluate a per-user LaunchAgent in the
+signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no
+`RunAtLoad` or unconditional `KeepAlive`, and demand without killing an
+existing instance. Check launchd's effective job identity, throttling,
+environment and log paths; do not depend on a terminal's PATH or secrets.
+Use native process handles and endpoint exclusion to prove identity. A
+launchd job state is no more proof of readiness or attendance than a Windows
+task state. Repeat the matrix with native caller termination, concurrent
+sessions, login/logout and APFS path aliases. Do not install a system daemon
+or route ordinary clients around the elected owner. This describes the
+handoff, not an implemented adapter.
 
 ## 3. Lifecycle contract
 
@@ -147,7 +511,7 @@ A normative state machine for the daemon process:
 - **RECOVERING** — a transient backend disconnect; the daemon pauses delivery/heartbeat,
   reconnects with backoff, re-validates owned epochs, and returns to SERVING. It does
   **not** exit on a transient blip.
-- **DRAINING** — on `telex daemon stop --drain` or an upgrade handoff: quiesce new work,
+- **DRAINING** — on a portable drain, an explicit managed service stop or an upgrade handoff: quiesce new work,
   flush in-flight EMIT→ACK→MARK, hand off owned epochs in order (**Postgres**: live owner-directed
   transfer; **SQLite**: release + next-call respawn — [§11.4](#114-ordered-handoff--owner-directed-atomic-transfer-sf3)), then exit.
 
@@ -438,17 +802,21 @@ primary deliveries.
 
 ### 3.3 `wait` reconnect-on-EOF grace
 
-A daemon **restart or handoff is not a turn failure when a replacement daemon already exists**.
+A reachable replacement is necessary but not sufficient for transparent handoff.
 When `wait` is blocked and the connection drops (EOF / broken pipe), `wait` MUST, within a short
 **reconnect grace window**, (a) connect to an **existing** daemon (it does not spawn), (b) re-issue
 its `Wait`; if the exchange has no in-memory membership for the session/address (a restart cleared
-it), the `Wait` returns **`NeedsAttach`** and `wait` **explicitly re-attaches** (`Register`) the
+it), the `Wait` returns **`NeedsAttach`** and `wait` **requests re-attachment** (`Register`) for the
 address it was waiting on from inherited env (see [§14.4](#144-wait-and-re-attach-on-needsattach)),
-then (c) resumes blocking. If no daemon is running, `wait` returns exit `3`; the agent runs
+then (c) resumes blocking only if registration succeeds. If no daemon is running, `wait` returns exit `3`; the agent runs
 `attach` (the spawning verb) and then re-arms `wait`. Any message that arrived while the daemon was
 down was durably buffered and is delivered at-least-once once the session re-attaches and waits.
-This keeps detached waiters from creating a daemon in the wrong environment/profile while preserving
-transparent handoff when another action has already spawned the replacement daemon.
+Graceful release or verified handoff can allow this to complete within grace.
+After abrupt loss, the predecessor's lease may still be fresh. Exit `1`
+with `already owned at epoch` is a lease refusal, not automatic recovery.
+The original wait has exited. See [pull recovery qualification](#24-managed-ownership)
+for explicit re-arm after backend-confirmed expiry. Other exit `1` errors
+do not establish a lease conflict.
 
 ### 3.4 Per-store isolation and schema-version (sf5)
 
@@ -2027,7 +2395,7 @@ below):
 - **Versioned install + launcher shim.** A stable `telex` shim resolves to a versioned
   binary (`telex-<version>`), so an upgrade writes a new versioned binary without
   overwriting the locked one.
-- **`telex daemon stop --drain`.** Quiesce + flush in-flight EMIT→ACK→MARK + hand off **by
+- **Portable `telex daemon stop --drain`.** Quiesce + flush in-flight EMIT→ACK→MARK + hand off **by
   backend**: **Postgres** uses the live owner-directed transfer where a successor exists, else
   non-deleting release; **SQLite** always uses **non-deleting release + next-call respawn** (no
   live two-daemon overlap — the store-lock forbids it), in order
@@ -2091,20 +2459,26 @@ protocol major/minor, supported schema range, and required daemon
 capabilities, plus an explicit bootstrap-admission version proving the
 selected daemon performs child-side validation before readiness.
 
-The sole exception is the raw manifest shape produced when the
-published v0.2.1 updater installs a 0.3.x binary: the admission key is
-absent, not explicit zero, null, malformed, duplicated, or
-future-valued. Shared admission MUST be released before taking
+The sole compatibility case is a raw-absent admission key, as produced
+by the published v0.2.1 updater. Eligibility does not depend on a release
+number. Explicit zero, null, malformed, duplicated, or future-valued
+fields MUST NOT trigger a probe. Shared admission MUST be released before taking
 exclusive admission for a bounded non-serving probe of the exact held
 executable with credentials and store/session environment removed. The
-probe MUST report admission version 1 and exact build, protocol, schema,
-and capability metadata. The selector, raw manifest bytes and file
+probe MUST report admission version 1 and exact package version (including
+suffixes), build, protocol, schema and capability metadata. The selector, raw manifest bytes and file
 identity, canonical target, and target file identity MUST be unchanged
 before and after the probe and again under a fresh shared resolution.
 The resulting completion is process-local and in-memory only; it MUST
 NOT rewrite the immutable manifest or act as a selection token. The
 spawned child still performs independent admission and runtime proof.
-All other absent or explicit values fail closed.
+The separate bundle installer may add the `bundle` member on the second
+upgrade. It must preserve all other fields, including absence of the
+admission key. The next client still needs proof for the new manifest.
+For a missing field, drain-only resolution requires that the caller already
+be the selected executable with matching image identity and compiled metadata.
+It executes no probe and reports admission zero and no completion. A child
+cannot start on this evidence. Other validation requirements are unchanged.
 On macOS this probe MUST start suspended in a new owned process group,
 and matching-child `waitid(WEXITED|WSTOPPED|WNOHANG|WNOWAIT)` MUST show
 `CLD_STOPPED` with status zero or `SIGSTOP` both before authentication and

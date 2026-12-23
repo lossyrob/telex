@@ -21,7 +21,7 @@ pub mod status;
 pub mod upgrade;
 pub mod wait;
 pub mod watcher;
-mod watcher_handoff;
+pub(crate) mod watcher_handoff;
 
 /// Resolve a message body from the mutually exclusive `--body` (inline), `--body-file`,
 /// and `--body-stdin` options. Exactly one must be supplied.

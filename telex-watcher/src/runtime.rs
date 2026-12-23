@@ -42,6 +42,8 @@ pub struct Runtime {
     registry: SharedRegistry,
     id: String,
     installation: Option<String>,
+    #[cfg(windows)]
+    grant: Option<telex::daemon::WatcherGrant>,
     clients: Clients,
     requests: mpsc::Receiver<Request>,
     concurrency: usize,
@@ -132,6 +134,17 @@ impl Runtime {
             (1..=16).contains(&config.concurrency),
             "concurrency must be 1..16"
         );
+        let id = format!("watcher-runtime-{}", Uuid::new_v4());
+        #[cfg(windows)]
+        let grant = {
+            let root = match &config.daemon {
+                ApplicationDaemonBootstrap::InstalledCurrent { trusted_root } => {
+                    Some(trusted_root.as_path())
+                }
+                _ => None,
+            };
+            telex::daemon::WatcherGrant::admit(&config.registry, root, installation, &id)?
+        };
         let registry = match installation {
             Some(installation) => Registry::open_checked(
                 &config.registry,
@@ -152,7 +165,6 @@ impl Runtime {
             ),
         }
         .context("registry open")?;
-        let id = format!("watcher-runtime-{}", Uuid::new_v4());
         let containment_directory = registry.containment_directory();
         let clients = Clients::new(registry.responsibility.clone(), config.daemon);
         let (mut management, requests) = LocalManagement::channel();
@@ -162,6 +174,8 @@ impl Runtime {
                 registry: Arc::new(Mutex::new(registry)),
                 id,
                 installation: management.installation.clone(),
+                #[cfg(windows)]
+                grant,
                 clients,
                 requests,
                 concurrency: config.concurrency,
@@ -337,6 +351,13 @@ impl Runtime {
                     self.complete_observation(completed).await?;
                 }
                 _ = tick.tick() => {
+                    #[cfg(windows)]
+                    if let Some(grant) = &self.grant {
+                        if !grant.authorized()? {
+                            self.stopping = true;
+                            continue;
+                        }
+                    }
                     let now = now_ms();
                     let revision = lock(&self.registry)?.revision()?;
                     if now >= next_membership || Some(revision) != self.reconciled_registry_revision || self.clients.reconciliation_needed {
@@ -1031,6 +1052,10 @@ impl Runtime {
                 if owner.state(now_ms()) != "healthy" {
                     return Ok(Response::HandoffRefused);
                 }
+                #[cfg(windows)]
+                if let Some(grant) = &self.grant {
+                    grant.verify_handoff()?;
+                }
                 if !self.attempts.is_empty() {
                     // Completions still take the normal durable path. A lost
                     // controller must not leave scheduling paused indefinitely.
@@ -1043,6 +1068,10 @@ impl Runtime {
                 Ok(Response::Stopping)
             }
             Command::Shutdown => {
+                #[cfg(windows)]
+                if let Some(grant) = &self.grant {
+                    grant.withdraw()?;
+                }
                 self.stopping = true;
                 Ok(Response::Stopping)
             }

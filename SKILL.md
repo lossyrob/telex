@@ -93,8 +93,20 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    Do not hide `wait` inside an infinite shell loop.
    `wait` does **not** spawn the daemon. If the daemon is gone, `wait` exits 3 so
    the agent can run `telex attach` (the spawning/recovery verb) and then re-arm.
-   If a replacement daemon already exists, `wait` can reconnect/re-register during
-   its bounded reconnect grace.
+   A replacement daemon can resume the wait during reconnect grace only
+   when a verified handoff or lease admission permits re-registration.
+   After abrupt loss, exit 1 **with `already owned at epoch`** means the
+   wait ended on a lease conflict. Other exit 1 errors need their own diagnosis.
+   On the original backend, use `telex --json --address <addr> status`
+   for each intended address. Compare `lease.owner_instance_id` and
+   `lease.lease_epoch` with the known predecessor. If `daemon_status_available`
+   is true, `daemon_member_present` is false and `durable_lease_live` is true,
+   attendance is suspended. Recheck read-only within a bounded deadline;
+   stop and report a foreign or uncertain owner, changed epoch or timeout.
+   Do not sleep blindly, change session ID or force takeover. Only after
+   verified expiry or handoff, and only if still authorized, reattach the
+   original station, inspect its inbox, re-arm pull and ACK the matching
+   delivery on that backend. Never revive a withdrawn or transferred station.
 
    CC traffic is pull-only by default: it remains visible in `inbox --all` /
    `read`, but a bare `wait` does not wake for it. If this seat is deliberately
@@ -107,7 +119,7 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    | 0 | delivered | Read `delivery.json` (or `message.json`/stdout JSON), `ack --session <session-id>` + dedupe by id, then re-arm a fresh `wait --session <session-id>` before longer processing. |
    | 2 | idle-timeout | Nothing arrived before `--timeout-ms`; re-arm if still attending. |
    | 3 | daemon gone / not running | Run `telex attach` and re-arm. |
-   | 4 | daemon hung / no response after a finite wait's `--timeout-ms + --hang-ms` watchdog | Re-arm or restart the daemon if repeated. |
+   | 4 | daemon hung / no response after a finite wait's `--timeout-ms + --hang-ms` watchdog | Check daemon status and coordinate with the operator if repeated. |
    | 5 | presence ended | Non-destructive reap; live sessions should `attach`/`wait` again. |
    | 6 | delivery quarantined | Read and preserve `status.json.quarantine`; this is not a delivered message, so do not ack it. Re-arm immediately because later deliveries can progress. |
    | 7 | backend unavailable | Backend reconnect grace expired. Check `telex daemon status` and backend connectivity, then re-arm after recovery; the station remains registered. |
@@ -224,7 +236,56 @@ For turn-end guards or resume reconciliation, use
 current session's attended addresses, waiter counts, station health, and pending
 unconsumed counts.
 
-For a local binary upgrade on Windows, use this order:
+Station cleanup ends at `station stop`. Never follow it with a daemon-wide
+stop as routine cleanup. On Windows, inspect `telex --json daemon status`.
+For `mode: managed` (Windows preview), the agent requests startup and
+Windows owns the process outside the agent's job. There is no login start.
+Inspect `telex --json service status`. If the verified task is enabled and
+`managed.desired` is `running`, `attach` can request startup. On
+`activation_due`, run `telex service start --expect-generation N` using
+`managed.generation` from that status. On `restart_exhausted`, fix the
+reported cause first and request one guarded start only if
+`managed.agent_reset_used` is false. The allowance is shared by all sessions.
+If spent or `agent_recovery_exhausted`, report it to the operator. Never
+loop or bypass the guard.
+Report `activation_host_ineligible`, `activation_profile_unavailable`,
+`task_inspection_failed` or `task_disabled` without changing the task.
+On `activation_unconfirmed`, inspect status again; do not loop on start.
+If superseded or stopped, inspect again; never retry without the guard.
+The Windows x64 RC daemon trial does not support managed `upgrade`,
+`rollback`, `service settle` or Watcher enrollment. Leave maintenance to
+the operator; never change an existing user's scope or registration.
+The handoff instructions below apply only to handoff-capable builds.
+On `switch_pending`, inspect the existing handoff. If interrupted with no
+supervisor and the task is still enabled and desired running, use the same
+guarded start once. Do not repeat the upgrade or loop on attach.
+For a stopped or disabled scope with a pending switch, leave it offline.
+An authorized maintainer can use `telex service settle` after both roles
+exit. This verifies the selected side without starting or enabling anything.
+On `selection_unverified` or `repair_required`, do not attach or start.
+Report the damaged selection to the operator. If only
+`managed.watcher.reason` is `watcher_unverified`, monitoring is degraded:
+report it and do not start the Watcher. You can still attach to a verified
+daemon or request eligible guarded daemon recovery. Do not rely on wakes.
+Service status exit 0 alone does not verify monitoring. Missing
+`managed.watcher.verified` during a switch means unknown. Use the read-only
+`managed.watcher.detail` check, not `watcher-start`, to diagnose a failure.
+If `managed.pending_switch.offline_rescue` is true, only the
+recorded `target` can be retried with explicit `rollback --version TAG`
+from the intact pinned entry while stopped. A changed record, verification
+tool or uncertain identity requires manual repair, not a forced rollback.
+Verify `authenticated: true` and `managed.supervisor_pid`, then reattach
+the original address on its backend, check the inbox and re-arm the wait.
+Respect stop, disable and separate Watcher withdrawal. Never substitute
+`service stop` for a refused drain. If mode is unknown, verify ownership first.
+
+For authorized managed maintenance, verify supervision first, then use
+`telex upgrade` or `telex rollback
+--version TAG` with a verified compatible release. Inspect `managed_handoff`
+and service status before resuming work. Never manually replace the binary.
+
+For an operator-authorized **portable** local binary upgrade on Windows,
+coordinate with every user of that daemon, then use this order:
 
 ```sh
 telex station stop --address <addr>
@@ -380,7 +441,10 @@ not just exit status. Reuse the existing owner. Never create a private copy
 or stop a shared runtime for a single watch.
 
 On a managed installation, `telex watcher register FILE` starts the owner
-if authorized. Supply a trusted local detector in a v2 JSON registration:
+if authorized. If the Watcher is enrolled in the Windows service, only the
+service may start it. After reboot there are no Watcher wakes until the
+daemon is requested and the role is ready. Report a stopped or exhausted role;
+do not restart it as session cleanup. Supply a trusted local detector in a v2 JSON registration:
 `schemaVersion: 2`, a stable `id`, `command` as an argv array, `timeoutSeconds`
 and your `target` address. The record supplies backend, sender and default
 interval. Explicitly allowlist only environment names the detector needs.

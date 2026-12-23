@@ -3302,6 +3302,8 @@ fn real_process_copilot_fallback_cross_platform() {
     let retry_push = run_command_with_capture(retry_push, &env.root, Duration::from_secs(8));
     retry_push.assert_success("push attach after explicit fallback stop");
 
+    // The idle deadline includes connecting, which can exceed 100 ms under
+    // PageHeap. Bound the process, not the time available to reach admission.
     let direct_wait = env.run_with_session(
         receiver,
         [
@@ -3311,8 +3313,6 @@ fn real_process_copilot_fallback_cross_platform() {
             "wait",
             "--session",
             receiver,
-            "--timeout-ms",
-            "100",
         ],
         Duration::from_secs(3),
     );

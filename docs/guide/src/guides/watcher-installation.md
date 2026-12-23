@@ -101,10 +101,11 @@ Choose and record the exact trusted binaries before running bootstrap:
   response. It names the verified selected bundle's immutable
   `versions/<tag>/watcher/telex-watcher(.exe)` path. A null value means no complete
   bundle, even if a leftover directory exists. Never search PATH or pin an
-  unpublished directory. From v0.2.1 or published RC3, invoke
-  `telex upgrade` twice through the installed launcher: the old updater
-  installs only Telex, then the successor completes the bundle.
-  Bootstrap starts only after `current_watcher` is non-null.
+  unpublished directory. From v0.2.1 follow the [version-specific upgrade
+  instructions](../getting-started/install.md#upgrade-from-v021); do not
+  repeat the same stable upgrade. Published RC3 installs only Telex on its
+  first hop; use the successor through the launcher to complete the bundle.
+  Require a non-null `current_watcher` and a successful client attach.
 - Alternatively build Watcher from a trusted pinned checkout and retain it
   outside `target` and outside the Telex versions tree, so later builds cannot
   replace a running binary. Record the source/archive commit and build command
@@ -274,6 +275,27 @@ $pollSeconds = $installation.pollIntervalSeconds
 
 ## Reuse or start a managed owner
 
+The Windows service preview is a separate opt-in, not a consequence of
+installing a managed registry. After reboot, Watcher delivery stays offline
+until the first eligible daemon demand. `ensure` alone does not issue it.
+Use [guarded service recovery](operating.md#the-daemon-lifecycle) and verify
+Watcher readiness before relying on wakes. For a registry explicitly selected with
+`service install --watcher-record PATH`, `ensure` and `register` can reuse
+a ready owner but cannot start one. `watcher_owner_required`, `watcher_stopped`
+and `watcher_exhausted` are not instructions to spawn another runtime.
+Inspect `service status` and the
+`managed.watcher` fields. Exit 0 alone does not prove monitoring. If
+`verified` is absent during a switch, treat it as unknown. Use the
+read-only `managed.watcher.detail` check, not `service watcher-start`, to
+identify the unverified component. `verified: false` with `reason: watcher_unverified`
+means monitoring is degraded even if the daemon is authenticated. Do not
+run the suspect program. Keep using the verified daemon for messaging and
+report the role for [manual repair](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
+Only the operator's `service watcher-start` resets
+an exhausted Watcher role. Daemon start and signing in do not do so.
+`service watcher-stop` withdraws the role without retiring any route. A
+verified handoff restores only roles still requested on the original registry.
+
 For a verified v2 installation, each session runs the same command. Use the
 record's launch environment and the exact verified binary from discovery:
 
@@ -408,6 +430,12 @@ proof that an upgrade has happened. In particular, a staged version can be
 compatible even when operator policy pins the current Watcher.
 
 ## Upgrade or roll back a managed bundle
+
+If the Windows **service** also owns this registry, use the
+[managed upgrade procedure](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
+Its result is `managed_handoff`, not `watcher_handoff`. Do not run a separate
+`watcher recover` or launch a replacement. The procedure below covers the
+ordinary on-demand Watcher installation.
 
 Use the installed launcher and the approved launch environment. Run
 `telex upgrade` normally, or `telex rollback --version TAG` to select an

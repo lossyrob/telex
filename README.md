@@ -93,10 +93,11 @@ telex skill --address workstream:proj/node:issue-215
 
 In Copilot CLI or Copilot App, choose delivery by the current host's capabilities.
 An already-loaded, live bridge keeps push; a host with a supported live loader can
-provision and load one. For example, on Copilot CLI:
+provision and load one. For Copilot CLI, pin the marketplace to the installed
+release (here, stable v0.3.2); an unpinned marketplace follows `main`:
 
 ```sh
-copilot plugin marketplace add lossyrob/telex
+copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 telex --address workstream:proj/node:issue-215 copilot attach --copilot-bridge --description "<work>"
 # on CLI, enable Copilot Extensions under `/experimental` if needed,

@@ -1,6 +1,6 @@
 [package]
 name = "telex"
-version = "0.3.2"
+version = "0.4.0-rc.1"
 edition = "2021"
 description = "A CLI-first message fabric for AI agent sessions"
 license = "MIT"
@@ -74,6 +74,7 @@ openssl = { version = "0.10", features = ["vendored"], optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_TaskScheduler", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole"] }
 # Floor for the Mio reached through Tokio's Windows named-pipe client and server. Mio < 1.2.4 can
 # report an error after a named-pipe read/write was already submitted, which leaves the completion
 # without its reserved reference (upstream tokio-rs/mio#2014; issue #166). Features stay Tokio's.
@@ -82,7 +83,7 @@ mio = { version = "1.2.4", default-features = false }
 # instead of being repaired by it. Tokio 1.39.1 (1.39.0 is yanked) moved to Mio ^1.0.1, so from
 # here the two requirements unify on one Mio 1.x. Features stay the ones declared above.
 tokio = { version = "1.39.1", default-features = false }
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 # azure_core_macros 1.0.0 (a proc-macro reached through azure_core) formats syn 2 AST types with
 # `{:?}` but only asks syn for `full`, so it relied on another syn 2 user enabling `extra-traits`.

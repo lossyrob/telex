@@ -1,6 +1,11 @@
 use telex::{cli, install};
 
 fn main() {
+    #[cfg(windows)]
+    if let Err(error) = telex::daemon::prepare_managed_entry() {
+        eprintln!("telex: {error:#}");
+        std::process::exit(1);
+    }
     match install::maybe_dispatch_launcher() {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => {}

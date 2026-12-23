@@ -26,24 +26,43 @@ struct Pending {
     runtime_id: Option<String>,
 }
 
-pub(in crate::commands) struct Switch {
+pub(crate) struct Switch {
     installation: Installation,
     pending: Pending,
     _guard: platform_fs::OwnerPrivateAdvisoryLock,
 }
 
-pub(in crate::commands) struct Reservation {
+pub(crate) struct Reservation {
     installation: Installation,
     from: String,
     to: String,
     guard: platform_fs::OwnerPrivateAdvisoryLock,
+    #[cfg(windows)]
+    expected_owner: Option<Option<String>>,
 }
 
 impl Reservation {
+    #[cfg(windows)]
+    pub(crate) fn bind_enrolled(
+        &mut self,
+        fingerprint: &str,
+        owner: Option<String>,
+    ) -> Result<String> {
+        ensure!(
+            self.installation.fingerprint == fingerprint,
+            "enrolled Watcher record changed"
+        );
+        self.expected_owner = Some(owner);
+        Ok(platform_fs::sha256_hex(&replacement(
+            &self.installation,
+            &self.to,
+        )?))
+    }
+
     /// Sender reconciliation, completion of in-flight sends and detach all
     /// need shared InstalledCurrent admission. Do not hold their writer lock
     /// while waiting for those operations. The per-record writer stays held.
-    pub(in crate::commands) async fn quiesce(
+    pub(crate) async fn quiesce(
         self,
         layout: &install::InstallLayout,
         exclusive: daemon_bootstrap::SelectorAdmission,
@@ -73,6 +92,13 @@ impl Reservation {
             .map_err(|_| anyhow::anyhow!("cannot acquire shared Watcher preflight admission"))?;
         verify()?;
         let plan = preflight(&self.installation, &self.to).await?;
+        #[cfg(windows)]
+        if let Some(owner) = &self.expected_owner {
+            ensure!(
+                &plan.state.runtime_id == owner,
+                "Watcher is not the admitted owner"
+            );
+        }
         ensure!(
             expected_hash == plan.manifest_hash,
             "candidate changed before Watcher preflight"
@@ -184,7 +210,7 @@ impl Switch {
 
     /// Caller holds exclusive selector admission. An explicit record cannot
     /// silently strand a different default managed registry on the same root.
-    pub(in crate::commands) fn reserve(
+    pub(crate) fn reserve(
         layout: &install::InstallLayout,
         tag: &str,
         explicit: Option<&Path>,
@@ -223,6 +249,8 @@ impl Switch {
             from,
             to: tag.into(),
             guard,
+            #[cfg(windows)]
+            expected_owner: None,
         }))
     }
 
@@ -239,7 +267,7 @@ impl Switch {
         Ok(())
     }
 
-    pub(in crate::commands) async fn confirm_selection_target(
+    pub(crate) async fn confirm_selection_target(
         &self,
         layout: &install::InstallLayout,
         tag: &str,
@@ -288,7 +316,11 @@ impl Switch {
                     == self.pending.after,
             "Watcher record or candidate changed after preflight"
         );
-        platform_fs::write_owner_only_file_exact(
+        ensure!(
+            !platform_fs::path_present(&self.marker())?,
+            "pending Watcher handoff"
+        );
+        platform_fs::replace_owner_only_file_atomic(
             &self.marker(),
             &serde_json::to_vec(&self.pending)?,
         )?;
@@ -450,6 +482,8 @@ impl Switch {
 pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
     let installation = Installation::for_inspection(Some(path))?;
     let root = installation.record.install_root.clone();
+    #[cfg(windows)]
+    crate::daemon::managed::service::reject_managed_switch(&root)?;
     let admission = daemon_bootstrap::SelectorAdmission::exclusive_async(root.clone())
         .await
         .map_err(|_| anyhow::anyhow!("selector admission unavailable"))?;
@@ -479,4 +513,142 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
     }
     drop(admission);
     switch.finish().await
+}
+
+/// The old program cannot even be probed during offline rescue. Exclude any
+/// other opener of the bound registry and derive new pins from the approved
+/// bundle without executing either side.
+#[cfg(windows)]
+pub(crate) struct OfflinePins {
+    _guard: platform_fs::OwnerPrivateAdvisoryLock,
+    _registry: std::fs::File,
+    path: PathBuf,
+    original: String,
+    bytes: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl OfflinePins {
+    pub(crate) fn reserve(
+        layout: &install::InstallLayout,
+        path: &Path,
+        expected: &str,
+        target: &str,
+        resumed: Option<&str>,
+    ) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let guard =
+            platform_fs::try_acquire_owner_private_advisory_lock(&sibling(path, ".switch.lock"))?;
+        Switch::check_pending(layout, Some(path))?;
+        let default = Installation::path(None)?;
+        ensure!(
+            daemon_bootstrap::same_path(path, &default) || !bound_record(&default, layout)?,
+            "another Watcher record shares this installation"
+        );
+        let (record, original) = Installation::record_and_tool(path)?;
+        ensure!(
+            original == expected || resumed == Some(original.as_str()),
+            "Watcher record changed"
+        );
+        ensure!(
+            daemon_bootstrap::same_path(&record.install_root, &layout.root),
+            "unexpected Watcher installation"
+        );
+        let binding = record.managed.as_ref().context("not a managed registry")?;
+        ensure!(
+            binding.pin_watcher != Some(true),
+            "separately pinned Watcher"
+        );
+        daemon_bootstrap::validate_exact_executable_authority(&record.watcher_registry)?;
+        let registry = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&record.watcher_registry)
+            .context("Watcher registry not exclusively available")?;
+        ensure!(
+            crate::watcher_installation::registry_file_identity(&registry)?
+                == binding.file_identity,
+            "Watcher registry identity changed"
+        );
+        let bytes = serde_json::to_vec_pretty(&record.for_bundle(target)?)?;
+        ensure!(
+            bytes.len() <= 65536,
+            "successor record exceeds the installation limit"
+        );
+        Ok(Self {
+            _guard: guard,
+            _registry: registry,
+            path: path.to_owned(),
+            original,
+            bytes,
+        })
+    }
+
+    pub(crate) fn digest(&self) -> String {
+        platform_fs::sha256_hex(&self.bytes)
+    }
+
+    pub(crate) fn publish(&self) -> Result<()> {
+        ensure!(
+            Installation::record_and_tool(&self.path)?.1 == self.original,
+            "Watcher record changed"
+        );
+        platform_fs::replace_owner_only_file_atomic(&self.path, &self.bytes)?;
+        Ok(())
+    }
+}
+
+/// Under exclusive selector admission, settle pins only. The elected owner,
+/// not the switching client, is responsible for proving runtime readiness.
+#[cfg(windows)]
+pub(crate) fn settle_enrolled(
+    path: &Path,
+    from: &str,
+    to: &str,
+    before: &str,
+    after: &str,
+    selected: &str,
+) -> Result<()> {
+    let guard =
+        platform_fs::try_acquire_owner_private_advisory_lock(&sibling(path, ".switch.lock"))?;
+    let marker = sibling(path, ".handoff");
+    let installation = Installation::for_inspection(Some(path))?;
+    let expected = if selected == to { after } else { before };
+    if !platform_fs::path_present(&marker)? {
+        ensure!(
+            installation.fingerprint == expected,
+            "missing Watcher handoff evidence"
+        );
+        installation.record.check_selection()?;
+        return Ok(());
+    }
+    let pending: Pending =
+        serde_json::from_slice(&platform_fs::read_owner_only_file(&marker, 16384)?)?;
+    ensure!(
+        pending.version == 1
+            && pending.from == from
+            && pending.to == to
+            && pending.before == before
+            && pending.after == after
+            && installation
+                .record
+                .managed
+                .as_ref()
+                .is_some_and(|r| r.registry_id == pending.registry_id),
+        "Watcher evidence differs from accepted handoff"
+    );
+    let switch = Switch {
+        installation,
+        pending,
+        _guard: guard,
+    };
+    if selected == to && switch.installation.fingerprint == before {
+        switch.publish()?;
+    }
+    ensure!(
+        Installation::read(Some(path))?.fingerprint == expected,
+        "Watcher record did not converge"
+    );
+    std::fs::remove_file(marker)?;
+    Ok(())
 }

@@ -246,7 +246,15 @@ fn launch(installation: &Installation, concurrency: u8) -> Result<ManagedChild> 
         }
     }
     #[cfg(windows)]
-    return crate::process::spawn_managed(&command);
+    {
+        telex::daemon::WatcherGrant::check_launch(installation)?;
+        if let Some(ticket) = std::env::var_os(telex::daemon::WATCHER_PERMIT) {
+            command
+                .env(telex::daemon::WATCHER_PERMIT, ticket)
+                .env("TELEX_CONFIG", telex::profiles::config_path()?);
+        }
+        crate::process::spawn_managed(&command)
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -413,11 +421,20 @@ async fn ensure_inner(args: &Cli, installation: &Installation) -> Envelope {
                 }
                 match launch(installation, args.concurrency) {
                     Ok(process) => child = Some(process),
-                    Err(_) => {
+                    Err(_error) => {
+                        #[cfg(windows)]
+                        if let Some(telex::daemon::DaemonError::Managed { reason, .. }) =
+                            _error.downcast_ref::<telex::daemon::DaemonError>()
+                        {
+                            return refusal(
+                                reason,
+                                "inspect service status; only the service can launch this Watcher",
+                            );
+                        }
                         return refusal(
                             "launch-failed",
                             "could not launch the recorded Watcher; check executable permissions",
-                        )
+                        );
                     }
                 }
             }
