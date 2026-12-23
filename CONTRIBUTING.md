@@ -210,12 +210,17 @@ cleanup for process-identity safety. This automated target does not replace the
 real App root confirm/ring and background-shell cases; see the
 [Windows gate evidence](docs/copilot-stall-gate-report.md).
 
+<a id="native-macos-ci-coverage"></a>
+
 ## CI platform opt-in
 
 Routine PRs, `main` pushes and default **CI** dispatches run Windows only.
 No path or nightly schedule automatically requests Linux or macOS.
-Agents and maintainers: use `gh pr edit <number> --add-label ci:macos`
-when native coverage is needed. Choose the smallest appropriate request:
+Agents: request `ci:macos` for Unix sockets, `cfg(unix)` changes, launchd or
+Mac packaging, and `ci:linux` for Linux-specific behavior, feature combinations,
+the public API boundary or Linux Postgres service behavior. Consider `ci:full`
+when containment, ownership locks, installation or upgrades need cross-platform
+or older Mac compatibility evidence. Choose based on behavior, not file names.
 
 | PR label | CI dispatch `coverage` | Additional proofs |
 | --- | --- | --- |
@@ -223,14 +228,24 @@ when native coverage is needed. Choose the smallest appropriate request:
 | `ci:linux` | `linux` | Linux build, station lock, feature combinations and live Postgres |
 | `ci:full` | `full` | Both platforms plus containment on `macos-15` and `macos-15-intel` |
 
-Adding a CI label starts a new run. Labels combine and persist across pushes
-until removed. Removing a label does not cancel a run. Unrelated labels do
-not start runners or supersede active CI. The separate **Watcher Windows archive**
+Set labels before pushing (`gh pr edit <number> --add-label ci:macos`).
+CI reads all current labels on open, reopen and new commits. Label edits alone
+never start or cancel runs or replace pending or failed PR checks.
+For immediate coverage, use `gh workflow run ci.yml --ref <branch> -f coverage=macos`
+with the desired choice above. In Actions, check **Select CI platforms** and
+the requested jobs. Verify `gh run view <run-id> --json headSha,url,conclusion`
+against the intended commit and link the run on the PR: dispatch results are
+separate from PR checks and repeat the Windows jobs.
+
+Routine Windows CI checks the Mio and Tokio transport floors and runs live
+Postgres backend, daemon, recovery and Application Client suites.
+The separate **Watcher Windows archive**
 workflow also runs Linux fixtures for `ci:linux` and `ci:full`, or via its
 own `linux` dispatch input. Release qualification, signing and Pages deployment
 are separate from routine validation.
 
-**Native macOS coverage** checks the requested plan, all selected Mac jobs and
+**Native macOS coverage** skips Windows-only and Linux-only requests.
+For Mac requests it checks the plan, all selected Mac jobs and
 the four short-proof outcomes. A successful Windows-only run is not evidence
 of native macOS or Linux compatibility. Run `python .github/scripts/test_ci_platforms.py`
 to check the policy.

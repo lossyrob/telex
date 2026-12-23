@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import unittest
 
 from ci_platforms import select, validate
@@ -9,6 +10,14 @@ def pr(*labels):
 
 
 class Platforms(unittest.TestCase):
+    def test_label_edits_cannot_publish_replacement_checks(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        for name in ("ci.yml", "watcher-archive.yml"):
+            with self.subTest(workflow=name):
+                triggers = (workflows / name).read_text(encoding="utf-8").split("\njobs:")[0]
+                self.assertIn("\n  pull_request:", triggers)
+                self.assertNotRegex(triggers, r"\b(?:un)?labeled\b")
+
     def test_only_explicit_requests_expand_windows(self):
         for event, payload in [
             ("pull_request", pr()), ("pull_request", pr("other", "ci:macos-extra")),
@@ -22,8 +31,9 @@ class Platforms(unittest.TestCase):
             ("linux", True, []), ("macos", False, ["macos-26"]),
             ("full", True, ["macos-26", "macos-15", "macos-15-intel"]),
         ]:
-            result = select("pull_request", pr("other", "CI:" + choice))
-            self.assertEqual(result, select("workflow_dispatch", {"inputs": {"coverage": choice}}))
+            result = select("workflow_dispatch", {"inputs": {"coverage": choice}})
+            for action in ("opened", "synchronize", "reopened"):
+                self.assertEqual(result, select("pull_request", {"action": action, **pr("other", "CI:" + choice)}))
             self.assertEqual(result["platforms"], ["windows-latest"] + (["ubuntu-latest"] if linux else []))
             self.assertEqual(result["macs"], macs)
         both = select("pull_request", pr("ci:macos", "ci:linux"))

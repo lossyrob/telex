@@ -2,7 +2,6 @@ name: Watcher Windows archive
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
@@ -18,13 +17,12 @@ permissions:
 
 jobs:
   fixture-tests:
-    if: github.event.action != 'labeled' || contains(fromJSON('["ci:linux","ci:full"]'), github.event.label.name)
     name: Watcher archive fixture contracts (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event.action == 'labeled' && '["ubuntu-latest"]' || (inputs.linux || contains(github.event.pull_request.labels.*.name, 'ci:linux') || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["windows-latest","ubuntu-latest"]' || '["windows-latest"]') }}
+        os: ${{ fromJSON((inputs.linux || contains(github.event.pull_request.labels.*.name, 'ci:linux') || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["windows-latest","ubuntu-latest"]' || '["windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -36,7 +34,6 @@ jobs:
         run: python tests/watcher_release_archive_test.py
 
   windows-archive:
-    if: github.event.action != 'labeled'
     name: Windows x64 archive install and genuine source upgrade
     runs-on: windows-latest
     steps:

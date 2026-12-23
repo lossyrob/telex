@@ -9,27 +9,29 @@ on:
         options: [windows, linux, macos, full]
         default: windows
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
 
+permissions:
+  contents: read
+
 concurrency:
-  # A non-CI label must not supersede the active run for this PR.
-  group: telex-ci-${{ github.event_name }}-${{ github.event.action == 'labeled' && !contains(fromJSON('["ci:macos","ci:linux","ci:full"]'), github.event.label.name) && github.run_id || github.event.pull_request.number || github.run_id }}
+  group: telex-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   coverage:
     name: Select CI platforms
-    if: github.event.action != 'labeled' || contains(fromJSON('["ci:macos","ci:linux","ci:full"]'), github.event.label.name)
     runs-on: windows-latest
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
           persist-credentials: false
       - id: plan
         run: python .github/scripts/test_ci_platforms.py && python .github/scripts/ci_platforms.py
@@ -442,7 +444,7 @@ jobs:
         # Same macOS/Windows coverage as the fallback E2E: the intent store, the owner-private
         # credential rules, and the producer probe are all platform-specific — and those live in
         # the *core* station-intent suite, not only in the three process tests, so both run here.
-        # `build-test` covers Linux and Windows; without this line macOS never exercises the
+        # `build-test` covers Windows and opt-in Linux; without this line macOS never exercises the
         # credential rules, the probe transports, or the scan cursor at all.
         run: &fallback-reconcile cargo test --no-default-features --features sqlite --test daemon_process_sqlite --test station_intent station_intent_
 
@@ -870,7 +872,7 @@ jobs:
   macos-result:
     name: Native macOS coverage
     needs: [coverage, macos-short-proofs, watcher-containment-macos, daemon-bootstrap-identity-macos]
-    if: always() && needs.coverage.result != 'skipped'
+    if: always() && (needs.coverage.result != 'success' || fromJSON(needs.coverage.outputs.plan).macs[0] != null)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -982,7 +984,9 @@ jobs:
       - name: Lint the external consumer fixture with warnings denied
         run: cargo clippy --manifest-path tests/fixtures/application-client-consumer/Cargo.toml --no-default-features --features sqlite --all-targets -- -D warnings
 
-      - name: Windows named-pipe transport resolves the fixed Mio (issue 166)
+      - &windows-mio
+        name: Windows named-pipe transport resolves the fixed Mio (issue 166)
+        shell: bash
         # Mio before 1.2.4 can lose the reference reserved for a submitted named-pipe I/O
         # (tokio-rs/mio#2014). Verify the Mio reached through Tokio on the Windows target, in the
         # locked repository graph and in the defaults-disabled external consumer fixture, and that
@@ -990,7 +994,8 @@ jobs:
         run: |
           set -euo pipefail
           check() {
-            found=$("$@" -i mio --target x86_64-pc-windows-msvc --prefix none --depth 0 | sed -n '1s/^mio v//p')
+            found=$("$@" -i mio --target x86_64-pc-windows-msvc --prefix none --depth 0 | tr -d '\r' | sed -n '1s/^mio v//p')
+            test -n "$found"
             echo "resolved mio $found"
             lowest=$(printf '%s\n1.2.4\n' "$found" | sort -V | head -n 1)
             if [ "$lowest" != "1.2.4" ]; then
@@ -1000,19 +1005,22 @@ jobs:
           }
           check cargo tree --locked --no-default-features --features sqlite
           check cargo tree --manifest-path tests/fixtures/application-client-consumer/Cargo.toml --no-default-features
-          duplicates=$(cargo tree --locked -d --target all --no-default-features --features sqlite | grep -c '^mio ' || true)
-          if [ "$duplicates" != "0" ]; then
+          duplicates=$(cargo tree --locked -d --target all --no-default-features --features sqlite)
+          if grep -q '^mio ' <<<"$duplicates"; then
             echo "::error::more than one mio version is resolved"
             exit 1
           fi
           echo "ok: the Windows named-pipe route resolves a single mio >= 1.2.4"
 
-      - name: Older Tokio named-pipe route is rejected (issue 166)
+      - &windows-tokio
+        name: Older Tokio named-pipe route is rejected (issue 166)
+        shell: bash
         # Tokio 1.38.x wraps Mio 0.8, which would sit beside the Mio floor instead of being
         # repaired by it. A consumer that pins such a Tokio must fail to resolve with telex.
         run: |
-          set -uo pipefail
+          set -euo pipefail
           probe=$(mktemp -d)
+          trap 'rm -f "$probe/src/lib.rs" "$probe/Cargo.toml" "$probe/Cargo.lock"; rmdir "$probe/src" "$probe"' EXIT
           mkdir "$probe/src" && : > "$probe/src/lib.rs"
           cat > "$probe/Cargo.toml" <<EOF
           [package]
@@ -1023,7 +1031,7 @@ jobs:
           [workspace]
 
           [dependencies]
-          telex = { path = "$GITHUB_WORKSPACE", default-features = false }
+          telex = { path = "${GITHUB_WORKSPACE//\\//}", default-features = false }
           tokio = { version = "=1.38.2", default-features = false }
           EOF
           # Only the Tokio conflict between the consumer pin and telex's floor counts as the
@@ -1177,6 +1185,9 @@ jobs:
         with:
           toolchain: stable
 
+      - *windows-mio
+      - *windows-tokio
+
       - name: Locate or install PostgreSQL
         shell: pwsh
         run: |
@@ -1200,6 +1211,18 @@ jobs:
           Remove-Item $passwordFile -Force
           & (Join-Path $pgBin.FullName "pg_ctl.exe") -D $data -o "-p 55432 -h 127.0.0.1" -w start
           "TELEX_PG_DATA=$data" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run live backend, daemon, recovery and Application Client conformance
+        # Match the Linux battery: the URL provides authentication. An extra
+        # password marker of "postgres" also matches the public backend name.
+        env:
+          TELEX_PG_REQUIRE: "1"
+          TELEX_PG_URL: postgresql://postgres:postgres@127.0.0.1:55432/postgres?sslmode=disable
+        run: >-
+          cargo test --no-fail-fast --all-features
+          --test conformance --test daemon_core_postgres --test wait_recovery_process
+          --test application_client_conformance --test application_client_observer
+          -- --test-threads=1
 
       - name: Run public fixtures and InstalledCurrent process proofs
         env:

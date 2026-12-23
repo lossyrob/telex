@@ -272,6 +272,14 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For both final-commit Linux evidence and full CI qualification, reuse a full
+run at the final SHA or run `gh workflow run ci.yml --ref <ref> -f coverage=full`
+on the pushed candidate ref. A default dispatch or `main` push runs Windows
+only. Verify `gh run view <run-id> --json headSha,url,conclusion` against the
+final SHA, record the URL, and check **Select CI platforms** for Linux and all
+three Macs before assessing the job results. Unrequested jobs are not runner
+shortages. This dispatch is separate from PR checks and **Release** qualification.
+
 Run through this before pushing a tag:
 
 - [ ] `git switch main && git pull` — release from an up-to-date `main`.
