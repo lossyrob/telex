@@ -241,6 +241,17 @@ Agents use `service start --expect-generation N` with the generation from
 `service status`. This rejects stopped, disabled or superseded intent before
 recovery and checks again after pending handoff reconciliation. An explicit
 unguarded start remains the intentional way to reverse a service stop.
+All agents share one guarded budget reset per unresolved crash loop.
+The same transition that advances the generation persists `agent_reset_used`.
+Another exhaustion refuses guarded start with `agent_recovery_exhausted`,
+even for a fresh observation. A verified stable run or explicit operator
+reset clears it. Contract v2 requires `journal: offline-rescue-v2` on
+enrollment, candidate metadata and managed receipts. Its pending record
+requires `offline_rescue` even when false. Earlier preview shapes are
+incompatible; use their original CLI for removal. An inaccessible task
+(`task_inspection_failed`), a scheduler
+outage (`activation_unconfirmed`) and an externally disabled task
+(`task_disabled`) are not proof of a corrupt enrollment.
 
 The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's
@@ -292,9 +303,10 @@ or the next explicit `service start` reconciles either the original selection
 or the approved target, including the original Watcher registry and pins.
 It does not switch a second time. `last_switch.committed` reports that
 decision, not readiness. An explicit stop supersedes activation on either
-side. When the runtime is exhausted, an explicit compatible rollback may
-take the vacant election and endpoint, settle pins offline and preserve
-exhaustion. It never starts a process as a substitute for the demand-only task.
+side. `service settle` can finish a pending handoff offline even after
+withdrawal. An explicitly named compatible rollback can also take a vacant
+election and endpoint when both roles are proven offline. Neither command
+changes desired state, task enablement or crash accounting, or starts a role.
 
 A confirmed maintenance drain retires only the current launch charge for
 each exact owner, never previous failures. The Watcher has its own budget.
@@ -309,6 +321,24 @@ entry must verify the original approval, manifest digest, Watcher record,
 native registration and quiescence. The repair runs no target code and
 does not change desired state, enable the task or start either role.
 If the original evidence is missing, preserve the journal for manual repair.
+
+After settlement, keep the selected manifest digest with its pin. If the
+manifest later becomes unreadable, `service repair-manifest --from PATH`
+requires a stopped scope, no pending switch, independent index or release
+receipt, an exact private backup and unchanged image and bundle evidence.
+It restores that one file atomically without executing the damaged selection.
+This is separate from reversing a damaged pending handoff.
+
+If the settled bundle itself cannot be verified, explicit offline rollback
+can leave it without a manifest backup. Require a stopped scope, the original
+entry and independently approved target, and an exclusive handle to the
+same physical registry. Do not execute the damaged Watcher to inspect it.
+Record the exact target and replacement record digest before changing
+`current`. Interrupted rescue requires the same named rollback even when
+the selector has moved. Never substitute another target or restore startup.
+Stop and disable from the pinned entry authenticate the **selected** child,
+not a same-image peer of the entry. They still require the admitted instance,
+generation, OS process identity, mapped image and administrator capability.
 
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory
@@ -332,6 +362,110 @@ owner, but may not launch an enrolled Watcher. `service watcher-stop` and
 withdraws its restart permission. Service stop suspends both roles and leaves
 the per-role choice intact. A Watcher receipt proves durable acceptance, not
 an attended bridge, a delivered turn or a recipient ACK.
+
+**Pull recovery qualification.** In a Windows development checkout, build
+the matching debug CLI and enrollment fixture, then run:
+
+```powershell
+$fixture = cargo test --locked --test managed_runtime --no-run --message-format=json |
+    ConvertFrom-Json | Where-Object { $_.target.name -eq 'managed_runtime' -and $_.executable } |
+    Select-Object -ExpandProperty executable
+if ($LASTEXITCODE -ne 0 -or !$fixture) { throw 'Missing managed runtime test executable' }
+python -B tests\windows_pull_continuity.py --binary target\debug\telex.exe --managed-test $fixture
+python -B tests\windows_pull_continuity.py --binary target\debug\telex.exe --managed-test $fixture --owner-loss
+```
+
+Use PowerShell 7.4+ and Python 3. The test needs a new private directory
+at the drive root. Run each case again with `--pg-bin PATH` pointing to
+matching `initdb.exe`, `pg_ctl.exe` and `postgres.exe` for a new loopback
+cluster. Omit both managed options for the portable control. The fixture
+supplies the first activation and, only for `--owner-loss`, the returning
+agent's activation. It does not register a task. The PostgreSQL fixture
+supplies its own ephemeral credentials, not a scheduled profile.
+
+Both original pull waits must refuse the dead predecessor's fresh leases.
+The test sends work during that suspension and waits for backend-confirmed
+expiry before explicitly reattaching both addresses. It checks incremented
+epochs, an unchanged foreign lease, and matching ACKs for buffered and fresh
+messages. Do not call this seamless recovery: the original waiters exited.
+This does not exercise a bridge, a reboot, or an interactive desktop.
+
+### 2.5 Native owner qualification and macOS handoff
+
+Run the following only in a disposable, signed-in standard-user account.
+Use separate private install, home, configuration, runtime and database
+paths. Record the exact build and backend, original station and lease
+identities, owner process start times and outcomes. Never record secrets,
+launch permits or administrative capabilities. A skipped case is not a pass.
+
+| Boundary | Required observation |
+|---|---|
+| Enrollment and authority | Installation alone leaves the scope portable. Explicit enrollment creates a disabled, demand-only user registration. Verify the effective principal, action, ACL, priority and limits. Refuse a changed action, wrong account, unsupported host and partial registration without starting a private replacement. |
+| Caller lifetime | From a kill-on-close job, request startup concurrently with a second agent. Confirm one supervisor and one authenticated instance. Close the job, then the terminal and Desktop; another client must still exchange a fresh message. Check console visibility, battery operation and behavior while locked. |
+| No connected clients | Opt in a stopped bundled Watcher separately. Gate two detectors until both creators exit. Require two accepted receipts and exact inbox rows, not turns or ACKs. Withdraw one route, switch, then verify only the other delivers. Stop the role; daemon demand must not restart it. |
+| Loss and withdrawal | Kill the exact child, then separately lose the owner with the child surviving. Check bounded retries and same-child adoption. Repeat after exhaustion, stop and disable, including stale agent commands. Inspection must not change native last-run evidence. |
+| Returning agent | Reboot without a scheduled startup. Confirm no activation on sign-in. From a newly prompted agent, inspect, demand the verified task, check the supervisor and authenticated daemon, and re-arm only authorized stations. Check buffered work, a fresh exchange and recipient-specific ACKs independently on SQLite and PostgreSQL. |
+| Attendance | Lose the daemon during two waits. Distinguish original-waiter delivery from explicit re-arm. Include a live foreign lease, detach, transfer and expired authorization. For push require an actual unprompted turn on the loaded original bridge and the matching ACK; a probe or inbox row is insufficient. |
+| Maintenance and removal | Use two distinct compatible signed releases. Interrupt the requester on both sides of selector commit, then repeat with owner loss and withdrawal. Stop and disable from the original entry after switching. Refuse a foreign peer. Damage the settled manifest and separately the Watcher executable, then verify offline recovery, including a crash before pin publication. Remove only the exact disabled registration and check that data and portable operation survive. |
+
+**Supervisor upgrades.** A normal switch retains the enrollment entry.
+Test an older entry against a newer compatible target and reject a different
+`managedRuntime.version` before drain. To replace the entry itself, use the
+original trusted CLI to disable, settle and remove the old registration,
+then install the verified new version and explicitly enroll again. Never
+overwrite the task action, rewrite the contract number or issue a receipt
+manually to make a test pass.
+
+**Opt-in Windows exercise.** `tests\windows_native_demand.ps1` has no
+registration by default. `-JobControl` uses only an isolated requester and
+job object. Use `-Native` only in a disposable Windows VM with a supported
+private desktop route, a signed-in non-elevated test account, Windows
+PowerShell 5.1 or PowerShell 7, the matching runtime and permission to
+create an owner-private directory on the local volume. Do not run it on a
+shared workstation or in Session 0. Stage the trusted standalone test CLI
+and script first. Supply the expected machine name, user SID and SHA-256
+from the approved test plan, not by trusting a file found on PATH.
+
+```powershell
+powershell.exe -NoProfile -File .\tests\windows_native_demand.ps1 -Native `
+  -Computer <test-host> -UserSid <test-user-sid> -Binary <absolute-path-to-telex.exe> -Sha256 <approved-digest>
+```
+
+Observe the desktop during launch and answer the single console question.
+The script takes no screenshots and does not inspect other windows.
+It verifies process images, start times and identities in the private
+scope before inducing owner loss and checking guarded adoption. It then
+removes the fixture owner and child, checks `activation_due` and releases
+two gated attach callers inside one kill-on-close job. Both must observe
+one authenticated daemon and supervisor outside that job. After job closure,
+another client must exchange a fresh message and ACK on the same instance.
+It verifies withdrawal and stale guarded refusal before an intentional
+operator restart, then disables and removes the task. If teardown cannot
+verify removal, retain the printed
+private root and task identity for operator inspection. This exercise does
+not establish reboot, lock, bridge or cross-version behavior.
+
+For optimized **pre-release** testing, a separate Cargo target directory
+and `--config 'profile.release.package.telex.debug-assertions=true'`
+with `cargo build --locked --release --features entra --bin telex` retain
+the preview gate. This is not the shipping binary. A normal release build
+must still refuse enrollment. Build two real revisions separately to
+compare build IDs, member hashes and contract metadata, and run the
+single-build exercise against each. The nonpublishing release workflow
+dispatch does not produce the tag-only release attestation. These checks
+cannot replace a switch between two independently authenticated releases.
+
+For a future **macOS** adapter, evaluate a per-user LaunchAgent in the
+signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no
+`RunAtLoad` or unconditional `KeepAlive`, and demand without killing an
+existing instance. Check launchd's effective job identity, throttling,
+environment and log paths; do not depend on a terminal's PATH or secrets.
+Use native process handles and endpoint exclusion to prove identity. A
+launchd job state is no more proof of readiness or attendance than a Windows
+task state. Repeat the matrix with native caller termination, concurrent
+sessions, login/logout and APFS path aliases. Do not install a system daemon
+or route ordinary clients around the elected owner. This describes the
+handoff, not an implemented adapter.
 
 ## 3. Lifecycle contract
 
@@ -644,17 +778,21 @@ primary deliveries.
 
 ### 3.3 `wait` reconnect-on-EOF grace
 
-A daemon **restart or handoff is not a turn failure when a replacement daemon already exists**.
+A reachable replacement is necessary but not sufficient for transparent handoff.
 When `wait` is blocked and the connection drops (EOF / broken pipe), `wait` MUST, within a short
 **reconnect grace window**, (a) connect to an **existing** daemon (it does not spawn), (b) re-issue
 its `Wait`; if the exchange has no in-memory membership for the session/address (a restart cleared
-it), the `Wait` returns **`NeedsAttach`** and `wait` **explicitly re-attaches** (`Register`) the
+it), the `Wait` returns **`NeedsAttach`** and `wait` **requests re-attachment** (`Register`) for the
 address it was waiting on from inherited env (see [§14.4](#144-wait-and-re-attach-on-needsattach)),
-then (c) resumes blocking. If no daemon is running, `wait` returns exit `3`; the agent runs
+then (c) resumes blocking only if registration succeeds. If no daemon is running, `wait` returns exit `3`; the agent runs
 `attach` (the spawning verb) and then re-arms `wait`. Any message that arrived while the daemon was
 down was durably buffered and is delivered at-least-once once the session re-attaches and waits.
-This keeps detached waiters from creating a daemon in the wrong environment/profile while preserving
-transparent handoff when another action has already spawned the replacement daemon.
+Graceful release or verified handoff can allow this to complete within grace.
+After abrupt loss, the predecessor's lease may still be fresh. Exit `1`
+with `already owned at epoch` is a lease refusal, not automatic recovery.
+The original wait has exited. See [pull recovery qualification](#24-managed-ownership)
+for explicit re-arm after backend-confirmed expiry. Other exit `1` errors
+do not establish a lease conflict.
 
 ### 3.4 Per-store isolation and schema-version (sf5)
 

@@ -181,35 +181,7 @@ fn physical_identity_canonical(path: &Path) -> std::io::Result<String> {
 
 #[cfg(windows)]
 fn file_identity(file: &File) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
-    };
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "registry is not a regular file",
-        ));
-    }
-    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle() as isize,
-            FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let id: String = info
-        .FileId
-        .Identifier
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(format!("windows:{}:{id}", info.VolumeSerialNumber))
+    telex::watcher_installation::registry_file_identity(file)
 }
 
 #[cfg(windows)]

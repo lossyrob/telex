@@ -320,11 +320,23 @@ recovery; reinstalling is not a drop-in replacement for reload.
    If the task is verified, enabled and `managed.desired` is `running`,
    use `telex service start --expect-generation N` on `activation_due`,
    with `N` from `managed.generation`. For `restart_exhausted`, fix the cause
-   first and request one guarded start. Never loop or drop the guard if
-   stopped or superseded.
+   first and request one guarded start only if `managed.agent_reset_used`
+   is false. The allowance is shared by all agents. Report `agent_recovery_exhausted`,
+   `activation_host_ineligible`, `activation_profile_unavailable`,
+   `task_inspection_failed` or `task_disabled` to the operator. For
+   `activation_unconfirmed`, inspect status again. Never loop on start
+   or drop the guard if stopped or superseded.
    On `switch_pending` with no supervisor, use the same guarded start once
    for an interrupted handoff only if still enabled and desired running.
    Do not loop on attach or repeat the upgrade.
+   If stopped or disabled, keep it offline. An authorized maintainer can
+   run `telex service settle` after both roles exit, without starting either.
+   For `selection_unverified`, `watcher_unverified` or `repair_required`,
+   do not attach or start. Report the failure. If
+   `managed.pending_switch.offline_rescue` is true, only an authorized
+   maintainer may retry `rollback --version TAG` for the recorded
+   `target` from the intact pinned entry while stopped. Record or verification
+   tool damage requires manual repair. Never force a takeover.
    Verify `authenticated: true` and `managed.supervisor_pid`, then run
    `copilot resume` for the original backend and address and verify
    `copilot push-status`. Do not undo stop, disable or Watcher withdrawal.
@@ -545,9 +557,19 @@ task's reported process exit code.
   copy is notification-only and does not require the primary recipient's ack or
   terminal disposition.
 
-- **`1` (setup/error):** read `status.json.detail`, repair the reported condition,
-  then prepare a fresh run. An old running daemon fails closed here; restart/update
-  it rather than bypassing the mode gate.
+- **`1` (setup/error):** read `status.json.detail` and stderr. Only
+  `already owned at epoch` identifies a lease conflict. After abrupt loss,
+  check `telex --backend <backend> --address <addr> --json status` on the
+  original store (omit `--backend` for implicit SQLite). Match
+  `lease.owner_instance_id` and `lease.lease_epoch` to the known predecessor.
+  With `daemon_status_available: true`, `daemon_member_present: false` and
+  `durable_lease_live: true`, attendance is suspended. Recheck status within
+  a bounded deadline. Stop and report a foreign or ambiguous owner, epoch
+  change or timeout. Never force takeover, change identities or rely on sleep.
+  Only after verified expiry or handoff, if still authorized for pull,
+  reattach the original station, inspect its inbox, prepare a new fallback
+  wait and ACK its matching delivery. Do not revive a withdrawn station or
+  run a pull waiter alongside push. Diagnose other exit 1 errors separately.
 - **`2` (idle timeout):** prepare the next run if the station should remain reachable.
 - **`3` / `4` (daemon gone/hung):** repair the daemon, then prepare the next run.
 - **`5` (presence ended):** inspect `telex --address <addr> status`. If

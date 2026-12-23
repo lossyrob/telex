@@ -12,9 +12,21 @@ curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/main/install.sh | sh
 
 ## Windows (PowerShell)
 
+Prebuilt Windows binaries use the Microsoft Visual C++ runtime. On a clean
+image, provision the [current supported v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+matching the binary architecture (x64 or ARM64). The installer does not
+elevate or install system prerequisites. Use the versioned installer for
+a new portable root only if it has no service enrollment.
+
 ```powershell
 irm https://raw.githubusercontent.com/lossyrob/telex/main/install.ps1 | iex
 ```
+
+Check `telex --json version` before attaching. If Windows cannot load the
+program, see [missing DLLs](../guides/troubleshooting.md#windows-cannot-load-a-required-dll).
+For an enrolled validation installation, use the
+[managed upgrade procedure](../guides/operating.md#managed-upgrade-and-recovery-gated-windows-preview)
+instead. Reinstalling an old binary can bypass newer ownership checks.
 
 ## With Rust (any platform)
 

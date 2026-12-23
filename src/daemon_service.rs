@@ -484,19 +484,22 @@ fn register(
     let dir = super::create_directory(paths)?;
     let _lock = transition(paths)?;
     let state = Enrollment {
-        version: 1,
+        version: super::CONTRACT_VERSION,
+        journal: super::JOURNAL.to_owned(),
         generation: 1,
         host: fs::host_id()?,
         scope: paths.singleton.material(),
         run_dir: paths.run_dir.clone(),
         config: entry.config.clone(),
         selection: entry.entry.clone(),
+        selected_digest: entry.manifest_digest.clone(),
         anchor: entry.entry.target_exe.clone(),
         pending: None,
         last_switch: None,
         running: false,
         enabled: false,
         exhausted: false,
+        agent_reset_used: false,
         last_failure: None,
         starts: 0,
         child: None,
@@ -525,15 +528,25 @@ fn confirm_registration(observed: Result<State>) -> Result<()> {
 
 #[cfg(all(debug_assertions, feature = "sqlite"))]
 pub fn set_fixture_intent(generation: u64, enabled: bool) -> Result<u64> {
-    change_intent(&DaemonPaths::current()?, None, generation, enabled)
+    let cmd = if enabled {
+        ServiceCmd::Enable
+    } else {
+        ServiceCmd::Disable
+    };
+    change_intent(&DaemonPaths::current()?, None, generation, &cmd)
 }
 
 fn change_intent(
     paths: &DaemonPaths,
     entry: Option<&Entry>,
     expected: u64,
-    enabled: bool,
+    cmd: &ServiceCmd,
 ) -> Result<u64> {
+    let enabled = match cmd {
+        ServiceCmd::Enable | ServiceCmd::Start { .. } => true,
+        ServiceCmd::Disable => false,
+        _ => anyhow::bail!("not a service intent change"),
+    };
     // A publishing child holds the transition lock through its capability
     // write. Disable is a withdrawal, not a short peer-connect attempt.
     let _lock = if enabled {
@@ -550,6 +563,15 @@ fn change_intent(
     ensure!(
         state.generation == expected,
         "newer service intent superseded this request"
+    );
+    check_agent_start(&state, cmd)?;
+    // A fresh generation does not entitle another agent to reset the same
+    // unresolved crash loop. A stable child or an operator can clear it.
+    state.agent_reset_used = matches!(
+        cmd,
+        ServiceCmd::Start {
+            expect_generation: Some(_)
+        }
     );
     state.generation = state
         .generation
@@ -595,16 +617,30 @@ pub(super) fn demand(
     paths: &DaemonPaths,
     state: &Enrollment,
     run: impl FnOnce(&Task) -> Result<()>,
-) -> crate::daemon::Result<()> {
+) -> crate::daemon::Result<bool> {
     active(state, state.generation)?;
-    let task =
-        demand_task(paths, state).map_err(|e| super::refusal("conflicting_enrollment", e))?;
+    let task = {
+        // Offline settlement, repair and rollback hold the same election
+        // as supervision. Do not queue a task against their temporary gap.
+        let _owner = match lock(paths, "owner.lock") {
+            Err(crate::daemon::DaemonError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Ok(false)
+            }
+            other => other?,
+        };
+        let now = read(paths)?;
+        active(&now, state.generation)?;
+        demand_task(paths, &now).map_err(|e| super::refusal("conflicting_enrollment", e))?
+    };
     // The scheduled entry rechecks withdrawal under the election and
     // transition locks. Never call Enable or reset a budget from a client.
     run(&task).map_err(|e| match e.downcast::<crate::daemon::DaemonError>() {
         Ok(error) => error,
         Err(error) => super::refusal("conflicting_enrollment", error),
-    })
+    })?;
+    Ok(true)
 }
 
 fn demand_task(paths: &DaemonPaths, state: &Enrollment) -> Result<Task> {
@@ -627,18 +663,34 @@ pub(super) async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
     tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, async {
         let _admission = SelectorAdmission::shared_async(selection.trusted_root.clone())
             .await
-            .map_err(DaemonError::Bootstrap)?;
+            .map_err(|e| super::refusal("selection_unverified", e))?;
         if &bootstrap::resolve_installed_current(&selection.trusted_root)
-            .map_err(DaemonError::Bootstrap)?
+            .map_err(|e| super::refusal("selection_unverified", e))?
             != selection
         {
-            return Err(super::refuse("installed selection changed"));
+            return Err(super::refusal(
+                "selection_unverified",
+                "installed selection changed",
+            ));
         }
         crate::daemon::connect_existing_with_selection("managed", selection).await?;
         Ok(())
     })
     .await
     .map_err(|_| DaemonError::Timeout("service handshake timed out".into()))?
+}
+
+fn native_failure(native: &Result<State>, enabled: bool) -> Option<&'static str> {
+    match native {
+        Err(error) => match error.downcast_ref::<crate::daemon::DaemonError>() {
+            Some(crate::daemon::DaemonError::Managed { reason, .. }) => Some(*reason),
+            _ => Some("conflicting_enrollment"),
+        },
+        Ok(State::Disabled) if enabled => Some("task_disabled"),
+        Ok(State::Enabled) if !enabled => Some("conflicting_enrollment"),
+        Ok(State::Missing) => Some("conflicting_enrollment"),
+        _ => None,
+    }
 }
 
 async fn report(
@@ -662,17 +714,19 @@ async fn report(
         Ok(state) => format!("{state:?}"),
         Err(_) => "Unverified".into(),
     };
-    let failure = if let Some(pending) = &state.pending {
-        Some(pending.reason())
-    } else if native.is_err()
-        || !verified_image
-        || *phase != Phase::Registered
-        || matches!(native, Ok(State::Missing))
-        || matches!(native, Ok(State::Enabled)) != state.enabled
-    {
+    let failure = if !verified_image || *phase != Phase::Registered {
         Some("conflicting_enrollment")
+    } else if state.pending.is_none()
+        && state.watcher.as_ref().is_some_and(|role| {
+            !crate::watcher_installation::Installation::for_inspection(Some(&role.path))
+                .is_ok_and(|i| i.fingerprint == role.fingerprint)
+        })
+    {
+        Some("watcher_unverified")
     } else {
-        failure
+        native_failure(&native, state.enabled)
+            .or_else(|| state.pending.as_ref().map(super::handoff::Pending::reason))
+            .or(failure)
     };
     let exit = i32::from(failure.is_some());
     let due = failure.is_none()
@@ -697,7 +751,12 @@ async fn report(
 pub async fn fixture_service_status() -> Result<(serde_json::Value, i32)> {
     let state = read(&DaemonPaths::current()?)?;
     ensure!(state.registration.is_none(), "not a test fixture");
-    Ok(report(&state, &Phase::Registered, Ok(State::Enabled), true).await)
+    let native = if state.enabled {
+        State::Enabled
+    } else {
+        State::Disabled
+    };
+    Ok(report(&state, &Phase::Registered, Ok(native), true).await)
 }
 
 #[cfg(all(debug_assertions, feature = "sqlite"))]
@@ -767,11 +826,19 @@ fn check_agent_start(state: &Enrollment, cmd: &ServiceCmd) -> Result<()> {
         if state.generation != *expected {
             return Err(super::refusal("superseded", "inspect service status again").into());
         }
+        if state.exhausted && state.agent_reset_used {
+            return Err(super::refusal(
+                "agent_recovery_exhausted",
+                "request operator intervention; do not retry startup",
+            )
+            .into());
+        }
     }
     Ok(())
 }
 
-fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -> Result<u64> {
+fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, cmd: &ServiceCmd) -> Result<u64> {
+    let enable = matches!(cmd, ServiceCmd::Enable);
     entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered,
@@ -787,6 +854,12 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -
     let observed = task.apply(Operation::Inspect)?;
     if enable && observed == State::Disabled {
         task.apply(Operation::Enable)?;
+    } else if observed == State::Disabled {
+        return Err(super::refusal(
+            "task_disabled",
+            "verified task disabled; do not retry demand",
+        )
+        .into());
     } else {
         ensure!(
             observed == State::Enabled && (enable || state.enabled),
@@ -796,7 +869,7 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -
     let generation = if state.running && !state.exhausted {
         state.generation
     } else {
-        change_intent(paths, Some(entry), state.generation, true)?
+        change_intent(paths, Some(entry), state.generation, cmd)?
     };
     Ok(generation)
 }
@@ -861,6 +934,29 @@ fn remove(
     Ok(())
 }
 
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn remove_disabled_fixture() -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    let mut state = read(&paths)?;
+    let root = state.selection.trusted_root.clone();
+    ensure!(
+        state.registration.is_none()
+            && !indexed(&root)?
+            && !state.enabled
+            && !state.running
+            && state.anchor == state.selection.target_exe,
+        "not a disabled fixture on its original selection"
+    );
+    // The foreground fixture has no scheduler index. Bind a synthetic one
+    // only for the production removal check, with a fake native delete.
+    let mut entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+    entry.phase = Phase::Registered;
+    state.registration = Some(entry.id.clone());
+    entry.save()?;
+    save(&paths, &state)?;
+    remove(&paths, entry, |_| Ok(State::Missing))
+}
+
 // An intact scope can revoke permission without the installation index.
 // A live child still requires independent capability, image and process proofs.
 fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u64>> {
@@ -882,6 +978,8 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         ServiceCmd::Install { .. }
             | ServiceCmd::Enable
             | ServiceCmd::Start { .. }
+            | ServiceCmd::Settle
+            | ServiceCmd::RepairManifest { .. }
             | ServiceCmd::WatcherStart
     ) {
         preview_only()?;
@@ -959,6 +1057,22 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             return Ok(0);
         }
         ServiceCmd::Install { watcher_record } => install(&paths, &root, watcher_record).await?,
+        ServiceCmd::RepairManifest { from } => {
+            super::handoff::repair_manifest(&paths, &root, &from).await?;
+            emit(
+                ctx.fmt,
+                &json!({"manifest_restored":true, "authenticated":false}),
+                || println!("Verified manifest restored. Service remains stopped."),
+            );
+            return Ok(0);
+        }
+        ServiceCmd::Settle => {
+            let outcome = super::handoff::settle_offline(&paths, &root).await?;
+            emit(ctx.fmt, &outcome, || {
+                println!("Handoff settled offline. Service intent unchanged.")
+            });
+            return Ok(0);
+        }
         ServiceCmd::Remove { restore_portable } => {
             ensure!(restore_portable, "explicit --restore-portable required");
             let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
@@ -979,7 +1093,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             let mut state = read(&paths)?;
             check_agent_start(&state, &cmd)?;
             #[cfg(all(debug_assertions, feature = "sqlite"))]
-            if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
+            if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop | ServiceCmd::Disable)
+            {
+                if matches!(cmd, ServiceCmd::Disable) {
+                    change_intent(&paths, None, state.generation, &cmd)?;
+                }
                 return crate::commands::daemon::service_stop(ctx).await;
             }
             let entry = Entry::load(&root)?;
@@ -992,8 +1110,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                         check_agent_start(&state, &cmd)?;
                         entry.verify_scope(&paths, &state)?;
                     }
-                    let generation =
-                        start(&paths, &entry, &state, matches!(cmd, ServiceCmd::Enable))?;
+                    let generation = start(&paths, &entry, &state, &cmd)?;
                     drop(operator);
                     let task = entry.task()?;
                     wait_ready(&paths, generation, || {
@@ -1004,7 +1121,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 }
                 ServiceCmd::Stop => return crate::commands::daemon::service_stop(ctx).await,
                 ServiceCmd::Disable => {
-                    change_intent(&paths, Some(&entry), state.generation, false)?;
+                    change_intent(&paths, Some(&entry), state.generation, &cmd)?;
                     entry.task()?.apply(Operation::Disable).context(
                         "restart permission withdrawn but task disable unconfirmed; use service stop to confirm shutdown",
                     )?;
@@ -1033,7 +1150,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     });
                     return Ok(exit);
                 }
-                ServiceCmd::Install { .. } | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
+                ServiceCmd::Install { .. }
+                | ServiceCmd::Preview
+                | ServiceCmd::Settle
+                | ServiceCmd::RepairManifest { .. }
+                | ServiceCmd::Remove { .. } => {
                     unreachable!()
                 }
             }
@@ -1115,6 +1236,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_limits_agent_recovery_across_fresh_observations() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-agent-reset")?);
+        let home = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&home.join("install"))?;
+        let layout = crate::install::layout_for_root(&root);
+        let source = home.join("inert");
+        std::fs::write(&source, b"never executed")?;
+        crate::install::install_binary(&layout, "v1", &source, "test", true, None)?;
+        let paths = DaemonPaths::for_key(
+            crate::daemon::SingletonKey::from_parts(
+                platform::current_user_identity()?,
+                &home,
+                crate::daemon_ipc::PROTOCOL_MAJOR,
+            ),
+            home.join("run"),
+        );
+        register(
+            &paths,
+            new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?,
+            None,
+            |_| Ok(State::Disabled),
+        )?;
+        let entry = Entry::load(&root)?;
+        let exhaust = || -> Result<u64> {
+            let mut state = read(&paths)?;
+            state.running = true;
+            state.enabled = true;
+            state.starts = crate::daemon::CRASHLOOP_MAX;
+            state.latch_if_spent();
+            save(&paths, &state)?;
+            Ok(state.generation)
+        };
+        let recover = |generation| {
+            change_intent(
+                &paths,
+                Some(&entry),
+                generation,
+                &ServiceCmd::Start {
+                    expect_generation: Some(generation),
+                },
+            )
+        };
+        let first = exhaust()?;
+        let second = recover(first)?;
+        assert!(recover(first).is_err(), "concurrent stale observation");
+        let current = exhaust()?;
+        assert_eq!(current, second);
+        assert!(
+            recover(current).is_err(),
+            "another agent cannot renew the loop"
+        );
+        let spent = read(&paths)?;
+        assert!(spent.exhausted && spent.agent_reset_used && spent.generation == current);
+        assert_eq!(spent.starts, crate::daemon::CRASHLOOP_MAX);
+        assert_eq!(
+            native_failure(&Ok(State::Disabled), spent.enabled),
+            Some("task_disabled")
+        );
+        change_intent(
+            &paths,
+            Some(&entry),
+            current,
+            &ServiceCmd::Start {
+                expect_generation: None,
+            },
+        )?;
+        assert!(!read(&paths)?.agent_reset_used);
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn service_registration_survives_denial_withdrawal_and_interrupted_removal() -> Result<()>
     {
         use crate::daemon::SingletonKey;
@@ -1165,10 +1358,21 @@ mod tests {
         let original = read(&paths)?.generation;
         assert!(demand(&paths, &read(&paths)?, |_| panic!("disabled task")).is_err());
         super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
-        assert!(change_intent(&paths, Some(&entry), original, true).is_err());
-        let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
+        assert!(change_intent(&paths, Some(&entry), original, &ServiceCmd::Enable).is_err());
+        let enabled = change_intent(
+            &paths,
+            Some(&entry),
+            read(&paths)?.generation,
+            &ServiceCmd::Enable,
+        )?;
         let mut state = read(&paths)?;
         let mut requests = 0;
+        let offline = lock(&paths, "owner.lock")?;
+        assert!(!demand(&paths, &state, |_| panic!(
+            "must not request a competing owner"
+        ))?);
+        assert_eq!(read(&paths)?.starts, state.starts);
+        drop(offline);
         demand(&paths, &state, |task| {
             assert_eq!(task.name, entry.task()?.name);
             assert_eq!(task.arguments, format!("daemon activate {}", entry.id));
@@ -1176,6 +1380,16 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(requests, 1);
+        let elect = || super::super::elect(&paths, enabled, Some(&entry.id));
+        assert!(demand(&paths, &state, |_| {
+            let _maintenance = lock(&paths, "owner.lock")?;
+            assert!(
+                matches!(elect(), Err(crate::daemon::DaemonError::Io {source, ..})
+                if source.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            Ok(())
+        })?);
+        assert_eq!(read(&paths)?.starts, state.starts);
         let error = demand(&paths, &state, |_| {
             Err(super::super::refusal("activation_unconfirmed", "Run failed").into())
         })
@@ -1193,6 +1407,33 @@ mod tests {
         state.exhausted = false;
         state.running = false;
         assert!(demand(&paths, &state, |_| panic!("withdrawn task")).is_err());
+        assert!(demand(&paths, &read(&paths)?, |_| {
+            super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
+            assert!(matches!(
+                elect(),
+                Err(crate::daemon::DaemonError::Managed {
+                    reason: "desired_stopped",
+                    ..
+                })
+            ));
+            Ok(())
+        })?);
+        let stopped = read(&paths)?;
+        assert!(!stopped.running && stopped.child.is_none() && stopped.permit.is_none());
+        assert_eq!(stopped.starts, state.starts);
+        let enabled = change_intent(
+            &paths,
+            Some(&entry),
+            stopped.generation,
+            &ServiceCmd::Enable,
+        )?;
+        assert!(matches!(
+            elect(),
+            Err(crate::daemon::DaemonError::Managed {
+                reason: "superseded",
+                ..
+            })
+        ));
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
         std::fs::remove_file(root.join(INDEX))?;
         assert!(demand(&paths, &read(&paths)?, |_| panic!("missing index")).is_err());
@@ -1201,12 +1442,17 @@ mod tests {
         assert!(!withdrawn.running && withdrawn.enabled && withdrawn.permit.is_none());
         assert!(!root.join(INDEX).exists());
         entry.save()?;
-        let enabled = change_intent(&paths, Some(&entry), withdrawn.generation, true)?;
+        let enabled = change_intent(
+            &paths,
+            Some(&entry),
+            withdrawn.generation,
+            &ServiceCmd::Enable,
+        )?;
         let image = &entry.entry.target_exe;
         let original_image = image.with_extension("retained");
         std::fs::rename(image, &original_image)?;
         assert!(load()?.verify_image().is_err());
-        change_intent(&paths, Some(&load()?), enabled, false)?;
+        change_intent(&paths, Some(&load()?), enabled, &ServiceCmd::Disable)?;
         assert!(!read(&paths)?.enabled);
         std::fs::copy(&original_image, image)?;
         assert!(load()?.verify_image().is_err());

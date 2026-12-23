@@ -45,7 +45,11 @@ second daemon. Respect `desired_stopped`. Clients may retry within their
 existing deadlines on `managed_restarting`, `activation_unconfirmed`
 or `switch_pending`. For `activation_host_ineligible`, use a non-elevated
 interactive account. For `activation_profile_unavailable`, check profiles
-for shell-only credentials. Neither authorizes a private launch.
+for shell-only credentials. A scheduler or RPC outage can produce
+`activation_unconfirmed` before Run. `task_inspection_failed` means
+inspection failed, not that the enrollment record is corrupt. `task_disabled`
+can mean the task was disabled outside Telex. Leave it disabled and ask
+the operator to reconcile it. None authorizes a private launch.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
@@ -58,7 +62,10 @@ Windows, not the requesting agent, owns the supervisor. To restore service:
 2. For `activation_due`, run `telex service start --expect-generation N`
    with `N` from `managed.generation` in that observation. It can adopt
    a surviving daemon. For `restart_exhausted`, inspect `managed.last_failure`
-   and fix the cause first, then request one guarded start. Never loop on
+   and fix the cause first, then request one guarded start only if
+   `managed.agent_reset_used` is false. All sessions share that one reset.
+   Another exhaustion before a stable run requires operator intervention
+   (`agent_recovery_exhausted`). Never loop on
    start or drop the guard: unguarded `service start` can undo a deliberate stop.
    Neither signing in nor polling replenishes the three attempts.
 3. Verify `authenticated: true` and `managed.supervisor_pid` in service
@@ -108,22 +115,20 @@ available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
-Before replacing a validation build that registered automatic triggers,
+Before replacing a validation build with an earlier enrollment contract
+or one that registered automatic triggers,
 use its original trusted CLI and scope to run `service disable` and then
 `service remove --restore-portable`. Confirm removal before replacing it.
 The demand-only preview refuses older task definitions and records. If the
 old CLI or ownership evidence is missing, do not force-delete a named task.
 
 After reboot, restore and verify supervision before a normal upgrade or
-rollback. Without an admitted daemon and a live supervisor, the handoff
-will refuse to drain. The explicit offline paths below are narrower.
-They do not cover a damaged selection discovered after a switch settled,
-or ordinary rollback while deliberately stopped. Keep the scope offline.
-Do not start a known-bad build merely to roll it back. If ownership and
-quiescence can be verified, an operator can disable the service, remove it
-with `--restore-portable`, repair the portable installation and explicitly
-enroll again. Never delete a journal, manufacture a receipt or overwrite
-an unreceipted version left by interrupted staging.
+live rollback. Without an admitted daemon and a live supervisor, the handoff
+will refuse to drain. Do not start a known-bad build merely to roll it back.
+Keep an owner-private, byte-for-byte backup of each verified installed
+`versions\TAG\manifest.json` before switching. Never delete a journal,
+manufacture a receipt or overwrite an unreceipted version left by interrupted
+staging.
 
 Only the official release source is supported. Managed upgrades require an
 authenticated system GitHub CLI in `%ProgramFiles%\GitHub CLI`, access to
@@ -142,18 +147,47 @@ Only the original entry bundle or an authenticated managed release with a
 matching private receipt qualifies. A previous portable tag alone is not proof.
 GC remains disabled while enrolled; reserve disk space for retained versions.
 
-For an exhausted target, use the pinned enrollment CLI directly and name a
-known compatible version with `rollback --version TAG`. Do not use the `bin`
-launcher to reach a broken selection. The service must still be enabled
-and desired running. If necessary, withdraw only the Watcher with `service
-watcher-stop`. Recovery requires a vacant owner lock, proven child exits
+For an exhausted, stopped, disabled or otherwise ownerless scope, use the
+pinned enrollment CLI directly and name a known compatible version with
+`rollback --version TAG`. Do not use the `bin` launcher to reach a broken
+selection. If necessary, withdraw only the Watcher with `service watcher-stop`.
+Recovery requires a vacant owner lock, proven child exits
 and an exclusive endpoint. A foreign listener, missing receipt or unverified
 bundle is a refusal, not permission to terminate or re-enable anything.
-An offline rollback reports `authenticated: false` and `activation_required:
-true`. It changes the selection, not the exhausted budget. Inspect the cause
-before a guarded start using the current generation. There is no automatic downgrade.
+An offline rollback reports `authenticated: false`. It preserves the
+registration, desired states and restart budget. `activation_required: true`
+applies only when still desired running. There is no automatic downgrade.
 
-If `telex --json service status` reports `repair_required`, the pending
+If a handoff was interrupted and the service is now stopped or disabled,
+run `telex --json service settle` from the trusted entry once both roles
+have exited. It follows the existing selector, verifies the corresponding
+bundle and Watcher pins and reports `managed.last_switch.committed`. It
+does not start anything. Inspect the result before rollback or removal.
+After settlement, removal still requires `service disable` and
+`service remove --restore-portable`.
+
+If the **already settled** selection later loses its manifest, stop the
+service and use the pinned entry's `service repair-manifest --from PATH`
+with the exact private backup for that version. This restores only the
+manifest after checking the recorded digest, independent approval, selected
+image and bundle. It cannot replace damaged programs or change the selector.
+`selection_unverified` means the selection could not be verified, not
+that a foreign daemon answered. `watcher_unverified` means Watcher record
+or executable verification failed. `peer_mismatch` concerns the peer.
+
+Without that backup, or if the selected Watcher executable is damaged,
+keep the service stopped. From the intact **original pinned entry**, use
+`rollback --version TAG` to name an independently approved, compatible
+bundle. The command verifies that both roles have exited, requires exclusive
+access to the original Watcher registry and verifies its file identity.
+It derives replacement pins without invoking the damaged programs. If
+`managed.pending_switch.offline_rescue` is true after an interruption,
+retry only the recorded `managed.pending_switch.target` from the same entry.
+Missing approval, a damaged entry or ambiguous ownership requires manual
+repair. Never run the damaged version to qualify for rollback.
+
+If `telex --json service status` reports `repair_required` **without**
+`offline_rescue`, the pending
 switch could not verify the selected bundle. Use the original pinned
 enrollment CLI with the original scope, not the damaged target. Check
 `managed.enrolled_version` for the exact approved predecessor, then run

@@ -17,7 +17,8 @@ pub(crate) mod watcher;
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 // Bump for incompatible enrollment, launcher, Watcher grant or drain changes.
-pub(crate) const CONTRACT_VERSION: u32 = 1;
+pub(crate) const CONTRACT_VERSION: u32 = 2;
+pub(crate) const JOURNAL: &str = "offline-rescue-v2";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -78,18 +79,21 @@ enum Failure {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Enrollment {
-    version: u8,
+    version: u32,
+    journal: String,
     host: String,
     scope: String,
     run_dir: PathBuf,
     config: PathBuf,
     selection: SelectionToken,
+    selected_digest: String,
     generation: u64,
     running: bool,
     // Charge before launching, including launches that never publish. A
     // replacement supervisor must not reset the failure budget.
     starts: usize,
     exhausted: bool,
+    agent_reset_used: bool,
     last_failure: Option<Failure>,
     permit: Option<Permit>,
     child: Option<Child>,
@@ -201,7 +205,8 @@ fn read_record(paths: &DaemonPaths) -> Result<Enrollment> {
     let dir = fs::open_owner_private_dir(&directory(paths))?;
     let bytes = fs::read_owner_only_file(&dir.join(RECORD), 64 * 1024)?;
     let state: Enrollment = serde_json::from_slice(&bytes)?;
-    if state.version != 1
+    if state.version != CONTRACT_VERSION
+        || state.journal != JOURNAL
         || state.generation == 0
         || state.host != fs::host_id()?
         || state.scope != paths.singleton.material()
@@ -285,8 +290,8 @@ pub(super) fn awaiting_owner(
         && matches!(last_error, Some(DaemonError::NotRunning(_)))
         && service::live_supervisor(&state).is_none()
         && Instant::now() >= *next_demand
+        && service::demand(&paths, &state, service::run_task)?
     {
-        service::demand(&paths, &state, service::run_task)?;
         *next_demand = Instant::now() + Duration::from_secs(1);
     }
     Ok(true)
@@ -380,12 +385,16 @@ pub(crate) fn report_conflict(
 
 fn describe(state: &Enrollment) -> serde_json::Value {
     let supervisor = service::live_supervisor(state).map(|(pid, _)| pid);
-    let action = if state.pending.as_ref().is_some_and(|p| p.repair_required) {
+    let action = if state.pending.as_ref().is_some_and(|p| p.offline_rescue) {
+        Some("retry explicit rollback to pending_switch.target from the pinned entry while stopped")
+    } else if state.pending.as_ref().is_some_and(|p| p.repair_required) {
         Some("use the pinned entry to roll back explicitly to enrolled_version; do not delete the journal")
     } else if !state.running {
         None
     } else if state.pending.is_some() && supervisor.is_none() {
         Some("inspect the handoff; if interrupted, use service start --expect-generation N with this generation")
+    } else if state.exhausted && state.agent_reset_used {
+        Some("agent recovery exhausted; stop retrying and request operator intervention")
     } else {
         state.exhausted.then_some("inspect the failure, then run service start --expect-generation N with this generation once")
     };
@@ -394,6 +403,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
+        "agent_reset_used": state.agent_reset_used,
         "last_failure": state.last_failure,
         "action": action,
         "charged_starts": state.starts,
@@ -406,7 +416,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
     })
 }
 
-pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
+pub(crate) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
     if requires_owner(paths, executable)? {
         let state = read(paths)?;
         let child = state
@@ -467,7 +477,10 @@ fn revoke_launch(paths: &DaemonPaths, state: &mut Enrollment) -> Result<()> {
 
 /// Only service lifecycle commands call this. None means withdrawal is
 /// durable and endpoint exclusion proves there is no child left to drain.
-pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<u64>> {
+pub(crate) fn withdraw(
+    paths: &DaemonPaths,
+    deadline: Instant,
+) -> Result<Option<(u64, SelectionToken)>> {
     // Publication holds this lock through the capability write. Use the
     // caller's remaining drain budget, not the short peer-connect timeout.
     let _lock = transition_until(paths, deadline)?;
@@ -478,7 +491,7 @@ pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<
         .as_ref()
         .is_some_and(|c| !session_watch::process_exited_with_start_time(c.pid, c.started))
     {
-        return Ok(Some(state.generation));
+        return Ok(Some((state.generation, state.selection)));
     }
     // Missing metadata does not establish absence. Require the same OS
     // exclusion a new daemon would need, without sending a drain to a stranger.
@@ -715,13 +728,33 @@ fn monitor_child(
         if watch.wait_until(Instant::now()).map_err(refuse)? {
             return Ok(());
         }
-        if state.starts != 0 {
+        if state.starts != 0 || state.agent_reset_used {
             state.starts = 0;
+            state.agent_reset_used = false;
             state.last_failure = None;
             save(paths, &state)?;
         }
         credited = true;
     }
+}
+
+fn elect(
+    paths: &DaemonPaths,
+    generation: u64,
+    registration: Option<&str>,
+) -> Result<(OwnerPrivateAdvisoryLock, bool)> {
+    let owner = lock(paths, "owner.lock")?;
+    let state = read(paths)?;
+    if state.registration.as_deref() != registration
+        || (registration.is_none() && !cfg!(all(debug_assertions, feature = "sqlite")))
+    {
+        return Err(refuse("activation must come through the registered entry"));
+    }
+    // A pending handoff is settled by the elected owner, not by demand.
+    if !state.running || state.generation != generation || state.exhausted {
+        active(&state, generation)?;
+    }
+    Ok((owner, state.watcher.is_some()))
 }
 
 pub(crate) async fn supervise(
@@ -730,13 +763,7 @@ pub(crate) async fn supervise(
     registration: Option<&str>,
 ) -> Result<()> {
     let paths = DaemonPaths::current()?;
-    let initial = read(&paths)?;
-    if initial.registration.as_deref() != registration
-        || (registration.is_none() && !cfg!(all(debug_assertions, feature = "sqlite")))
-    {
-        return Err(refuse("activation must come through the registered entry"));
-    }
-    let _owner = lock(&paths, "owner.lock")?;
+    let (_owner, enrolled_watcher) = elect(&paths, generation, registration)?;
     loop {
         if let Some(id) = registration {
             service::verify_activation(&paths, id).map_err(refuse)?;
@@ -770,7 +797,7 @@ pub(crate) async fn supervise(
         let monitor = tokio::task::spawn_blocking(move || {
             monitor_child(&scope, generation, watch, stable_at)
         });
-        if initial.watcher.is_some() {
+        if enrolled_watcher {
             tokio::select! {
                 result = monitor => result.map_err(refuse)??,
                 never = watcher::maintain(&paths, generation, registration) => match never {},
@@ -803,12 +830,20 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         daemon_bootstrap::resolve_installed_current(root).map_err(DaemonError::Bootstrap)?;
     let dir = create_directory(&paths)?;
     let state = Enrollment {
-        version: 1,
+        version: CONTRACT_VERSION,
+        journal: JOURNAL.to_owned(),
         host: fs::host_id()?,
         scope: paths.singleton.material(),
         run_dir: paths.run_dir,
         config: crate::profiles::config_path().map_err(refuse)?,
         anchor: selection.target_exe.clone(),
+        selected_digest: crate::bundle::file_sha256(
+            &root
+                .join("versions")
+                .join(&selection.tag)
+                .join("manifest.json"),
+        )
+        .map_err(refuse)?,
         selection,
         pending: None,
         last_switch: None,
@@ -816,6 +851,7 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         running: true,
         starts: 0,
         exhausted: false,
+        agent_reset_used: false,
         last_failure: None,
         permit: None,
         child: None,
@@ -826,4 +862,44 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
     };
     fs::write_owner_only_file_exact(&dir.join(RECORD), &serde_json::to_vec(&state)?)?;
     Ok(())
+}
+
+#[test]
+fn managed_v2_journal_round_trips_and_rejects_earlier_preview_shapes() {
+    use serde_json::json;
+    let pin = |tag: &str| {
+        json!({
+            "trusted_root":"C:\\fixture","root_identity":{"kind":"windows-volume-file-id","high":1,"low":2},
+            "tag":tag,"package_version":"0.3.2","build_id":tag,"schema_min":2,"schema_max":3,
+            "protocol_major":1,"protocol_minor":6,"required_capabilities":[],
+            "application_bootstrap_admission_version":1,
+            "target_exe":format!("C:\\fixture\\versions\\{tag}\\telex.exe"),
+            "file_identity":{"kind":"windows-volume-file-id","high":1,"low":3}
+        })
+    };
+    let mut fixture = json!({
+        "version":2,"journal":"offline-rescue-v2","host":"test","scope":"fixture",
+        "run_dir":"C:\\run","config":"C:\\config.toml","selection":pin("old"),
+        "selected_digest":"before","generation":7,"running":false,"starts":3,"exhausted":true,
+        "agent_reset_used":true,"last_failure":"observed_exit","permit":null,"child":null,
+        "supervisor":null,"registration":"fixture","enabled":false,
+        "watcher":{"path":"C:\\record","registry":"C:\\registry","fingerprint":"old",
+            "desired":false,"starts":1,"child":null,"permit":null,"ready":false},
+        "anchor":"C:\\fixture\\versions\\old\\telex.exe",
+        "pending":{"id":"op","generation":7,"target":pin("new"),"before_digest":"before",
+            "after_digest":"after","watcher_after":"new","repair_required":true,"offline_rescue":true},
+        "last_switch":{"id":"prior","selected":"old","committed":true}
+    });
+    let record: Enrollment = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(record.version, CONTRACT_VERSION);
+    assert_eq!(record.journal, JOURNAL);
+    assert_eq!(serde_json::to_value(record).unwrap(), fixture);
+    fixture["pending"]
+        .as_object_mut()
+        .unwrap()
+        .remove("offline_rescue");
+    assert!(serde_json::from_value::<Enrollment>(fixture.clone()).is_err());
+    fixture["pending"] = serde_json::Value::Null;
+    fixture.as_object_mut().unwrap().remove("journal");
+    assert!(serde_json::from_value::<Enrollment>(fixture).is_err());
 }

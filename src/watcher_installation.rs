@@ -108,6 +108,41 @@ pub struct Installation {
     pub fingerprint: String,
 }
 
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn registry_file_identity(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "registry is not a regular file",
+        ));
+    }
+    // SAFETY: the live file handle and output buffer match FileIdInfo.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as isize,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let id: String = info
+        .FileId
+        .Identifier
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("windows:{}:{id}", info.VolumeSerialNumber))
+}
+
 fn trusted_file(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "absolute installation path required");
     bootstrap::validate_exact_executable_authority(path)
@@ -233,9 +268,15 @@ impl Installation {
     /// Still verify the exact program and tool. Selector drift and a missing
     /// registry are observations, not reasons to suppress read-only evidence.
     pub fn for_inspection(path: Option<&Path>) -> Result<Self> {
-        let home = config::telex_home()?;
         let path = Self::path(path)?;
-        let (record, fingerprint) = Self::record_at(&path)?;
+        let (record, fingerprint) = Self::record_and_tool(&path)?;
+        verify_program(&record.watcher_executable, &record.watcher_sha256)?;
+        Self::validate_record(path, record, fingerprint)
+    }
+
+    pub(crate) fn record_and_tool(path: &Path) -> Result<(Record, String)> {
+        let home = config::telex_home()?;
+        let (record, fingerprint) = Self::record_at(path)?;
         ensure!(
             home.is_absolute() && bootstrap::same_path(&home, &record.config_root),
             "wrong config root"
@@ -251,7 +292,10 @@ impl Installation {
             platform_fs::sha256_hex(&script) == record.verification_tool_sha256,
             "installation tool changed"
         );
-        verify_program(&record.watcher_executable, &record.watcher_sha256)?;
+        Ok((record, fingerprint))
+    }
+
+    fn validate_record(path: PathBuf, record: Record, fingerprint: String) -> Result<Self> {
         #[cfg(unix)]
         {
             let guard = record

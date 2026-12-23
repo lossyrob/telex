@@ -1,5 +1,16 @@
 # Troubleshooting
 
+## Windows cannot load a required DLL
+
+Exit `0xC0000135` (`-1073741515`) means the Windows loader could not find
+a dependency. It does not identify which one. If Windows names
+`VCRUNTIME140.dll`, install or repair the [Microsoft Visual C++ v14
+Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+for the **binary's** architecture through your normal administrator or
+image provisioning process. Do not download individual DLLs from a mirror.
+Verify `telex --json version` before retrying startup. A loader failure is
+not a reason to clear service records or repeatedly reset the crash budget.
+
 ## `no session id available`
 
 `send`, `reply`, `ack`, and the disposition verbs need a stable session id. Pass
@@ -12,6 +23,27 @@ an identity.
 `wait` does not spawn a missing daemon. Run `telex attach --address <addr> ...`
 (the spawning and recovery verb), then re-arm the wait. See
 [Exit codes](../reference/exit-codes.md).
+
+## Daemon recovered but the original wait exited
+
+Exit `1` with `already owned at epoch` identifies a lease refusal, not
+every exit `1`. A replacement daemon can be ready while the previous
+owner's lease is still fresh. Check `telex --json daemon status` and
+`telex --backend <backend> --json --address <addr> status` on each original
+address (omit `--backend` for implicit SQLite and retain the original
+database). Match `lease.owner_instance_id` and `lease.lease_epoch` against
+the known predecessor. If `daemon_status_available` is true,
+`daemon_member_present` is false and `durable_lease_live` is true, attendance
+is suspended. Bound read-only status retries by your recovery deadline.
+Stop and report a foreign or uncertain owner, changed epoch or timeout.
+Do not change session IDs, force takeover or assume a fixed sleep proves expiry.
+
+Once the backend confirms expiry or a verified handoff, reattach only
+the intended addresses. Leave stopped, transferred and detached bindings
+alone. For pull, inspect the inbox, re-arm the wait and ACK the matching
+message on its original backend. For push, verify the loaded bridge and
+the individual binding instead. On an enrolled Windows installation use
+[guarded recovery](operating.md#the-daemon-lifecycle) before reattaching.
 
 ## `one live waiter is already armed`
 

@@ -29,8 +29,13 @@ deadline: exit `2`, not `7`. The backend budget is separate from
 `--reconnect-grace-ms`, which handles a lost daemon IPC connection.
 
 `wait` does not spawn a missing daemon; that is what `attach` is for. If a
-replacement daemon already exists, a `wait` can reconnect and re-register during
-its bounded reconnect grace.
+replacement daemon already exists, a `wait` can reconnect within grace, but
+re-registration requires a valid handoff or lease admission. After abrupt
+loss, exit `1` with `already owned at epoch` means attendance may be
+suspended despite a ready daemon. It is not a delivery or an ACK. Follow
+[the lease checks](../guides/troubleshooting.md#daemon-recovered-but-the-original-wait-exited)
+on the original backend before explicitly re-arming. Do not infer a lease
+conflict from exit `1` alone.
 
 For the authoritative flags of any command, run its `--help` (see the
 [CLI reference](cli.md)). The hidden `telex copilot` and `telex daemon` families
