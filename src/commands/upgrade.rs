@@ -680,7 +680,7 @@ async fn managed_switch(
                 "Restored the approved selector {tag}; no roles started. Inspect service status."
             );
         } else {
-            println!("Selected {tag} offline; restart remains exhausted. Inspect the cause before service start.")
+            println!("Selected {tag} offline; service intent and restart budget unchanged. Inspect service status.")
         }
     });
     Ok(0)

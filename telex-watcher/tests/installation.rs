@@ -569,6 +569,96 @@ async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repai
 
 #[cfg(all(windows, debug_assertions))]
 #[tokio::test]
+async fn enrolled_offline_settlement_preserves_withdrawal_and_allows_removal() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    for committed in [false, true] {
+        let (fixture, bundle) = ManagedFixture::bundled(false);
+        let f = &fixture.0;
+        let iso = &f.isolation;
+        let _env = iso.apply_env();
+        let (host, _) = start_enrolled(f, &bundle).await;
+        fixture.stop();
+        let controller = paused_controller(f, committed);
+        drop(host);
+        drop(controller);
+        let pinned = iso.layout().versions_dir.join("before").join("telex.exe");
+        let service = |args: &[&str]| {
+            let mut command = f.process(&pinned);
+            command.args(["--json", "service"]).args(args);
+            run_with_timeout(command, Duration::from_secs(35))
+        };
+        if committed {
+            service(&["stop"]).assert_success("stop after commit");
+        } else {
+            telex::daemon::test_support::set_fixture_intent(1, false).unwrap();
+        }
+        let paths = telex::daemon::DaemonPaths::current().unwrap();
+        let unrelated = telex::daemon::test_support::bind_listener(&paths).unwrap();
+        assert_eq!(service(&["settle"]).code, Some(1));
+        drop(unrelated);
+        let settled = service(&["settle"]);
+        settled.assert_success("settle without reversing stop");
+        let output: Value = serde_json::from_str(&settled.stdout).unwrap();
+        let scope = &output["managed"];
+        assert_eq!(scope["last_switch"]["committed"], committed);
+        assert_eq!(scope["enabled"], committed);
+        assert_eq!(scope["desired"], "stopped");
+        assert_eq!(scope["watcher"]["desired"], false);
+        assert_eq!(scope["generation"], 2);
+        assert!(scope["supervisor_pid"].is_null());
+        assert!(scope["pending_switch"].is_null());
+        if committed {
+            // A later damaged manifest is not an interrupted switch.
+            let manifest = iso
+                .layout()
+                .versions_dir
+                .join("after")
+                .join("manifest.json");
+            let bytes = std::fs::read(&manifest).unwrap();
+            let backup = iso.root.join("saved-manifest");
+            let repair = || service(&["repair-manifest", "--from", backup.to_str().unwrap()]);
+            std::fs::write(&manifest, b"broken").unwrap();
+            telex::platform_fs::write_owner_only_file_exact(&backup, b"untrusted").unwrap();
+            assert_eq!(repair().code, Some(1));
+            assert_eq!(std::fs::read(&manifest).unwrap(), b"broken");
+            std::fs::write(&backup, &bytes).unwrap();
+            repair().assert_success("restore only the approved manifest without starting it");
+            assert_eq!(std::fs::read(&manifest).unwrap(), bytes);
+        }
+        let switch = |tag: &'static str| {
+            telex::daemon::test_support::switch_managed_fixture(&iso.install_root, tag)
+        };
+        if !committed {
+            assert_eq!(switch("after").await.unwrap()["desired_running"], false);
+        }
+        let result = switch("before").await.unwrap();
+        assert_eq!(result["authenticated"], false);
+        assert_eq!(result["reason"], "desired_stopped");
+        assert_eq!(result["watcher"]["desired"], false);
+        let (report, _) = telex::daemon::test_support::fixture_service_status()
+            .await
+            .unwrap();
+        for field in [
+            "generation",
+            "desired",
+            "enabled",
+            "charged_starts",
+            "restart_exhausted",
+        ] {
+            assert_eq!(report["managed"][field], scope[field]);
+        }
+        drop(telex::daemon::test_support::bind_listener(&paths).unwrap());
+        if committed {
+            telex::daemon::test_support::set_fixture_intent(2, false).unwrap();
+        }
+        telex::daemon::test_support::remove_disabled_fixture().unwrap();
+        assert!(f.registry.is_file() && f.record_path().is_file());
+        assert!(!iso.trusted_root().join("managed-entry.json").exists());
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[tokio::test]
 async fn enrolled_daemon_crashes_do_not_spend_a_live_watchers_budget() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);

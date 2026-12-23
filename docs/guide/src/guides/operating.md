@@ -123,15 +123,12 @@ The demand-only preview refuses older task definitions and records. If the
 old CLI or ownership evidence is missing, do not force-delete a named task.
 
 After reboot, restore and verify supervision before a normal upgrade or
-rollback. Without an admitted daemon and a live supervisor, the handoff
-will refuse to drain. The explicit offline paths below are narrower.
-They do not cover a damaged selection discovered after a switch settled,
-or ordinary rollback while deliberately stopped. Keep the scope offline.
-Do not start a known-bad build merely to roll it back. If ownership and
-quiescence can be verified, an operator can disable the service, remove it
-with `--restore-portable`, repair the portable installation and explicitly
-enroll again. Never delete a journal, manufacture a receipt or overwrite
-an unreceipted version left by interrupted staging.
+live rollback. Without an admitted daemon and a live supervisor, the handoff
+will refuse to drain. Do not start a known-bad build merely to roll it back.
+Keep an owner-private, byte-for-byte backup of each verified installed
+`versions\TAG\manifest.json` before switching. Never delete a journal,
+manufacture a receipt or overwrite an unreceipted version left by interrupted
+staging.
 
 Only the official release source is supported. Managed upgrades require an
 authenticated system GitHub CLI in `%ProgramFiles%\GitHub CLI`, access to
@@ -150,16 +147,32 @@ Only the original entry bundle or an authenticated managed release with a
 matching private receipt qualifies. A previous portable tag alone is not proof.
 GC remains disabled while enrolled; reserve disk space for retained versions.
 
-For an exhausted target, use the pinned enrollment CLI directly and name a
-known compatible version with `rollback --version TAG`. Do not use the `bin`
-launcher to reach a broken selection. The service must still be enabled
-and desired running. If necessary, withdraw only the Watcher with `service
-watcher-stop`. Recovery requires a vacant owner lock, proven child exits
+For an exhausted, stopped, disabled or otherwise ownerless scope, use the
+pinned enrollment CLI directly and name a known compatible version with
+`rollback --version TAG`. Do not use the `bin` launcher to reach a broken
+selection. If necessary, withdraw only the Watcher with `service watcher-stop`.
+Recovery requires a vacant owner lock, proven child exits
 and an exclusive endpoint. A foreign listener, missing receipt or unverified
 bundle is a refusal, not permission to terminate or re-enable anything.
-An offline rollback reports `authenticated: false` and `activation_required:
-true`. It changes the selection, not the exhausted budget. Inspect the cause
-before a guarded start using the current generation. There is no automatic downgrade.
+An offline rollback reports `authenticated: false`. It preserves the
+registration, desired states and restart budget. `activation_required: true`
+applies only when still desired running. There is no automatic downgrade.
+
+If a handoff was interrupted and the service is now stopped or disabled,
+run `telex --json service settle` from the trusted entry once both roles
+have exited. It follows the existing selector, verifies the corresponding
+bundle and Watcher pins and reports `managed.last_switch.committed`. It
+does not start anything. Inspect the result before rollback or removal.
+After settlement, removal still requires `service disable` and
+`service remove --restore-portable`.
+
+If the **already settled** selection later loses its manifest, stop the
+service and use the pinned entry's `service repair-manifest --from PATH`
+with the exact private backup for that version. This restores only the
+manifest after checking the recorded digest, independent approval, selected
+image and bundle. It cannot replace damaged programs or change the selector.
+If the backup, approval or original binaries are unavailable, keep the
+scope offline for manual repair.
 
 If `telex --json service status` reports `repair_required`, the pending
 switch could not verify the selected bundle. Use the original pinned

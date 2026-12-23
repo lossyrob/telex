@@ -474,6 +474,13 @@ pub enum ServiceCmd {
     Stop,
     /// Stop and disable the verified demand-only task.
     Disable,
+    /// Settle an interrupted handoff with both roles offline, without starting either.
+    Settle,
+    /// Restore an exact approved manifest backup while the settled service is stopped.
+    RepairManifest {
+        #[arg(long)]
+        from: PathBuf,
+    },
     /// Remove the disabled registration and return this scope to portable use.
     Remove {
         #[arg(long, required = true)]

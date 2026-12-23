@@ -300,9 +300,10 @@ or the next explicit `service start` reconciles either the original selection
 or the approved target, including the original Watcher registry and pins.
 It does not switch a second time. `last_switch.committed` reports that
 decision, not readiness. An explicit stop supersedes activation on either
-side. When the runtime is exhausted, an explicit compatible rollback may
-take the vacant election and endpoint, settle pins offline and preserve
-exhaustion. It never starts a process as a substitute for the demand-only task.
+side. `service settle` can finish a pending handoff offline even after
+withdrawal. An explicitly named compatible rollback can also take a vacant
+election and endpoint when both roles are proven offline. Neither command
+changes desired state, task enablement or crash accounting, or starts a role.
 
 A confirmed maintenance drain retires only the current launch charge for
 each exact owner, never previous failures. The Watcher has its own budget.
@@ -317,6 +318,13 @@ entry must verify the original approval, manifest digest, Watcher record,
 native registration and quiescence. The repair runs no target code and
 does not change desired state, enable the task or start either role.
 If the original evidence is missing, preserve the journal for manual repair.
+
+After settlement, keep the selected manifest digest with its pin. If the
+manifest later becomes unreadable, `service repair-manifest --from PATH`
+requires a stopped scope, no pending switch, independent index or release
+receipt, an exact private backup and unchanged image and bundle evidence.
+It restores that one file atomically without executing the damaged selection.
+This is separate from reversing a damaged pending handoff.
 
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory

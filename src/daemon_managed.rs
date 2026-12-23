@@ -84,6 +84,7 @@ struct Enrollment {
     run_dir: PathBuf,
     config: PathBuf,
     selection: SelectionToken,
+    selected_digest: String,
     generation: u64,
     running: bool,
     // Charge before launching, including launches that never publish. A
@@ -814,6 +815,13 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         run_dir: paths.run_dir,
         config: crate::profiles::config_path().map_err(refuse)?,
         anchor: selection.target_exe.clone(),
+        selected_digest: crate::bundle::file_sha256(
+            &root
+                .join("versions")
+                .join(&selection.tag)
+                .join("manifest.json"),
+        )
+        .map_err(refuse)?,
         selection,
         pending: None,
         last_switch: None,

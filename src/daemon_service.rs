@@ -491,6 +491,7 @@ fn register(
         run_dir: paths.run_dir.clone(),
         config: entry.config.clone(),
         selection: entry.entry.clone(),
+        selected_digest: entry.manifest_digest.clone(),
         anchor: entry.entry.target_exe.clone(),
         pending: None,
         last_switch: None,
@@ -903,6 +904,29 @@ fn remove(
     Ok(())
 }
 
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn remove_disabled_fixture() -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    let mut state = read(&paths)?;
+    let root = state.selection.trusted_root.clone();
+    ensure!(
+        state.registration.is_none()
+            && !indexed(&root)?
+            && !state.enabled
+            && !state.running
+            && state.anchor == state.selection.target_exe,
+        "not a disabled fixture on its original selection"
+    );
+    // The foreground fixture has no scheduler index. Bind a synthetic one
+    // only for the production removal check, with a fake native delete.
+    let mut entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+    entry.phase = Phase::Registered;
+    state.registration = Some(entry.id.clone());
+    entry.save()?;
+    save(&paths, &state)?;
+    remove(&paths, entry, |_| Ok(State::Missing))
+}
+
 // An intact scope can revoke permission without the installation index.
 // A live child still requires independent capability, image and process proofs.
 fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u64>> {
@@ -924,6 +948,8 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         ServiceCmd::Install { .. }
             | ServiceCmd::Enable
             | ServiceCmd::Start { .. }
+            | ServiceCmd::Settle
+            | ServiceCmd::RepairManifest { .. }
             | ServiceCmd::WatcherStart
     ) {
         preview_only()?;
@@ -1001,6 +1027,22 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             return Ok(0);
         }
         ServiceCmd::Install { watcher_record } => install(&paths, &root, watcher_record).await?,
+        ServiceCmd::RepairManifest { from } => {
+            super::handoff::repair_manifest(&paths, &root, &from).await?;
+            emit(
+                ctx.fmt,
+                &json!({"manifest_restored":true, "authenticated":false}),
+                || println!("Verified manifest restored. Service remains stopped."),
+            );
+            return Ok(0);
+        }
+        ServiceCmd::Settle => {
+            let outcome = super::handoff::settle_offline(&paths, &root).await?;
+            emit(ctx.fmt, &outcome, || {
+                println!("Handoff settled offline. Service intent unchanged.")
+            });
+            return Ok(0);
+        }
         ServiceCmd::Remove { restore_portable } => {
             ensure!(restore_portable, "explicit --restore-portable required");
             let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
@@ -1074,7 +1116,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     });
                     return Ok(exit);
                 }
-                ServiceCmd::Install { .. } | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
+                ServiceCmd::Install { .. }
+                | ServiceCmd::Preview
+                | ServiceCmd::Settle
+                | ServiceCmd::RepairManifest { .. }
+                | ServiceCmd::Remove { .. } => {
                     unreachable!()
                 }
             }
