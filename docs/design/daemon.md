@@ -169,6 +169,9 @@ Attach-capable clients retry an existing peer within the readiness budget.
 Only `managed_restarting` and `switch_pending` invite bounded client retries.
 Neither is permission to repeat an upgrade. Application Client registration
 reports a `RejectedBeforeAcceptance` with the same code and retryability.
+An eligible registration can request the verified task, never a private
+launch. For a permanent refusal, inspect the service before requesting
+recovery. A pre-acceptance refusal does not resolve an earlier uncertain send.
 With no existing daemon, an initial pull wait ordinarily exits 3. During a
 handoff it may reconnect within its own grace. Permanent managed refusals
 such as `desired_stopped` and `restart_exhausted` return exit 1 with a reason

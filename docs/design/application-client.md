@@ -623,16 +623,6 @@ guidance for this binding. Other bindings MAY choose different names;
 they MUST preserve the semantic contract stated above and MUST NOT
 expose raw daemon IPC as a supported application API.
 
-On Windows, registration in an eligible enrolled scope may request a
-verified Task Scheduler start. The application cannot launch privately.
-After bounded existing-peer retries, `RejectedBeforeAcceptance` distinguishes
-transient `managed_restarting` and `switch_pending` from `managed_owner_required`, `desired_stopped`,
-`restart_exhausted`, `conflicting_enrollment`, `peer_mismatch`, `unverified_index`,
-`repair_required` and `superseded`. Do not retry permanent refusals as fresh work or
-launch privately. Inspect the service: an agent can explicitly request
-recovery of a verified enabled task. An unavailable index does not prove
-ownership. These pre-acceptance reasons do not resolve an uncertain send.
-
 On Windows, ExactExecutable spawn also carries the restricted launch
 witness through capability publication. A fresh exact policy refuses a
 prestarted peer whose mapped image identity does not match the newly
