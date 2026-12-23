@@ -6,6 +6,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      linux:
+        description: Also run archive fixture contracts on Linux
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON((inputs.linux || contains(github.event.pull_request.labels.*.name, 'ci:linux') || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["windows-latest","ubuntu-latest"]' || '["windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

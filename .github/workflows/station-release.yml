@@ -42,7 +42,7 @@ concurrency:
 jobs:
   policy:
     name: Select Station signing policy
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && 'windows-2025' || 'ubuntu-latest' }}
     outputs:
       version: ${{ steps.policy.outputs.version }}
       sign: ${{ steps.policy.outputs.sign }}
@@ -53,6 +53,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: telex-station
       - id: policy
+        shell: bash
         env:
           SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.signing || 'none' }}
           PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || false }}
@@ -61,8 +62,8 @@ jobs:
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' telex-station/Cargo.toml | head -n1)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected Station version '$version'"; exit 1; }
-          test "$(jq -r .version telex-station/package.json)" = "$version"
-          test "$(jq -r .version telex-station/tauri.conf.json)" = "$version"
+          test "$(node -p "require('./telex-station/package.json').version" | tr -d '\r')" = "$version"
+          test "$(node -p "require('./telex-station/tauri.conf.json').version" | tr -d '\r')" = "$version"
           if [[ "$SIGNING" == windows && "$GITHUB_REF" != refs/heads/main ]]; then
             echo "Station signing runs only on reviewed main"; exit 1
           fi
