@@ -139,8 +139,30 @@ intentional downtime. Only the operator should use an unguarded
 pending switch, run `telex service disable`, verify shutdown and run
 `telex service remove --restore-portable`. This leaves the registry and
 inboxes intact. Keep the original entry and its private launch definition.
-Do not delete either to work around a refusal. Managed macOS release
-staging remains closed at this step.
+Do not delete either to work around a refusal.
+
+**Managed macOS upgrades.** Use an authenticated, GitHub-signed macOS
+CLI at `$HOME/.local/bin/gh` or set `TELEX_MANAGED_GH` to its canonical
+absolute path. The file must belong to the user and have no group or
+world write access. Use protected parent directories. An ad hoc signed
+Homebrew build will be refused. Verification needs online access to
+GitHub attestations and Apple notarization. Shell tokens and proxy
+settings are stripped from the verifier.
+
+Before maintenance, check the authenticated daemon and supervisor. Keep
+an exact private backup of each installed `versions/TAG/manifest.json`.
+Use `telex upgrade --no-switch` to stage a new immutable compatible release
+or `telex upgrade` to request a handoff. A signed portable release such as
+v0.3.2 lacks the preview activation contract and cannot be a managed target.
+Never bypass this check with a local installer or overwrite a staged tag.
+
+Inspect `managed_handoff` and `telex --json service status` after interruption.
+If still enabled and desired running, use guarded recovery as above. When
+withdrawn, use the pinned entry's `service settle` after verified role exit.
+Use `telex rollback --version TAG` for a previously verified compatible target
+from the intact entry. An offline selection leaves intent and budget intact.
+Check daemon authentication, Watcher health and station attendance separately.
+Keep incomplete versions and journals for diagnosis.
 
 ### Managed upgrade and recovery (gated Windows preview)
 

@@ -466,8 +466,28 @@ cannot replace a switch between two independently authenticated releases.
 
 **macOS shared core (#344).** The Rust owner, launch permits, admission,
 operator withdrawal, crash accounting and switch journal also build on macOS.
-Native enrollment and startup require debug assertions. Managed release
-staging remains closed in this increment.
+Native enrollment and startup require debug assertions. A staged target
+must advertise the same journal, launchd adapter and enabled activation
+build before installation. An older signed archive can pass authenticity
+checks and still fail admission.
+
+**Darwin release trust.** The updater uses a separately installed GitHub
+CLI with GitHub's Developer ID. It checks workflow, repository, tag and
+runner policy, then requires the exact asset name and SHA-256 in one
+verified subject. An open file on Darwin cannot prevent path replacement.
+Read the manifest from the authenticated bytes, keep image witnesses
+through install, verify each member's Developer ID, identifier and online
+notarization, and authenticate both verifier and candidate while suspended.
+Recheck installed hashes before publishing the private receipt. A signing
+team change requires entry review. Keep managed staging private and
+independent of the portable updater's stale-directory sweep.
+
+To test authenticity alone on arm64, set `TELEX_TEST_SIGNED_ARCHIVE` to
+the official v0.3.2 arm64 tarball and `TELEX_MANAGED_GH` to an absolute
+owner-controlled GitHub CLI binary. Run
+`cargo test --locked --lib managed_macos_attestation -- --ignored`.
+The test never runs the candidate. It cannot qualify a version switch.
+
 The Darwin implementation uses UID and canonical home, PID with process
 start time, mapped image identity and exclusive Unix socket binding.
 A connection refusal permits retry after confirmed death of the owner in
@@ -502,6 +522,21 @@ installation. The tests exercise requester exit, owner adoption,
 concurrent demand, post-exit messaging and ACK, role-only stop and two
 gated detector receipts. The table above still requires separate evidence
 for a real login cycle, Desktop closure, signed releases and attendance.
+
+For isolated pull recovery on macOS build the matching debug CLI and test
+with `cargo test --locked --test managed_runtime --no-run`. Use the test
+executable path Cargo prints for `TEST` below.
+
+```sh
+python3 -B tests/windows_pull_continuity.py --binary target/debug/telex --managed-test "$TEST"
+```
+
+Repeat with `--owner-loss`, and run both variants with `--pg-bin DIR` for
+a fresh password-protected loopback PostgreSQL cluster. This exercises the
+foreground supervisor under fixture enrollment. It checks two original
+waiters, a live foreign lease, expiry, explicit reattachment, buffered and
+fresh deliveries and recipient ACKs. The test-only password environment
+does not qualify credentials for a real LaunchAgent.
 
 ## 3. Lifecycle contract
 

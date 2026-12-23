@@ -277,8 +277,10 @@ the original address on its backend, check the inbox and re-arm the wait.
 Respect stop, disable and separate Watcher withdrawal. Never substitute
 `service stop` for a refused drain. If mode is unknown, verify ownership first.
 
-Managed release staging on macOS is closed in this increment. Leave
-enrollment and removal to the operator. Keep portable installs portable.
+On macOS the preview requires a compatible activation build, online
+notarization and GitHub's signed CLI in `$HOME/.local/bin/gh` or at the
+canonical path in `TELEX_MANAGED_GH`. Stop on failed verification. Never
+substitute a portable release. Leave enrollment and removal to the operator.
 
 For authorized managed maintenance, verify supervision first, then use
 `telex upgrade` or `telex rollback

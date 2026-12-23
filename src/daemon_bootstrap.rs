@@ -973,6 +973,19 @@ fn run_admission_version_probe(
     parse_probe_metadata(&value)
 }
 
+/// Run a verified managed updater tool or candidate with only the explicit
+/// environment. Darwin must authenticate the suspended image before resume.
+#[cfg(all(target_os = "macos", feature = "self-update"))]
+pub(crate) fn managed_probe(
+    command: std::process::Command,
+    witness: &MacosExecutableWitness,
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    let out = run_bounded_probe_process(command, timeout, 1024 * 1024, witness)?;
+    anyhow::ensure!(out.success, "managed verification command failed");
+    Ok(out.stdout)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_probe;
 
