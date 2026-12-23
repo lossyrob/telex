@@ -1715,11 +1715,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn managed_switch_requires_the_anchor_contract_before_staging() {
+        let version = crate::daemon::managed::CONTRACT_VERSION;
         for contract in [
             json!(null),
-            json!({"version":2, "explicitDrain":true,"watcherGrant":true}),
-            json!({"version":1, "explicitDrain":false,"watcherGrant":true}),
-            json!({"version":1, "explicitDrain":true}),
+            json!({"version":1, "explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version + 1, "explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version, "explicitDrain":false,"watcherGrant":true}),
+            json!({"version":version, "explicitDrain":true}),
         ] {
             assert!(require_managed_contract(&json!({"managedRuntime":contract})).is_err());
         }

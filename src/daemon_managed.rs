@@ -17,7 +17,7 @@ pub(crate) mod watcher;
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 // Bump for incompatible enrollment, launcher, Watcher grant or drain changes.
-pub(crate) const CONTRACT_VERSION: u32 = 1;
+pub(crate) const CONTRACT_VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +78,7 @@ enum Failure {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Enrollment {
-    version: u8,
+    version: u32,
     host: String,
     scope: String,
     run_dir: PathBuf,
@@ -90,6 +90,7 @@ struct Enrollment {
     // replacement supervisor must not reset the failure budget.
     starts: usize,
     exhausted: bool,
+    agent_reset_used: bool,
     last_failure: Option<Failure>,
     permit: Option<Permit>,
     child: Option<Child>,
@@ -201,7 +202,7 @@ fn read_record(paths: &DaemonPaths) -> Result<Enrollment> {
     let dir = fs::open_owner_private_dir(&directory(paths))?;
     let bytes = fs::read_owner_only_file(&dir.join(RECORD), 64 * 1024)?;
     let state: Enrollment = serde_json::from_slice(&bytes)?;
-    if state.version != 1
+    if state.version != CONTRACT_VERSION
         || state.generation == 0
         || state.host != fs::host_id()?
         || state.scope != paths.singleton.material()
@@ -386,6 +387,8 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         None
     } else if state.pending.is_some() && supervisor.is_none() {
         Some("inspect the handoff; if interrupted, use service start --expect-generation N with this generation")
+    } else if state.exhausted && state.agent_reset_used {
+        Some("agent recovery exhausted; stop retrying and request operator intervention")
     } else {
         state.exhausted.then_some("inspect the failure, then run service start --expect-generation N with this generation once")
     };
@@ -394,6 +397,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
+        "agent_reset_used": state.agent_reset_used,
         "last_failure": state.last_failure,
         "action": action,
         "charged_starts": state.starts,
@@ -715,8 +719,9 @@ fn monitor_child(
         if watch.wait_until(Instant::now()).map_err(refuse)? {
             return Ok(());
         }
-        if state.starts != 0 {
+        if state.starts != 0 || state.agent_reset_used {
             state.starts = 0;
+            state.agent_reset_used = false;
             state.last_failure = None;
             save(paths, &state)?;
         }
@@ -803,7 +808,7 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         daemon_bootstrap::resolve_installed_current(root).map_err(DaemonError::Bootstrap)?;
     let dir = create_directory(&paths)?;
     let state = Enrollment {
-        version: 1,
+        version: CONTRACT_VERSION,
         host: fs::host_id()?,
         scope: paths.singleton.material(),
         run_dir: paths.run_dir,
@@ -816,6 +821,7 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         running: true,
         starts: 0,
         exhausted: false,
+        agent_reset_used: false,
         last_failure: None,
         permit: None,
         child: None,

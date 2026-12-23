@@ -45,7 +45,11 @@ second daemon. Respect `desired_stopped`. Clients may retry within their
 existing deadlines on `managed_restarting`, `activation_unconfirmed`
 or `switch_pending`. For `activation_host_ineligible`, use a non-elevated
 interactive account. For `activation_profile_unavailable`, check profiles
-for shell-only credentials. Neither authorizes a private launch.
+for shell-only credentials. A scheduler or RPC outage can produce
+`activation_unconfirmed` before Run. `task_inspection_failed` means
+inspection failed, not that the enrollment record is corrupt. `task_disabled`
+can mean the task was disabled outside Telex. Leave it disabled and ask
+the operator to reconcile it. None authorizes a private launch.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
@@ -58,7 +62,10 @@ Windows, not the requesting agent, owns the supervisor. To restore service:
 2. For `activation_due`, run `telex service start --expect-generation N`
    with `N` from `managed.generation` in that observation. It can adopt
    a surviving daemon. For `restart_exhausted`, inspect `managed.last_failure`
-   and fix the cause first, then request one guarded start. Never loop on
+   and fix the cause first, then request one guarded start only if
+   `managed.agent_reset_used` is false. All sessions share that one reset.
+   Another exhaustion before a stable run requires operator intervention
+   (`agent_recovery_exhausted`). Never loop on
    start or drop the guard: unguarded `service start` can undo a deliberate stop.
    Neither signing in nor polling replenishes the three attempts.
 3. Verify `authenticated: true` and `managed.supervisor_pid` in service
@@ -108,7 +115,8 @@ available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
-Before replacing a validation build that registered automatic triggers,
+Before replacing a validation build with an earlier enrollment contract
+or one that registered automatic triggers,
 use its original trusted CLI and scope to run `service disable` and then
 `service remove --restore-portable`. Confirm removal before replacing it.
 The demand-only preview refuses older task definitions and records. If the

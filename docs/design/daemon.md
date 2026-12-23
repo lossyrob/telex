@@ -241,6 +241,14 @@ Agents use `service start --expect-generation N` with the generation from
 `service status`. This rejects stopped, disabled or superseded intent before
 recovery and checks again after pending handoff reconciliation. An explicit
 unguarded start remains the intentional way to reverse a service stop.
+All agents share one guarded budget reset per unresolved crash loop.
+The same transition that advances the generation persists `agent_reset_used`.
+Another exhaustion refuses guarded start with `agent_recovery_exhausted`,
+even for a fresh observation. A verified stable run or explicit operator
+reset clears it. Contract v2 adds this record field; never mix a v1 owner
+and v2 clients. An inaccessible task (`task_inspection_failed`), a scheduler
+outage (`activation_unconfirmed`) and an externally disabled task
+(`task_disabled`) are not proof of a corrupt enrollment.
 
 The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's

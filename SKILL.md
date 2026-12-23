@@ -232,7 +232,12 @@ Inspect `telex --json service status`. If the verified task is enabled and
 `managed.desired` is `running`, `attach` can request startup. On
 `activation_due`, run `telex service start --expect-generation N` using
 `managed.generation` from that status. On `restart_exhausted`, fix the
-reported cause first and request one guarded start, never a retry loop.
+reported cause first and request one guarded start only if
+`managed.agent_reset_used` is false. The allowance is shared by all sessions.
+If spent, report it to the operator. Never loop or bypass the guard.
+Report `activation_host_ineligible`, `activation_profile_unavailable`,
+`task_inspection_failed` or `task_disabled` without changing the task.
+On `activation_unconfirmed`, inspect status again; do not loop on start.
 If superseded or stopped, inspect again; never retry without the guard.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same

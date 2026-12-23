@@ -35,6 +35,35 @@ pub(super) enum State {
     Enabled,
 }
 
+fn inspection_error(error: anyhow::Error) -> anyhow::Error {
+    let Some(com) = error.downcast_ref::<windows::core::Error>() else {
+        return error;
+    };
+    use windows::Win32::Foundation::{
+        ERROR_SERVICE_NOT_ACTIVE, ERROR_TIMEOUT, SCHED_E_SERVICE_NOT_AVAILABLE,
+        SCHED_E_SERVICE_NOT_RUNNING, SCHED_E_SERVICE_TOO_BUSY,
+    };
+    let transient = [
+        ERROR_SERVICE_NOT_ACTIVE.to_hresult(),
+        ERROR_TIMEOUT.to_hresult(),
+        windows::core::HRESULT::from_win32(1726), // RPC_S_CALL_FAILED
+        windows::core::HRESULT::from_win32(1722), // RPC_S_SERVER_UNAVAILABLE
+        SCHED_E_SERVICE_NOT_AVAILABLE,
+        SCHED_E_SERVICE_NOT_RUNNING,
+        SCHED_E_SERVICE_TOO_BUSY,
+    ]
+    .contains(&com.code());
+    super::refusal(
+        if transient {
+            "activation_unconfirmed"
+        } else {
+            "task_inspection_failed"
+        },
+        com,
+    )
+    .into()
+}
+
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -178,6 +207,15 @@ impl Task {
     }
 
     pub fn apply(&self, operation: Operation) -> Result<State> {
+        let result = self.apply_native(operation);
+        if matches!(operation, Operation::Inspect | Operation::Run) {
+            result.map_err(inspection_error)
+        } else {
+            result
+        }
+    }
+
+    fn apply_native(&self, operation: Operation) -> Result<State> {
         // SAFETY: synchronous, no cross-thread COM objects or await points.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -235,7 +273,13 @@ impl Task {
                     });
                 }
                 Operation::Run => {
-                    ensure!(enabled, "task disabled; explicitly enable it first");
+                    if !enabled {
+                        return Err(super::refusal(
+                            "task_disabled",
+                            "verified task disabled; do not retry demand",
+                        )
+                        .into());
+                    }
                     // IgnoreNew may report either success or an already-running
                     // instance. Neither proves supervision of this generation.
                     if let Err(error) = task.Run(&empty) {
@@ -267,6 +311,24 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_inspection_separates_unavailability_from_definition_drift() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, SCHED_E_SERVICE_NOT_RUNNING};
+        for (code, expected) in [
+            (SCHED_E_SERVICE_NOT_RUNNING, "activation_unconfirmed"),
+            (E_ACCESSDENIED, "task_inspection_failed"),
+        ] {
+            let error = inspection_error(windows::core::Error::from_hresult(code).into());
+            assert!(matches!(error.downcast_ref::<crate::daemon::DaemonError>(),
+                Some(crate::daemon::DaemonError::Managed { reason, .. }) if *reason == expected));
+        }
+        assert!(
+            inspection_error(anyhow::anyhow!("scheduled action changed"))
+                .downcast_ref::<crate::daemon::DaemonError>()
+                .is_none()
+        );
+    }
 
     #[test]
     fn scheduled_action_round_trips_without_registration_and_rejects_drift() -> Result<()> {

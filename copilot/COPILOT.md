@@ -320,8 +320,12 @@ recovery; reinstalling is not a drop-in replacement for reload.
    If the task is verified, enabled and `managed.desired` is `running`,
    use `telex service start --expect-generation N` on `activation_due`,
    with `N` from `managed.generation`. For `restart_exhausted`, fix the cause
-   first and request one guarded start. Never loop or drop the guard if
-   stopped or superseded.
+   first and request one guarded start only if `managed.agent_reset_used`
+   is false. The allowance is shared by all agents. Report another exhaustion,
+   `activation_host_ineligible`, `activation_profile_unavailable`,
+   `task_inspection_failed` or `task_disabled` to the operator. For
+   `activation_unconfirmed`, inspect status again. Never loop on start
+   or drop the guard if stopped or superseded.
    On `switch_pending` with no supervisor, use the same guarded start once
    for an interrupted handoff only if still enabled and desired running.
    Do not loop on attach or repeat the upgrade.
