@@ -3207,7 +3207,17 @@ pub async fn serve() -> Result<()> {
     let paths = DaemonPaths::current()?;
     #[cfg(windows)]
     let publication = managed::Publication::admit(&paths, bootstrap_evidence)?;
+    #[cfg(all(windows, debug_assertions))]
+    if publication.is_none() {
+        managed::test_barrier("TELEX_TEST_PORTABLE_BEFORE_BIND")?;
+    }
     let mut listener = platform::Listener::bind(&paths.endpoint)?;
+    #[cfg(windows)]
+    if publication.is_none() {
+        // Enrollment also binds this endpoint. It may have completed between
+        // a portable child's initial admission and its acquisition of the pipe.
+        managed::require_portable(&paths)?;
+    }
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("TELEX_TEST_CAP_PUBLICATION_DELAY_MS") {
         if let Ok(marker) = std::env::var("TELEX_TEST_CAP_PUBLICATION_DELAY_MARKER") {

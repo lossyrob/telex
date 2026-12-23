@@ -62,6 +62,14 @@ fn enroll(iso: &Isolation) {
     telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
 }
 
+fn wait_at_barrier(process: &mut Owner, marker: &std::path::Path) {
+    let deadline = Instant::now() + LIMIT;
+    while !marker.is_file() {
+        assert!(Instant::now() < deadline && process.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 fn delayed_publication(iso: &Isolation) -> Owner {
     let marker = iso.root.join("bound");
     let mut owner = Owner(
@@ -264,6 +272,48 @@ async fn managed_timeout_does_not_revoke_published_survivor() {
     let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
     assert_eq!(ready(&iso, &mut replacement, None), survivor);
     iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn managed_enrollment_and_stop_fence_a_portable_child_already_past_admission() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-prebind");
+    let _env = iso.apply_env();
+    let marker = iso.root.join("before-bind");
+    let mut portable = Owner(
+        iso.command()
+            .args(["daemon", "serve"])
+            .env("TELEX_TEST_PORTABLE_BEFORE_BIND", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    wait_at_barrier(&mut portable, &marker);
+    enroll(&iso);
+    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+        .assert_success("withdraw before portable bind");
+    std::fs::remove_file(marker).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    let exit = loop {
+        if let Some(exit) = portable.0.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stale portable child remained alive"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert!(!exit.success());
+    let mut diagnostic = String::new();
+    std::io::Read::read_to_string(&mut portable.0.stderr.take().unwrap(), &mut diagnostic).unwrap();
+    assert!(
+        diagnostic.contains("client launch is disabled"),
+        "{diagnostic}"
+    );
+    assert!(iso.cap_path().is_none());
+    assert_eq!(status(&iso)["managed"]["desired"], "stopped");
+    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+        .assert_success("endpoint remains free");
 }
 
 #[tokio::test]

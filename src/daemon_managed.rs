@@ -74,6 +74,25 @@ fn refuse(reason: impl std::fmt::Display) -> DaemonError {
     DaemonError::Incompatible(format!("managed daemon: {reason}"))
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn test_barrier(variable: &str) -> Result<()> {
+    let Some(marker) = std::env::var_os(variable).map(PathBuf::from) else {
+        return Ok(());
+    };
+    std::fs::File::create_new(&marker).map_err(|e| io_err("creating test barrier", e))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while marker
+        .try_exists()
+        .map_err(|e| io_err("checking test barrier", e))?
+    {
+        if Instant::now() >= deadline {
+            return Err(refuse("test barrier timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 fn directory(paths: &DaemonPaths) -> PathBuf {
     // An alternate run directory must not hide enrollment for the same pipe.
     paths.singleton.config_root.join("managed-runtime")
