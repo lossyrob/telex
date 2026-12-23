@@ -4,16 +4,21 @@ on:
   workflow_dispatch:
   workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
+
+concurrency:
+  group: telex-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   macos-coverage:
     name: Select native macOS coverage
     runs-on: ubuntu-latest
     outputs:
-      labels: ${{ steps.plan.outputs.labels }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -438,6 +443,8 @@ jobs:
 
   macos-short-proofs:
     name: Native macOS short proofs
+    needs: macos-coverage
+    if: fromJSON(needs.macos-coverage.outputs.plan).short
     runs-on: macos-26
     # Step deadlines total 112 minutes. Leave room for teardown and cache saves
     # even if independent groups exhaust their budgets on the same runner.
@@ -576,8 +583,8 @@ jobs:
 
   # Retain each native check name/result without another macOS acquisition.
   macos-proof-results:
-    needs: macos-short-proofs
-    if: always()
+    needs: [macos-coverage, macos-short-proofs]
+    if: always() && needs.macos-coverage.result == 'success' && fromJSON(needs.macos-coverage.outputs.plan).short
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -607,12 +614,13 @@ jobs:
     # allowlist. Admission has no OS-version gate.
     name: Watcher containment conformance (${{ matrix.os }})
     needs: macos-coverage
+    if: fromJSON(needs.macos-coverage.outputs.plan).labels[0] != null
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.macos-coverage.outputs.labels) }}
+        os: ${{ fromJSON(needs.macos-coverage.outputs.plan).labels }}
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -749,6 +757,8 @@ jobs:
 
   daemon-bootstrap-identity-macos:
     name: Daemon bootstrap image identity (macOS)
+    needs: macos-coverage
+    if: fromJSON(needs.macos-coverage.outputs.plan).bootstrap
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -877,6 +887,20 @@ jobs:
           name: macos-bootstrap-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ runner.temp }}/telex-macos-bootstrap
           if-no-files-found: error
+
+  macos-result:
+    name: Native macOS coverage
+    needs: [macos-coverage, macos-short-proofs, macos-proof-results, watcher-containment-macos, daemon-bootstrap-identity-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/mac_matrix.py validate
 
   windows-token-user:
     name: Windows token-user alignment (${{ matrix.profile }})
