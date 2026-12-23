@@ -10,6 +10,12 @@ not start Watcher or create/change its runtime installation record.
 curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/main/install.sh | sh
 ```
 
+For macOS validation builds see the [LaunchAgent preview](../guides/operating.md#macos-launchagent-preview).
+A normal install stays portable. Keep older CLIs, hooks and installers
+away from enrolled scopes. They can bypass the new ownership checks.
+The `managedRuntime` version field describes protocol support. Inspect
+`service status` for actual ownership and activation readiness.
+
 ## Windows (PowerShell)
 
 Prebuilt Windows binaries use the Microsoft Visual C++ runtime. On a clean

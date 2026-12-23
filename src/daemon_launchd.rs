@@ -1,16 +1,344 @@
-//! No native registration until the launchd adapter is qualified.
-use anyhow::Result;
-
+//! Demand-only LaunchAgent. The private plist is durable, the loaded job is
+//! disposable across logout. No login scan path, overrides or terminal shell.
 use super::registration::{Operation, State, Task};
+use crate::platform_fs as fs;
+use anyhow::{bail, ensure, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn domain() -> Result<String> {
+    // SAFETY: no pointers, no preconditions.
+    let (uid, real) = unsafe { (libc::geteuid(), libc::getuid()) };
+    ensure!(uid != 0 && uid == real, "requires an unprivileged GUI user");
+    Ok(format!("gui/{uid}"))
+}
+
+// Never include launchctl output in diagnostics. Even an unrelated inherited
+// variable can contain credentials. Bound both time and captured output.
+fn ctl(args: &[&str]) -> Result<Option<String>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let mut child = Command::new("/bin/launchctl")
+        .env_clear()
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let result = (|| {
+        let mut pipe = child.stdout.take().context("missing launchctl pipe")?;
+        // SAFETY: the read end is uniquely held and remains open here.
+        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut bytes = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            ensure!(Instant::now() < deadline, "launchctl deadline expired");
+            match pipe.read(&mut buf) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait()? {
+                        // launchctl reports 113 for a missing service in an existing GUI domain.
+                        if args[0] == "print" && status.code() == Some(113) {
+                            return Ok(None);
+                        }
+                        ensure!(status.success(), "launchctl {} failed ({status})", args[0]);
+                        return Ok(Some(
+                            String::from_utf8(bytes).context("invalid job description")?,
+                        ));
+                    }
+                }
+                Ok(n) => {
+                    ensure!(bytes.len() + n <= 256 * 1024, "job description too large");
+                    bytes.extend_from_slice(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+pub(super) fn require_gui() -> Result<()> {
+    ctl(&["print-disabled", &domain()?])?;
+    Ok(())
+}
 
 impl Task {
-    pub(super) fn apply(&self, _operation: Operation) -> Result<State> {
-        anyhow::bail!(
-            "macOS registration is not available for {} ({} in {}, {})",
-            self.name,
-            self.sid,
-            self.directory,
-            self.arguments
+    fn label(&self) -> String {
+        format!("org.telex.{}", self.name)
+    }
+    fn path(&self) -> PathBuf {
+        Path::new(&self.directory).join("managed-launchd.plist")
+    }
+
+    fn definition(&self, enabled: bool) -> String {
+        let label = self.label();
+        let program = xml(&self.executable);
+        let directory = xml(&self.directory);
+        // Entry::task constructs these arguments from a checked hex ID.
+        let args = self
+            .arguments
+            .split_ascii_whitespace()
+            .map(|s| format!("<string>{}</string>", xml(s)))
+            .collect::<String>();
+        let disabled = if enabled { "false" } else { "true" };
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>Disabled</key><{disabled}/>
+<key>ProgramArguments</key><array><string>{program}</string>{args}</array>
+<key>WorkingDirectory</key><string>{directory}</string>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>ProcessType</key><string>Interactive</string>
+<key>ThrottleInterval</key><integer>1</integer>
+<key>AbandonProcessGroup</key><true/>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{PATH}</string></dict>
+</dict></plist>
+"#
         )
+    }
+
+    // The diagnostic format is not an API. Reject unrecognized shapes and
+    // ambiguous fields, including a different job occupying the same label.
+    fn verify_job(&self, job: &str, gui: &str) -> Result<Option<u32>> {
+        let field = |key: &str| -> Result<Option<&str>> {
+            let prefix = format!("\t{key} = ");
+            let mut lines = job.lines().filter_map(|l| l.strip_prefix(&prefix));
+            let value = lines.next();
+            ensure!(lines.next().is_none(), "ambiguous launchd field");
+            Ok(value)
+        };
+        let args = std::iter::once(self.executable.as_str())
+            .chain(self.arguments.split_ascii_whitespace())
+            .map(|s| format!("\t\t{s}\n"))
+            .collect::<String>();
+        ensure!(
+            job.starts_with(&format!("{gui}/{} = {{\n", self.label()))
+                && field("type")? == Some("LaunchAgent")
+                && field("path")? == self.path().to_str()
+                && field("program")? == Some(&self.executable)
+                && field("working directory")? == Some(&self.directory)
+                && field("arguments")? == Some("{")
+                && job.contains(&format!("\targuments = {{\n{args}\t}}\n"))
+                && field("domain")?.is_some_and(|s| s.starts_with(&format!("{gui} [")))
+                && field("minimum runtime")? == Some("1")
+                && field("spawn type")? == Some("interactive (4)")
+                && field("properties")? == Some("abandon process group | inferred program")
+                && field("stdout path")?.is_none()
+                && field("stderr path")?.is_none()
+                && job
+                    .split_once("\n\tenvironment = {\n")
+                    .and_then(|(_, v)| v.split_once("\n\t}"))
+                    .is_some_and(|(v, _)| v.lines().any(|l| l == format!("\t\tPATH => {PATH}"))),
+            "effective LaunchAgent differs from enrollment"
+        );
+        Ok(field("pid")?.map(str::parse).transpose()?)
+    }
+
+    fn disk(&self) -> Result<State> {
+        let path = self.path();
+        if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(State::Missing);
+        }
+        let bytes = fs::read_owner_only_file(&path, 65536)?;
+        if bytes == self.definition(true).as_bytes() {
+            Ok(State::Enabled)
+        } else if bytes == self.definition(false).as_bytes() {
+            Ok(State::Disabled)
+        } else {
+            bail!("LaunchAgent definition changed")
+        }
+    }
+
+    fn loaded(&self, gui: &str, target: &str) -> Result<Option<Option<u32>>> {
+        ctl(&["print", target])?
+            .map(|job| self.verify_job(&job, gui))
+            .transpose()
+    }
+
+    pub(super) fn verify_self(&self) -> Result<()> {
+        let gui = domain()?;
+        let target = format!("{gui}/{}", self.label());
+        ensure!(
+            self.loaded(&gui, &target)? == Some(Some(std::process::id())),
+            "activation must originate from the enrolled LaunchAgent"
+        );
+        Ok(())
+    }
+
+    pub(super) fn apply(&self, op: Operation) -> Result<State> {
+        let gui = domain()?;
+        ensure!(
+            self.sid == format!("uid:{}", &gui[4..]),
+            "wrong LaunchAgent user"
+        );
+        let target = format!("{gui}/{}", self.label());
+        let path = self.path();
+        // Serialize demand with disable/removal without occupying the owner
+        // election or transition lock during native calls. Inspection is pure.
+        let _guard = if op == Operation::Inspect {
+            None
+        } else {
+            let lock_path = Path::new(&self.directory).join("managed-launchd.lock");
+            let deadline = Instant::now() + Duration::from_millis(500);
+            Some(loop {
+                match fs::try_acquire_owner_private_advisory_lock(&lock_path) {
+                    Ok(lock) => break lock,
+                    Err(fs::FsError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(super::refusal("activation_unconfirmed", e).into()),
+                }
+            })
+        };
+        let state = self.disk()?;
+        let overrides = ctl(&["print-disabled", &gui])?.context("missing GUI domain")?;
+        let denied = overrides
+            .lines()
+            .any(|l| l.contains(&self.label()) && l.contains("disabled"));
+        let loaded = self.loaded(&gui, &target)?;
+        if state == State::Missing {
+            ensure!(loaded.is_none(), "orphan LaunchAgent");
+        }
+        match op {
+            Operation::Inspect => {
+                ensure!(
+                    state != State::Disabled || loaded.is_none(),
+                    "disabled LaunchAgent still loaded"
+                );
+                if denied && state == State::Enabled {
+                    return Ok(State::Disabled);
+                }
+                return Ok(state);
+            }
+            Operation::CreateDisabled => {
+                ensure!(
+                    state == State::Missing && !denied,
+                    "existing LaunchAgent registration"
+                );
+                fs::write_owner_only_file_exact(&path, self.definition(false).as_bytes())?;
+            }
+            Operation::Enable => {
+                ensure!(
+                    !denied && state == State::Disabled && loaded.is_none(),
+                    "cannot enable changed or externally disabled LaunchAgent"
+                );
+                fs::replace_owner_only_file_atomic(&path, self.definition(true).as_bytes())?;
+            }
+            Operation::Run => {
+                if denied || state == State::Disabled {
+                    return Err(super::refusal("task_disabled", "LaunchAgent disabled").into());
+                }
+                ensure!(state == State::Enabled, "missing LaunchAgent");
+                if loaded.is_none() {
+                    ctl(&[
+                        "bootstrap",
+                        &gui,
+                        path.to_str().context("invalid plist path")?,
+                    ])
+                    .map_err(|e| super::refusal("activation_unconfirmed", e))?;
+                    self.loaded(&gui, &target)?
+                        .context("bootstrap unconfirmed")?;
+                }
+                // Never kickstart -k. launchd coalesces demand on a running job.
+                ctl(&["kickstart", &target])
+                    .map_err(|e| super::refusal("activation_unconfirmed", e))?;
+            }
+            Operation::Disable => {
+                ensure!(state != State::Missing, "missing LaunchAgent");
+                if loaded.is_some() {
+                    ctl(&["bootout", &target])?;
+                    ensure!(
+                        self.loaded(&gui, &target)?.is_none(),
+                        "LaunchAgent unload unconfirmed"
+                    );
+                }
+                fs::replace_owner_only_file_atomic(&path, self.definition(false).as_bytes())?;
+            }
+            Operation::Remove => {
+                ensure!(
+                    loaded.is_none() && state != State::Enabled,
+                    "disable the LaunchAgent first"
+                );
+                if state == State::Disabled {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+        }
+        self.disk()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_checks_the_loaded_action_independently_of_the_plist() {
+        let task = Task {
+            name: "Telex-test".into(),
+            sid: "uid:501".into(),
+            executable: "/private/A & B/telex".into(),
+            directory: "/private/A & B".into(),
+            arguments: "daemon activate abc".into(),
+        };
+        let plist = task.definition(true);
+        assert!(plist.contains("<string>/private/A &amp; B/telex</string>"));
+        for key in [
+            "RunAtLoad",
+            "KeepAlive",
+            "StartInterval",
+            "StartCalendarInterval",
+        ] {
+            assert!(!plist.contains(key));
+        }
+        let job = "gui/501/org.telex.Telex-test = {\n\
+            \tpath = /private/A & B/managed-launchd.plist\n\
+            \ttype = LaunchAgent\n\
+            \tprogram = /private/A & B/telex\n\
+            \targuments = {\n\t\t/private/A & B/telex\n\t\tdaemon\n\t\tactivate\n\t\tabc\n\t}\n\
+            \tworking directory = /private/A & B\n\
+            \tenvironment = {\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}\n\
+            \tdomain = gui/501 [100016]\n\
+            \tminimum runtime = 1\n\
+            \tpid = 42\n\
+            \tspawn type = interactive (4)\n\
+            \tproperties = abandon process group | inferred program\n}\n";
+        assert_eq!(task.verify_job(job, "gui/501").unwrap(), Some(42));
+        for changed in [
+            job.replace("gui/501", "gui/502"),
+            job.replace("activate", "serve"),
+            job.replace("inferred program", "keepalive | inferred program"),
+            job.replace("pid = 42", "pid = 42\n\tpid = 43"),
+            job.replace("program = /private", "program = /foreign"),
+            job.replace("runtime = 1", "runtime = 10"),
+            job.replace("/usr/bin:/bin", "/tmp:/bin"),
+        ] {
+            assert!(task.verify_job(&changed, "gui/501").is_err());
+        }
     }
 }

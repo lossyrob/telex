@@ -12,6 +12,10 @@ mod registration;
 #[cfg_attr(windows, path = "daemon_scheduler.rs")]
 #[cfg_attr(target_os = "macos", path = "daemon_launchd.rs")]
 mod scheduler;
+#[cfg(target_os = "macos")]
+pub(super) fn require_gui() -> anyhow::Result<()> {
+    scheduler::require_gui()
+}
 #[path = "daemon_service.rs"]
 pub(crate) mod service;
 #[path = "daemon_watcher.rs"]

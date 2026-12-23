@@ -1359,3 +1359,178 @@ async fn macos_home_aliases_preserve_withdrawal_and_insecure_directories_fail_cl
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(iso.cap_json().is_none());
 }
+
+/// Uses a fresh development installation and a random per-test GUI label.
+/// This is a process smoke test, not a claim of standard-user qualification.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "creates and removes an isolated demand-only LaunchAgent in the current GUI domain"]
+async fn macos_native_demand() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("gui");
+    let mut env = iso.apply_env();
+    env.set(
+        "PATH",
+        std::env::join_paths([iso.layout().bin_dir, "/usr/bin".into(), "/bin".into()]).unwrap(),
+    );
+    let timeout = Duration::from_secs(25);
+    struct Cleanup<'a>(&'a Isolation);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            if self.0.trusted_root().join("managed-entry.json").exists() {
+                let _ = self
+                    .0
+                    .run_cli(["service", "disable"], Duration::from_secs(25));
+                let _ = self.0.run_cli(
+                    ["service", "remove", "--restore-portable"],
+                    Duration::from_secs(25),
+                );
+            }
+        }
+    }
+    let _cleanup = Cleanup(&iso);
+    eprintln!("Isolated development root {}", iso.root.display());
+    let run = |args: &[&str]| {
+        let out = iso.run_cli(
+            std::iter::once("--json").chain(args.iter().copied()),
+            timeout,
+        );
+        out.assert_success(args[0]);
+        serde_json::from_str::<Value>(&out.stdout).unwrap_or(Value::Null)
+    };
+    assert_eq!(status(&iso)["mode"], "portable");
+    run(&["service", "install"]);
+    let initial = run(&["service", "status"]);
+    assert_eq!(initial["task"], "Disabled");
+    assert_eq!(initial["authenticated"], false);
+    let plist = iso.trusted_root().join("managed-launchd.plist");
+    let original = std::fs::read(&plist).unwrap();
+    std::fs::write(&plist, b"foreign").unwrap();
+    let rejected = iso.run_cli(["service", "enable"], timeout);
+    std::fs::write(&plist, original).unwrap();
+    assert_eq!(rejected.code, Some(1));
+    assert!(iso.cap_path().is_none());
+    run(&["service", "enable"]);
+    let first = status(&iso);
+    assert!(first["managed"]["supervisor_pid"].is_number());
+    assert!(first["instance_id"].is_string());
+    let gen = first["managed"]["generation"].to_string();
+    run(&["service", "stop"]);
+    managed_refusal(
+        &iso,
+        &["service", "start", "--expect-generation", &gen],
+        "desired_stopped",
+    );
+    run(&["service", "start"]);
+    let entry: Value = serde_json::from_slice(
+        &std::fs::read(iso.trusted_root().join("managed-entry.json")).unwrap(),
+    )
+    .unwrap();
+    let id = entry["id"].as_str().unwrap();
+    assert!(id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+    let target = format!("gui/{}/org.telex.Telex-{id}", unsafe { libc::geteuid() });
+    let unload = || {
+        // Only this exact, randomly allocated fixture job.
+        assert!(Command::new("/bin/launchctl")
+            .args(["bootout", &target])
+            .status()
+            .unwrap()
+            .success());
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if run(&["service", "status"])["activation_due"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "owner did not exit");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let previous = status(&iso);
+    unload();
+    let generation = previous["managed"]["generation"].to_string();
+    run(&["service", "start", "--expect-generation", &generation]);
+    let adopted = status(&iso);
+    assert_eq!(adopted["instance_id"], previous["instance_id"]);
+    assert_ne!(
+        adopted["managed"]["supervisor_pid"],
+        previous["managed"]["supervisor_pid"]
+    );
+    unload();
+    let cap = iso.cap_json().unwrap();
+    let pid = iso.daemon_pid().unwrap();
+    let start = cap["server_start_time"].as_u64().unwrap();
+    assert_eq!(cap["instance_id"], adopted["instance_id"]);
+    assert_eq!(
+        telex::platform_fs::process_exe_path(pid).unwrap(),
+        iso.current_binary().canonicalize().unwrap()
+    );
+    let watch = telex::session_watch::ProcessExitWatch::open(pid, start).unwrap();
+    isolation::terminate_process(pid);
+    assert!(watch.wait_until(Instant::now() + LIMIT).unwrap());
+    let requests = ["reader", "writer"].map(|session| {
+        let mut cmd = iso.command();
+        cmd.args([
+            "--json",
+            "--address",
+            session,
+            "attach",
+            "--session",
+            session,
+        ]);
+        std::thread::spawn(move || isolation::run_with_timeout(cmd, LIMIT))
+    });
+    for request in requests {
+        request.join().unwrap().assert_success("returning agent");
+    }
+    let healthy = status(&iso);
+    let instance = &healthy["instance_id"];
+    assert!(instance.is_string());
+    assert_ne!(*instance, adopted["instance_id"]);
+    assert!(healthy["managed"]["supervisor_pid"].is_number());
+    assert_eq!(healthy["managed"]["generation"].to_string(), generation);
+    let sent = run(&[
+        "--address",
+        "writer",
+        "send",
+        "--session",
+        "writer",
+        "--to",
+        "reader",
+        "--subject",
+        "after exit",
+        "--body",
+        "fresh",
+    ]);
+    let received = run(&[
+        "--address",
+        "reader",
+        "wait",
+        "--session",
+        "reader",
+        "--timeout-ms",
+        "3000",
+    ]);
+    assert_eq!(received["body"], "fresh");
+    assert_eq!(received["id"], sent["id"]);
+    run(&[
+        "--address",
+        "reader",
+        "ack",
+        "--session",
+        "reader",
+        "--id",
+        &received["id"].to_string(),
+    ]);
+    assert_eq!(status(&iso)["instance_id"], *instance);
+    run(&["service", "disable"]);
+    assert_eq!(run(&["service", "status"])["task"], "Disabled");
+    refused(
+        &iso,
+        &["--address", "reader", "attach", "--session", "reader"],
+    );
+    run(&["service", "remove", "--restore-portable"]);
+    assert!(!plist.exists());
+    assert_eq!(status(&iso)["mode"], "portable");
+    let inbox = run(&["--address", "reader", "inbox", "--all"]);
+    assert_eq!(inbox["items"][0]["body"], "fresh");
+}

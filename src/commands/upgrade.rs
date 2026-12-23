@@ -44,6 +44,11 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
         report["managedRuntime"] = json!({"version": crate::daemon::managed::CONTRACT_VERSION,
             "journal":crate::daemon::managed::JOURNAL,
             "explicitDrain":true, "watcherGrant":true});
+        #[cfg(target_os = "macos")]
+        {
+            report["managedRuntime"]["activation"] = json!("launchd-gui-v1");
+            report["managedRuntime"]["activationBuild"] = json!(cfg!(debug_assertions));
+        }
         report
     };
     emit(ctx.fmt, &out, || {
@@ -937,6 +942,12 @@ fn source_metadata(source: &Path, root: &Path, managed: bool) -> Result<install:
 
 #[cfg(any(windows, target_os = "macos"))]
 fn require_managed_contract(value: &serde_json::Value) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(
+        value["managedRuntime"]["activation"] == "launchd-gui-v1"
+            && value["managedRuntime"]["activationBuild"] == true,
+        "candidate has no compatible launchd activation support"
+    );
     let contract = &value["managedRuntime"];
     anyhow::ensure!(
         contract["version"] == crate::daemon::managed::CONTRACT_VERSION
@@ -1732,12 +1743,19 @@ mod tests {
         ] {
             assert!(require_managed_contract(&json!({"managedRuntime":contract})).is_err());
         }
-        require_managed_contract(&json!({"managedRuntime":{
-            "version":crate::daemon::managed::CONTRACT_VERSION,
-            "journal":journal,
-            "explicitDrain":true,"watcherGrant":true
-        }}))
-        .unwrap();
+        let candidate = json!({"managedRuntime":{
+            "version":version, "journal":journal, "explicitDrain":true,"watcherGrant":true
+        }});
+        #[cfg(target_os = "macos")]
+        let candidate = {
+            assert!(require_managed_contract(&candidate).is_err());
+            let mut candidate = candidate;
+            candidate["managedRuntime"]["activation"] = json!("launchd-gui-v1");
+            assert!(require_managed_contract(&candidate).is_err());
+            candidate["managedRuntime"]["activationBuild"] = json!(true);
+            candidate
+        };
+        require_managed_contract(&candidate).unwrap();
     }
 
     /// When a foreign-executable daemon (started by a different telex binary) owns the store, the

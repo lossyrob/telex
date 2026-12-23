@@ -16992,9 +16992,7 @@ mod platform {
 
     #[cfg(target_os = "macos")]
     pub(super) fn require_interactive_user() -> Result<()> {
-        Err(DaemonError::Unauthorized(
-            "macOS registration is not available".into(),
-        ))
+        super::managed::require_gui().map_err(|e| DaemonError::Unauthorized(e.to_string()))
     }
 
     pub fn current_user_identity() -> Result<String> {

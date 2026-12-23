@@ -314,9 +314,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `daemon_present`, `daemon_instance_id`, `attended_push` and `detail`.
    A sibling's success is not proof for this binding. Report any false or
    unknown attendance and its backend-specific reason. Respect stops, drains,
-   withdrawal and handoff. On Windows, `telex --json daemon status` reports
-   the ownership mode. In managed mode Windows owns the process outside
-   Copilot. Signing in does not start it. Inspect `telex --json service status`.
+   withdrawal and handoff. On Windows and macOS, `telex --json daemon status` reports
+   the ownership mode. In the gated preview the OS owns the supervisor
+   outside Copilot. On macOS the task is a GUI LaunchAgent. Keep HOME and
+   the enrolled Telex paths. Never invoke launchctl for recovery. Signing in does not start it. Inspect `telex --json service status`.
    If the task is verified, enabled and `managed.desired` is `running`,
    use `telex service start --expect-generation N` on `activation_due`,
    with `N` from `managed.generation`. For `restart_exhausted`, fix the cause

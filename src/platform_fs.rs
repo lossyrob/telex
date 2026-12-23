@@ -577,7 +577,10 @@ pub(crate) fn open_owner_private_dir(path: &Path) -> Result<PathBuf> {
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(unsupported(
             "managed directory",
-            "expected owner-private permissions",
+            format!(
+                "verify ownership and restore mode 0700 on {}",
+                path.display()
+            ),
         ));
     }
     path.canonicalize()
@@ -589,7 +592,7 @@ pub(crate) fn open_or_create_owner_private_dir(path: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            return Err(io_err("creating managed directory", e))
+            Err(io_err("creating managed directory", e))
         }
         _ => open_owner_private_dir(path),
     }
