@@ -5,6 +5,11 @@ use crate::daemon_bootstrap::{self, SelectionToken};
 use crate::platform_fs::{self as fs, OwnerPrivateAdvisoryLock};
 use crate::session_watch::{self, ProcessExitWatch};
 
+#[path = "daemon_scheduler.rs"]
+mod scheduler;
+#[path = "daemon_service.rs"]
+pub(crate) mod service;
+
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 
@@ -68,6 +73,8 @@ struct Enrollment {
     permit: Option<Permit>,
     child: Option<Child>,
     supervisor: Option<(u32, u64)>,
+    registration: Option<String>,
+    enabled: bool,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> DaemonError {
@@ -121,6 +128,7 @@ fn read(paths: &DaemonPaths) -> Result<Enrollment> {
         || state.run_dir != paths.run_dir
         || state.config != crate::profiles::config_path().map_err(refuse)?
         || state.starts > CRASHLOOP_MAX
+        || (state.running && !state.enabled)
         || (state.child.is_some() && state.permit.is_some())
     {
         return Err(refuse("unknown or conflicting enrollment"));
@@ -181,6 +189,7 @@ pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
         "charged_starts": state.starts,
+        "enabled": state.enabled,
         "enrolled_version": state.selection.tag,
         "supervisor_pid": supervisor,
     })))
@@ -218,7 +227,7 @@ pub(crate) fn withdraw(
             return Err(refuse("drain addressed a different generation"));
         }
     }
-    if state.running {
+    if state.running || instance.is_none() {
         state.generation = state
             .generation
             .checked_add(1)
@@ -453,11 +462,20 @@ fn monitor_child(
     Ok(())
 }
 
-pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
+pub(crate) async fn supervise(
+    generation: u64,
+    store: &str,
+    registration: Option<&str>,
+) -> Result<()> {
     let paths = DaemonPaths::current()?;
-    read(&paths)?;
+    if read(&paths)?.registration.as_deref() != registration {
+        return Err(refuse("activation must come through the registered entry"));
+    }
     let _owner = lock(&paths, "owner.lock")?;
     loop {
+        if let Some(id) = registration {
+            service::verify_activation(&paths, id).map_err(refuse)?;
+        }
         let permit = Permit {
             nonce: random_token("launch")?,
             expires: Permit::ticks().saturating_add(READINESS_TIMEOUT.as_millis() as u64),
@@ -513,6 +531,8 @@ pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
         permit: None,
         child: None,
         supervisor: None,
+        registration: None,
+        enabled: true,
     };
     fs::write_owner_only_file_exact(&dir.join(RECORD), &serde_json::to_vec(&state)?)?;
     Ok(())

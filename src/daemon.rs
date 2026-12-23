@@ -81,6 +81,13 @@ mod lifecycle;
 #[path = "daemon_managed.rs"]
 pub(crate) mod managed;
 
+/// Restore only the registered scope, before any runtime threads are created.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn prepare_managed_entry() -> anyhow::Result<()> {
+    managed::service::prepare_entry()
+}
+
 #[cfg(windows)]
 const WINDOWS_ELEVATION_MISMATCH_HINT: &str = "On Windows, this usually means the telex daemon and this process are running at different elevations (Administrator vs non-Administrator), so they cannot authenticate over the daemon named pipe. Stop the existing daemon from a matching-elevation terminal, or restart/attach from the same elevation as this session (for an elevated session, start telex from an Administrator terminal).";
 
@@ -17262,6 +17269,36 @@ mod platform {
     pub fn current_user_identity() -> Result<String> {
         let token = current_process_token()?;
         sid_string_from_token(token.0)
+    }
+
+    pub(super) fn require_interactive_user() -> Result<()> {
+        use windows_sys::Win32::Security::{TokenElevation, TokenSessionId};
+        let token = current_process_token()?;
+        let mut session = 0u32;
+        let mut elevated = 0u32;
+        for (kind, value) in [
+            (TokenSessionId, &mut session),
+            (TokenElevation, &mut elevated),
+        ] {
+            let mut written = 0;
+            // SAFETY: TokenSessionId and TOKEN_ELEVATION each return a single DWORD.
+            if unsafe {
+                GetTokenInformation(token.0, kind, (value as *mut u32).cast(), 4, &mut written)
+            } == 0
+                || written != 4
+            {
+                return Err(io_err(
+                    "checking interactive token",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+        }
+        if session == 0 || elevated != 0 {
+            return Err(DaemonError::Unauthorized(
+                "use a non-elevated signed-in user".into(),
+            ));
+        }
+        Ok(())
     }
 
     // Owner-private filesystem and process-identity primitives live in `crate::platform_fs` so the

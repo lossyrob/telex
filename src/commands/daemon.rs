@@ -19,7 +19,12 @@ pub async fn run(ctx: &Ctx, cmd: DaemonCmd) -> Result<i32> {
         }
         #[cfg(windows)]
         DaemonCmd::Supervise { generation } => {
-            crate::daemon::managed::supervise(generation, &ctx.store_key()?).await?;
+            crate::daemon::managed::supervise(generation, &ctx.store_key()?, None).await?;
+            Ok(0)
+        }
+        #[cfg(windows)]
+        DaemonCmd::Activate { enrollment } => {
+            crate::daemon::managed::service::activate(&enrollment).await?;
             Ok(0)
         }
         DaemonCmd::Status => status(ctx).await,
@@ -408,7 +413,7 @@ async fn reconcile_attempt(
 /// watch is opened and identity-checked *before* the drain, from the same capability record whose
 /// admin capability authenticates the drain, so the exit observed is the drained instance's own.
 /// `timeout_ms` is one end-to-end deadline across connect, `Ack`, and exit.
-async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
+pub(crate) async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(timeout_ms.max(1)))
         .ok_or_else(|| anyhow!("--drain-timeout-ms {timeout_ms} is too large"))?;
