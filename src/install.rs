@@ -509,7 +509,7 @@ pub(crate) fn verify_installed_bundle(directory: &Path, manifest: &VersionManife
     Ok(())
 }
 
-/// Complete an RC3-created version without replacing Telex or changing runtime selection.
+/// Complete a Telex-only version without replacing Telex or changing runtime selection.
 pub(crate) fn complete_bundle(
     layout: &InstallLayout,
     tag: &str,
@@ -527,7 +527,11 @@ pub(crate) fn complete_bundle(
         bail!("bundle completion requires {tag} to be selected; use rollback first");
     }
     let directory = layout.versions_dir.join(tag);
-    let mut manifest = read_manifest(layout, tag)?;
+    let manifest_path = directory.join("manifest.json");
+    let raw = fs::read(&manifest_path)
+        .with_context(|| format!("reading manifest {}", manifest_path.display()))?;
+    let manifest: VersionManifest = serde_json::from_slice(&raw)
+        .with_context(|| format!("parsing manifest {}", manifest_path.display()))?;
     if manifest.build_id != metadata.build_id
         || manifest.package_version != metadata.package_version
     {
@@ -596,10 +600,13 @@ pub(crate) fn complete_bundle(
         );
     }
     bundle.verify(&directory, &metadata.build_id, true)?;
-    manifest.bundle = Some(bundle.clone());
+    // Add only the bundle. Re-serializing VersionManifest would turn an absent
+    // v0.2.1 admission key into an explicit (and correctly refused) zero.
+    let mut document: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&raw)?;
+    document.insert("bundle".into(), serde_json::to_value(bundle)?);
     crate::platform_fs::replace_owner_only_file_atomic(
-        &directory.join("manifest.json"),
-        &serde_json::to_vec_pretty(&manifest)?,
+        &manifest_path,
+        &serde_json::to_vec_pretty(&document)?,
     )
     .context(
         "publishing completed bundle metadata; verified Watcher directory retained for retry",
@@ -1024,6 +1031,34 @@ mod tests {
         let mut metadata = current_source_metadata();
         metadata.bundle = Some(bundle);
         (source, metadata)
+    }
+
+    #[test]
+    fn bundle_completion_preserves_absent_admission_and_old_writer_metadata() {
+        let root = temp_root("missing-admission");
+        let layout = layout_for_root(&root);
+        let (source, metadata) = bundled_source(&root);
+        install_binary(&layout, "legacy", &source, "test", true, None).unwrap();
+        let path = layout.versions_dir.join("legacy").join("manifest.json");
+        let mut before: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        before
+            .as_object_mut()
+            .unwrap()
+            .remove("application_bootstrap_admission_version");
+        fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+
+        assert!(complete_bundle(&layout, "legacy", &source, &metadata).unwrap());
+        let bytes = fs::read(&path).unwrap();
+        let mut after: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            after.as_object_mut().unwrap().remove("bundle"),
+            Some(serde_json::to_value(&metadata.bundle).unwrap())
+        );
+        assert_eq!(after, before);
+        assert!(!complete_bundle(&layout, "legacy", &source, &metadata).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

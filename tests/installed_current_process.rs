@@ -1916,7 +1916,7 @@ async fn released_v021_writer_installs_exact_candidate() {
     let iso = Isolation::new_empty("ic-released-v021");
     let mut restore = iso.apply_env();
     let candidate = isolation::branch_binary();
-    let tag = format!("v0.3.0-ci-{}", &expected_head[..8]);
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let probe_counter = iso.root.join("admission-probes");
     let parent_marker = iso.root.join("parent-admission-held.marker");
     let child_marker = iso.root.join("child-admission-held.marker");
@@ -2359,7 +2359,7 @@ async fn installed_current_accepts_v021_writer_missing_admission_after_exact_pro
             .attach(&[spec("ic:v021-manifest:a", ApplicationCapability::SendOnly,)])
             .await
             .ready,
-        "the exact 0.3 binary probe must complete an absent v0.2.1-written field in memory"
+        "the exact candidate probe must complete an absent v0.2.1-written field in memory"
     );
     let first_pid = iso.daemon_pid().expect("first admitted daemon pid");
     let second = connect(&iso, "proof", &db).await;

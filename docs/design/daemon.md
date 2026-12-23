@@ -2460,7 +2460,8 @@ capabilities, plus an explicit bootstrap-admission version proving the
 selected daemon performs child-side validation before readiness.
 
 The sole exception is the raw manifest shape produced when the
-published v0.2.1 updater installs a 0.3.x binary: the admission key is
+published v0.2.1 updater installs a 0.3.x binary or exactly `0.4.0-rc.1`
+(raw package version, without build metadata): the admission key is
 absent, not explicit zero, null, malformed, duplicated, or
 future-valued. Shared admission MUST be released before taking
 exclusive admission for a bounded non-serving probe of the exact held
@@ -2472,7 +2473,12 @@ before and after the probe and again under a fresh shared resolution.
 The resulting completion is process-local and in-memory only; it MUST
 NOT rewrite the immutable manifest or act as a selection token. The
 spawned child still performs independent admission and runtime proof.
-All other absent or explicit values fail closed.
+The separate bundle installer may add the `bundle` member on the second
+upgrade. It must preserve all other fields, including absence of the
+admission key. The next client still needs proof for the new manifest.
+Drain-only resolution may identify an eligible predecessor without a probe,
+but reports admission zero and no completion. A child cannot start on this
+evidence. All other missing fields and invalid explicit values fail closed.
 On macOS this probe MUST start suspended in a new owned process group,
 and matching-child `waitid(WEXITED|WSTOPPED|WNOHANG|WNOWAIT)` MUST show
 `CLD_STOPPED` with status zero or `SIGSTOP` both before authentication and

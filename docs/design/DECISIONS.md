@@ -2508,7 +2508,10 @@ Unsupported or indeterminate identity never falls back to path, PID alone,
 or a successful handshake.
 
 One compatibility exception applies to the raw manifest shape produced
-when the published v0.2.1 updater installs a 0.3.x binary. The admission
+when the published v0.2.1 updater installs a 0.3.x binary or the exact
+package version `0.4.0-rc.1`. The same writer omits the field on the
+supported first hop to RC1. The exception does not extend to build
+metadata variants, other 0.4 prereleases or stable 0.4. The admission
 key must be absent, not explicit zero, malformed, duplicated, or set to
 another value. After releasing shared admission, the client takes
 exclusive admission, holds the exact executable, and runs a bounded
@@ -2518,6 +2521,8 @@ client writes no manifest, releases exclusive admission, reacquires
 shared admission, and revalidates unchanged selector, manifest bytes and
 identity, target path, and target identity. The child still performs
 independent admission and runtime proof.
+The distinct second-hop bundle completion adds only bundle metadata. It
+must not materialize a missing key as zero or persist a probed value.
 The same bounded compatibility outcome is required on macOS; installing
 into a new admission-aware manifest can be remediation but is not a waiver
 for the reachable missing-field shape or permission to edit an old manifest.
@@ -2541,8 +2546,10 @@ manifests and cached same-key completions are unaffected. Quarantine is not
 successful cleanup or native evidence. Path replacement is
 detected rather than prevented; this does not become Linux exec-link
 identity. Unavailable suspension, image identity or child ownership fails
-closed without an unsuspended fallback. Present-invalid keys, non-0.3.x
-targets and failed probes remain ineligible on all platforms.
+closed without an unsuspended fallback. Present-invalid keys, versions
+outside the exception and failed probes remain ineligible on all platforms.
+Drain-only resolution of an eligible absent field still carries admission
+zero and no completion; it cannot authorize startup.
 
 These fields are compatibility and selection metadata. They do **not**
 provide an executable-content digest or hash, an executable-content

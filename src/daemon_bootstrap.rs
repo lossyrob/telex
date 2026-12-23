@@ -385,9 +385,8 @@ pub(crate) fn resolve_installed_current(
 /// Resolve the selected predecessor for upgrade/rollback drain while the
 /// caller already holds exclusive selector admission.
 ///
-/// Missing admission metadata on the unpublished 0.3 lineage remains eligible
-/// as a predecessor without running the compatibility probe. All authority,
-/// selector, containment, manifest, and executable checks still apply.
+/// An eligible missing field yields a drain-only token with admission zero
+/// and no completion. It cannot satisfy child admission for startup.
 pub(crate) fn resolve_selected_current_for_drain(
     trusted_root: &Path,
 ) -> Result<Option<SelectionToken>, DaemonBootstrapFailure> {
@@ -668,30 +667,21 @@ fn validate_installed_target(
         target_exe: canonical_target.clone(),
         target_file_identity: identity,
     };
+    let probe_eligible = !validated_manifest.admission_present
+        && supports_missing_admission(&manifest.package_version);
     let (application_bootstrap_admission_version, admission_completion) = match admission {
         AdmissionValidation::Strict if validated_manifest.admission_present => {
             (manifest.application_bootstrap_admission_version, None)
         }
         AdmissionValidation::Strict => return Err(DaemonBootstrapFailure::IncompatibleManifest),
-        AdmissionValidation::ProbeCandidate
-            if !validated_manifest.admission_present
-                && is_v0_3_lineage(&manifest.package_version) =>
-        {
-            (0, None)
-        }
+        AdmissionValidation::ProbeCandidate if probe_eligible => (0, None),
         AdmissionValidation::ProbeCandidate => {
             return Err(DaemonBootstrapFailure::IncompatibleManifest)
         }
-        AdmissionValidation::Apply(expected)
-            if !validated_manifest.admission_present
-                && is_v0_3_lineage(&manifest.package_version)
-                && *expected == completion =>
-        {
-            (
-                install::APPLICATION_BOOTSTRAP_ADMISSION_VERSION,
-                Some(completion.clone()),
-            )
-        }
+        AdmissionValidation::Apply(expected) if probe_eligible && *expected == completion => (
+            install::APPLICATION_BOOTSTRAP_ADMISSION_VERSION,
+            Some(completion.clone()),
+        ),
         AdmissionValidation::Apply(_) => return Err(DaemonBootstrapFailure::IncompatibleManifest),
     };
     Ok(LegacyAdmissionProbeCandidate {
@@ -837,7 +827,12 @@ fn read_and_validate_manifest(
     })
 }
 
-fn is_v0_3_lineage(version: &str) -> bool {
+fn supports_missing_admission(version: &str) -> bool {
+    // The published v0.2.1 writer also omits this field on the RC1 first hop.
+    // Match the complete package version before parsing the older 0.3 lineage.
+    if version == "0.4.0-rc.1" {
+        return true;
+    }
     let core = version.split_once('+').map_or(version, |(core, _)| core);
     let core = core.split_once('-').map_or(core, |(core, _)| core);
     let mut parts = core.split('.');
@@ -3466,7 +3461,8 @@ mod tests {
         ] {
             let root = temp_dir(label);
             let layout = install::layout_for_root(&root);
-            let manifest = compat_manifest("v1");
+            let mut manifest = compat_manifest("v1");
+            manifest.package_version = "0.4.0-rc.1".to_owned();
             write_manifest(&layout, "v1", &manifest);
             write_current(&layout, "v1");
             let path = layout.versions_dir.join("v1").join("manifest.json");
@@ -3479,10 +3475,22 @@ mod tests {
                 expected,
                 "{label}"
             );
+            assert_eq!(
+                resolve_selected_current_for_drain(&root).expect_err(label),
+                expected,
+                "{label}"
+            );
             fs::remove_dir_all(root).ok();
         }
 
-        for version in ["0.2.1", "0.4.0"] {
+        for version in [
+            "0.2.1",
+            "0.4.0",
+            "0.4.0-rc.2",
+            "0.4.0-rc.10",
+            "0.4.0-rc.1+metadata",
+            "0.4.1-rc.1",
+        ] {
             let root = temp_dir(&format!("missing-{}", version.replace('.', "-")));
             let layout = install::layout_for_root(&root);
             let mut manifest = compat_manifest("v1");
@@ -3501,10 +3509,41 @@ mod tests {
                     &root,
                     AdmissionValidation::ProbeCandidate,
                 )
-                .expect_err("non-0.3 missing field must fail"),
+                .expect_err("unapproved missing field must fail"),
+                DaemonBootstrapFailure::IncompatibleManifest
+            );
+            assert_eq!(
+                resolve_selected_current_for_drain(&root).unwrap_err(),
                 DaemonBootstrapFailure::IncompatibleManifest
             );
             fs::remove_dir_all(root).ok();
+        }
+    }
+
+    #[test]
+    fn legacy_drain_does_not_grant_startup_admission() {
+        for version in ["0.3.2", "0.3.0-rc.3", "0.4.0-rc.1"] {
+            let root = temp_dir("missing-drain");
+            let layout = install::layout_for_root(&root);
+            let mut manifest = compat_manifest("v1");
+            manifest.package_version = version.to_owned();
+            write_manifest(&layout, "v1", &manifest);
+            write_current(&layout, "v1");
+            let path = layout.versions_dir.join("v1").join("manifest.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            json.as_object_mut()
+                .unwrap()
+                .remove("application_bootstrap_admission_version");
+            fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            let drain = resolve_selected_current_for_drain(&root).unwrap().unwrap();
+            assert_eq!(drain.application_bootstrap_admission_version, 0);
+            assert!(drain.admission_completion.is_none());
+            assert_eq!(
+                resolve_installed_current(&root).unwrap_err(),
+                DaemonBootstrapFailure::IncompatibleManifest
+            );
+            fs::remove_dir_all(root).unwrap();
         }
     }
 

@@ -134,7 +134,10 @@ before upgrading or installing on hosts that use runtime-only roles;
 until then, commands that open that store fail. See the
 [v0.3.0 PostgreSQL warning](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0.md).
 
-**Run `telex upgrade` twice.** The v0.2.1 updater installs only the new
+**Run `telex upgrade` twice for stable.** For a published Windows x64
+portable RC1 upgrade, use `telex upgrade --version v0.4.0-rc.1` on
+**both** invocations; an unversioned second command requests stable Latest.
+This is not the managed trial cutover. The v0.2.1 updater installs only the new
 Telex executable on the first invocation. The second invocation through the
 ordinary installed launcher runs the new version, verifies the matching archive again
 and completes its Watcher bundle: it prints `completed bundle <tag>`, or reports
