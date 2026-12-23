@@ -303,8 +303,13 @@ async fn managed_crash_budget_survives_supervisor_replacement() {
     enroll(&iso);
     let mut owner = Owner(owner_command(&iso).spawn().unwrap());
     let mut previous = None;
-    for _ in 0..telex::daemon::CRASHLOOP_MAX {
+    for launch in 0..telex::daemon::CRASHLOOP_MAX {
         let pid = ready(&iso, &mut owner, previous);
+        if launch == 1 {
+            drop(owner);
+            owner = Owner(owner_command(&iso).spawn().unwrap());
+            assert_eq!(ready(&iso, &mut owner, previous), pid);
+        }
         isolation::terminate_process(pid);
         previous = Some(pid);
     }
