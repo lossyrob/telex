@@ -778,7 +778,11 @@ async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selecti
             "damaged verification tool needs manual repair"
         );
         let busy = std::fs::File::open(&f.registry).unwrap();
-        assert!(switch("before").await.is_err(), "registry still open");
+        // Darwin permits concurrent opens. Contend on the same byte as
+        // Watcher instead of assuming Windows exclusive-open semantics.
+        #[cfg(target_os = "macos")]
+        telex::watcher_installation::lock_registry(&busy, false).unwrap();
+        assert!(switch("before").await.is_err(), "registry still in use");
         drop(busy);
         assert_eq!(
             iso.current_binary(),
