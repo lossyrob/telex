@@ -11,7 +11,8 @@ page cannot silently drift from them:
 
 ## How a release is produced
 
-Pushing a `v*` tag triggers `release.yml`, which:
+Pushing a `v*` tag triggers `release.yml`. Except for the
+[Windows x64 RC1](#windows-x64-rc1) below, every tag follows the full matrix:
 
 1. Checks that the commit is on `main` and the tag matches `Cargo.toml`.
 2. Builds batteries-included Telex and Watcher (`entra`) for every target in
@@ -41,6 +42,85 @@ The build matrix (the supported targets), the archive grammar, and the checksum
 format are defined in `release.yml` and asserted by `tests/release_contract.rs` —
 consult those rather than a copy here.
 
+### Windows x64 RC1
+
+Only a push of `v0.4.0-rc.1` can publish under the [limited release policy](../../.github/scripts/release_policy.py).
+It publishes one opt-in GitHub prerelease, not a second release channel.
+No other tag (including another RC or build metadata variant) inherits it.
+Do not append Mac assets later, replace public bytes or move the tag. Use a
+new reviewed RC for additional platforms.
+
+1. Complete the [pre-cut checklist](#pre-cut-checklist) on the reviewed `main`
+   commit. For this tag only, use the [signed Windows x64 rehearsal](release-signing.md#windows-x64-rehearsal)
+   instead of the full **Release** rehearsal. Require its Linux x64 native
+   and PostgreSQL jobs too; a Windows-only run is not RC1 evidence.
+   Request full CI and follow the
+   [RC1 evidence rule](#rc1-missing-mac-evidence). Confirm package, plugin and marketplace version
+   `0.4.0-rc.1`, curated notes, no existing tag or release, and stable Latest
+   `v0.3.2`. Obtain the separate publication decision for that SHA.
+2. The tag run requires `windows-signing` approval, timestamped CLI and
+   Watcher signatures, native Windows install, upgrade, bridge and Watcher
+   proofs, and Linux x64 native and PostgreSQL proofs. No Mac runner or
+   Mac signing approval is required by **Release**. Retain `proof-<tag>-x86_64-unknown-linux-gnu`
+   with the evidence; it is a downloadable Actions artifact, not a release asset.
+3. Require provenance for `telex-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip`
+   and exactly that ZIP and its `.sha256` in the draft. The verifier checks
+   both downloads and the separate Linux proof against the same source,
+   run and attempt. Do not manually publish a failed draft.
+4. After publication check `gh release view v0.4.0-rc.1 --json isDraft,isPrerelease,assets`
+   and `gh api repos/lossyrob/telex/releases/latest --jq .tag_name`. Require a
+   public prerelease, exactly the two verified files and unchanged stable Latest.
+   Compare both downloads with `draft-verification-v0.4.0-rc.1` and
+   [verify the public bundle](release-signing.md#verify-the-published-windows-rc1).
+   Installation requires explicit version selection; experimental daemon
+   registration and enablement remain separate operator actions.
+
+For Copilot CLI, an unpinned marketplace can follow `main` even while
+GitHub Latest stays stable. Pin `lossyrob/telex#<installed-tag>` to the
+actual runtime. For example, a new plugin setup on `v0.3.2` uses
+`copilot plugin marketplace add lossyrob/telex#v0.3.2` then
+`copilot plugin install telex@telex`. Do not point non-trial systems at
+RC1. A CLI plugin change does not reload a running Desktop bridge.
+
+#### Failed RC1 tag run
+
+Stop and retain the run, attempt, artifacts, tag SHA and any draft ID.
+Check GitHub before retrying an uncertain publish. If public, never rerun
+publication, edit assets or retag. If still unpublished, keep the tag fixed
+and leave any draft unpublished. Do not manually upload, finalize or mix
+receipts: each native `build.json` must match the publisher's run **and**
+attempt. Retrying only a failed proof or publish job can reuse earlier
+receipts that the verifier must reject.
+
+For a confirmed transient failure, after operator approval and before any
+public release, rerun **all jobs** of the original tag run at the unchanged
+reviewed SHA. Recheck any existing draft and require fresh signing approval,
+proofs, attestation and draft verification for the new attempt. A dispatch
+cannot publish. If source must change, the outcome is ambiguous or the
+draft cannot be reconciled, stop. Resolve ambiguity first; ship fixes under
+a new reviewed version and tag. `v0.4.0-rc.2` would require the full matrix
+unless a separate reviewed change explicitly scopes it to Windows.
+
+#### RC1 missing Mac evidence
+
+For `v0.4.0-rc.1` only, the operator accepts **missing evidence**, not a
+passing Mac check, when GitHub could not assign a hosted runner. Request
+the full CI matrix on the exact final commit and wait for every job to
+finish. Require successful Windows, Linux and planner results and success
+on every Mac job that acquired a runner.
+
+For each missed Mac job retain the SHA, run and attempt, job link, runner
+label, terminal result and GitHub annotation explicitly confirming hosted
+runner non-acquisition. Verify no runner was assigned and zero steps ran.
+Record the missing coverage in the readiness packet. A dependent aggregate
+may be treated as missing only if its inputs and log show that those
+specific absent results alone explain its failure.
+
+Stop on pending work, unexplained cancellation, an executed check failure
+or any other missing proof. Never change check results, bypass protection
+or relax signing, native release proofs, PostgreSQL, attestation or draft
+verification. This exception does not apply to any other tag.
+
 ### Responding to a Windows Defender alert
 
 Ask the reporter to [keep the file quarantined](../../SECURITY.md#windows-defender-alerts).
@@ -66,14 +146,14 @@ closing; a matching hash or newer release is not a resolution.
 `workflow_dispatch` defaults to an unsigned build of all five targets. Use any
 pushed branch, including `release/vX.Y.Z`, for unsigned validation. Signed
 rehearsals require reviewed `main`. Only the [Windows x64 rehearsal](release-signing.md#windows-x64-rehearsal)
-(`signing=windows-x64`) narrows the matrix. It does not satisfy the pre-cut
-checklist. Dispatch artifact names replace slashes in the ref with hyphens.
+(`signing=windows-x64`) narrows the dispatch matrix. It is not a full release
+rehearsal. Dispatch artifact names replace slashes in the ref with hyphens.
 Only a version tag push triggers the tag comparison, attestation and
 publication, never a manual run (even on a tag).
 
 ## Supported platforms
 
-The release builds the targets the installers know how to fetch: x86_64 and
+The full release builds the targets the installers know how to fetch: x86_64 and
 aarch64 Windows, x86_64 Linux, and x86_64 + aarch64 macOS. `tests/release_contract.rs`
 enforces that every installer-requested target is built by the workflow.
 
@@ -93,7 +173,7 @@ to the matrix and an install.sh case arm is a self-contained follow-up.
   GitHub's default for newly published stable releases.
 - Prerelease assets and curated `docs/releases/<tag>.md` cautions upload to a draft
   using the pinned release action. `tests/release_draft.py` requires exactly five
-  archives and five sidecars, actual uploaded-byte equality, native source/build/
+  archive/sidecar pairs (one for Windows x64 RC1), actual uploaded-byte equality, native source/build/
   payload receipts and unchanged stable Latest, then retains
   `draft-verification-<tag>` before finalization. A later successful step rechecks
   that exact draft ID/source/asset identities/body/Latest and publishes it,
@@ -229,7 +309,7 @@ The release proof's parent does not reap the daemon until `stop --drain`
 returns; the daemon exit watch must recognize its exact exited child without
 extending the deadline or relying on later fixture cleanup.
 
-Download and retain `release-evidence-*` and all five `telex-*` archive artifacts
+Download and retain `release-evidence-*` and all selected `telex-*` archive artifacts
 from the exact workflow run. The publish job downloads both sets, but only the
 archives and sidecars become public assets. Assemble one immutable readiness packet:
 
@@ -292,10 +372,12 @@ Run through this before pushing a tag:
       jobs run the release-candidate and draft-verifier unit tests. Use local
       tests for failures or missing coverage, not to repeat successful
       same-SHA jobs. A PR head or earlier candidate is not the final commit.
-- [ ] Confirm the full [CI compatibility matrix](../../CONTRIBUTING.md#native-macos-ci-coverage)
-      passed at that same final commit. Reuse an existing full run or dispatch
+- [ ] Require the full [CI compatibility matrix](../../CONTRIBUTING.md#native-macos-ci-coverage)
+      at that same final commit. Reuse an existing full run or dispatch
       **CI** on the candidate ref; a routine green check is not full coverage.
-- [ ] Trigger a full-matrix `workflow_dispatch` run of **Release** and confirm all matrix legs
+      Require all selected jobs to pass except for the documented
+      [RC1 missing Mac evidence](#rc1-missing-mac-evidence) case.
+- [ ] Except for [Windows x64 RC1](#windows-x64-rc1), trigger a full-matrix `workflow_dispatch` run of **Release** and confirm all matrix legs
       build/package/checksum/prove/upload artifacts — pay attention to the
       `aarch64-pc-windows-msvc` leg (`--features entra` on ARM Windows).
       `workflow_dispatch` runs against a **pushed ref**, so push the release commit

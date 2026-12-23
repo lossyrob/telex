@@ -3,10 +3,14 @@ import argparse
 import io
 import json
 from pathlib import Path
+import sys
 import zipfile
 
 import release_bundle
 from release_candidate import digest, require
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github/scripts"))
+import release_policy
 
 
 def verify_archive(name, archive, sidecar, proof):
@@ -65,7 +69,7 @@ def render(args, root):
         f"Release `{args.tag}`. Build ID (source commit): `{args.source_sha}`.", "",
         "| Target | Executable | SHA-256 |", "| --- | --- | --- |",
     ])
-    for target in release_bundle.TARGETS:
+    for target in release_policy.public_targets(args.tag, release_bundle.TARGETS):
         if "windows" not in target:
             continue
         path = args.dist / f"telex-{args.tag}-{target}.zip"

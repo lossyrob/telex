@@ -8,6 +8,8 @@ import shutil
 import struct
 import sys
 
+from release_policy import WINDOWS_RC
+
 
 def members(target):
     if target.endswith("-pc-windows-msvc"):
@@ -50,7 +52,7 @@ def payload(directory, target):
 
 def inspect_inputs(root, platform, *, x64_only=False):
     suffix = {"windows": "pc-windows-msvc", "macos": "apple-darwin"}[platform]
-    require(not x64_only or platform == "windows", "only Windows supports x64 rehearsal")
+    require(not x64_only or platform == "windows", "only Windows supports x64-only signing")
     arches = ("x86_64",) if x64_only else ("x86_64", "aarch64")
     targets = [f"{arch}-{suffix}" for arch in arches]
     require({p.name for p in root.iterdir()} == {f"unsigned-{t}" for t in targets},
@@ -80,12 +82,13 @@ if __name__ == "__main__":
     elif operation in ("check", "record"):
         x64_only = os.environ.get("X64_ONLY") == "true"
         if x64_only:
-            require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-                    and os.environ["GITHUB_REF"] == "refs/heads/main", "expected a main dispatch")
+            require((os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"]) in {
+                ("workflow_dispatch", "refs/heads/main"), ("push", f"refs/tags/{WINDOWS_RC}")},
+                "expected a main dispatch or the limited Windows RC tag")
         root = Path("inputs").absolute()
         receipt = inspect_inputs(root, value, x64_only=x64_only)
         if operation == "check" and value == "windows":
-            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as output:
                 print("files<<EOF", file=output)
                 for target, programs in receipt.items():
                     for name in programs:

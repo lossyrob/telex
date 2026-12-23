@@ -981,6 +981,33 @@ fn version_json_exposes_the_upgrade_contract_surface() {
 }
 
 #[test]
+fn release_compile_and_proof_share_policy_and_only_public_artifacts_reach_attestation() {
+    let release = read(".github/workflows/release.yml");
+    let (policy, rest) = release.split_once("\n  compile:\n").unwrap();
+    let (compile, rest) = rest.split_once("\n  sign-windows:\n").unwrap();
+    let (signers, rest) = rest.split_once("\n  build:\n").unwrap();
+    let (build, rest) = rest.split_once("\n  postgres-proof:\n").unwrap();
+    let (postgres, rest) = rest.split_once("\n  attest:\n").unwrap();
+    let (attest, publish) = rest.split_once("\n  publish:\n").unwrap();
+    assert!(policy.contains("targets: ${{ steps.policy.outputs.targets }}"));
+    assert!(compile.contains("strategy: &release-matrix"));
+    assert!(compile.contains("include: ${{ fromJSON(needs.verify-version.outputs.targets) }}"));
+    assert!(build.contains("strategy: *release-matrix"));
+    assert!(signers.contains("if: needs.verify-version.outputs.macos == 'true'"));
+    assert!(build.contains("runner.os == 'Linux' && 'proof' || 'telex'"));
+    assert!(postgres.contains("needs.verify-version.outputs.limited_rc == 'true'"));
+    assert!(postgres.contains("'proof' || 'telex' }}-*-x86_64-unknown-linux-gnu"));
+    for job in [attest, publish] {
+        assert!(job.contains("needs.build.result == 'success'"));
+        assert!(job.contains("needs.postgres-proof.result == 'success'"));
+        assert!(job.contains("path: dist\n          pattern: telex-*"));
+    }
+    assert!(publish.contains("needs.attest.result == 'success'"));
+    assert!(publish.contains("path: native-evidence/linux-proof"));
+    assert!(publish.contains("dist/telex-${{ github.ref_name }}-*"));
+}
+
+#[test]
 fn release_workflow_enforces_the_version_and_publish_guards() {
     // Assert the guard BEHAVIOR, not just a job display name: a flipped condition,
     // a broken extraction, or a dropped tag-gate must fail this test.
