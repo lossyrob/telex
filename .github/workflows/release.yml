@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       signing:
-        description: "Signing rehearsal on main only (never publishes)"
+        description: "Signing on main only; windows-x64 includes Linux proofs for Windows RC1 (never publishes)"
         type: choice
-        options: [none, windows, macos, both]
+        options: [none, windows, macos, both, windows-x64]
         default: none
 
 permissions:
@@ -23,6 +23,9 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
       windows: ${{ steps.policy.outputs.windows }}
       macos: ${{ steps.policy.outputs.macos }}
+      x64_only: ${{ steps.policy.outputs.x64_only }}
+      limited_rc: ${{ steps.policy.outputs.limited_rc }}
+      targets: ${{ steps.policy.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,23 +39,8 @@ jobs:
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-            mode=both
-          else
-            mode="$REQUEST"
-            if [[ "$mode" != none && "$GITHUB_REF" != refs/heads/main ]]; then
-              echo "::error::Signing rehearsals require main"
-              exit 1
-            fi
           fi
-          case "$mode" in
-            both)    windows=true;  macos=true ;;
-            windows) windows=true;  macos=false ;;
-            macos)   windows=false; macos=true ;;
-            none)    windows=false; macos=false ;;
-            *) exit 1 ;;
-          esac
-          echo "windows=$windows" >> "$GITHUB_OUTPUT"
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/release_policy.py
 
       - name: Compare tag to Cargo.toml version
         id: version
@@ -85,22 +73,7 @@ jobs:
     strategy: &release-matrix
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-          - target: aarch64-pc-windows-msvc
-            os: windows-11-arm
-            archive: zip
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-26
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            archive: tar.gz
+        include: ${{ fromJSON(needs.verify-version.outputs.targets) }}
 
     steps:
       - name: Checkout
@@ -163,6 +136,7 @@ jobs:
     environment: windows-signing
     env:
       PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+      X64_ONLY: ${{ needs.verify-version.outputs.x64_only }}
     permissions:
       contents: read
       id-token: write
@@ -175,10 +149,18 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.X64_ONLY != 'true'
         with:
           pattern: unsigned-*-pc-windows-msvc
           path: inputs
+      # A single match extracts directly into path, without the artifact-name directory.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.X64_ONLY == 'true'
+        with:
+          name: unsigned-x86_64-pc-windows-msvc
+          path: inputs/unsigned-x86_64-pc-windows-msvc
       - name: Constrain signing to the two shipped programs per architecture
+        id: programs
         run: |
           if (-not $env:PROFILE_EKU) { throw "Configure the trusted profile EKU before signing" }
           python .github/scripts/signing.py check windows
@@ -193,11 +175,7 @@ jobs:
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           exclude-environment-credential: true
-          files: |
-            ${{ github.workspace }}\inputs\unsigned-x86_64-pc-windows-msvc\telex.exe
-            ${{ github.workspace }}\inputs\unsigned-x86_64-pc-windows-msvc\telex-watcher.exe
-            ${{ github.workspace }}\inputs\unsigned-aarch64-pc-windows-msvc\telex.exe
-            ${{ github.workspace }}\inputs\unsigned-aarch64-pc-windows-msvc\telex-watcher.exe
+          files: ${{ steps.programs.outputs.files }}
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -254,7 +232,7 @@ jobs:
   build:
     name: Package and prove ${{ matrix.target }}
     needs: [verify-version, compile, sign-windows, sign-macos]
-    # A skipped signer is only valid for an explicitly unsigned dispatch leg.
+    # Require exactly the signers selected by the reviewed policy.
     if: >-
       !cancelled() && needs.verify-version.result == 'success' && needs.compile.result == 'success' &&
       needs.sign-windows.result == (needs.verify-version.outputs.windows == 'true' && 'success' || 'skipped') &&
@@ -495,7 +473,8 @@ jobs:
       - name: Upload archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: telex-${{ steps.ver.outputs.v }}-${{ matrix.target }}
+          # Keep the RC's Linux proof outside both public telex-* downloads.
+          name: ${{ needs.verify-version.outputs.limited_rc == 'true' && runner.os == 'Linux' && 'proof' || 'telex' }}-${{ steps.ver.outputs.v }}-${{ matrix.target }}
           path: dist/telex-${{ steps.ver.outputs.v }}-${{ matrix.target }}.${{ matrix.archive }}*
           if-no-files-found: error
 
@@ -503,8 +482,10 @@ jobs:
     name: Genuine release upgrade (PostgreSQL, Linux x64)
     permissions:
       contents: read
-    needs: build
-    if: "!cancelled() && needs.build.result == 'success'"
+    needs: [verify-version, build]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.verify-version.outputs.x64_only == 'false' || needs.verify-version.outputs.limited_rc == 'true')
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -525,7 +506,7 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: telex-*-x86_64-unknown-linux-gnu
+          pattern: ${{ needs.verify-version.outputs.limited_rc == 'true' && 'proof' || 'telex' }}-*-x86_64-unknown-linux-gnu
           path: dist
           merge-multiple: true
       - name: Install PostgreSQL assertion client
@@ -549,9 +530,11 @@ jobs:
           if-no-files-found: error
 
   attest:
-    name: Attest the five verified release archives
+    name: Attest the verified public release archives
     needs: [verify-version, build, postgres-proof]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() && needs.verify-version.result == 'success' &&
+      needs.build.result == 'success' && needs.postgres-proof.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -568,10 +551,18 @@ jobs:
       - id: check
         name: Check the exact archive and checksum inventory
         working-directory: dist
+        env:
+          LIMITED_RC: ${{ needs.verify-version.outputs.limited_rc }}
+          PRERELEASE: ${{ needs.verify-version.outputs.prerelease }}
         run: |
           set -euo pipefail
-          test "$(find . -mindepth 1 | wc -l)" -eq 10
-          for suffix in {x86_64,aarch64}-pc-windows-msvc.zip {x86_64,aarch64}-apple-darwin.tar.gz x86_64-unknown-linux-gnu.tar.gz; do
+          case "$LIMITED_RC" in
+            true) test "$PRERELEASE" = true; suffixes=(x86_64-pc-windows-msvc.zip) ;;
+            false) suffixes=({x86_64,aarch64}-pc-windows-msvc.zip {x86_64,aarch64}-apple-darwin.tar.gz x86_64-unknown-linux-gnu.tar.gz) ;;
+            *) exit 1 ;;
+          esac
+          test "$(find . -mindepth 1 | wc -l)" -eq "$((2 * ${#suffixes[@]}))"
+          for suffix in "${suffixes[@]}"; do
             asset="telex-$GITHUB_REF_NAME-$suffix"
             test -s "$asset"
             test "$(cat "$asset.sha256")" = "$(sha256sum "$asset")"
@@ -596,7 +587,9 @@ jobs:
     # platform's assets (which would break that platform's installer). A
     # workflow_dispatch runs the build matrix for validation but never reaches this
     # job -- even if it is pointed at a tag ref -- because of the event_name guard.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() && needs.verify-version.result == 'success' && needs.build.result == 'success' &&
+      needs.postgres-proof.result == 'success' && needs.attest.result == 'success'
     steps:
       - name: Checkout exact release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -608,7 +601,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Download all build artifacts
+      - name: Download public archive artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -628,6 +621,13 @@ jobs:
         with:
           path: native-evidence
           pattern: release-evidence-*
+
+      - name: Download the RC PostgreSQL proof archive outside the publication directory
+        if: needs.verify-version.outputs.limited_rc == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proof-${{ github.ref_name }}-x86_64-unknown-linux-gnu
+          path: native-evidence/linux-proof
 
       - name: Verify every archive has a checksum sidecar (and no orphan sidecars)
         # The in-binary `telex upgrade` release path is fail-closed: it refuses to install an

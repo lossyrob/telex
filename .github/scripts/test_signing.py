@@ -76,6 +76,46 @@ class SigningTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "architecture"):
             signing.inspect_inputs(self.inputs, "windows")
 
+    def test_windows_signing_scope_is_explicit_and_receipts_cover_the_companion(self):
+        fixture(self.inputs, "windows")
+        target = "x86_64-pc-windows-msvc"
+        output = self.root / "out"
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME="workflow_dispatch",
+                   GITHUB_REF="refs/heads/main", X64_ONLY="false")
+
+        def run(operation, success=True):
+            output.unlink(missing_ok=True)
+            result = subprocess.run([sys.executable, signing.__file__, operation, "windows"],
+                                    cwd=self.root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if not success:
+                self.assertFalse(output.exists())
+                return
+            return output.read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(len(run("check")[1:-1]), 4)
+        env["X64_ONLY"] = "true"
+        run("check", success=False)  # ARM input is unexpected, not silently ignored.
+        shutil.rmtree(self.inputs / "unsigned-aarch64-pc-windows-msvc")
+        files = [str(self.inputs / f"unsigned-{target}" / name) for name in signing.members(target)]
+        self.assertEqual(run("check"), ["files<<EOF", *files, "EOF"])
+        self.assertNotIn(b"\r", output.read_bytes())
+        hashes = run("record")[0].removeprefix("hashes=")
+        self.assertEqual(json.loads(hashes), {target: signing.payload(Path(files[0]).parent, target)})
+        Path(files[1]).write_bytes(Path(files[1]).read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            signing.stage(self.inputs, target, self.dest, "true", hashes, "workflow_dispatch")
+        env["GITHUB_EVENT_NAME"] = "push"
+        run("check", success=False)
+        env["GITHUB_REF"] = "refs/tags/v0.4.0-rc.1"
+        self.assertEqual(run("check"), ["files<<EOF", *files, "EOF"])
+        self.assertIn(target, json.loads(run("record")[0].removeprefix("hashes=")))
+        for tag in ("v0.4.0", "v0.4.0-rc.10", "v0.4.0-rc.1+build"):
+            env["GITHUB_REF"] = "refs/tags/" + tag
+            run("check", success=False)
+        env["X64_ONLY"] = "false"
+        run("check", success=False)  # A full build still requires ARM.
+
     def test_tampering_after_signing_does_not_stage_any_files(self):
         fixture(self.inputs, "macos")
         receipt = signing.inspect_inputs(self.inputs, "macos")
@@ -102,7 +142,8 @@ class SigningTest(unittest.TestCase):
         dist = self.root / "dist"
         dist.mkdir()
         output = self.root / "out"
-        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REF_NAME="v0.5.0-rc.1")
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REF_NAME="v0.5.0-rc.1",
+                   LIMITED_RC="false", PRERELEASE="true")
 
         def run(command):
             return subprocess.run(["bash", "-c", command], cwd=dist, env=env,
@@ -125,6 +166,31 @@ class SigningTest(unittest.TestCase):
         self.assertNotEqual(run(publish), 0)
         archive.unlink()
         self.assertNotEqual(run(check), 0)
+
+        dist = self.root / "limited"
+        dist.mkdir()
+        env["GITHUB_REF_NAME"] = "v0.4.0-rc.1"
+        archive = dist / "telex-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip"
+        archive.write_bytes(b"windows")
+        checksum = archive.with_suffix(".zip.sha256")
+        checksum.write_text(f"{hashlib.sha256(b'windows').hexdigest()}  {archive.name}")
+        self.assertNotEqual(run(check), 0)  # Not acceptable as a full inventory.
+        env["LIMITED_RC"] = "true"
+        output.unlink()
+        self.assertEqual(run(check), 0)
+        env["INVENTORY"] = output.read_text().strip().split("=")[1]
+        self.assertEqual(run(publish), 0)
+        env["PRERELEASE"] = "false"
+        self.assertNotEqual(run(check), 0)
+        env["PRERELEASE"] = "true"
+        extra = dist / "telex-v0.4.0-rc.1-x86_64-unknown-linux-gnu.tar.gz"
+        extra.write_bytes(b"proof only")
+        self.assertNotEqual(run(check), 0)
+        self.assertNotEqual(run(publish), 0)
+        extra.unlink()
+        checksum.write_text("corrupt")
+        self.assertNotEqual(run(check), 0)
+        self.assertNotEqual(run(publish), 0)
 
     @unittest.skipIf(os.name == "nt", "Unix packaging")
     def test_unix_archive_has_only_the_five_release_members(self):
@@ -157,33 +223,74 @@ class SigningTest(unittest.TestCase):
             bash = Path(git).resolve().parents[1] / "bin" / "bash.exe"
             self.assertTrue(bash.is_file(), bash)
         policy = script("Require reviewed source for production identities")
+        scripts = self.root / ".github/scripts"
+        scripts.mkdir(parents=True)
+        for name in ("release_policy.py", "release-targets.json"):
+            shutil.copyfile(Path(__file__).with_name(name), scripts / name)
         output = self.root / "out"
-        for event, ref, mode, ancestor, expected in (
+        for event, ref, mode, ancestor, expected, *versions in (
             ("push", "tags/v1", "none", "0", ("true", "true")),
+            ("push", "tags/v1", "windows-x64", "0", ("true", "true")),
             ("push", "tags/v1", "both", "1", None),
+            ("push", "tags/v0.4.0-rc.1", "none", "0", ("true", "false")),
+            ("push", "tags/v0.4.0-rc.1", "none", "1", None),
+            ("push", "tags/v0.4.0-rc.10", "windows-x64", "0", ("true", "true")),
+            ("push", "tags/v0.4.0-rc.1+build", "windows-x64", "0", ("true", "true")),
+            ("push", "tags/v0.4.0", "windows-x64", "0", ("true", "true")),
+            ("workflow_dispatch", "tags/v0.4.0-rc.1", "windows-x64", "0", None),
+            ("workflow_dispatch", "tags/v0.4.0-rc.1", "none", "0", ("false", "false")),
             ("workflow_dispatch", "heads/feature", "none", "0", ("false", "false")),
             ("workflow_dispatch", "heads/feature", "both", "0", None),
             ("workflow_dispatch", "tags/v1", "windows", "0", None),
             ("workflow_dispatch", "heads/main", "both", "0", ("true", "true")),
             ("workflow_dispatch", "heads/main", "windows", "0", ("true", "false")),
+            ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false")),
+            ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.1"),
+            ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.10"),
+            ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.1+build"),
+            ("workflow_dispatch", "heads/main", "both", "0", ("true", "true"), "0.4.0-rc.1"),
+            ("workflow_dispatch", "heads/feature", "windows-x64", "0", None, "0.4.0-rc.1"),
+            ("workflow_dispatch", "heads/feature", "windows-x64", "0", None),
+            ("workflow_dispatch", "tags/v1", "windows-x64", "0", None),
             ("workflow_dispatch", "heads/main", "macos", "0", ("false", "true")),
             ("workflow_dispatch", "heads/main", "other", "0", None),
         ):
-            with self.subTest(event=event, ref=ref, mode=mode, ancestor=ancestor):
+            version = versions[0] if versions else "0.3.2"
+            with self.subTest(event=event, ref=ref, mode=mode, ancestor=ancestor, version=version):
+                (self.root / "Cargo.toml").write_text(
+                    f'[workspace.package]\nversion="0.4.0-rc.1"\n[package]\nversion="{version}"\n')
                 output.unlink(missing_ok=True)
                 env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=f"refs/{ref}",
                            GITHUB_SHA="deadbeef", REQUEST=mode, ANCESTOR=ancestor,
-                           GITHUB_OUTPUT=output.name)
+                           GITHUB_OUTPUT=str(output), TEST_PYTHON=Path(sys.executable).as_posix())
                 result = subprocess.run([bash, "-s"], cwd=self.root, env=env,
-                                        input=('git() { return "$ANCESTOR"; }\n' + policy).encode(),
+                                        input=('git() { return "$ANCESTOR"; }\n'
+                                               'python3() { "$TEST_PYTHON" "$@"; }\n' + policy).encode(),
                                         capture_output=True)
                 if expected is None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
                 else:
                     self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-                    self.assertEqual(output.read_text().splitlines(),
-                                     ["windows=" + expected[0], "macos=" + expected[1]])
+                    rehearsal = event == "workflow_dispatch" and mode == "windows-x64"
+                    limited = (event == "push" and ref == "tags/v0.4.0-rc.1") or (
+                        rehearsal and version == "0.4.0-rc.1")
+                    only = limited or rehearsal
+                    flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    targets = json.loads(flags.pop("targets"))
+                    self.assertEqual(flags, dict(windows=expected[0], macos=expected[1],
+                                                 x64_only=str(only).lower(), limited_rc=str(limited).lower()))
+                    if only:
+                        selected = [dict(target="x86_64-pc-windows-msvc", os="windows-latest", archive="zip")]
+                        if limited:
+                            selected.append(dict(target="x86_64-unknown-linux-gnu",
+                                                 os="ubuntu-latest", archive="tar.gz"))
+                        self.assertCountEqual(targets, selected)
+                    else:
+                        self.assertCountEqual([t["target"] for t in targets], [
+                            "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+                            "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin",
+                        ])
 
 
 if __name__ == "__main__":

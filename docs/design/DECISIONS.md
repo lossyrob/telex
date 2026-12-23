@@ -1939,8 +1939,8 @@ infinite loop. A launcher that never starts leaves push untouched; duplicate pre
 attempts converge on one run and cannot overwrite its terminal artifacts. Older daemons
 fail closed before a waiter can coexist with push. The agent still owns message-id dedupe,
 acknowledgement/disposition, terminal-artifact processing, and re-arming one run at a time.
-Targeted CI executes the generated launcher contract on macOS and Windows, while the normal
-Linux suite exercises the Unix path. Completed run directories remain as local operational
+Targeted CI executes the generated launcher contract on Windows and opt-in macOS, while the
+opt-in Linux suite exercises the Unix path. Completed run directories remain as local operational
 artifacts; automated retention/garbage collection is outside this decision.
 
 ## 0046 — Watcher runs provider-neutral trusted local detectors with receipt-gated state

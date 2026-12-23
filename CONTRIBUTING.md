@@ -210,45 +210,45 @@ cleanup for process-identity safety. This automated target does not replace the
 real App root confirm/ring and background-shell cases; see the
 [Windows gate evidence](docs/copilot-stall-gate-report.md).
 
-## Native macOS CI coverage
+<a id="native-macos-ci-coverage"></a>
 
-Linux and Windows run on every PR. [The planner](.github/scripts/mac_matrix.py)
-compares the PR head with its merge base, counting both sides of renames.
-Docs, Windows-only files and known portable changes need no Mac. Credential,
-station, Copilot and Watcher management changes select the short proofs;
-daemon and Application Client changes select bootstrap. The containment job
-also tests native SQLite/Postgres sender parity and Watcher CLI behavior.
-Changes limited to those concerns need just its `macos-26` leg. Mixed changes
-combine proofs.
+## CI platform opt-in
 
-**Full coverage is mandatory** for changes to process containment, ownership locks, guard
-fixtures, Watcher runtime, installation, release compatibility, shared build
-inputs or CI policy. Native or containment hints in added **or removed** code,
-unknown code (even in a known transport directory) and unavailable diffs also request all proofs, including
-containment on `macos-26`, `macos-15` (ARM64) and `macos-15-intel` (x86_64).
+Routine PRs, `main` pushes and default **CI** dispatches run Windows only.
+No path or nightly schedule automatically requests Linux or macOS.
+Agents: request `ci:macos` for Unix sockets, `cfg(unix)` changes, launchd or
+Mac packaging, and `ci:linux` for Linux-specific behavior, feature combinations,
+the public API boundary or Linux Postgres service behavior. Consider `ci:full`
+when containment, ownership locks, installation or upgrades need cross-platform
+or older Mac compatibility evidence. Choose based on behavior, not file names.
 
-Agents and maintainers: when in doubt, run `gh pr edit <number> --add-label ci:macos`
-for all proofs on `macos-26` (Apple Silicon), or use `ci:full` to include both
-older hosts. Adding a label reruns CI; only the two opt-ins expand coverage.
-Neither overrides a stronger automatic selection. Removing a label does not
-cancel a run. A new run supersedes only runs for the same PR.
+| PR label | CI dispatch `coverage` | Additional proofs |
+| --- | --- | --- |
+| `ci:macos` | `macos` | Short proofs, bootstrap and containment on `macos-26` |
+| `ci:linux` | `linux` | Linux build, station lock, feature combinations and live Postgres |
+| `ci:full` | `full` | Both platforms plus containment on `macos-15` and `macos-15-intel` |
 
-Require **Native macOS coverage**, not conditional job names. It verifies
-the planner and every selected result, including the four short-proof checks;
-only unselected jobs may be skipped. The two `macos-latest` names are historical
-aliases on the pinned host. Run `python3 .github/scripts/test_mac_matrix.py`
-to test the policy. Pushes to `main` retain at least the `macos-26` suite.
-Dispatch **CI** on the pushed ref to force full coverage.
-Each native job verifies its OS major and process architecture. These images
-describe test coverage, not the set of supported hosts.
+Set labels before pushing (`gh pr edit <number> --add-label ci:macos`).
+CI reads all current labels on open, reopen and new commits. Label edits alone
+never start or cancel runs or replace pending or failed PR checks.
+For immediate coverage, use `gh workflow run ci.yml --ref <branch> -f coverage=macos`
+with the desired choice above. In Actions, check **Select CI platforms** and
+the requested jobs. Verify `gh run view <run-id> --json headSha,url,conclusion`
+against the intended commit and link the run on the PR: dispatch results are
+separate from PR checks and repeat the Windows jobs.
 
-At 06:17 UTC **Nightly compatibility** checks the scheduled `main` SHA, not
-the previous day's commit timestamp. It calls the full CI workflow unless a
-successful `main` push, CI dispatch or nightly already ran all three native
-legs successfully at that SHA. A missed night, failure, cancellation, routine
-green run or skipped job is not full-matrix evidence. See the planning job's
-summary for the prior run link when no suite was scheduled; the skipped suite
-is not new evidence.
+Routine Windows CI checks the Mio and Tokio transport floors and runs live
+Postgres backend, daemon, recovery and Application Client suites.
+The separate **Watcher Windows archive**
+workflow also runs Linux fixtures for `ci:linux` and `ci:full`, or via its
+own `linux` dispatch input. Release qualification, signing and Pages deployment
+are separate from routine validation.
+
+**Native macOS coverage** skips Windows-only and Linux-only requests.
+For Mac requests it checks the plan, all selected Mac jobs and
+the four short-proof outcomes. A successful Windows-only run is not evidence
+of native macOS or Linux compatibility. Run `python .github/scripts/test_ci_platforms.py`
+to check the policy.
 
 ## Windows CI bounds and execution evidence
 

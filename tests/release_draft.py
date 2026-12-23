@@ -9,6 +9,7 @@ import tarfile
 import tomllib
 import release_bundle
 import release_notes
+from release_notes import release_policy
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = release_bundle.TARGETS
@@ -120,7 +121,9 @@ def local_manifest(args, tree):
         receipts[str(path.relative_to(args.evidence))] = sha(path.read_bytes())
         return load(path)
 
-    for target in TARGETS:
+    public = release_policy.public_targets(args.tag, TARGETS)
+    linux_candidate = None
+    for target in release_policy.proof_targets(args.tag, TARGETS):
         directory = args.evidence / f"release-evidence-{target}"
         build = evidence(directory / "build.json")
         require(build["source_sha"] == build["checkout_sha"] == args.source_sha
@@ -135,7 +138,8 @@ def local_manifest(args, tree):
         require(proof["target"] == target, "native proof target mismatch")
         extension = "zip" if "windows" in target else "tar.gz"
         name = f"telex-{args.tag}-{target}.{extension}"
-        archive, sidecar = args.dist / name, args.dist / (name + ".sha256")
+        archive_dir = args.dist if target in public else args.evidence / "linux-proof"
+        archive, sidecar = archive_dir / name, archive_dir / (name + ".sha256")
         archive_bytes, sidecar_bytes = archive.read_bytes(), sidecar.read_bytes()
         release_notes.verify_archive(name, archive_bytes, sidecar_bytes, proof)
         if extension == "zip":
@@ -214,13 +218,19 @@ def local_manifest(args, tree):
                     and watcher["artifacts"]["archive_telex_sha256"] == sha(binary)
                     and watcher["artifacts"]["archive_watcher_sha256"] == watcher_hash,
                     "Watcher archive/payload receipt mismatch")
+        if target == release_policy.LINUX_X64:
+            linux_candidate = proof["candidate"]
         for path, contents in ((archive, archive_bytes), (sidecar, sidecar_bytes)):
-            assets[path.name] = {"sha256": sha(contents), "bytes": len(contents)}
+            if target in public:
+                assets[path.name] = {"sha256": sha(contents), "bytes": len(contents)}
+            else:
+                receipts[str(path.relative_to(args.evidence))] = sha(contents)
     require({path.name for path in args.dist.iterdir()} == set(assets), "unexpected local release files")
     pg = evidence(args.evidence / "release-evidence-postgres/postgres-release-proof.json")
     successful_proof(pg, args.source_sha, args.tag)
-    linux = f"telex-{args.tag}-x86_64-unknown-linux-gnu.tar.gz"
-    require(pg["candidate"]["sha256"] == assets[linux]["sha256"]
+    require(pg["target"] == release_policy.LINUX_X64 and linux_candidate is not None
+            and all(pg["candidate"][key] == linux_candidate[key]
+                    for key in ("sha256", "sidecar_sha256", "binary_sha256", "served_alias"))
             and pg["coverage"]["postgres"] == "executed"
             and {row["scenario"] for row in pg["proofs"] if row.get("backend") == "postgres"} == {
                 "released-schema2-upgrade", "preexisting-schema3"}
@@ -276,7 +286,7 @@ def verify(client, args, tree, assets, receipts):
     return {"status": "verified", "tag": args.tag, "source_sha": args.source_sha, "tree": tree,
             "release_id": args.release_id, "run_id": args.run_id, "attempt": args.attempt,
             "state": state, "native_receipts_sha256": receipts,
-            "verification": "All ten authenticated draft downloads equal native-proven archives/sidecars; source, payloads, notes and stable Latest checked before publication."}
+            "verification": f"All {len(assets)} authenticated draft downloads equal native-proven archives/sidecars; source, payloads, notes and stable Latest checked before publication."}
 
 
 def finalize(client, args, tree):
@@ -312,7 +322,7 @@ def main():
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--attempt", required=True, type=int)
     parser.add_argument("--release-id", required=True, type=int)
-    parser.add_argument("--stable-tag", default="v0.2.1")
+    parser.add_argument("--stable-tag", default="v0.3.2")
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--evidence", type=Path, default=Path("native-evidence"))
     parser.add_argument("--report", type=Path, default=Path("evidence/draft-verification.json"))

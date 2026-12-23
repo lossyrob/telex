@@ -65,17 +65,21 @@ class DraftTests(unittest.TestCase):
         self.patch = patch.object(draft, "ROOT", self.root)
         self.patch.start()
         self.addCleanup(self.patch.stop)
-        self.write("Cargo.toml", '[package]\nversion="0.3.0-rc.3"\n')
-        self.json("copilot/plugin/plugin.json", {"version": "0.3.0-rc.3"})
-        self.json(".github/plugin/marketplace.json", {"metadata": {"version": "0.3.0-rc.3"},
-                  "plugins": [{"name": "telex", "version": "0.3.0-rc.3"}]})
-        self.write("docs/releases/v0.3.0-rc.3.md", "Required cautions\n")
         self.write("docs/releases/v0.3.0+build-1.md", "Stable notes\n")
         self.write("telex-watcher/installation.ps1", "fixture bootstrap")
         for module in draft.MODULES:
             self.write("copilot/bridge/" + module, "source for " + module)
         self.binary = b"binary " + b" ".join((self.root / "copilot/bridge" / m).read_bytes() for m in draft.MODULES)
-        for target in draft.TARGETS:
+        self.prepare_release(draft.TARGETS)
+
+    def prepare_release(self, targets, *, proof_only_linux=False):
+        version = self.args.tag[1:]
+        self.write("Cargo.toml", f'[package]\nversion="{version}"\n')
+        self.json("copilot/plugin/plugin.json", {"version": version})
+        self.json(".github/plugin/marketplace.json", {"metadata": {"version": version},
+                  "plugins": [{"name": "telex", "version": version}]})
+        self.write(f"docs/releases/{self.args.tag}.md", "Required cautions\n")
+        for target in targets:
             self.native(target)
         linux = self.proof("x86_64-unknown-linux-gnu")
         for row in linux["proofs"]:
@@ -85,6 +89,11 @@ class DraftTests(unittest.TestCase):
         linux["cleanup"] = [{"postgres_schema_dropped": "one"}, {"postgres_schema_dropped": "two"},
                             {"fixture_root": "fixture", "removed": True}]
         self.json("native-evidence/release-evidence-postgres/postgres-release-proof.json", linux)
+        if proof_only_linux:
+            proof = self.args.evidence / "linux-proof"
+            proof.mkdir()
+            for path in self.args.dist.glob("*.tar.gz*"):
+                path.rename(proof / path.name)
         self.assets, self.receipts = draft.local_manifest(self.args, "b" * 40)
         self.contents = {index: (self.args.dist / name).read_bytes()
                          for index, name in enumerate(self.assets, 1)}
@@ -142,7 +151,7 @@ class DraftTests(unittest.TestCase):
             "source_sha": self.args.source_sha, "checkout_sha": self.args.source_sha,
             "source_tree": "b" * 40, "target": target, "workflow_run": 123, "workflow_attempt": 1,
             "features": "default + entra",
-            "binary": {"version": {"build_id": self.args.source_sha, "package_version": "0.3.0-rc.3"}},
+            "binary": {"version": {"build_id": self.args.source_sha, "package_version": self.args.tag[1:]}},
         })
         self.json(base + "release-proof.json", self.proof(target))
         self.json(base + "bundled-install-proof.json", {
@@ -352,6 +361,49 @@ class DraftTests(unittest.TestCase):
         result = draft.finalize(self.client, self.args, "b" * 40)
         self.assertEqual(result["release_id"], 42)
         self.assertEqual(self.client.patches, [{"draft": False, "prerelease": True, "make_latest": "false"}])
+
+    def test_windows_rc_publishes_only_the_verified_pair_and_requires_linux_proof(self):
+        self.args.tag = "v0.4.0-rc.1"
+        self.args.stable_tag = "v0.3.2"
+        self.args.dist = self.root / "rc-dist"
+        self.args.dist.mkdir()
+        self.prepare_release(("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"), proof_only_linux=True)
+        name = "telex-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip"
+        self.assertEqual(set(self.assets), {name, name + ".sha256"})
+        self.assertNotIn("aarch64", self.client.release["body"])
+        self.assertEqual(self.client.release["body"].count("| `x86_64-pc-windows-msvc`"), 2)
+        linux = next((self.args.evidence / "linux-proof").glob("*.tar.gz"))
+        self.client.assets.append({**self.client.assets[0], "name": linux.name})
+        with self.assertRaisesRegex(RuntimeError, "extra"):
+            self.verify()
+        self.client.assets.pop()
+        self.contents[1] += b"x"
+        with self.assertRaisesRegex(RuntimeError, "draft bytes"):
+            self.verify()
+        self.assertEqual(self.client.patches, [])
+        self.contents[1] = self.contents[1][:-1]
+        self.client.downloads.clear()
+        report = self.verify()
+        self.assertEqual(len(self.client.downloads), 2)
+        self.args.report.write_text(json.dumps(report), encoding="utf-8")
+        draft.finalize(self.client, self.args, "b" * 40)
+        self.assertEqual(self.client.patches, [{"draft": False, "prerelease": True, "make_latest": "false"}])
+
+        leaked = self.args.dist / linux.name
+        leaked.write_bytes(linux.read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "unexpected local"):
+            draft.local_manifest(self.args, "b" * 40)
+        leaked.unlink()
+        pg = self.args.evidence / "release-evidence-postgres/postgres-release-proof.json"
+        proof = draft.load(pg)
+        for key in ("sha256", "sidecar_sha256", "binary_sha256", "served_alias"):
+            self.json(pg, {**proof, "candidate": {**proof["candidate"], key: "wrong"}})
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL proof"):
+                draft.local_manifest(self.args, "b" * 40)
+        self.json(pg, proof)
+        linux.unlink()
+        with self.assertRaises(FileNotFoundError):
+            draft.local_manifest(self.args, "b" * 40)
 
     def test_public_first_hop_bootstrap_must_verify_the_same_root_build_payload_and_tool(self):
         path = self.args.evidence / f"release-evidence-{draft.TARGETS[0]}" / "bundled-install-proof.json"
