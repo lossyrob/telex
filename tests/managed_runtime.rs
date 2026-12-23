@@ -345,32 +345,95 @@ async fn managed_stop_requires_endpoint_exclusion_even_without_a_child_record() 
         .assert_success("unbound scope now confirmed");
 }
 
-#[tokio::test]
-async fn managed_crash_budget_survives_supervisor_replacement() {
-    let _guard = ENV_LOCK.lock().await;
-    let iso = Isolation::new("managed-exhausted");
-    let _env = iso.apply_env();
-    enroll(&iso);
-    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+fn last_charged_child(iso: &Isolation) -> (Owner, u32) {
+    enroll(iso);
+    let mut owner = Owner(owner_command(iso).spawn().unwrap());
     let mut previous = None;
-    for launch in 0..telex::daemon::CRASHLOOP_MAX {
-        let pid = ready(&iso, &mut owner, previous);
+    for launch in 0..telex::daemon::CRASHLOOP_MAX - 1 {
+        let pid = ready(iso, &mut owner, previous);
         if launch == 1 {
             drop(owner);
-            owner = Owner(owner_command(&iso).spawn().unwrap());
-            assert_eq!(ready(&iso, &mut owner, previous), pid);
+            owner = Owner(owner_command(iso).spawn().unwrap());
+            assert_eq!(ready(iso, &mut owner, previous), pid);
         }
         isolation::terminate_process(pid);
         previous = Some(pid);
     }
+    let pid = ready(iso, &mut owner, previous);
+    assert_eq!(
+        status(iso)["managed"]["charged_starts"],
+        telex::daemon::CRASHLOOP_MAX
+    );
+    (owner, pid)
+}
+
+fn assert_exhausted(iso: &Isolation, mut owner: Owner) {
     let deadline = Instant::now() + LIMIT;
     while owner.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(30));
     }
-    assert_eq!(status(&iso)["managed"]["restart_exhausted"], true);
-    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
-    assert_eq!(status(&iso)["running"], false);
+    assert_eq!(status(iso)["managed"]["restart_exhausted"], true);
+    refused(iso, &["daemon", "supervise", "--generation", "1"]);
+    assert_eq!(status(iso)["running"], false);
+}
+
+#[tokio::test]
+async fn managed_crash_budget_survives_supervisor_replacement() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-exhausted");
+    let _env = iso.apply_env();
+    let (owner, pid) = last_charged_child(&iso);
+    isolation::terminate_process(pid);
+    assert_exhausted(&iso, owner);
+}
+
+#[tokio::test]
+async fn managed_delayed_exit_observer_cannot_credit_a_dead_adopted_child() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-observer");
+    let _env = iso.apply_env();
+    let (owner, pid) = last_charged_child(&iso);
+    drop(owner);
+    let marker = iso.root.join("before-observe");
+    let mut observer = Owner(
+        owner_command(&iso)
+            .env("TELEX_TEST_BEFORE_EXIT_OBSERVATION", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    wait_at_barrier(&mut observer, &marker);
+    assert_eq!(ready(&iso, &mut observer, None), pid);
+    let started = telex::session_watch::capture_process_start_time(pid).unwrap();
+    let watch = telex::session_watch::ProcessExitWatch::open(pid, started).unwrap();
+    isolation::terminate_process(pid);
+    assert!(watch
+        .wait_until(Instant::now() + Duration::from_secs(3))
+        .unwrap());
+    std::thread::sleep(telex::daemon::CRASHLOOP_WINDOW);
+    std::fs::remove_file(marker).unwrap();
+    assert_exhausted(&iso, observer);
+}
+
+#[tokio::test]
+async fn managed_stable_child_replenishes_the_budget_before_supervisor_turnover() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-stable");
+    let _env = iso.apply_env();
+    let (owner, pid) = last_charged_child(&iso);
+    let deadline = Instant::now() + telex::daemon::CRASHLOOP_WINDOW + LIMIT;
+    std::thread::sleep(telex::daemon::CRASHLOOP_WINDOW);
+    while status(&iso)["managed"]["charged_starts"] != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(owner);
+    let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
+    assert_eq!(ready(&iso, &mut replacement, None), pid);
+    isolation::terminate_process(pid);
+    assert_ne!(ready(&iso, &mut replacement, Some(pid)), pid);
+    assert_eq!(status(&iso)["managed"]["charged_starts"], 1);
+    iso.stop_daemon();
 }
 
 #[tokio::test]

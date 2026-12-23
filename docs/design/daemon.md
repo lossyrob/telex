@@ -158,8 +158,10 @@ The portable contract for future native adapters is:
   owner or launch on ambiguous discovery.
 - **Bound recovery.** On proven exit, check withdrawal, wait 100 ms and recheck
   under the lock. Allow three launches without a stable run; the next attempt
-  latches exhaustion. Only an observed run of at least ten seconds replenishes
-  the budget, not time spent offline. An activation has a five-second readiness
+  latches exhaustion. After ten seconds from authenticated readiness, the
+  supervisor must observe the same process handle still unsignaled before it
+  clears the durable charge count (`charged_starts`). A delayed exit observation
+  or time spent offline never restores credit. An activation has a five-second readiness
   deadline. Supervisor exit requires an independent native activation, never a
   station hook. These limits do not extend client reconnect or Watcher budgets.
 

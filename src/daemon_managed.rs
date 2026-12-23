@@ -180,6 +180,7 @@ pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
+        "charged_starts": state.starts,
         "enrolled_version": state.selection.tag,
         "supervisor_pid": supervisor,
     })))
@@ -415,6 +416,43 @@ async fn ensure(
     }
 }
 
+fn monitor_child(
+    paths: &DaemonPaths,
+    generation: u64,
+    watch: ProcessExitWatch,
+    stable_at: Instant,
+) -> Result<()> {
+    #[cfg(debug_assertions)]
+    test_barrier("TELEX_TEST_BEFORE_EXIT_OBSERVATION")?;
+    while Instant::now() < stable_at {
+        if watch.wait_until(stable_at).map_err(refuse)? {
+            return Ok(());
+        }
+    }
+    {
+        let _lock = transition(paths)?;
+        let mut state = read(paths)?;
+        if !state.running || state.generation != generation {
+            return Ok(());
+        }
+        // A delayed observer can wake well after an early death. Only an
+        // unsignaled, identity-bound handle *now* proves survival. Persist
+        // that evidence even if this supervisor dies before the child does.
+        if watch.wait_until(Instant::now()).map_err(refuse)? {
+            return Ok(());
+        }
+        if state.starts != 0 {
+            state.starts = 0;
+            save(paths, &state)?;
+        }
+    }
+    while !watch
+        .wait_until(Instant::now() + Duration::from_secs(60))
+        .map_err(refuse)?
+    {}
+    Ok(())
+}
+
 pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
     let paths = DaemonPaths::current()?;
     read(&paths)?;
@@ -438,25 +476,16 @@ pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
             }
         };
         // Do not retain selector admission while waiting for a drain or exit.
-        let ready = Instant::now();
-        tokio::task::spawn_blocking(move || loop {
-            if watch.wait_until(Instant::now() + Duration::from_secs(60))? {
-                return Ok::<_, session_watch::ExitWatchError>(());
-            }
-        })
-        .await
-        .map_err(refuse)?
-        .map_err(refuse)?;
+        let stable_at = Instant::now() + CRASHLOOP_WINDOW;
+        let scope = paths.clone();
+        tokio::task::spawn_blocking(move || monitor_child(&scope, generation, watch, stable_at))
+            .await
+            .map_err(refuse)??;
         {
             let _lock = transition(&paths)?;
-            let mut state = read(&paths)?;
+            let state = read(&paths)?;
             if !state.running || state.generation != generation {
                 return Ok(());
-            }
-            // Downtime between OS activations never replenishes the budget.
-            if ready.elapsed() >= CRASHLOOP_WINDOW {
-                state.starts = 0;
-                save(&paths, &state)?;
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
