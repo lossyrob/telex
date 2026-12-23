@@ -48,7 +48,7 @@ impl Permit {
         // available for adoption even if its first HelloAck was too slow.
         if state.permit.as_ref() == Some(self) {
             state.permit = None;
-            state.exhausted = state.starts >= CRASHLOOP_MAX;
+            state.latch_if_spent();
         } else if state.child.is_none() {
             return Ok(());
         }
@@ -88,6 +88,8 @@ struct Enrollment {
     // replacement supervisor must not reset the failure budget.
     starts: usize,
     exhausted: bool,
+    exhausted_since_ms: Option<i64>,
+    last_renewal_ms: Option<i64>,
     last_failure: Option<Failure>,
     permit: Option<Permit>,
     child: Option<Child>,
@@ -98,6 +100,40 @@ struct Enrollment {
     anchor: PathBuf,
     pending: Option<handoff::Pending>,
     last_switch: Option<handoff::Outcome>,
+}
+
+impl Enrollment {
+    fn latch_if_spent(&mut self) {
+        if self.starts >= CRASHLOOP_MAX && !self.exhausted {
+            self.exhausted = true;
+            self.exhausted_since_ms = Some(crate::model::now_ms());
+        }
+    }
+
+    fn renew_after_login(&mut self, login_ms: i64) -> Result<bool> {
+        if !self.enabled
+            || !self.running
+            || !self.exhausted
+            || self.pending.is_some()
+            || self
+                .exhausted_since_ms
+                .is_none_or(|when| when <= 0 || login_ms <= when)
+            || self.last_renewal_ms.is_some_and(|last| login_ms <= last)
+        {
+            return Ok(false);
+        }
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| refuse("generation overflow"))?;
+        self.starts = 0;
+        self.exhausted = false;
+        self.exhausted_since_ms = None;
+        self.last_renewal_ms = Some(login_ms);
+        self.permit = None;
+        self.supervisor = None;
+        Ok(true)
+    }
 }
 
 fn refuse(reason: impl std::fmt::Display) -> DaemonError {
@@ -346,7 +382,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
         "last_failure": state.last_failure,
-        "action": state.exhausted.then_some("inspect the failure, then explicitly run service start"),
+        "action": state.exhausted.then_some("inspect the failure; explicitly run service start or wait for a verified new login"),
         "charged_starts": state.starts,
         "enabled": state.enabled,
         "watcher": state.watcher.as_ref().map(watcher::Role::status),
@@ -539,7 +575,7 @@ fn launch(
         }
     }
     if state.starts >= CRASHLOOP_MAX {
-        state.exhausted = true;
+        state.latch_if_spent();
         state.permit = None;
         save(paths, &state)?;
         return Err(refusal("restart_exhausted", "restart budget exhausted"));
@@ -731,6 +767,7 @@ pub(crate) async fn supervise(
                 continue;
             }
             state.last_failure = Some(Failure::ObservedExit);
+            state.latch_if_spent();
             save(&paths, &state)?;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -758,6 +795,8 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         running: true,
         starts: 0,
         exhausted: false,
+        exhausted_since_ms: None,
+        last_renewal_ms: None,
         last_failure: None,
         permit: None,
         child: None,

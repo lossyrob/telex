@@ -17367,7 +17367,7 @@ mod platform {
         sid_string_from_token(token.0)
     }
 
-    pub(super) fn require_interactive_user() -> Result<()> {
+    pub(super) fn require_interactive_user() -> Result<u32> {
         use windows_sys::Win32::Security::{TokenElevation, TokenSessionId};
         let token = current_process_token()?;
         let mut session = 0u32;
@@ -17394,7 +17394,61 @@ mod platform {
                 "use a non-elevated signed-in user".into(),
             ));
         }
-        Ok(())
+        Ok(session)
+    }
+
+    pub(super) fn login_time_ms(session: u32) -> Result<i64> {
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfo, WTSINFOW,
+            WTS_CURRENT_SERVER_HANDLE,
+        };
+        let unverified =
+            || DaemonError::Unauthorized("interactive logon could not be verified".into());
+        let mut raw = std::ptr::null_mut();
+        let mut size = 0;
+        // SAFETY: query the session from our own token. Copy only a complete
+        // WTSINFO structure and free the system allocation before decoding.
+        let info = unsafe {
+            if WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session,
+                WTSSessionInfo,
+                &mut raw,
+                &mut size,
+            ) == 0
+                || raw.is_null()
+            {
+                return Err(unverified());
+            }
+            let info = (size as usize >= std::mem::size_of::<WTSINFOW>())
+                .then(|| raw.cast::<WTSINFOW>().read_unaligned());
+            WTSFreeMemory(raw.cast());
+            info.ok_or_else(unverified)?
+        };
+        let name = |field: &[u16]| -> Result<String> {
+            let end = field
+                .iter()
+                .position(|c| *c == 0)
+                .filter(|n| *n > 0)
+                .ok_or_else(unverified)?;
+            String::from_utf16(&field[..end]).map_err(|_| unverified())
+        };
+        let account = format!("{}\\{}", name(&info.Domain)?, name(&info.UserName)?);
+        if session == 0
+            || session != info.SessionId
+            || crate::platform_fs::windows_account_sid(&account)? != current_user_identity()?
+            || info.LogonTime <= 0
+            || info.LogonTime > info.CurrentTime
+        {
+            return Err(unverified());
+        }
+        // LogonTime is the original logon, unlike ConnectTime which changes
+        // on RDP reconnect. Convert 100 ns FILETIME ticks to Unix milliseconds.
+        let started = info.LogonTime / 10_000 - 11_644_473_600_000;
+        if started <= 0 || started > crate::model::now_ms() {
+            return Err(unverified());
+        }
+        Ok(started)
     }
 
     // Owner-private filesystem and process-identity primitives live in `crate::platform_fs` so the

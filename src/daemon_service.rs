@@ -204,19 +204,33 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
         std::env::args_os().skip(1).eq(["daemon", "activate", id]),
         "activation requires the exact scheduled arguments"
     );
-    platform::require_interactive_user()?;
+    let session = platform::require_interactive_user()?;
     let paths = DaemonPaths::current()?;
-    let state = read(&paths)?;
+    let mut state = read(&paths)?;
     ensure!(
         state.registration.as_deref() == Some(id),
         "unknown activation"
     );
-    if !state.running || !state.enabled || state.exhausted {
+    if !state.running || !state.enabled {
         if state.pending.is_some() && state.enabled {
             verify_activation(&paths, id)?;
             super::handoff::recover(&paths).await?;
         }
         return Ok(());
+    }
+    if state.exhausted {
+        verify_activation(&paths, id)?;
+        let login = platform::login_time_ms(session)?;
+        let _lock = transition(&paths)?;
+        let mut current = read(&paths)?;
+        if current.registration.as_deref() != Some(id)
+            || current.generation != state.generation
+            || !current.renew_after_login(login)?
+        {
+            return Ok(());
+        }
+        save(&paths, &current)?;
+        state = current;
     }
     supervise(state.generation, "managed", Some(id)).await?;
     Ok(())
@@ -466,6 +480,8 @@ fn register(
         running: false,
         enabled: false,
         exhausted: false,
+        exhausted_since_ms: None,
+        last_renewal_ms: None,
         last_failure: None,
         starts: 0,
         child: None,
@@ -533,6 +549,7 @@ fn change_intent(
     }
     state.starts = 0;
     state.exhausted = false;
+    state.exhausted_since_ms = None;
     state.last_failure = None;
     save(paths, &state)?;
     Ok(state.generation)
@@ -974,6 +991,70 @@ mod tests {
         assert!(verify_launchers(&selection, &temp, &shadowed).is_err());
         std::fs::write(layout.bin_dir.join("telex.exe"), b"legacy")?;
         assert!(verify_launchers(&selection, &temp, bin.as_os_str()).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_exhaustion_renews_once_only_for_a_later_verified_login() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-new-login")?);
+        let home = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&home.join("install"))?;
+        let source = home.join("inert");
+        std::fs::write(&source, b"never executed")?;
+        let layout = crate::install::layout_for_root(&root);
+        crate::install::install_binary(&layout, "v1", &source, "test", true, None)?;
+        let paths = DaemonPaths::for_key(
+            crate::daemon::SingletonKey::from_parts(
+                platform::current_user_identity()?,
+                &home,
+                crate::daemon_ipc::PROTOCOL_MAJOR,
+            ),
+            home.join("run"),
+        );
+        let entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+        register(&paths, entry, None, |_| Ok(State::Disabled))?;
+        let mut state = read(&paths)?;
+        state.starts = crate::daemon::CRASHLOOP_MAX;
+        state.latch_if_spent();
+        let exhausted_at = state.exhausted_since_ms.unwrap();
+        let later = exhausted_at + 1000;
+        assert!(!state.renew_after_login(later)?, "disabled");
+        state.enabled = true;
+        assert!(!state.renew_after_login(later)?, "explicit stop");
+        state.running = true;
+        state.exhausted_since_ms = None;
+        assert!(
+            !state.renew_after_login(later)?,
+            "unknown exhaustion boundary"
+        );
+        state.exhausted_since_ms = Some(exhausted_at);
+        for existing in [0, exhausted_at - 1000, exhausted_at] {
+            assert!(
+                !state.renew_after_login(existing)?,
+                "old or concurrent session"
+            );
+        }
+        assert_eq!(state.starts, crate::daemon::CRASHLOOP_MAX);
+        assert!(state.renew_after_login(later)?);
+        assert_eq!(state.starts, 0);
+        assert_eq!(state.generation, 2);
+        state.starts = 1;
+        assert!(!state.renew_after_login(later + 1000)?, "partial budget");
+        assert_eq!(state.starts, 1);
+        state.starts = crate::daemon::CRASHLOOP_MAX;
+        state.latch_if_spent();
+        // Even a clock correction cannot make a consumed login reusable.
+        state.exhausted_since_ms = Some(exhausted_at);
+        save(&paths, &state)?;
+        let mut restored = read(&paths)?;
+        assert!(
+            !restored.renew_after_login(later)?,
+            "same session after owner turnover"
+        );
+        assert_eq!(restored.generation, 2);
+        assert!(restored.renew_after_login(later + 2000)?);
+        assert_eq!(restored.generation, 3);
         std::fs::remove_dir_all(temp)?;
         Ok(())
     }

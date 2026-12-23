@@ -203,7 +203,12 @@ The portable contract for future native adapters is:
   `observed_exit`, `startup_timeout` and `startup_unconfirmed`. A timeout
   does not prove a crash or authorize replacing a live process. After fixing
   the cause, an explicit `service start` clears the exhausted budget of an
-  enabled registration. An activation has a five-second readiness
+  enabled registration. An enabled, desired-running exhausted scope also
+  gets three fresh attempts once at a genuinely new interactive login. Windows
+  verifies the token session and its account SID, then checks WTS `LogonTime`
+  against both exhaustion and the last consumed renewal. It does not use
+  `ConnectTime`, a session number alone, a command argument or task start time.
+  Missing or ambiguous evidence leaves the latch set. An activation has a five-second readiness
   deadline. Supervisor exit requires an independent native activation, never a
   station hook. These limits do not extend client reconnect or Watcher budgets.
 

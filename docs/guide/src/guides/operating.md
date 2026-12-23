@@ -38,7 +38,11 @@ second daemon. Respect `desired_stopped`. Only `managed_restarting` invites
 a retry. For `restart_exhausted`, check `managed.last_failure`: a startup
 timeout differs from an observed process exit. Resolve the cause, then have
 the operator run `telex service start` once for an enabled registration.
-Client retries and scheduled triggers do not replenish the budget. A successful
+Alternatively, an enabled service that still requests running gets three
+fresh attempts once at the next verified new Windows login. Unlock, resume,
+reconnecting to the same desktop, scheduled ticks and client retries do not
+count. A deliberate stop or disable survives login. If Windows cannot prove
+the new login, the budget stays exhausted. A successful
 offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
 and no `server_pid`. It has not drained a live process.
 

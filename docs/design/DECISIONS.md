@@ -2999,7 +2999,12 @@ the exact child exit and retry promptly without a client. The independent
 minute trigger is still needed if the supervisor itself disappears. Neither
 mechanism promises continuous attendance. A readiness timeout is not proof
 of death. Both failed launches and short-lived children consume a bounded
-budget; a fresh trigger, login or client retry does not reset it.
+budget. Once exhausted, an enabled scope that still requests running gets
+one fresh three-attempt budget at the next proven user login. The owner
+records the renewal under the same generation lock as withdrawal. A timer,
+client retry, supervisor replacement, resume, unlock or reconnect to the
+same login is not a new login. Unknown evidence cannot renew the budget.
+Explicit stop and disable always take precedence.
 
 The owner is infrastructure, not a particular session or necessarily a login
 manager. A future container could use a foreground entrypoint or sidecar.
@@ -3008,6 +3013,13 @@ can use separate private roots. Durable delivery without a connected client
 does not imply a turn, ACK or restored attendance. Cross-host recovery still
 requires proven handoff or a backend-clock stale lease and a fresh fenced
 epoch, never a matching session ID alone.
+
+For platform handoff, a login manager must supply trustworthy login evidence
+for the authorized principal, distinct from process creation, a supervisor
+restart or the latest connection time. Test duplicate activation and replay
+from an older concurrent login. A headless owner with no such evidence does
+not synthesize a login; only explicit authorized start or the stable-child
+rule can restore credit there.
 
 **Consequences.** This changes neither lease epochs nor producer proof (0052).
 An authenticated successor may still have no restored stations. Native adapters
