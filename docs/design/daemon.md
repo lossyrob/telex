@@ -478,7 +478,10 @@ verified subject. An open file on Darwin cannot prevent path replacement.
 Read the manifest from the authenticated bytes, keep image witnesses
 through install, verify each member's Developer ID, identifier and online
 notarization, and authenticate both verifier and candidate while suspended.
-Recheck installed hashes before publishing the private receipt. A signing
+Verify the copied bundle and manifest and write the private receipt before
+renaming the staging directory to its immutable version tag. The macOS
+receipt also binds the activation ID. Reject missing and mismatched IDs
+before handoff, offline recovery or rollback. A signing
 team change requires entry review. Keep managed staging private and
 independent of the portable updater's stale-directory sweep.
 
@@ -486,7 +489,12 @@ To test authenticity alone on arm64, set `TELEX_TEST_SIGNED_ARCHIVE` to
 the official v0.3.2 arm64 tarball and `TELEX_MANAGED_GH` to an absolute
 owner-controlled GitHub CLI binary. Run
 `cargo test --locked --lib managed_macos_attestation -- --ignored`.
-The test never runs the candidate. It cannot qualify a version switch.
+The test never runs the candidate. For the complementary live refusal
+check, use `cargo test --locked --test managed_runtime managed_signed_portable
+-- --ignored` with a private short `TELEX_TEST_BASE_DIR` and the signed CLI.
+This downloads v0.3.2, probes its version after verification and requires
+the selector and enrollment to remain unchanged. Neither proof qualifies
+a switch between compatible releases.
 
 The Darwin implementation uses UID and canonical home, PID with process
 start time, mapped image identity and exclusive Unix socket binding.

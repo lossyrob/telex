@@ -129,8 +129,9 @@ separately because a Homebrew `az` may be unavailable to the job.
 Keep headless Macs portable. Without the user's GUI login, an SSH
 session cannot activate the job. Expect `activation_host_ineligible`
 with an unverified task. Inspect again after GUI login. A launchctl
-timeout yields `activation_unconfirmed`. An unreadable job or unsupported
-output format yields `task_inspection_failed`. Neither authorizes
+timeout yields `activation_unconfirmed`. An unreadable job, unsupported output
+format or loaded action that differs from the enrolled definition yields
+`task_inspection_failed`. Check the loaded job as well as the private plist. Neither authorizes
 re-enrollment. Check the definition and private records on
 `conflicting_enrollment`.
 
@@ -151,13 +152,36 @@ pending switch, run `telex service disable`, verify shutdown and run
 inboxes intact. Keep the original entry and its private launch definition.
 Do not delete either to work around a refusal.
 
+If disable cannot inspect the GUI job, use `telex service stop` to
+confirm shutdown. Over SSH without a GUI login, defer disable and removal
+until the next GUI session. If an OS change prevents identity checks,
+stop first. At the next planned sign-out and sign-in, retry disable from
+the original entry and verify that the task is disabled before removal.
+If still unverified, preserve the registration for diagnosis. Never
+unload a job based on its label alone.
+
 **Managed macOS upgrades.** Use an authenticated, GitHub-signed macOS
-CLI at `$HOME/.local/bin/gh` or set `TELEX_MANAGED_GH` to its canonical
-absolute path. The file must belong to the user and have no group or
-world write access. Use protected parent directories. An ad hoc signed
-Homebrew build will be refused. Verification needs online access to
-GitHub attestations and Apple notarization. Shell tokens and proxy
-settings are stripped from the verifier.
+CLI from the official `gh_*_macOS_*.zip` for your CPU. Extract the zip,
+then copy its `bin/gh` as your user to an unused path such as
+`$HOME/.local/bin/gh` with mode 0755. Keep parent directories 0755 or
+stricter. For another location set `TELEX_MANAGED_GH` to the canonical,
+absolute path of the copied file. Symlinks, root-owned package binaries
+and ad hoc signed Homebrew builds are refused.
+
+Check the default login during a GUI session with the same verifier
+environment. For the default binary, run
+
+```sh
+env -i HOME="$HOME" PATH=/usr/bin:/bin GH_PROMPT_DISABLED=1 "$HOME/.local/bin/gh" auth status --hostname github.com
+```
+
+Only the default profile under `$HOME/.config/gh` and available login
+keychain credentials are used. The verifier drops `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME`, `GH_HOST`, token, proxy and custom CA overrides.
+Verification needs GitHub attestations and Apple online notarization.
+If a signing team changes, maintainers must review the new identity.
+Use the original trusted entry to disable and remove the registration
+before provisioning a newly trusted entry and explicitly enrolling it.
 
 Before maintenance, check the authenticated daemon and supervisor. Keep
 an exact private backup of each installed `versions/TAG/manifest.json`.
@@ -172,7 +196,12 @@ withdrawn, use the pinned entry's `service settle` after verified role exit.
 Use `telex rollback --version TAG` for a previously verified compatible target
 from the intact entry. An offline selection leaves intent and budget intact.
 Check daemon authentication, Watcher health and station attendance separately.
-Keep incomplete versions and journals for diagnosis.
+Publication now includes the receipt in the same directory rename as the
+bundle. If interrupted before publication, retry the same verified tag.
+If the complete version already exists, inspect status and use explicit
+rollback for an approved target. Preserve older incomplete versions and
+journals for diagnosis. After verified removal and with no updater running,
+the private `.managed-staging/` scratch directory can be discarded.
 
 ### Managed upgrade and recovery (gated Windows preview)
 

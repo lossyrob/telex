@@ -46,7 +46,7 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
             "explicitDrain":true, "watcherGrant":true});
         #[cfg(target_os = "macos")]
         {
-            report["managedRuntime"]["activation"] = json!("launchd-gui-v1");
+            report["managedRuntime"]["activation"] = json!(crate::daemon::managed::ACTIVATION_ID);
             report["managedRuntime"]["activationBuild"] = json!(cfg!(debug_assertions));
         }
         report
@@ -437,6 +437,13 @@ async fn perform_upgrade(
         &plan.source,
         &plan.source_label,
         Some(source_metadata),
+        |_directory, _manifest| {
+            #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
+            if let Some(proof) = &plan.authenticated {
+                proof.record(_directory, _manifest)?;
+            }
+            Ok(())
+        },
     )?;
     let validation = (|| -> Result<()> {
         let manifest = install::read_manifest(layout, &plan.tag)?;
@@ -454,8 +461,7 @@ async fn perform_upgrade(
         };
     }
     #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
-    if let Some(proof) = &plan.authenticated {
-        proof.record(layout, &plan.tag)?;
+    if plan.authenticated.is_some() {
         if !args.no_switch {
             return managed_switch(
                 ctx,
@@ -969,7 +975,7 @@ fn source_metadata(source: &Path, root: &Path, managed: bool) -> Result<install:
 fn require_managed_contract(value: &serde_json::Value) -> Result<()> {
     #[cfg(target_os = "macos")]
     anyhow::ensure!(
-        value["managedRuntime"]["activation"] == "launchd-gui-v1"
+        value["managedRuntime"]["activation"] == crate::daemon::managed::ACTIVATION_ID
             && value["managedRuntime"]["activationBuild"] == true,
         "candidate has no compatible launchd activation support"
     );
@@ -1775,7 +1781,8 @@ mod tests {
         let candidate = {
             assert!(require_managed_contract(&candidate).is_err());
             let mut candidate = candidate;
-            candidate["managedRuntime"]["activation"] = json!("launchd-gui-v1");
+            candidate["managedRuntime"]["activation"] =
+                json!(crate::daemon::managed::ACTIVATION_ID);
             assert!(require_managed_contract(&candidate).is_err());
             candidate["managedRuntime"]["activationBuild"] = json!(true);
             candidate

@@ -56,7 +56,11 @@ fn start(env: &ProcessEnv, delay_exit: bool) -> (Daemon, Value) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if delay_exit {
-        command.env("TELEX_TEST_POST_DRAIN_EXIT_DELAY_MS", "500");
+        // The diagnostic writer is intentionally detached. A loaded Windows
+        // runner can spend >500 ms on ACL checks and durable replacement.
+        // Use the existing process-proof window, still below the 5 s drain
+        // deadline. Keep the undelayed abrupt-loss case and exact assertions.
+        command.env("TELEX_TEST_POST_DRAIN_EXIT_DELAY_MS", "3000");
     }
     let mut daemon = Daemon(command.spawn().expect("start exact fixture binary"));
     let deadline = Instant::now() + Duration::from_secs(8);

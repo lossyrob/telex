@@ -67,6 +67,8 @@ struct Receipt {
     managed_runtime: u32,
     journal: String,
     tag: String,
+    #[cfg(target_os = "macos")]
+    activation: String,
     archive_sha256: String,
     manifest_sha256: String,
 }
@@ -94,13 +96,22 @@ fn release_digest(paths: &DaemonPaths, state: &Enrollment, pin: &SelectionToken)
     let directory = pin.trusted_root.join("versions").join(&pin.tag);
     let bytes = fs::read_owner_only_file(&directory.join("managed-release.json"), 4096)
         .context("no trusted managed release receipt for this version")?;
+    receipt_digest(&bytes, &pin.tag)
+}
+
+fn receipt_digest(bytes: &[u8], tag: &str) -> Result<String> {
     let receipt: Receipt =
-        serde_json::from_slice(&bytes).context("incompatible managed release receipt")?;
+        serde_json::from_slice(bytes).context("incompatible managed release receipt")?;
+    #[cfg(target_os = "macos")]
+    ensure!(
+        receipt.activation == super::ACTIVATION_ID,
+        "incompatible managed activation adapter"
+    );
     ensure!(
         receipt.version == 1
             && receipt.managed_runtime == super::CONTRACT_VERSION
             && receipt.journal == super::JOURNAL
-            && receipt.tag == pin.tag
+            && receipt.tag == tag
             && receipt.archive_sha256.len() == 64
             && receipt
                 .archive_sha256
@@ -109,6 +120,21 @@ fn release_digest(paths: &DaemonPaths, state: &Enrollment, pin: &SelectionToken)
         "invalid managed release receipt"
     );
     Ok(receipt.manifest_sha256)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn managed_receipt_requires_current_activation_adapter() {
+    let mut receipt = json!({
+        "version":1,"managed_runtime":super::CONTRACT_VERSION,"journal":super::JOURNAL,
+        "tag":"v1","archive_sha256":"a".repeat(64),"manifest_sha256":"b".repeat(64),
+    });
+    let read = |r: &Value| receipt_digest(&serde_json::to_vec(r).unwrap(), "v1");
+    assert!(read(&receipt).is_err());
+    receipt["activation"] = json!("unknown");
+    assert!(read(&receipt).is_err());
+    receipt["activation"] = json!(super::ACTIVATION_ID);
+    assert_eq!(read(&receipt).unwrap(), "b".repeat(64));
 }
 
 fn approved_digest(

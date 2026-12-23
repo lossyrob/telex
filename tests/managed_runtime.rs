@@ -633,6 +633,47 @@ async fn application_cannot_launch(iso: &Isolation, expected: &str) {
     assert!(iso.cap_json().is_none());
 }
 
+#[cfg(all(target_os = "macos", feature = "self-update"))]
+#[tokio::test]
+#[ignore = "downloads official v0.3.2 and runs only the authenticated version probe with a signed gh and online notarization"]
+async fn managed_signed_portable_release_cannot_replace_enrollment() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-portable");
+    let _env = iso.apply_env();
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    let before = status(&iso);
+    let selection = std::fs::read(&iso.layout().current_path).unwrap();
+    let journal = iso
+        .home
+        .join("managed-runtime")
+        .join(
+            telex::daemon::DaemonPaths::current()
+                .unwrap()
+                .singleton_hash,
+        )
+        .join("enrollment.json");
+    let snapshot = std::fs::read(&journal).unwrap();
+    let mut command = iso.command();
+    command
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("TELEX_UPGRADE_API_BASE")
+        .env_remove("TELEX_UPGRADE_DOWNLOAD_BASE")
+        .args(["upgrade", "--version", "v0.3.2", "--no-switch"]);
+    let out = isolation::run_with_timeout(command, Duration::from_secs(210));
+    assert_eq!(out.code, Some(1), "{out:?}");
+    assert!(
+        out.stderr
+            .contains("no compatible launchd activation support"),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read(journal).unwrap(), snapshot);
+    assert_eq!(std::fs::read(iso.layout().current_path).unwrap(), selection);
+    assert_eq!(status(&iso)["managed"], before["managed"]);
+    assert!(!iso.layout().versions_dir.join("v0.3.2").exists());
+    assert!(iso.cap_path().is_none());
+}
+
 #[tokio::test]
 async fn managed_staging_rejects_untrusted_sources_before_probe_or_disruption() {
     let _guard = ENV_LOCK.lock().await;

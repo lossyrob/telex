@@ -495,6 +495,16 @@ fn complete_registration(
         parsed.backend_profile == record.backend_profile && parsed.sender == record.sender,
         "conflicting installation route"
     );
+    #[cfg(target_os = "macos")]
+    if parsed
+        .command
+        .first()
+        .is_some_and(|program| !Path::new(program).is_absolute())
+        && record.install_root.join("managed-entry.json").exists()
+    {
+        // Advisory only. Preserve registration semantics and JSON stdout.
+        eprintln!("telex-watcher: the macOS LaunchAgent uses system PATH only. Use an absolute detector executable path and verify delivery after registration.");
+    }
     *bytes = completed;
     Ok(())
 }

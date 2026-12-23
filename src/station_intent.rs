@@ -4047,9 +4047,10 @@ mod tests {
     async fn a_cooperatively_truncated_phase_still_returns_its_partial_page() {
         let run_dir = temp_run_dir("gracepage");
         let store = IntentStore::open(&run_dir, "hash").expect("store");
+        // Fixture creation is outside the scan budget under test.
         for i in 0..6 {
             store
-                .write_atomic(&sample_intent("sqlite:/a", "sess", &format!("addr-{i:02}")))
+                .write_atomic_fixture(&sample_intent("sqlite:/a", "sess", &format!("addr-{i:02}")))
                 .expect("seed");
         }
 
