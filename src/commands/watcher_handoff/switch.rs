@@ -515,6 +515,89 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
     switch.finish().await
 }
 
+/// The old program cannot even be probed during offline rescue. Exclude any
+/// other opener of the bound registry and derive new pins from the approved
+/// bundle without executing either side.
+#[cfg(windows)]
+pub(crate) struct OfflinePins {
+    _guard: platform_fs::OwnerPrivateAdvisoryLock,
+    _registry: std::fs::File,
+    path: PathBuf,
+    original: String,
+    bytes: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl OfflinePins {
+    pub(crate) fn reserve(
+        layout: &install::InstallLayout,
+        path: &Path,
+        expected: &str,
+        target: &str,
+        resumed: Option<&str>,
+    ) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let guard =
+            platform_fs::try_acquire_owner_private_advisory_lock(&sibling(path, ".switch.lock"))?;
+        Switch::check_pending(layout, Some(path))?;
+        let default = Installation::path(None)?;
+        ensure!(
+            daemon_bootstrap::same_path(path, &default) || !bound_record(&default, layout)?,
+            "another Watcher record shares this installation"
+        );
+        let (record, original) = Installation::record_at(path)?;
+        ensure!(
+            original == expected || resumed == Some(original.as_str()),
+            "Watcher record changed"
+        );
+        ensure!(
+            daemon_bootstrap::same_path(&record.install_root, &layout.root),
+            "unexpected Watcher installation"
+        );
+        let binding = record.managed.as_ref().context("not a managed registry")?;
+        ensure!(
+            binding.pin_watcher != Some(true),
+            "separately pinned Watcher"
+        );
+        daemon_bootstrap::validate_exact_executable_authority(&record.watcher_registry)?;
+        let registry = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&record.watcher_registry)
+            .context("Watcher registry not exclusively available")?;
+        ensure!(
+            crate::watcher_installation::registry_file_identity(&registry)?
+                == binding.file_identity,
+            "Watcher registry identity changed"
+        );
+        let bytes = serde_json::to_vec_pretty(&record.for_bundle(target)?)?;
+        ensure!(
+            bytes.len() <= 65536,
+            "successor record exceeds the installation limit"
+        );
+        Ok(Self {
+            _guard: guard,
+            _registry: registry,
+            path: path.to_owned(),
+            original,
+            bytes,
+        })
+    }
+
+    pub(crate) fn digest(&self) -> String {
+        platform_fs::sha256_hex(&self.bytes)
+    }
+
+    pub(crate) fn publish(&self) -> Result<()> {
+        ensure!(
+            Installation::record_at(&self.path)?.1 == self.original,
+            "Watcher record changed"
+        );
+        platform_fs::replace_owner_only_file_atomic(&self.path, &self.bytes)?;
+        Ok(())
+    }
+}
+
 /// Under exclusive selector admission, settle pins only. The elected owner,
 /// not the switching client, is responsible for proving runtime readiness.
 #[cfg(windows)]

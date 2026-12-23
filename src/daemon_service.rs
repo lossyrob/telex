@@ -662,12 +662,15 @@ pub(super) async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
     tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, async {
         let _admission = SelectorAdmission::shared_async(selection.trusted_root.clone())
             .await
-            .map_err(DaemonError::Bootstrap)?;
+            .map_err(|e| super::refusal("selection_unverified", e))?;
         if &bootstrap::resolve_installed_current(&selection.trusted_root)
-            .map_err(DaemonError::Bootstrap)?
+            .map_err(|e| super::refusal("selection_unverified", e))?
             != selection
         {
-            return Err(super::refuse("installed selection changed"));
+            return Err(super::refusal(
+                "selection_unverified",
+                "installed selection changed",
+            ));
         }
         crate::daemon::connect_existing_with_selection("managed", selection).await?;
         Ok(())
@@ -712,6 +715,13 @@ async fn report(
     };
     let failure = if !verified_image || *phase != Phase::Registered {
         Some("conflicting_enrollment")
+    } else if state.pending.is_none()
+        && state.watcher.as_ref().is_some_and(|role| {
+            !crate::watcher_installation::Installation::for_inspection(Some(&role.path))
+                .is_ok_and(|i| i.fingerprint == role.fingerprint)
+        })
+    {
+        Some("watcher_unverified")
     } else {
         native_failure(&native, state.enabled)
             .or_else(|| state.pending.as_ref().map(super::handoff::Pending::reason))
@@ -740,7 +750,12 @@ async fn report(
 pub async fn fixture_service_status() -> Result<(serde_json::Value, i32)> {
     let state = read(&DaemonPaths::current()?)?;
     ensure!(state.registration.is_none(), "not a test fixture");
-    Ok(report(&state, &Phase::Registered, Ok(State::Enabled), true).await)
+    let native = if state.enabled {
+        State::Enabled
+    } else {
+        State::Disabled
+    };
+    Ok(report(&state, &Phase::Registered, Ok(native), true).await)
 }
 
 #[cfg(all(debug_assertions, feature = "sqlite"))]
@@ -1077,7 +1092,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             let mut state = read(&paths)?;
             check_agent_start(&state, &cmd)?;
             #[cfg(all(debug_assertions, feature = "sqlite"))]
-            if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
+            if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop | ServiceCmd::Disable)
+            {
+                if matches!(cmd, ServiceCmd::Disable) {
+                    change_intent(&paths, None, state.generation, &cmd)?;
+                }
                 return crate::commands::daemon::service_stop(ctx).await;
             }
             let entry = Entry::load(&root)?;

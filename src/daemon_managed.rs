@@ -382,7 +382,9 @@ pub(crate) fn report_conflict(
 
 fn describe(state: &Enrollment) -> serde_json::Value {
     let supervisor = service::live_supervisor(state).map(|(pid, _)| pid);
-    let action = if state.pending.as_ref().is_some_and(|p| p.repair_required) {
+    let action = if state.pending.as_ref().is_some_and(|p| p.offline_rescue) {
+        Some("retry explicit rollback to pending_switch.target from the pinned entry while stopped")
+    } else if state.pending.as_ref().is_some_and(|p| p.repair_required) {
         Some("use the pinned entry to roll back explicitly to enrolled_version; do not delete the journal")
     } else if !state.running {
         None
@@ -411,7 +413,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
     })
 }
 
-pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
+pub(crate) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
     if requires_owner(paths, executable)? {
         let state = read(paths)?;
         let child = state
@@ -472,7 +474,10 @@ fn revoke_launch(paths: &DaemonPaths, state: &mut Enrollment) -> Result<()> {
 
 /// Only service lifecycle commands call this. None means withdrawal is
 /// durable and endpoint exclusion proves there is no child left to drain.
-pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<u64>> {
+pub(crate) fn withdraw(
+    paths: &DaemonPaths,
+    deadline: Instant,
+) -> Result<Option<(u64, SelectionToken)>> {
     // Publication holds this lock through the capability write. Use the
     // caller's remaining drain budget, not the short peer-connect timeout.
     let _lock = transition_until(paths, deadline)?;
@@ -483,7 +488,7 @@ pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<
         .as_ref()
         .is_some_and(|c| !session_watch::process_exited_with_start_time(c.pid, c.started))
     {
-        return Ok(Some(state.generation));
+        return Ok(Some((state.generation, state.selection)));
     }
     // Missing metadata does not establish absence. Require the same OS
     // exclusion a new daemon would need, without sending a drain to a stranger.

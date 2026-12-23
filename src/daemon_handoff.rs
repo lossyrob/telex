@@ -30,6 +30,7 @@ pub(super) struct Pending {
     after_digest: String,
     watcher_after: Option<String>,
     pub(super) repair_required: bool,
+    pub(super) offline_rescue: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,7 +56,7 @@ impl Pending {
 
     pub(super) fn status(&self) -> Value {
         json!({"id":self.id,"target":self.target.tag,"generation":self.generation,
-            "reason":self.reason()})
+            "reason":self.reason(), "offline_rescue":self.offline_rescue})
     }
 }
 
@@ -541,6 +542,141 @@ fn repair(
     )
 }
 
+/// An already settled selection can later lose its manifest or Watcher.
+/// Never invoke that predecessor. Persist the only authorized replacement
+/// before touching either pin; interruption requires the same explicit retry.
+fn rescue_settled(
+    paths: &DaemonPaths,
+    layout: &install::InstallLayout,
+    mut state: Enrollment,
+    tag: &str,
+    explicit: Option<&Path>,
+) -> Result<Value> {
+    let _owner = super::lock(paths, "owner.lock")?;
+    let _endpoint = daemon::platform::Listener::bind(&paths.endpoint)?;
+    require_quiet(&state)?;
+    let from = &state.selection;
+    let selected = bootstrap::read_current_tag(layout)?;
+    ensure!(
+        !state.running
+            && from.trusted_root == layout.root
+            && from.tag != tag
+            && (selected == from.tag || (state.pending.is_some() && selected == tag)),
+        "offline rescue requires the stopped original selection or its recorded replacement"
+    );
+    if state.registration.is_some() {
+        service::verify_recovery_task(paths, &state)?;
+        ensure!(
+            daemon::canonical_current_exe()? == state.anchor,
+            "use the pinned entry for rescue"
+        );
+    }
+    let target = bootstrap::managed_target(layout, tag)?;
+    ensure!(
+        target.schema_min == from.schema_min && target.schema_max == from.schema_max,
+        "incompatible offline rescue schema range"
+    );
+    let _cli = bootstrap::open_windows_witness(&target.target_exe)?;
+    let _watcher = bootstrap::open_windows_witness(
+        &layout
+            .versions_dir
+            .join(tag)
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name()),
+    )?;
+    let digest = approved_digest(paths, &state, &target)?;
+    let pins = if let Some(role) = &state.watcher {
+        ensure!(
+            explicit.is_none_or(|path| bootstrap::same_path(path, &role.path)),
+            "not the enrolled Watcher"
+        );
+        Some(switch::OfflinePins::reserve(
+            layout,
+            &role.path,
+            &role.fingerprint,
+            tag,
+            state
+                .pending
+                .as_ref()
+                .and_then(|p| p.watcher_after.as_deref()),
+        )?)
+    } else {
+        ensure!(
+            explicit.is_none() && Switch::reserve(layout, tag, None, false)?.is_none(),
+            "cannot replace an unenrolled Watcher"
+        );
+        None
+    };
+    let after = pins.as_ref().map(switch::OfflinePins::digest);
+    let _transition = transition(paths)?;
+    let mut current = read(paths)?;
+    ensure!(
+        current.generation == state.generation
+            && current.selection == *from
+            && !current.running
+            && current.pending.as_ref().map(|p| &p.id) == state.pending.as_ref().map(|p| &p.id),
+        "rescue superseded"
+    );
+    require_quiet(&current)?;
+    let id = if let Some(pending) = state.pending.take() {
+        ensure!(
+            pending.offline_rescue
+                && pending.target == target
+                && pending.after_digest == digest
+                && pending.watcher_after == after,
+            "retry only the originally approved rescue"
+        );
+        pending.id
+    } else {
+        let id = daemon::random_token("rescue")?;
+        current.pending = Some(Pending {
+            id: id.clone(),
+            generation: current.generation,
+            target: target.clone(),
+            before_digest: state.selected_digest,
+            after_digest: digest.clone(),
+            watcher_after: after.clone(),
+            repair_required: true,
+            offline_rescue: true,
+        });
+        save(paths, &current)?;
+        id
+    };
+    if selected != tag {
+        install::switch_to(layout, tag)?;
+    }
+    #[cfg(all(debug_assertions, feature = "sqlite"))]
+    if state.registration.is_none() {
+        super::test_barrier("TELEX_TEST_RESCUE_AFTER_COMMIT")?;
+    }
+    ensure!(
+        bootstrap::resolve_installed_current(&layout.root)? == target,
+        "rescue selector unconfirmed"
+    );
+    if let Some(pins) = &pins {
+        pins.publish()?;
+    }
+    if let Some(role) = &mut current.watcher {
+        role.fingerprint = after.context("missing rescue pins")?;
+        role.ready = false;
+    }
+    current.pending = None;
+    current.selection = target;
+    current.selected_digest = digest;
+    current.child = None;
+    current.supervisor = None;
+    current.last_switch = Some(Outcome {
+        id: id.clone(),
+        selected: tag.into(),
+        committed: true,
+    });
+    save(paths, &current)?;
+    Ok(
+        json!({"operation":id,"selected":tag,"authenticated":false,"repaired":true,
+        "activation_required":false,"desired_running":false,"watcher":current.watcher.as_ref().map(|r| r.status())}),
+    )
+}
+
 pub(crate) async fn execute(
     layout: &install::InstallLayout,
     mut selector: SelectorAdmission,
@@ -553,6 +689,14 @@ pub(crate) async fn execute(
     let writer =
         fs::try_acquire_owner_private_advisory_lock(&layout.root.join("managed-switch.lock"))?;
     let state = read(&paths)?;
+    if intent == Intent::ExplicitRollback
+        && !state.running
+        && (state.pending.as_ref().is_some_and(|p| p.offline_rescue)
+            || (state.pending.is_none()
+                && verify_bundle(&state.selection, &state.selected_digest).is_err()))
+    {
+        return rescue_settled(&paths, layout, state, tag, explicit);
+    }
     if let Some(pending) = &state.pending {
         ensure!(
             intent == Intent::ExplicitRollback && pending.repair_required,
@@ -674,6 +818,7 @@ pub(crate) async fn execute(
             after_digest: after_digest.clone(),
             watcher_after,
             repair_required: false,
+            offline_rescue: false,
         });
         save(&paths, &now)?;
     }

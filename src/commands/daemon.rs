@@ -438,16 +438,16 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
             None
         }
         StopIntent::Service => {
-            let generation = crate::daemon::managed::withdraw(&paths, deadline)?;
+            let withdrawal = crate::daemon::managed::withdraw(&paths, deadline)?;
             crate::daemon::managed::watcher::wait(&paths, false, deadline).await?;
-            if generation.is_none() {
+            if withdrawal.is_none() {
                 let out = serde_json::json!({"draining": false, "withdrawn": true, "exited": true});
                 emit(ctx.fmt, &out, || {
                     println!("managed daemon stopped; no active child")
                 });
                 return Ok(0);
             }
-            generation
+            withdrawal
         }
     };
     #[cfg(not(windows))]
@@ -464,9 +464,13 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
     })?;
     let store_key = ctx.store_key()?;
     let response = tokio::time::timeout_at(deadline.into(), async {
-        let mut client = crate::daemon::connect_existing(&store_key).await?;
         #[cfg(windows)]
-        if let Some(generation) = withdrawn {
+        if let Some((generation, selection)) = withdrawn {
+            // The fixed entry can be older than the selected daemon. Bind
+            // the drain to the exact child pinned when permission was revoked.
+            crate::daemon::managed::check_peer(&paths, &cap, &selection.target_exe)?;
+            let mut client =
+                crate::daemon::connect_existing_with_selection("managed", &selection).await?;
             return client
                 .request(&Request::ManagedDrain {
                     proof: cap.admin_cap,
@@ -474,6 +478,7 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
                 })
                 .await;
         }
+        let mut client = crate::daemon::connect_existing(&store_key).await?;
         client
             .request(&Request::Drain {
                 proof: Some(cap.admin_cap),

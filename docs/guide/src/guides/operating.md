@@ -171,10 +171,23 @@ service and use the pinned entry's `service repair-manifest --from PATH`
 with the exact private backup for that version. This restores only the
 manifest after checking the recorded digest, independent approval, selected
 image and bundle. It cannot replace damaged programs or change the selector.
-If the backup, approval or original binaries are unavailable, keep the
-scope offline for manual repair.
+`selection_unverified` means the selection could not be verified, not
+that a foreign daemon answered. `watcher_unverified` means Watcher record
+or executable verification failed. `peer_mismatch` concerns the peer.
 
-If `telex --json service status` reports `repair_required`, the pending
+Without that backup, or if the selected Watcher executable is damaged,
+keep the service stopped. From the intact **original pinned entry**, use
+`rollback --version TAG` to name an independently approved, compatible
+bundle. The command verifies that both roles have exited, requires exclusive
+access to the original Watcher registry and verifies its file identity.
+It derives replacement pins without invoking the damaged programs. If
+`managed.pending_switch.offline_rescue` is true after an interruption,
+retry only the recorded `managed.pending_switch.target` from the same entry.
+Missing approval, a damaged entry or ambiguous ownership requires manual
+repair. Never run the damaged version to qualify for rollback.
+
+If `telex --json service status` reports `repair_required` **without**
+`offline_rescue`, the pending
 switch could not verify the selected bundle. Use the original pinned
 enrollment CLI with the original scope, not the damaged target. Check
 `managed.enrolled_version` for the exact approved predecessor, then run
