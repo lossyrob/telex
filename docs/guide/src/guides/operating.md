@@ -199,7 +199,11 @@ or verification tool requires manual repair from a trusted matching backup;
 do not use executable rescue to bypass that evidence.
 
 Without that backup, or if the selected Watcher executable is damaged,
-keep the service stopped. From the intact **original pinned entry**, use
+offline rollback requires stopping **messaging as well as monitoring**.
+Coordinate downtime across all stations first; stopping just the Watcher
+is not sufficient. A missing, damaged or replaced registry needs separate
+operator recovery; rollback cannot recreate or repair it.
+From the intact **original pinned entry**, use
 `rollback --version TAG` to name an independently approved, compatible
 bundle. The command verifies that both roles have exited, requires exclusive
 access to the original Watcher registry and verifies its file identity.

@@ -936,6 +936,91 @@ async fn enrolled_watcher_damage_does_not_take_the_daemon_offline() {
 
 #[cfg(all(windows, debug_assertions))]
 #[tokio::test]
+async fn enrolled_watcher_damage_after_start_preserves_daemon_recovery() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let _env = iso.apply_env();
+    let (_host, original) = start_enrolled(f, &bundle).await;
+    let first = iso.daemon_pid().unwrap();
+    let watcher = u32::try_from(original["pid"].as_u64().unwrap()).unwrap();
+    let watch = telex::session_watch::ProcessExitWatch::open(
+        watcher,
+        telex::session_watch::capture_process_start_time(watcher).unwrap(),
+    )
+    .unwrap();
+    let tool = f.record_path().with_file_name("installation.ps1");
+    let saved = std::fs::read(&tool).unwrap();
+    std::fs::write(&tool, b"unverified tool").unwrap();
+    let (damaged, code) = telex::daemon::test_support::fixture_service_status()
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(damaged["managed"]["watcher"]["detail"], "verification_tool");
+    assert_eq!(
+        damaged["managed"]["watcher"]["runtime_id"],
+        original["runtimeId"]
+    );
+    isolation::terminate_process(watcher);
+    assert!(watch
+        .wait_until(Instant::now() + Duration::from_secs(5))
+        .unwrap());
+    isolation::terminate_process(first);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (report, _) = telex::daemon::test_support::fixture_service_status()
+            .await
+            .unwrap();
+        if report["authenticated"] == true && iso.daemon_pid().is_some_and(|pid| pid != first) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon not recovered: {report}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    iso.run_cli(
+        [
+            "--backend",
+            "fixture",
+            "--address",
+            "agent:recovered",
+            "attach",
+        ],
+        Duration::from_secs(10),
+    )
+    .assert_success("messaging after loss of the optional monitor");
+    let (report, code) = telex::daemon::test_support::fixture_service_status()
+        .await
+        .unwrap();
+    let role = &report["managed"]["watcher"];
+    assert_eq!(code, 0);
+    assert_eq!(role["detail"], "verification_tool");
+    assert_eq!(
+        role["charged_starts"],
+        damaged["managed"]["watcher"]["charged_starts"]
+    );
+    assert!(role["runtime_id"].is_null());
+    std::fs::write(&tool, saved).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(75);
+    loop {
+        let inspected = f.management(&["inspect"]);
+        let next = &inspected["result"]["value"]["owner"];
+        if next["productionReady"] == true {
+            assert_eq!(next["registryId"], original["registryId"]);
+            assert_ne!(next["runtimeId"], original["runtimeId"]);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Watcher did not recover after verified restore"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    iso.stop_daemon();
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[tokio::test]
 async fn enrolled_daemon_crashes_do_not_spend_a_live_watchers_budget() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);
