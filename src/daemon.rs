@@ -15850,7 +15850,8 @@ pub mod test_support {
 
     #[cfg(all(windows, debug_assertions))]
     pub use managed::service::{
-        fixture_service_status, register_disabled_fixture, set_fixture_intent, wait_fixture_ready,
+        fixture_login, fixture_service_status, register_disabled_fixture, set_fixture_intent,
+        wait_fixture_ready,
     };
 
     #[cfg(all(windows, debug_assertions))]

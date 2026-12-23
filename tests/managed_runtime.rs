@@ -828,6 +828,60 @@ fn assert_exhausted(iso: &Isolation, mut owner: Owner) {
 }
 
 #[tokio::test]
+async fn managed_login_after_final_charge_owner_death_renews_once() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-charge-cut");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let marker = iso.root.join("final-charge");
+    let mut owner = Owner(
+        owner_command(&iso)
+            .env("TELEX_TEST_LAST_CHARGE_BEFORE_SPAWN", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    let mut previous = None;
+    for _ in 1..telex::daemon::CRASHLOOP_MAX {
+        let pid = ready(&iso, &mut owner, previous);
+        isolation::terminate_process(pid);
+        previous = Some(pid);
+    }
+    wait_at_barrier(&mut owner, &marker);
+    drop(owner);
+    let spent = status(&iso);
+    assert_eq!(
+        spent["managed"]["charged_starts"],
+        telex::daemon::CRASHLOOP_MAX
+    );
+    assert_eq!(spent["managed"]["restart_exhausted"], false);
+    let login = telex::model::now_ms() + 1;
+    assert_eq!(
+        telex::daemon::test_support::fixture_login(1, login).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        telex::daemon::test_support::fixture_login(1, login).unwrap(),
+        None
+    );
+    let renewed = status(&iso);
+    assert_eq!(renewed["managed"]["charged_starts"], 0);
+    assert_eq!(renewed["managed"]["generation"], 2);
+    let mut next = Owner(
+        iso.command()
+            .args(["daemon", "supervise", "--generation", "2"])
+            .spawn()
+            .unwrap(),
+    );
+    ready(&iso, &mut next, previous);
+    assert_eq!(status(&iso)["managed"]["charged_starts"], 1);
+    iso.stop_daemon();
+    assert_eq!(
+        telex::daemon::test_support::fixture_login(3, login + 1).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn managed_crash_budget_survives_supervisor_replacement() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-exhausted");
@@ -847,7 +901,7 @@ async fn managed_crash_budget_survives_supervisor_replacement() {
             .spawn()
             .unwrap(),
     );
-    ready(&iso, &mut resumed, None);
+    ready(&iso, &mut resumed, Some(pid));
     let view = status(&iso);
     assert_eq!(view["managed"]["restart_exhausted"], false);
     assert_eq!(view["managed"]["charged_starts"], 1);
@@ -861,6 +915,14 @@ async fn managed_delayed_exit_observer_cannot_credit_a_dead_adopted_child() {
     let _env = iso.apply_env();
     let (owner, pid) = last_charged_child(&iso);
     drop(owner);
+    assert_eq!(
+        telex::daemon::test_support::fixture_login(1, telex::model::now_ms() + 1).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        status(&iso)["managed"]["charged_starts"],
+        telex::daemon::CRASHLOOP_MAX
+    );
     let marker = iso.root.join("before-observe");
     let mut observer = Owner(
         owner_command(&iso)

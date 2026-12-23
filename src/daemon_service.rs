@@ -198,6 +198,51 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn reconcile_budget(
+    paths: &DaemonPaths,
+    registration: Option<&str>,
+    generation: u64,
+    login: impl FnOnce() -> crate::daemon::Result<i64>,
+) -> Result<Option<u64>> {
+    let _election = lock(paths, "owner.lock")?;
+    let login = login();
+    let _lock = transition(paths)?;
+    let mut state = read(paths)?;
+    if state.registration.as_deref() != registration
+        || state.generation != generation
+        || !state.running
+        || !state.enabled
+        || state.pending.is_some()
+    {
+        return Ok(None);
+    }
+    if state.starts < crate::daemon::CRASHLOOP_MAX
+        || state.child.as_ref().is_some_and(|c| {
+            !crate::session_watch::process_exited_with_start_time(c.pid, c.started)
+        })
+    {
+        // A surviving final child must be adopted, never charged or reset.
+        return Ok((!state.exhausted).then_some(generation));
+    }
+    if !state.exhausted {
+        state.latch_if_spent();
+        state.permit = None;
+        state.supervisor = None;
+        state.last_failure = Some(super::Failure::StartupUnconfirmed);
+        save(paths, &state)?;
+    }
+    if !state.renew_after_login(login?)? {
+        return Ok(None);
+    }
+    save(paths, &state)?;
+    Ok(Some(state.generation))
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn fixture_login(generation: u64, login_ms: i64) -> Result<Option<u64>> {
+    reconcile_budget(&DaemonPaths::current()?, None, generation, || Ok(login_ms))
+}
+
 pub(crate) async fn activate(id: &str) -> Result<()> {
     preview_only()?;
     ensure!(
@@ -218,26 +263,24 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
         }
         return Ok(());
     }
-    if state.exhausted && state.pending.is_some() {
+    if state.pending.is_some() {
         verify_activation(&paths, id)?;
         super::handoff::recover(&paths).await?;
         state = read(&paths)?;
     }
-    if state.exhausted {
+    let generation = if state.exhausted || state.starts == crate::daemon::CRASHLOOP_MAX {
         verify_activation(&paths, id)?;
-        let login = platform::login_time_ms(session)?;
-        let _lock = transition(&paths)?;
-        let mut current = read(&paths)?;
-        if current.registration.as_deref() != Some(id)
-            || current.generation != state.generation
-            || !current.renew_after_login(login)?
-        {
+        let Some(generation) = reconcile_budget(&paths, Some(id), state.generation, || {
+            platform::login_time_ms(session)
+        })?
+        else {
             return Ok(());
-        }
-        save(&paths, &current)?;
-        state = current;
-    }
-    supervise(state.generation, "managed", Some(id)).await?;
+        };
+        generation
+    } else {
+        state.generation
+    };
+    supervise(generation, "managed", Some(id)).await?;
     Ok(())
 }
 

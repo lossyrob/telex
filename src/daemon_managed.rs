@@ -108,7 +108,8 @@ impl Enrollment {
     fn latch_if_spent(&mut self) {
         if self.starts >= CRASHLOOP_MAX && !self.exhausted {
             self.exhausted = true;
-            self.exhausted_since_ms = Some(crate::model::now_ms());
+            self.exhausted_since_ms
+                .get_or_insert_with(crate::model::now_ms);
         }
     }
 
@@ -597,10 +598,19 @@ fn launch(
     }
     permit.check()?;
     state.starts += 1;
+    // Record the last charge before spawn. The owner can disappear before
+    // observing failure, and the next activation may already be a new login.
+    if state.starts == CRASHLOOP_MAX {
+        state.exhausted_since_ms = Some(crate::model::now_ms());
+    }
     state.child = None;
     state.supervisor = None;
     state.permit = Some(permit.clone());
     save(paths, &state)?;
+    #[cfg(debug_assertions)]
+    if state.starts == CRASHLOOP_MAX && state.registration.is_none() {
+        test_barrier("TELEX_TEST_LAST_CHARGE_BEFORE_SPAWN")?;
+    }
     let mut env = daemon_bootstrap::spawn_env(&state.selection, result);
     env.push((PERMIT.into(), permit.nonce.clone().into()));
     spawn_daemon_process_bootstrap(
@@ -711,6 +721,7 @@ fn monitor_child(
         }
         if state.starts != 0 {
             state.starts = 0;
+            state.exhausted_since_ms = None;
             state.last_failure = None;
             save(paths, &state)?;
         }
