@@ -317,7 +317,12 @@ recovery; reinstalling is not a drop-in replacement for reload.
    withdrawal and handoff. On Windows and macOS, `telex --json daemon status` reports
    the ownership mode. In the gated preview the OS owns the supervisor
    outside Copilot. On macOS the task is a GUI LaunchAgent. Keep HOME and
-   the enrolled Telex paths. Never invoke launchctl for recovery. Signing in does not start it. Inspect `telex --json service status`.
+   the enrolled Telex paths. Never invoke launchctl for recovery.
+   A GUI login is required. Signing in does not start it. Keep headless
+   installations portable. Use absolute detector and credential helper
+   paths. The job cannot rely on Homebrew PATH, a shell's proxy or CA
+   variables, or CLI credentials that need a shell-installed `az`.
+   Inspect `telex --json service status`.
    If the task is verified, enabled and `managed.desired` is `running`,
    use `telex service start --expect-generation N` on `activation_due`,
    with `N` from `managed.generation`. For `restart_exhausted`, fix the cause

@@ -242,6 +242,11 @@ In the gated managed preview the agent requests startup and the OS owns
 the supervisor. Signing in does not start it. On macOS the `task` field
 describes a per-user LaunchAgent. Never bootstrap, kickstart or unload
 it by hand. Keep the enrolled HOME and Telex paths when changing clients.
+A GUI login is required. Keep headless installations portable. An SSH
+session alone cannot provide this login. Use absolute detector and helper
+paths. The LaunchAgent has a system-only PATH and drops shell proxy and
+CA overrides. Verify credentials in that environment before relying on
+a Homebrew tool such as `az` for Entra access.
 Inspect `telex --json service status`. If the verified task is enabled and
 `managed.desired` is `running`, `attach` can request startup. On
 `activation_due`, run `telex service start --expect-generation N` using

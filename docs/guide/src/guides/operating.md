@@ -123,6 +123,16 @@ clients. Put the installed bin directory first on PATH. Use absolute
 program paths for detectors and credential helpers. The supervisor has
 the system PATH and does not inherit the requesting shell's secrets.
 Profiles that require password environment variables block activation.
+Shell proxy and CA overrides are dropped. Check Entra CLI credentials
+separately because a Homebrew `az` may be unavailable to the job.
+
+Keep headless Macs portable. Without the user's GUI login, an SSH
+session cannot activate the job. Expect `activation_host_ineligible`
+with an unverified task. Inspect again after GUI login. A launchctl
+timeout yields `activation_unconfirmed`. An unreadable job or unsupported
+output format yields `task_inspection_failed`. Neither authorizes
+re-enrollment. Check the definition and private records on
+`conflicting_enrollment`.
 
 The operator runs `telex service preview` from the selected installation,
 then `telex service install` to create a disabled registration. Only add

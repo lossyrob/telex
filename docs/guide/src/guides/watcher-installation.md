@@ -9,6 +9,13 @@ can authorize shared startup once; otherwise the operator runs the process.
 It requires **PowerShell 7.4 or newer**. It does not install a service or restart
 supervisor.
 
+For the gated macOS LaunchAgent preview, use absolute executable paths
+for detectors, interpreters and helper tools. Check existing registrations
+before enrollment. The system PATH is `/usr/bin:/bin:/usr/sbin:/sbin`.
+A bare `python`, `node`, `gh` or Homebrew tool may fail after its creator
+exits. The job does not inherit shell proxy or CA overrides. Verify a real
+delivery after registration. Keep SSH-only installations portable.
+
 An agent reads an operator-supplied absolute record path, or otherwise exactly
 `<config root>/watcher/installation.json`. The config root is `TELEX_HOME` when
 set, otherwise `~/.telex`, following Telex's own home rule. There is one default
