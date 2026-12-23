@@ -2322,6 +2322,12 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
             continue;
         }
         if Instant::now() >= existing_probe_deadline {
+            #[cfg(windows)]
+            if managed::awaiting_owner(deadline)? {
+                tokio::time::sleep(backoff).await;
+                backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
+                continue;
+            }
             break;
         }
         tokio::time::sleep(BACKOFF_INITIAL).await;
@@ -2708,6 +2714,12 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
             Err(_) => last_err = Some(DaemonError::Timeout("connect attempt timed out".into())),
         }
         if Instant::now() >= existing_probe_deadline {
+            #[cfg(windows)]
+            if managed::awaiting_owner(deadline)? {
+                tokio::time::sleep(backoff).await;
+                backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
+                continue;
+            }
             break;
         }
         tokio::time::sleep(BACKOFF_INITIAL).await;

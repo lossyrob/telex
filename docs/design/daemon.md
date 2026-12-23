@@ -147,13 +147,20 @@ task or adopt a running daemon. Either the private scope directory or its
 matching install-root index prevents portable startup. The selected daemon
 image determines which index to check, even for a separate application client.
 Moving the directory aside is not an uninstall. A different home may still
-use the installation portably.
+use the installation portably. The private record lives under
+`managed-runtime/<singleton hash>`; the hash includes SID, canonical home
+and protocol major. The install index is also compared against the major.
+The same installation root permits only one native enrollment.
 
 `daemon status` reports `mode` (`portable` or `managed`) on Windows. Managed
 refusals in JSON mode include `ok: false`, `mode: managed` and a stable `reason`:
-`managed_owner_required`, `desired_stopped`, `restart_exhausted`,
+`managed_owner_required`, `managed_restarting`, `desired_stopped`, `restart_exhausted`,
 `conflicting_enrollment`, `peer_mismatch` or `managed_stop_required`.
 An unreadable enrollment is not permission to switch to portable mode.
+Attach-capable clients retry an existing peer within the readiness budget.
+Only `managed_restarting` is retryable. Application Client registration
+reports a `RejectedBeforeAcceptance` with the same code and retryability.
+An initial pull wait with no daemon still exits 3 and never starts one.
 
 **Scope-wide stop requires explicit intent.** Legacy `daemon stop --drain`
 and the generic admin-authenticated `Drain` cannot change managed intent, even
@@ -192,7 +199,11 @@ The portable contract for future native adapters is:
   latches exhaustion. After ten seconds from authenticated readiness, the
   supervisor must observe the same process handle still unsignaled before it
   clears the durable charge count (`charged_starts`). A delayed exit observation
-  or time spent offline never restores credit. An activation has a five-second readiness
+  or time spent offline never restores credit. The last failure distinguishes
+  `observed_exit`, `startup_timeout` and `startup_unconfirmed`. A timeout
+  does not prove a crash or authorize replacing a live process. After fixing
+  the cause, an explicit `service start` clears the exhausted budget of an
+  enabled registration. An activation has a five-second readiness
   deadline. Supervisor exit requires an independent native activation, never a
   station hook. These limits do not extend client reconnect or Watcher budgets.
 

@@ -29,9 +29,31 @@ against accidental cleanup, not other code running as the same user.
 
 If the mode or ownership is uncertain, stop and inspect the registration.
 `conflicting_enrollment` and `peer_mismatch` require investigation, not a
-second daemon. Respect `desired_stopped`. For `restart_exhausted`, resolve
-the failure before an operator explicitly retries. Keep private portable
-tests on separate home, runtime, installation and store paths.
+second daemon. Respect `desired_stopped`. Only `managed_restarting` invites
+a retry. For `restart_exhausted`, check `managed.last_failure`: a startup
+timeout differs from an observed process exit. Resolve the cause, then have
+the operator run `telex service start` once for an enabled registration.
+Client retries and scheduled triggers do not replenish the budget. A successful
+offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
+and no `server_pid`. It has not drained a live process.
+
+Keep private portable tests on separate home, runtime, installation and
+store paths. Enrollment checks the selected build, its matching `bin` launcher,
+the bridge install root, the first Telex command on the current PATH and the
+default Watcher record if present. Restart shells and Desktop with those same
+settings. Isolate or retire other copies, old application clients and pinned
+registries first. An arbitrary old executable, alias or already running shell
+can ignore enrollment. If an unexpected owner is serving, identify its actual
+installation and coordinate shutdown with that owner. Do not force a takeover.
+
+On `config_mismatch` or `run_dir_mismatch`, restore the original environment
+and inspect again. On `unverified_record`, do not delete the directory to
+force a launch. If the independent index and native task still verify, the
+operator can use `service disable` to disable the triggers. This reports an
+error because the damaged record cannot prove withdrawal or process exit.
+Preserve the evidence, end the affected login sessions under operator control
+and recover only from a known stopped, matching private backup before removal.
+If that evidence is unavailable, keep the scope offline for manual repair.
 
 Runtime state (the IPC socket and lease state) lives in a per-user runtime
 directory: on Windows under `%LOCALAPPDATA%\telex\run`, on Unix a per-user socket

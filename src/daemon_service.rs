@@ -222,10 +222,8 @@ pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
     let entry = Entry::load(&root)?;
     // The singleton is scoped by canonical home, not by its mutable run dir.
     // Preparing and Removing also fence launch until explicit cleanup finishes.
-    Ok(bootstrap::same_path(
-        &entry.home,
-        &paths.singleton.config_root,
-    ))
+    Ok(entry.entry.protocol_major == paths.singleton.protocol_major
+        && bootstrap::same_path(&entry.home, &paths.singleton.config_root))
 }
 
 pub(crate) fn reject_managed_switch(root: &Path) -> Result<()> {
@@ -282,11 +280,81 @@ fn preview_only() -> Result<()> {
     Ok(())
 }
 
+// Neither the bridge's fixed launcher nor a shell hook may fall through to
+// a legacy binary. Inspect paths and bytes without running a PATH candidate.
+fn verify_launchers(
+    selection: &SelectionToken,
+    bridge_root: &Path,
+    search_path: &std::ffi::OsStr,
+) -> Result<()> {
+    let layout = crate::install::layout_for_root(&selection.trusted_root);
+    let launcher = layout.bin_dir.join(crate::install::exe_name());
+    ensure!(
+        selection.build_id == crate::install::BUILD_ID,
+        "selected build does not match this CLI"
+    );
+    ensure!(
+        bootstrap::validate_install_root_for_switch(bridge_root)? == layout.root,
+        "bridge launcher belongs to a different installation"
+    );
+    bootstrap::validate_exact_executable_authority(&launcher)?;
+    ensure!(
+        crate::bundle::file_sha256(&launcher)? == crate::bundle::file_sha256(&selection.target_exe)?,
+        "refresh the versioned launcher before enrollment; legacy launchers cannot honor withdrawal"
+    );
+    for dir in std::env::split_paths(search_path) {
+        ensure!(
+            dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\"),
+            "unverifiable PATH entry before the managed launcher"
+        );
+        for name in [
+            "telex",
+            "telex.ps1",
+            "telex.com",
+            "telex.cmd",
+            "telex.bat",
+            "telex.exe",
+        ] {
+            let candidate = dir.join(name);
+            if candidate.try_exists()? {
+                ensure!(
+                    bootstrap::same_path(&candidate.canonicalize()?, &launcher),
+                    "put this installation's bin directory ahead of other Telex commands on PATH"
+                );
+                return Ok(());
+            }
+        }
+    }
+    Err(anyhow::anyhow!("managed launcher missing from PATH"))
+}
+
+fn verify_consumers(selection: &SelectionToken) -> Result<()> {
+    let bridge_root = crate::install::default_install_root()?;
+    verify_launchers(
+        selection,
+        &bridge_root,
+        &std::env::var_os("PATH").context("missing PATH")?,
+    )?;
+    let record = crate::watcher_installation::Installation::path(None)?;
+    if !std::fs::symlink_metadata(&record).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        let installation = crate::watcher_installation::Installation::read(Some(&record))?;
+        ensure!(
+            bootstrap::same_path(&installation.record.install_root, &selection.trusted_root)
+                && installation.record.managed.is_some()
+                && installation.record.follows_bundle(&selection.tag)?,
+            "use the selected bundled v2 Watcher or isolate the legacy registry before enrollment"
+        );
+    }
+    Ok(())
+}
+
 async fn install(paths: &DaemonPaths, root: &Path) -> Result<()> {
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
+    verify_consumers(&entry.entry)?;
     register(paths, entry, |task| task.apply(Operation::CreateDisabled))
 }
 
@@ -306,7 +374,7 @@ fn register(
     // Publish the recovery index before creating the scope. No trigger can
     // activate a partially registered entry, even if the caller disappears.
     entry.save()?;
-    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    let dir = super::create_directory(paths)?;
     let _lock = transition(paths)?;
     let state = Enrollment {
         version: 1,
@@ -319,6 +387,7 @@ fn register(
         running: false,
         enabled: false,
         exhausted: false,
+        last_failure: None,
         starts: 0,
         child: None,
         supervisor: None,
@@ -381,6 +450,7 @@ fn change_intent(
     state.supervisor = None;
     state.starts = 0;
     state.exhausted = false;
+    state.last_failure = None;
     save(paths, &state)?;
     Ok(state.generation)
 }
@@ -519,6 +589,7 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -
         bootstrap::resolve_installed_current(&state.selection.trusted_root)? == state.selection,
         "installed selection changed"
     );
+    verify_consumers(&state.selection)?;
     let task = entry.task()?;
     let observed = task.apply(Operation::Inspect)?;
     if enable && observed == State::Disabled {
@@ -602,8 +673,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
     let paths = DaemonPaths::current()?;
     let layout = crate::install::current_layout()?;
     let root = bootstrap::validate_install_root_for_switch(&layout.root)?;
-    // Serialize native changes, not daemon shutdown. A direct daemon stop
-    // can still invalidate any in-flight start by advancing the generation.
+    // Release before waiting for readiness so service stop can supersede start.
     let operator = if matches!(cmd, ServiceCmd::Preview | ServiceCmd::Status) {
         None
     } else {
@@ -635,6 +705,22 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             })?;
         }
         _ => {
+            if matches!(cmd, ServiceCmd::Status)
+                && super::status(&paths)?
+                    .as_ref()
+                    .is_some_and(|m| super::report_conflict(ctx.fmt, m))
+            {
+                return Ok(0);
+            }
+            if matches!(cmd, ServiceCmd::Disable) && super::read_record(&paths).is_err() {
+                // The independent private index and native definition can
+                // authorize stopping future triggers, never a guessed PID.
+                let entry = Entry::load(&root)?;
+                entry.verify_paths(&paths)?;
+                entry.task()?.apply(Operation::Disable)?;
+                return Err(super::refusal("conflicting_enrollment",
+                    "verified triggers disabled; damaged enrollment preserved, process exit unconfirmed").into());
+            }
             let state = read(&paths)?;
             #[cfg(all(debug_assertions, feature = "sqlite"))]
             if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
@@ -718,6 +804,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_refuses_legacy_launchers_without_probing_them() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-launcher")?);
+        let root = fs::ensure_owner_private_dir(&temp)?;
+        let layout = crate::install::layout_for_root(&root);
+        let inert = root.join("inert");
+        std::fs::write(&inert, b"same build")?;
+        crate::install::install_binary(&layout, "v1", &inert, "fixture", true, None)?;
+        let selection = bootstrap::resolve_installed_current(&root)?;
+        let bin = temp.join("bin");
+        verify_launchers(&selection, &temp, bin.as_os_str())?;
+        assert!(verify_launchers(&selection, &bin, bin.as_os_str()).is_err());
+        std::fs::write(root.join("telex.cmd"), b"not a launcher")?;
+        let shadowed = std::env::join_paths([&temp, &bin])?;
+        assert!(verify_launchers(&selection, &temp, &shadowed).is_err());
+        std::fs::write(layout.bin_dir.join("telex.exe"), b"legacy")?;
+        assert!(verify_launchers(&selection, &temp, bin.as_os_str()).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn service_registration_survives_denial_withdrawal_and_interrupted_removal() -> Result<()>
     {
         use crate::daemon::SingletonKey;
@@ -739,8 +846,12 @@ mod tests {
 
         let preparing = proposal()?;
         preparing.save()?;
+        let mut other_key = paths.singleton.clone();
+        other_key.protocol_major += 1;
+        let other = DaemonPaths::for_key(other_key, &paths.run_dir);
         assert!(!enrolled(&paths)?);
         assert!(super::super::require_portable(&paths, &preparing.entry.target_exe).is_err());
+        super::super::require_portable(&other, &preparing.entry.target_exe)?;
         remove(&paths, load()?, |_| Ok(State::Missing))?;
 
         let error = register(&paths, proposal()?, |_| bail!("access denied")).unwrap_err();
@@ -760,6 +871,7 @@ mod tests {
         })?;
         let entry = load()?;
         assert_eq!(entry.phase, Phase::Registered);
+        super::super::require_portable(&other, &entry.entry.target_exe)?;
         let original = read(&paths)?.generation;
         super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
         assert!(change_intent(&paths, Some(&entry), original, true).is_err());

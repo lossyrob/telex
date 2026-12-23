@@ -2992,6 +2992,15 @@ withdrawal authorizes a generation-bound managed drain. This prevents accidental
 scope-wide shutdown by station cleanup; it is not an isolation boundary between
 same-user agents. See [the lifecycle contract](daemon.md#24-managed-ownership).
 
+Scheduling the daemon directly would remove the extra process but could leave
+every client without an exchange for a minute after each crash, well beyond
+the default three-second reconnect grace. A foreground supervisor can observe
+the exact child exit and retry promptly without a client. The independent
+minute trigger is still needed if the supervisor itself disappears. Neither
+mechanism promises continuous attendance. A readiness timeout is not proof
+of death. Both failed launches and short-lived children consume a bounded
+budget; a fresh trigger, login or client retry does not reset it.
+
 The owner is infrastructure, not a particular session or necessarily a login
 manager. A future container could use a foreground entrypoint or sidecar.
 Neither an image nor a mounted home constitutes enrollment. Portable clients

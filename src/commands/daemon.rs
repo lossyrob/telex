@@ -218,6 +218,13 @@ async fn status(ctx: &Ctx) -> Result<i32> {
     let paths = crate::daemon::DaemonPaths::current()?;
     #[cfg(windows)]
     let managed = crate::daemon::managed::status(&paths)?;
+    #[cfg(windows)]
+    if managed
+        .as_ref()
+        .is_some_and(|m| crate::daemon::managed::report_conflict(ctx.fmt, m))
+    {
+        return Ok(0);
+    }
     let store_key = ctx.store_key()?;
     for attempt in 0..2 {
         match crate::daemon::connect_existing(&store_key).await {

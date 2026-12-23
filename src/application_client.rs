@@ -3370,11 +3370,11 @@ impl ApplicationClient {
                 if spawn {
                     crate::daemon::connect_or_spawn(&self.store_key)
                         .await
-                        .map_err(unavailable)?
+                        .map_err(map_bootstrap_or_transport)?
                 } else {
                     crate::daemon::connect_existing(&self.store_key)
                         .await
-                        .map_err(unavailable)?
+                        .map_err(map_bootstrap_or_transport)?
                 }
             }
         };
@@ -3954,6 +3954,15 @@ fn transport_uncertain(error: impl fmt::Display) -> ApplicationClientError {
 /// underlying daemon transport failures fall through the same
 /// `unavailable`/`transport_uncertain` projection used by the legacy path.
 fn map_bootstrap_or_transport(error: crate::daemon::DaemonError) -> ApplicationClientError {
+    #[cfg(windows)]
+    if let crate::daemon::DaemonError::Managed { reason, .. } = &error {
+        let retryability = if *reason == "managed_restarting" {
+            RejectionRetryability::Transient
+        } else {
+            RejectionRetryability::Permanent
+        };
+        return preaccept_rejection(reason, reason, retryability);
+    }
     if let crate::daemon::DaemonError::Bootstrap(failure) = &error {
         return ApplicationClientError::DaemonBootstrap(*failure);
     }
