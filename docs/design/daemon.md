@@ -132,7 +132,11 @@ complete within the readiness window" as not-ready and retries within backoff.
 The auto-spawn path above is the **portable** default. The Windows implementation
 of ADR 0058 gates enrollment and activation to debug builds until coordinated
 upgrades are available. Upgrading Telex does not enroll a user, register a
-task or adopt a running daemon.
+task or adopt a running daemon. Either the private scope directory or its
+matching install-root index prevents portable startup. The selected daemon
+image determines which index to check, even for a separate application client.
+Moving the directory aside is not an uninstall. A different home may still
+use the installation portably.
 
 The portable contract for future native adapters is:
 

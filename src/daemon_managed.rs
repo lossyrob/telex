@@ -169,15 +169,19 @@ fn transition_until(paths: &DaemonPaths, deadline: Instant) -> Result<OwnerPriva
     }
 }
 
-pub(super) fn require_portable(paths: &DaemonPaths) -> Result<()> {
-    if enrolled(paths)? {
+fn requires_owner(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
+    Ok(enrolled(paths)? || service::reserved(paths, executable).map_err(refuse)?)
+}
+
+pub(super) fn require_portable(paths: &DaemonPaths, executable: &Path) -> Result<()> {
+    if requires_owner(paths, executable)? {
         return Err(refuse("client launch is disabled; inspect daemon status"));
     }
     Ok(())
 }
 
 pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
-    if !enrolled(paths)? {
+    if !requires_owner(paths, &canonical_current_exe()?)? {
         return Ok(None);
     }
     Ok(Some(describe(&read(paths)?)))
@@ -198,8 +202,8 @@ fn describe(state: &Enrollment) -> serde_json::Value {
     })
 }
 
-pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile) -> Result<()> {
-    if enrolled(paths)? {
+pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
+    if requires_owner(paths, executable)? {
         let state = read(paths)?;
         let child = state.child.ok_or_else(|| refuse("no admitted daemon"))?;
         if cap.server_pid != Some(child.pid)
@@ -218,7 +222,7 @@ pub(crate) fn withdraw(
     instance: Option<&str>,
     deadline: Instant,
 ) -> Result<bool> {
-    if !enrolled(paths)? {
+    if !requires_owner(paths, &canonical_current_exe()?)? {
         return Ok(false);
     }
     // Publication holds this lock through the capability write. Use the
@@ -265,7 +269,8 @@ impl Publication {
     ) -> Result<Option<Self>> {
         let permit = std::env::var_os(PERMIT);
         std::env::remove_var(PERMIT);
-        if !enrolled(paths)? && permit.is_none() {
+        if permit.is_none() {
+            require_portable(paths, &canonical_current_exe()?)?;
             return Ok(None);
         }
         let permit = permit
@@ -401,7 +406,7 @@ async fn ensure(
                 let _lock = transition(paths)?;
                 let mut current = read(paths)?;
                 active(&current, generation)?;
-                check_peer(paths, &cap)?;
+                check_peer(paths, &cap, &resolved.expected_exe)?;
                 current.supervisor = Some((
                     std::process::id(),
                     current_process_start_time_for_cap()?

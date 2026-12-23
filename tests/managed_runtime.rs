@@ -228,14 +228,7 @@ async fn managed_stop_waits_for_publication_within_drain_budget() {
     refused(&iso, &["daemon", "supervise", "--generation", "1"]);
 }
 
-#[tokio::test]
-async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_sticky() {
-    let _guard = ENV_LOCK.lock().await;
-    let iso = Isolation::new("managed-survivor");
-    let _env = iso.apply_env();
-    enroll(&iso);
-    refused(&iso, &["daemon", "serve"]);
-    refused(&iso, &["--address", "addr:no-fallback", "attach"]);
+async fn application_cannot_launch(iso: &Isolation) {
     let client = telex::application_client::ApplicationClient::connect_with_daemon(
         telex::application_client::ApplicationClientConfig {
             responsibility: telex::application_client::ApplicationResponsibility(
@@ -261,6 +254,64 @@ async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_
         .await;
     assert!(!outcome.ready);
     assert!(iso.cap_json().is_none());
+}
+
+#[tokio::test]
+async fn managed_index_fences_missing_scope_before_spawn_and_after_bind() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-index");
+    let other = Isolation::new("unrelated-scope");
+    let mut env = iso.apply_env();
+    let marker = iso.root.join("portable-admitted");
+    let mut pending = Owner(
+        iso.command()
+            .args(["daemon", "serve"])
+            .env("TELEX_TEST_PORTABLE_BEFORE_BIND", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    wait_at_barrier(&mut pending, &marker);
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+        .assert_success("confirm empty stopped registration");
+    let dir = iso.home.join("managed-runtime");
+    std::fs::rename(&dir, iso.root.join("retained-state")).unwrap();
+    assert!(iso.trusted_root().join("managed-entry.json").is_file());
+    std::fs::remove_file(marker).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while pending.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "pre-admitted server escaped the index fence"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!pending.0.wait().unwrap().success());
+    refused(&iso, &["daemon", "serve"]);
+    refused(&iso, &["--address", "addr:missing-scope", "attach"]);
+    refused(&iso, &["daemon", "stop", "--drain"]);
+    env.set(telex::install::INSTALL_ROOT_ENV, other.trusted_root());
+    application_cannot_launch(&iso).await;
+    assert!(!dir.exists(), "a client must not repair the enrollment");
+    assert!(iso.cap_path().is_none());
+
+    let binary = iso.current_binary();
+    let mut unrelated = other.command_for(&binary);
+    unrelated.args(["--address", "addr:other-home", "attach"]);
+    isolation::run_with_timeout(unrelated, LIMIT)
+        .assert_success("same installed CLI remains portable for a different home");
+    other.stop_daemon_with_executable(&binary);
+}
+
+#[tokio::test]
+async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_sticky() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-survivor");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    refused(&iso, &["daemon", "serve"]);
+    refused(&iso, &["--address", "addr:no-fallback", "attach"]);
+    application_cannot_launch(&iso).await;
     let mut owner = Owner(owner_command(&iso).spawn().unwrap());
     let first = ready(&iso, &mut owner, None);
     let original = status(&iso);

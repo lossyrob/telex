@@ -2064,7 +2064,7 @@ async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClien
         Some(server_start_time),
     )?;
     #[cfg(windows)]
-    managed::check_peer(&paths, &cap)?;
+    managed::check_peer(&paths, &cap, &expected_exe)?;
     handshake_connected(conn, paths, hello).await
 }
 
@@ -2165,7 +2165,7 @@ pub(crate) async fn connect_existing_with_selection(
     };
     verify_cap_bootstrap_evidence(&cap, &paths, &resolved).map_err(bootstrap_error_from_peer)?;
     #[cfg(windows)]
-    managed::check_peer(&paths, &cap)?;
+    managed::check_peer(&paths, &cap, &resolved.expected_exe)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     verify_helloack_against_selection(&client.ack, selection)?;
@@ -2240,7 +2240,7 @@ async fn connect_existing_against_resolved(
     verify_cap_bootstrap_evidence(&cap, &paths, resolved)
         .map_err(|error| bootstrap_error_from_connected_peer(&conn, error))?;
     #[cfg(windows)]
-    managed::check_peer(&paths, &cap)?;
+    managed::check_peer(&paths, &cap, &resolved.expected_exe)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     if let Some(sel) = resolved.selection.as_ref() {
@@ -2343,7 +2343,7 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
             let _ = std::fs::remove_file(path);
         }
         #[cfg(windows)]
-        managed::require_portable(&DaemonPaths::current()?)?;
+        managed::require_portable(&DaemonPaths::current()?, resolved.spawn_executable())?;
         spawn_daemon_process_bootstrap(
             resolved.spawn_executable(),
             &bootstrap_spawn_env(resolved.selection.as_ref(), bootstrap_result.as_deref()),
@@ -2778,9 +2778,9 @@ impl Drop for AdmittedSpawn {
 }
 
 async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
-    #[cfg(windows)]
-    managed::require_portable(&DaemonPaths::current()?)?;
     let exe = canonical_current_exe()?;
+    #[cfg(windows)]
+    managed::require_portable(&DaemonPaths::current()?, &exe)?;
     let inferred_root = crate::install::active_tag_from_exe(&exe)
         .and_then(|_| crate::install::infer_install_root_from_exe(&exe));
     let explicit_root = std::env::var_os(crate::install::INSTALL_ROOT_ENV).map(PathBuf::from);
@@ -3223,7 +3223,7 @@ pub async fn serve() -> Result<()> {
     if publication.is_none() {
         // Enrollment also binds this endpoint. It may have completed between
         // a portable child's initial admission and its acquisition of the pipe.
-        managed::require_portable(&paths)?;
+        managed::require_portable(&paths, &canonical_current_exe()?)?;
     }
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("TELEX_TEST_CAP_PUBLICATION_DELAY_MS") {
@@ -15754,7 +15754,9 @@ pub mod test_support {
     }
 
     #[cfg(all(windows, debug_assertions))]
-    pub use managed::service::{fixture_service_status, set_fixture_intent, wait_fixture_ready};
+    pub use managed::service::{
+        fixture_service_status, register_disabled_fixture, set_fixture_intent, wait_fixture_ready,
+    };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

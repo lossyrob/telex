@@ -6,7 +6,7 @@ use crate::cli::{Ctx, ServiceCmd};
 use crate::daemon::{canonical_current_exe, platform, random_token, DaemonPaths};
 use crate::daemon_bootstrap::{self as bootstrap, SelectionToken, SelectorAdmission};
 use crate::output::emit;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -201,12 +201,48 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn reject_managed_switch(root: &Path) -> Result<()> {
+fn indexed(root: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(root.join(INDEX)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
-        Ok(_) => bail!("managed runtime: selector changes and cleanup require coordinated handoff"),
+        Ok(_) => Ok(true),
     }
+}
+
+pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
+    // InstalledCurrent callers can be a different executable (e.g. Station).
+    // Use the daemon image, not the application or a caller-supplied override.
+    let root = match crate::install::infer_install_root_from_exe(executable) {
+        Some(root) => root,
+        None => crate::install::default_install_root()?,
+    };
+    if !indexed(&root)? {
+        return Ok(false);
+    }
+    let entry = Entry::load(&root)?;
+    // The singleton is scoped by canonical home, not by its mutable run dir.
+    // Preparing and Removing also fence launch until explicit cleanup finishes.
+    Ok(bootstrap::same_path(
+        &entry.home,
+        &paths.singleton.config_root,
+    ))
+}
+
+pub(crate) fn reject_managed_switch(root: &Path) -> Result<()> {
+    ensure!(
+        !indexed(root)?,
+        "managed runtime: selector changes and cleanup require coordinated handoff"
+    );
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn register_disabled_fixture(root: &Path) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    let pin = bootstrap::resolve_installed_current(root)?;
+    let _selector = SelectorAdmission::exclusive(&pin.trusted_root)?;
+    reject_managed_switch(&pin.trusted_root)?;
+    register(&paths, new_entry(&paths, pin)?, |_| Ok(State::Disabled))
 }
 
 fn proposed(paths: &DaemonPaths, root: &Path) -> Result<Entry> {
@@ -637,6 +673,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
 
     #[test]
     fn service_rejects_task_expansion_and_remote_paths() {
@@ -686,13 +723,20 @@ mod tests {
         let proposal = || new_entry(&paths, bootstrap::resolve_installed_current(&root)?);
         let load = || Entry::load(&root);
 
+        let preparing = proposal()?;
+        preparing.save()?;
+        assert!(!enrolled(&paths)?);
+        assert!(super::super::require_portable(&paths, &preparing.entry.target_exe).is_err());
+        remove(&paths, load()?, |_| Ok(State::Missing))?;
+
         let error = register(&paths, proposal()?, |_| bail!("access denied")).unwrap_err();
         assert!(error.to_string().contains("unconfirmed"));
         assert_eq!(load()?.phase, Phase::Preparing);
-        assert!(super::super::require_portable(&paths).is_err());
+        assert!(super::super::require_portable(&paths, &load()?.entry.target_exe).is_err());
         assert!(reject_managed_switch(&root).is_err());
         remove(&paths, load()?, |_| Ok(State::Missing))?;
-        super::super::require_portable(&paths)?;
+        let installed = install::current_binary(&layout)?.unwrap();
+        super::super::require_portable(&paths, &installed)?;
 
         register(&paths, proposal()?, |_| {
             let state = read(&paths)?;
@@ -729,10 +773,12 @@ mod tests {
         assert!(remove(&paths, load()?, |_| Ok(State::Missing)).is_err());
         assert_eq!(std::fs::read(&extra)?, b"keep");
         assert_eq!(load()?.phase, Phase::Removing);
-        assert!(super::super::require_portable(&paths).is_err());
+        assert!(super::super::require_portable(&paths, &installed).is_err());
         std::fs::remove_file(extra)?;
+        std::fs::remove_dir(directory(&paths))?;
+        assert!(super::super::require_portable(&paths, &installed).is_err());
         remove(&paths, load()?, |_| Ok(State::Missing))?;
-        super::super::require_portable(&paths)?;
+        super::super::require_portable(&paths, &installed)?;
         reject_managed_switch(&root)?;
         assert!(layout.current_path.is_file());
         assert!(image.is_file() && original_image.is_file());
