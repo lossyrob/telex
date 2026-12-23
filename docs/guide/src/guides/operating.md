@@ -53,12 +53,21 @@ the operator to reconcile it. None authorizes a private launch.
 
 ### Windows x64 RC trial
 
-`v0.4.0-rc.1` is a **daemon-only, on-demand** trial. It does not enroll on
+`v0.4.0-rc.1` is a **Windows x64-only public prerelease**. It does not
+change GitHub Latest. Windows ARM64, macOS and Linux have no RC1 bundle;
+keep their existing stable installations. The optional Windows service
+is a **daemon-only, on-demand** trial. It does not enroll on
 upgrade, start at login, maintain an unloaded bridge, or supervise a Watcher.
 Numeric `rc.N` builds on Windows x64 require explicit consent. The version
 gate is not proof of origin. Stable releases remain portable by default.
 
-Use a non-elevated PowerShell outside an agent. First verify the Windows
+Use a non-elevated PowerShell outside an agent. After publication, download
+`telex-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip` and its `.sha256` sidecar
+from the [RC1 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.1).
+Do **not** run `install.ps1` or `telex upgrade --version v0.4.0-rc.1`
+before this procedure. An ordinary portable upgrade may replace the
+launcher, drain a live daemon and select the candidate immediately.
+First verify the Windows
 x64 ZIP and sidecar against the approved
 source revision and the [signing procedure](https://github.com/lossyrob/telex/blob/main/docs/developing/release-signing.md).
 Check both executables' signatures, timestamp and expected publisher profile
@@ -77,6 +86,11 @@ This is a change of daemon owner, not a live takeover of the old process.
 An eligible signed `v0.3.1` installation can stage this RC directly; no
 `v0.3.2` intermediate is required. Verify the actual installed version.
 Do not assume an older bridge has a later startup hook.
+If an earlier portable upgrade already selected the RC, stop here.
+Do not record the RC as its own predecessor, overwrite the immutable
+tag or replay the offline switch. Reconstruct and verify the original
+selection, launchers, current owner and station inventory with the
+operator before planning recovery.
 
 1. **Inventory before touching the installation.** Check `Get-Command telex -All`
    and the versioned root's `current` selector in the operator shell and
@@ -776,7 +790,7 @@ default, or `--version <tag>`), selects this platform's asset, downloads the arc
 same versioned layout as the local path. It is **fail-closed**: a missing or mismatched
 checksum, a missing platform asset, an unsupported platform, an incompatible version, or a
 network/rate-limit error aborts without changing `current`. Set `GITHUB_TOKEN` to raise the API
-rate limit. Prebuilt binaries are published for Windows (x86_64, ARM64), Linux (x86_64), and
+rate limit. Stable binaries are published for Windows (x86_64, ARM64), Linux (x86_64), and
 macOS (Apple Silicon, Intel); on other platforms install from source with
 `cargo install --git https://github.com/lossyrob/telex --features entra`. If telex is already on
 the resolved release it reports "already current" and does nothing. `--force`
