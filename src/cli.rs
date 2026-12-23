@@ -454,6 +454,9 @@ pub enum ServiceCmd {
     Preview,
     /// Register a disabled task for this selected installation.
     Install {
+        /// Opt into the Windows x64 RC daemon in an isolated installation.
+        #[arg(long, conflicts_with = "watcher_record")]
+        experimental_windows: bool,
         /// Also supervise this stopped, bundled v2 Watcher installation.
         #[arg(long)]
         watcher_record: Option<PathBuf>,

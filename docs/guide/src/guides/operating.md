@@ -25,8 +25,8 @@ index or damaged record returns nonzero with `mode: unknown`. A known scope
 with different caller settings returns an informational diagnostic (exit 0),
 not an authenticated peer. Always inspect `reason` and `authenticated` before
 assuming readiness. An older CLI with no `mode` field does not establish
-portable ownership or authorize a drain. The managed preview is gated to
-validation builds. A managed scope rejects `daemon stop --drain` even when
+portable ownership or authorize a drain. Only the [isolated Windows x64 RC trial](#windows-x64-rc-trial)
+opens daemon enrollment outside validation builds. A managed scope rejects `daemon stop --drain` even when
 offline. Do not escalate a refusal into a service stop. A service operator
 can explicitly use `telex service stop` to withdraw restart permission for
 **all sessions and stores in the scope** until `service start`. This guards
@@ -50,6 +50,92 @@ for shell-only credentials. A scheduler or RPC outage can produce
 inspection failed, not that the enrollment record is corrupt. `task_disabled`
 can mean the task was disabled outside Telex. Leave it disabled and ask
 the operator to reconcile it. None authorizes a private launch.
+
+### Windows x64 RC trial
+
+`v0.4.0-rc.1` is a **daemon-only, on-demand** trial. It does not enroll
+on upgrade, start at login, maintain an unloaded bridge, or supervise a
+Watcher. Do not enroll a live installation, reuse a station address, refresh
+an existing plugin, or stop a portable daemon to make room.
+
+Use a fresh, non-elevated Windows PowerShell process in an authorized test
+account. First verify the Windows x64 ZIP and sidecar against the approved
+source revision and the [signing procedure](https://github.com/lossyrob/telex/blob/main/docs/developing/release-signing.md).
+Check both executables' signatures, timestamp and expected publisher profile
+before running them. For a published tag also check the release attestation.
+Use the matching x64 Visual C++ v14 runtime. Extract to a private directory
+and set `$bundle` to that directory. The CLI's local installer does **not**
+authenticate your source for you.
+
+```powershell
+# Fresh shell only. Use a new private local directory, never the normal root.
+$ErrorActionPreference = 'Stop'
+if (Get-ChildItem Env:TELEX_*) { throw 'Start with a clean Telex environment' }
+$base = Join-Path $env:LOCALAPPDATA ('telex-rc-' + [guid]::NewGuid().ToString('N'))
+if (Test-Path -LiteralPath $base) { throw 'Trial directory already exists' }
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+$null = [IO.Directory]::CreateDirectory($base, $acl) # Windows PowerShell 5.1
+$env:TELEX_INSTALL_ROOT = Join-Path $base 'install'
+$env:TELEX_HOME = Join-Path $base 'home'
+$env:TELEX_RUN_DIR = Join-Path $base 'run'
+$env:TELEX_CONFIG = Join-Path $base 'config.toml'
+$env:PATH = (Join-Path $env:TELEX_INSTALL_ROOT 'bin') + ';' + $env:PATH
+$base # Retain this path and these process-only settings for removal.
+& (Join-Path $bundle 'telex.exe') upgrade --from $bundle --version v0.4.0-rc.1 --root $env:TELEX_INSTALL_ROOT
+if ($LASTEXITCODE) { throw 'Trial installation failed' }
+$entry = Join-Path $env:TELEX_INSTALL_ROOT 'versions\v0.4.0-rc.1\telex.exe'
+& $entry --json version
+& $entry --json service preview
+```
+
+Confirm the build ID, selected path, `bin\telex.exe` hash and
+`Get-Command telex` resolution match the verified CLI. The preview must report the exact
+selected executable and `on_demand`. The parent directory must be owner-private;
+all four paths above must be siblings. Do not use a shared store or redirected
+paths. A profile with `password_env` anywhere in this config blocks enrollment.
+
+Run `& $entry service install --experimental-windows` only with operator
+approval. Check `& $entry --json service status` for a **disabled** task
+before running `& $entry service enable` separately. Stop on any failure.
+Verify `entry_verified`, `authenticated`, `task: Enabled`, desired `running`
+and a live supervisor. Preserve the original executable and its manifest.
+On a disposable desktop, run the [native job test](https://github.com/lossyrob/telex/blob/v0.4.0-rc.1/docs/design/daemon.md#25-native-owner-qualification-and-macos-handoff)
+**before** this trial, not alongside it.
+
+**Live PostgreSQL push is a separate test.** Use a new, authorized database
+or dedicated empty schema with a least-privileged test role. Configure a
+[named profile](postgres.md) in the trial config. Verify a noninteractive
+credential source from the scheduled user's context after restart, not just
+the launching shell. Use an approved absolute-path credential provider or
+an available Entra identity; do not embed passwords or rely on shell tokens.
+Do not change guest egress for this test.
+
+Launch two fresh Copilot hosts with those same process settings, the
+matching isolated plugin and a supported live bridge in each. The bridge
+resolves `TELEX_INSTALL_ROOT\bin\telex.exe`; hooks use PATH. Do not use
+an already-running host that cannot inherit this scope. In each new session
+use `telex --backend trial --address <unique-test-address> copilot attach --copilot-bridge`
+and [load and verify the bridge](copilot-push.md#bind-and-provision-the-bridge).
+Confirm `attended_push`, `push_registered`, distinct session IDs, and the
+same authenticated daemon. Close only the first test requester. From an
+independent test sender on that profile, send a fresh nonce to the still-loaded
+second station. Require a new pushed turn with that nonce, then an explicit
+`ack` with the matching recipient, session, message ID and lease epoch.
+Confirm the original daemon and supervisor survived. A successful send,
+manual inbox read or pull delivery is not push evidence.
+
+**Opt out:** detach only the test stations with `copilot detach` in the
+original profile and sessions. From the same isolated shell run
+`& $entry service disable`, verify the disabled task and stopped children,
+then `& $entry service remove --restore-portable`. Confirm the exact task
+is gone. If removal fails, preserve the scope and original CLI for recovery.
+Close the test shells; do not change machine or user PATH. No managed
+upgrade or rollback is available for this trial.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
@@ -114,6 +200,8 @@ and registration evidence is required; automatic orphan removal is not
 available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
+
+This section is for validation builds only, not the Windows x64 RC trial.
 
 Before replacing a validation build that registered automatic triggers
 or predates the `offline-rescue-v2` journal (even if it reports v2), use
@@ -194,11 +282,11 @@ daemon selection; inspect the top-level reason and journal first.
 
 The exit code and top-level `reason` still describe the daemon. Ordinary attach and guarded daemon
 startup remain available when otherwise eligible. Do not depend on
-monitoring or launch the unverified Watcher. A changed installation record
-or verification tool requires manual repair from a trusted matching backup;
-do not use executable rescue to bypass that evidence.
+monitoring or launch the unverified Watcher. A changed installation record,
+verification tool or registry requires manual repair from trusted matching
+evidence. Do not stop messaging for a rollback that cannot repair them.
 
-Without that backup, or if the selected Watcher executable is damaged,
+Without the exact **manifest** backup for a damaged selection, or if the selected Watcher executable is damaged,
 offline rollback requires stopping **messaging as well as monitoring**.
 Coordinate downtime across all stations first; stopping just the Watcher
 is not sufficient. A missing, damaged or replaced registry needs separate

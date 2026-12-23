@@ -143,8 +143,9 @@ complete within the readiness window" as not-ready and retries within backoff.
 ### 2.4 Managed ownership
 
 The auto-spawn path above is the **portable** default. The Windows implementation
-of ADR 0058 gates enrollment and activation to debug builds pending native
-and release qualification. Upgrading Telex does not enroll a user, register a
+of ADR 0058 allows an [isolated Windows x64 daemon trial](../guide/src/guides/operating.md#windows-x64-rc-trial)
+in v0.4.0-rc.1. Watcher enrollment and managed handoff still require
+validation builds. Upgrading Telex does not enroll a user, register a
 task or adopt a running daemon. Either the private scope directory or its
 matching install-root index prevents portable startup. The selected daemon
 image determines which index to check, even for a separate application client.
@@ -227,7 +228,7 @@ The portable contract for future native adapters is:
   Native activation has a five-second readiness deadline. This does not
   extend client reconnect or Watcher budgets.
 
-**Windows validation only.** In a disposable non-elevated user account, use
+**Windows validation.** In a disposable non-elevated user account, use
 the selected versioned CLI and the same home, configuration and runtime paths
 for every command. `service preview` shows the action without registering it.
 Stop any portable owner before `service install`. Installation reserves the
@@ -351,7 +352,7 @@ and removed with independent ownership evidence after loss of the home.
 There is no force-delete path. Application readiness, delivery and restored
 attendance require their own evidence.
 
-**Optional Watcher role (same validation gate).** `service install
+**Optional Watcher role (validation builds only).** `service install
 --watcher-record <absolute-path>` additionally binds one stopped v2 registry
 that follows the selected bundle. A pre-existing managed Watcher record alone
 does not opt in. The native supervisor uses the verified `ensure` path only
@@ -438,6 +439,12 @@ powershell.exe -NoProfile -File .\tests\windows_native_demand.ps1 -Native `
   -Computer <test-host> -UserSid <test-user-sid> -Binary <absolute-path-to-telex.exe> -Sha256 <approved-digest>
 ```
 
+If the machine lacks the x64 runtime, supply `-RuntimeDll` and
+`-RuntimeSha256` together for a previously authenticated Microsoft
+`VCRUNTIME140.dll`. The script checks the approved digest at the source
+and beside the staging CLI, launcher and selected executable. It does
+not install a system runtime or qualify the Watcher.
+
 Observe the desktop during launch and answer the single console question.
 The script takes no screenshots and does not inspect other windows.
 It verifies process images, start times and identities in the private
@@ -446,19 +453,19 @@ removes the fixture owner and child, checks `activation_due` and releases
 two gated attach callers inside one kill-on-close job. Both must observe
 one authenticated daemon and supervisor outside that job. This checks
 convergence, not simultaneous native calls. Record contention as inconclusive
-unless independent evidence shows overlapping demand calls. After job closure,
-another client must exchange a fresh message and ACK on the same instance.
+unless independent evidence shows overlapping demand calls. Before job closure,
+the script checks a live, independent receiver PID outside that job. After
+closure, the same wait must receive a new message and ACK at the original
+lease epoch on the same daemon. This is SQLite pull, not a Copilot turn.
 It verifies withdrawal and stale guarded refusal before an intentional
 operator restart, then disables and removes the task. If teardown cannot
 verify removal, retain the printed
 private root and task identity for operator inspection. This exercise does
 not establish reboot, lock, bridge or cross-version behavior.
 
-For optimized **pre-release** testing, a separate Cargo target directory
-and `--config 'profile.release.package.telex.debug-assertions=true'`
-with `cargo build --locked --release --features entra --bin telex` retain
-the preview gate. This is not the shipping binary. A normal release build
-must still refuse enrollment. Build two real revisions separately to
+Use `cargo build --locked --release --features entra --bin telex` for the
+Windows x64 RC rehearsal. Do not enable debug assertions. A local build
+does not substitute for the exact signed artifact. Build two real revisions separately to
 compare build IDs, member hashes and contract metadata, and run the
 single-build exercise against each. The nonpublishing release workflow
 dispatch does not produce the tag-only release attestation. These checks

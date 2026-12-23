@@ -182,6 +182,7 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
     let state = read(paths)?;
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, &state)?;
+    verify_demand_scope(&entry, &state)?;
     entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered
@@ -197,7 +198,7 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
 }
 
 pub(crate) async fn activate(id: &str) -> Result<()> {
-    preview_only()?;
+    demand_build()?;
     ensure!(
         std::env::args_os().skip(1).eq(["daemon", "activate", id]),
         "activation requires the exact scheduled arguments"
@@ -368,8 +369,70 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
 fn preview_only() -> Result<()> {
     ensure!(
         cfg!(debug_assertions),
-        "managed activation is unavailable until Windows qualification is complete"
+        "managed handoff, repair and Watcher activation require a validation build"
     );
+    Ok(())
+}
+
+fn demand_build() -> Result<()> {
+    ensure!(
+        cfg!(debug_assertions)
+            || (cfg!(all(target_arch = "x86_64", feature = "sqlite"))
+                && env!("CARGO_PKG_VERSION") == "0.4.0-rc.1"),
+        "experimental demand activation requires the Windows x64 release candidate"
+    );
+    Ok(())
+}
+
+fn isolated_scope(root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
+    let parent = root.parent().context("missing private trial directory")?;
+    ensure!(
+        root.is_absolute()
+            && bootstrap::same_path(root, &parent.join("install"))
+            && bootstrap::same_path(home, &parent.join("home"))
+            && bootstrap::same_path(run, &parent.join("run"))
+            && bootstrap::same_path(config, &parent.join("config.toml")),
+        "use isolated install, home, run and config.toml paths under one private trial directory"
+    );
+    let canonical = fs::open_owner_private_dir(parent)?;
+    ensure!(
+        bootstrap::same_path(parent, &canonical),
+        "redirected trial directory"
+    );
+    if !std::fs::symlink_metadata(config).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        ensure!(
+            bootstrap::same_path(config, &config.canonicalize()?),
+            "redirected trial configuration"
+        );
+    }
+    Ok(())
+}
+
+fn verify_trial_entry(entry: &Entry) -> Result<()> {
+    let pin = &entry.entry;
+    ensure!(
+        pin.package_version == env!("CARGO_PKG_VERSION")
+            && pin.tag == concat!("v", env!("CARGO_PKG_VERSION"))
+            && pin.build_id == crate::install::BUILD_ID,
+        "use the selected versioned RC executable and its matching launcher"
+    );
+    isolated_scope(
+        &pin.trusted_root,
+        &entry.home,
+        &entry.run_dir,
+        &entry.config,
+    )
+}
+
+fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        demand_build()?;
+        verify_trial_entry(entry)?;
+        ensure!(
+            state.selection == entry.entry && state.watcher.is_none() && state.pending.is_none(),
+            "the Windows RC supports only its original daemon, without a Watcher or handoff"
+        );
+    }
     Ok(())
 }
 
@@ -458,11 +521,19 @@ fn require_background_profiles(config: &crate::profiles::ConfigFile) -> Result<(
     Ok(())
 }
 
-async fn install(paths: &DaemonPaths, root: &Path, record: Option<PathBuf>) -> Result<()> {
+async fn install(
+    paths: &DaemonPaths,
+    root: &Path,
+    record: Option<PathBuf>,
+    trial: bool,
+) -> Result<()> {
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
+    if trial {
+        verify_trial_entry(&entry)?;
+    }
     verify_consumers(&entry.entry, &entry.entry, None)?;
     let watcher = match record {
         Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
@@ -607,7 +678,7 @@ pub(super) fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
 }
 
 fn require_activation_environment() -> Result<()> {
-    preview_only()?;
+    demand_build()?;
     platform::require_interactive_user()
         .map_err(|e| super::refusal("activation_host_ineligible", e))?;
     crate::profiles::load()
@@ -618,6 +689,17 @@ fn require_activation_environment() -> Result<()> {
 
 pub(super) fn run_task(task: &Task) -> Result<()> {
     require_activation_environment()?;
+    if !cfg!(debug_assertions) {
+        let entry = Entry::load(Path::new(&task.directory))?;
+        let paths = DaemonPaths::current()?;
+        let state = read(&paths)?;
+        entry.verify_scope(&paths, &state)?;
+        verify_demand_scope(&entry, &state)?;
+        ensure!(
+            entry.task()?.name == task.name,
+            "registration changed before demand"
+        );
+    }
     task.apply(Operation::Run)?;
     Ok(())
 }
@@ -1021,16 +1103,31 @@ fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u
 }
 
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
-    if matches!(
-        cmd,
-        ServiceCmd::Install { .. }
-            | ServiceCmd::Enable
-            | ServiceCmd::Start { .. }
-            | ServiceCmd::Settle
-            | ServiceCmd::RepairManifest { .. }
-            | ServiceCmd::WatcherStart
-    ) {
-        preview_only()?;
+    match &cmd {
+        ServiceCmd::Install {
+            experimental_windows,
+            watcher_record,
+        } => {
+            demand_build()?;
+            ensure!(
+                cfg!(debug_assertions) || *experimental_windows,
+                "experimental enrollment requires service install --experimental-windows"
+            );
+            if *experimental_windows {
+                ensure!(watcher_record.is_none(), "trial enrollment is daemon-only");
+                isolated_scope(
+                    &crate::install::default_install_root()?,
+                    &crate::config::telex_home()?,
+                    &crate::daemon::resolved_runtime_dir()?,
+                    &crate::profiles::config_path()?,
+                )?;
+            }
+        }
+        ServiceCmd::Enable | ServiceCmd::Start { .. } => demand_build()?,
+        ServiceCmd::Settle | ServiceCmd::RepairManifest { .. } | ServiceCmd::WatcherStart => {
+            preview_only()?
+        }
+        _ => {}
     }
     let paths = DaemonPaths::current()?;
     if matches!(cmd, ServiceCmd::Status) {
@@ -1104,7 +1201,10 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             );
             return Ok(0);
         }
-        ServiceCmd::Install { watcher_record } => install(&paths, &root, watcher_record).await?,
+        ServiceCmd::Install {
+            watcher_record,
+            experimental_windows,
+        } => install(&paths, &root, watcher_record, experimental_windows).await?,
         ServiceCmd::RepairManifest { from } => {
             super::handoff::repair_manifest(&paths, &root, &from).await?;
             emit(
@@ -1152,6 +1252,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             entry.verify_scope(&paths, &state)?;
             match cmd {
                 ServiceCmd::Enable | ServiceCmd::Start { .. } => {
+                    verify_demand_scope(&entry, &state)?;
                     if state.pending.is_some() {
                         super::handoff::recover(&paths).await?;
                         state = read(&paths)?;
@@ -1230,6 +1331,27 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
 mod tests {
     use super::*;
     use anyhow::bail;
+
+    #[test]
+    fn trial_scope_rejects_shared_paths_and_allows_an_isolated_profile() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-trial")?);
+        let base = fs::ensure_owner_private_dir(&temp)?;
+        let root = base.join("install");
+        let home = base.join("home");
+        let run = base.join("run");
+        let config = base.join("config.toml");
+        isolated_scope(&root, &home, &run, &config)?;
+        std::fs::write(&config, "[backends.trial]\nkind = 'postgres'\n")?;
+        isolated_scope(&root, &home, &run, &config)?;
+        let shared = base.join("telex");
+        assert!(isolated_scope(&shared, &home, &run, &config).is_err());
+        assert!(isolated_scope(&root, &shared, &run, &config).is_err());
+        assert!(isolated_scope(&root, &home, &shared, &config).is_err());
+        assert!(isolated_scope(&root, &home, &run, &shared.join("config.toml")).is_err());
+        std::fs::remove_file(config)?;
+        std::fs::remove_dir(base)?;
+        Ok(())
+    }
 
     #[test]
     fn service_refuses_password_environment_profiles_without_exposing_their_values() {
