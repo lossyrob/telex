@@ -122,8 +122,8 @@ pub enum Command {
     #[command(hide = true, subcommand)]
     Daemon(DaemonCmd),
 
-    /// Control the per-user Windows runtime (preview).
-    #[cfg(windows)]
+    /// Control the per-user managed runtime (preview).
+    #[cfg(any(windows, target_os = "macos"))]
     #[command(hide = true, subcommand)]
     Service(ServiceCmd),
 
@@ -448,7 +448,7 @@ pub struct ExportArgs {
 }
 
 #[derive(Subcommand)]
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub enum ServiceCmd {
     /// Inspect the demand-only action without registering a task.
     Preview,
@@ -494,13 +494,13 @@ pub enum ServiceCmd {
 pub enum DaemonCmd {
     /// Run the daemon server loop.
     Serve,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[command(hide = true)]
     Supervise {
         #[arg(long)]
         generation: u64,
     },
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[command(hide = true)]
     Activate { enrollment: String },
     /// Show daemon singleton status.
@@ -1142,7 +1142,7 @@ pub async fn run() -> i32 {
         Command::Backend(cmd) => crate::commands::backend::run(&ctx, cmd).await,
         Command::Copilot(cmd) => crate::commands::copilot::run(&ctx, cmd).await,
         Command::Daemon(cmd) => crate::commands::daemon::run(&ctx, cmd).await,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Command::Service(cmd) => crate::daemon::managed::service::run(&ctx, cmd).await,
         Command::Export(a) => crate::commands::export::run(&ctx, a).await,
     };
@@ -1150,7 +1150,7 @@ pub async fn run() -> i32 {
     match result {
         Ok(code) => code,
         Err(e) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some(crate::daemon::DaemonError::Managed { reason, .. }) =
                 e.downcast_ref::<crate::daemon::DaemonError>()
             {

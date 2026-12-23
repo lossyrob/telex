@@ -77,17 +77,17 @@ pub mod reconcile;
 #[path = "daemon_lifecycle.rs"]
 mod lifecycle;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "daemon_managed.rs"]
 pub(crate) mod managed;
 
 #[doc(hidden)]
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use managed::watcher::{WatcherGrant, WATCHER_PERMIT};
 
 /// Restore only the registered scope, before any runtime threads are created.
 #[doc(hidden)]
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn prepare_managed_entry() -> anyhow::Result<()> {
     managed::service::prepare_entry()
 }
@@ -110,7 +110,7 @@ pub enum DaemonError {
     },
     Json(serde_json::Error),
     Incompatible(String),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Managed {
         reason: &'static str,
         message: String,
@@ -173,7 +173,7 @@ impl fmt::Display for DaemonError {
             DaemonError::Io { action, source } => write!(f, "{action}: {source}"),
             DaemonError::Json(e) => write!(f, "JSON framing failed: {e}"),
             DaemonError::Incompatible(msg) => write!(f, "incompatible daemon IPC: {msg}"),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             DaemonError::Managed { reason, message } => {
                 write!(f, "managed daemon ({reason}): {message}")
             }
@@ -2068,7 +2068,7 @@ pub async fn connect_existing(store_key: &str) -> Result<DaemonClient> {
 /// refusals rather than reporting a generic reconnect timeout.
 pub(crate) async fn connect_for_attendance(store_key: &str) -> Result<DaemonClient> {
     let result = connect_existing(store_key).await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if matches!(result, Err(DaemonError::NotRunning(_))) {
         managed::check_attendance(&DaemonPaths::current()?)?;
     }
@@ -2087,7 +2087,7 @@ async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClien
         Some(server_pid),
         Some(server_start_time),
     )?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     managed::check_peer(&paths, &cap, &expected_exe)?;
     handshake_connected(conn, paths, hello).await
 }
@@ -2188,7 +2188,7 @@ pub(crate) async fn connect_existing_with_selection(
         exe_witness,
     };
     verify_cap_bootstrap_evidence(&cap, &paths, &resolved).map_err(bootstrap_error_from_peer)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     managed::check_peer(&paths, &cap, &resolved.expected_exe)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
@@ -2263,7 +2263,7 @@ async fn connect_existing_against_resolved(
     })?;
     verify_cap_bootstrap_evidence(&cap, &paths, resolved)
         .map_err(|error| bootstrap_error_from_connected_peer(&conn, error))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     managed::check_peer(&paths, &cap, &resolved.expected_exe)?;
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
@@ -2290,14 +2290,14 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
     store_key: &str,
     policy: &crate::daemon_bootstrap::BootstrapPolicy,
 ) -> Result<DaemonClient> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     managed::check_registration()?;
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
     let mut last_err: Option<DaemonError>;
     let existing_probe_deadline = Instant::now() + Duration::from_millis(250);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut next_demand = existing_probe_deadline;
     let mut authenticated_peer_pending = false;
 
@@ -2309,7 +2309,7 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         .await
         {
             Ok(Ok((client, _))) => return Ok(client),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Ok(Err(e @ DaemonError::Managed { .. })) => return Err(e),
             Ok(Err(e @ (DaemonError::Unauthorized(_) | DaemonError::Incompatible(_)))) => {
                 return Err(e)
@@ -2341,7 +2341,7 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
             continue;
         }
         if Instant::now() >= existing_probe_deadline {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if managed::awaiting_owner(deadline, &mut next_demand, last_err.as_ref())? {
                 tokio::time::sleep(backoff).await;
                 backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
@@ -2378,7 +2378,7 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         if let Some(path) = &bootstrap_result {
             let _ = std::fs::remove_file(path);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         managed::require_portable(&DaemonPaths::current()?, resolved.spawn_executable())?;
         spawn_daemon_process_bootstrap(
             resolved.spawn_executable(),
@@ -2469,7 +2469,7 @@ impl ResolvedBootstrap {
 
 /// Managed startup requires a strict selection. Never run a compatibility
 /// probe on an unrecognized candidate before checking the enrolled pin.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn resolve_managed_selection(
     enrolled: crate::daemon_bootstrap::SelectionToken,
     anchor: &Path,
@@ -2486,7 +2486,7 @@ async fn resolve_managed_selection(
         ));
     }
     let exe_witness =
-        bootstrap::open_windows_witness(&token.target_exe).map_err(DaemonError::Bootstrap)?;
+        bootstrap::open_managed_witness(&token.target_exe).map_err(DaemonError::Bootstrap)?;
     if exe_witness.identity != token.file_identity {
         return Err(DaemonError::Bootstrap(
             bootstrap::DaemonBootstrapFailure::ExecutableIdentityMismatch,
@@ -2716,20 +2716,20 @@ fn bootstrap_spawn_env(
 }
 
 pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     managed::check_registration()?;
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let mut launches: Vec<Instant> = Vec::new();
     let mut backoff = BACKOFF_INITIAL;
     let mut last_err: Option<DaemonError>;
     let existing_probe_deadline = Instant::now() + Duration::from_millis(250);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut next_demand = existing_probe_deadline;
 
     loop {
         match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, connect_existing(store_key)).await {
             Ok(Ok(client)) => return Ok(client),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Ok(Err(e @ DaemonError::Managed { .. })) => return Err(e),
             Ok(Err(e @ (DaemonError::Unauthorized(_) | DaemonError::Incompatible(_)))) => {
                 return Err(e)
@@ -2738,7 +2738,7 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
             Err(_) => last_err = Some(DaemonError::Timeout("connect attempt timed out".into())),
         }
         if Instant::now() >= existing_probe_deadline {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if managed::awaiting_owner(deadline, &mut next_demand, last_err.as_ref())? {
                 tokio::time::sleep(backoff).await;
                 backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
@@ -2828,7 +2828,7 @@ impl Drop for AdmittedSpawn {
 
 async fn spawn_daemon() -> Result<Option<AdmittedSpawn>> {
     let exe = canonical_current_exe()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     managed::require_portable(&DaemonPaths::current()?, &exe)?;
     let inferred_root = crate::install::active_tag_from_exe(&exe)
         .and_then(|_| crate::install::infer_install_root_from_exe(&exe));
@@ -3261,14 +3261,14 @@ pub async fn serve() -> Result<()> {
         .as_ref()
         .map(crate::daemon_bootstrap::ChildBootstrapAdmission::evidence);
     let paths = DaemonPaths::current()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let publication = managed::Publication::admit(&paths, bootstrap_evidence)?;
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
     if publication.is_none() {
         managed::test_barrier("TELEX_TEST_PORTABLE_BEFORE_BIND")?;
     }
     let mut listener = platform::Listener::bind(&paths.endpoint)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if publication.is_none() {
         // Enrollment also binds this endpoint. It may have completed between
         // a portable child's initial admission and its acquisition of the pipe.
@@ -3286,7 +3286,7 @@ pub async fn serve() -> Result<()> {
     let cap = publish_capability(
         &paths,
         bootstrap_evidence,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         publication,
     )?;
     let state = Arc::new(new_state(paths, cap.instance_id, cap.admin_cap));
@@ -3363,7 +3363,7 @@ pub async fn serve() -> Result<()> {
 fn publish_capability(
     paths: &DaemonPaths,
     bootstrap_evidence: Option<crate::daemon_bootstrap::ChildBootstrapEvidence>,
-    #[cfg(windows)] publication: Option<managed::Publication>,
+    #[cfg(any(windows, target_os = "macos"))] publication: Option<managed::Publication>,
 ) -> Result<CapFile> {
     let cap = CapFile {
         instance_id: random_token("inst")?,
@@ -3377,7 +3377,7 @@ fn publish_capability(
         startup_executable_file_identity: bootstrap_evidence
             .map(|evidence| evidence.startup_executable_file_identity.into()),
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let _publication = publication.map(|p| p.publish(paths, &cap)).transpose()?;
     write_cap_file(&paths.cap_path, &cap)?;
     Ok(cap)
@@ -5197,7 +5197,7 @@ async fn handle_request_with_capabilities(
             if let Err(response) = state.check_admin_cap(proof.as_deref()) {
                 return (response, ClientAction::Continue);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Err(error) = managed::require_legacy_drain(&state.paths) {
                 return (
                     proto::error_response(proto::ERROR_MANAGED_STOP_REQUIRED, error.to_string()),
@@ -5206,7 +5206,7 @@ async fn handle_request_with_capabilities(
             }
             return drain_authenticated(state).await;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Request::ManagedHandoff { proof, operation } => {
             if let Err(response) = state.check_admin_cap(Some(&proof)) {
                 return (response, ClientAction::Continue);
@@ -5221,7 +5221,7 @@ async fn handle_request_with_capabilities(
             }
             return drain_authenticated(state).await;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Request::ManagedDrain { proof, generation } => {
             if let Err(response) = state.check_admin_cap(Some(&proof)) {
                 return (response, ClientAction::Continue);
@@ -15825,19 +15825,19 @@ pub mod test_support {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
     pub fn enroll_managed_fixture(root: &Path) -> Result<()> {
         managed::enroll_fixture(root, None)
     }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
     pub async fn enroll_managed_watcher_fixture(root: &Path, path: PathBuf) -> anyhow::Result<()> {
         let selected = crate::daemon_bootstrap::resolve_installed_current(root)?;
         let watcher = managed::watcher::Role::enroll(path, root, &selected.tag).await?;
         Ok(managed::enroll_fixture(root, Some(watcher))?)
     }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
     pub async fn switch_managed_fixture(
         root: &Path,
         tag: &str,
@@ -15856,13 +15856,13 @@ pub mod test_support {
         .await
     }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
     pub use managed::service::{
         fixture_service_status, guarded_fixture_start, register_disabled_fixture,
         remove_disabled_fixture, set_fixture_intent, wait_fixture_ready,
     };
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
     pub async fn connect_fixture(root: &Path) -> Result<DaemonClient> {
         let policy =
             crate::daemon_bootstrap::BootstrapPolicy::installed_current(root.to_path_buf())
@@ -16975,12 +16975,26 @@ mod platform {
     pub async fn connect(endpoint: &Endpoint) -> Result<ClientConn> {
         let Endpoint::UnixSocket(path) = endpoint;
         UnixStream::connect(path).await.map_err(|e| {
+            // A killed daemon leaves its socket behind. Only a proven dead
+            // owner permits demand. Binding still requires the endpoint lock.
+            #[cfg(target_os = "macos")]
+            if e.kind() == std::io::ErrorKind::ConnectionRefused && stale_socket_owner_is_dead(path)
+            {
+                return DaemonError::NotRunning("previous socket owner exited".into());
+            }
             if e.kind() == std::io::ErrorKind::NotFound {
                 DaemonError::NotRunning(format!("endpoint {} does not exist", path.display()))
             } else {
                 io_err("connecting to daemon socket", e)
             }
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn require_interactive_user() -> Result<()> {
+        Err(DaemonError::Unauthorized(
+            "macOS registration is not available".into(),
+        ))
     }
 
     pub fn current_user_identity() -> Result<String> {

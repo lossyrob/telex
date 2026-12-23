@@ -245,7 +245,7 @@ fn launch(installation: &Installation, concurrency: u8) -> Result<ManagedChild> 
             command.env(name, value);
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         telex::daemon::WatcherGrant::check_launch(installation)?;
         if let Some(ticket) = std::env::var_os(telex::daemon::WATCHER_PERMIT) {
@@ -253,6 +253,9 @@ fn launch(installation: &Installation, concurrency: u8) -> Result<ManagedChild> 
                 .env(telex::daemon::WATCHER_PERMIT, ticket)
                 .env("TELEX_CONFIG", telex::profiles::config_path()?);
         }
+    }
+    #[cfg(windows)]
+    {
         crate::process::spawn_managed(&command)
     }
     #[cfg(unix)]
@@ -422,7 +425,7 @@ async fn ensure_inner(args: &Cli, installation: &Installation) -> Envelope {
                 match launch(installation, args.concurrency) {
                     Ok(process) => child = Some(process),
                     Err(_error) => {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         if let Some(telex::daemon::DaemonError::Managed { reason, .. }) =
                             _error.downcast_ref::<telex::daemon::DaemonError>()
                         {

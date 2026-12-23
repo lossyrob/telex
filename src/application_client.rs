@@ -3954,7 +3954,7 @@ fn transport_uncertain(error: impl fmt::Display) -> ApplicationClientError {
 /// underlying daemon transport failures fall through the same
 /// `unavailable`/`transport_uncertain` projection used by the legacy path.
 fn map_bootstrap_or_transport(error: crate::daemon::DaemonError) -> ApplicationClientError {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let crate::daemon::DaemonError::Managed { reason, .. } = &error {
         let retryability = if crate::daemon::managed::retryable(reason) {
             RejectionRetryability::Transient

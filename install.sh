@@ -37,6 +37,11 @@ say() { printf '%s\n' "$*"; }
 err() { printf 'error: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || err "missing required tool: $1"; }
 
+# Refuse before fetching or executing a potentially older installer.
+if [ -e "${install_root}/managed-entry.json" ] || [ -L "${install_root}/managed-entry.json" ]; then
+  err "Managed installation. Inspect telex --json service status and use the managed upgrade path."
+fi
+
 need curl
 need tar
 

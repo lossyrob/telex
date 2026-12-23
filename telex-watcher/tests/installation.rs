@@ -59,6 +59,15 @@ impl Fixture {
         }
     }
 
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+    fn enrolled_env(&self) -> isolation::EnvRestore {
+        let mut env = self.isolation.apply_env();
+        // In-process handoff controllers must reach the same management
+        // socket as the fixture owner, including on rollback.
+        env.set("HOME", &self.user_home);
+        env
+    }
+
     fn process(&self, binary: &Path) -> Command {
         let mut command = self.isolation.command_for(binary);
         command
@@ -286,6 +295,10 @@ impl ManagedFixture {
             .join("runtime")
             .join("managed.sqlite");
         let mut parameters = fixture.parameters();
+        #[cfg(target_os = "macos")]
+        {
+            parameters["EnvironmentNames"] = json!(["TELEX_HOME", "TELEX_CONFIG"]);
+        }
         parameters["Managed"] = json!(true);
         parameters["PinWatcher"] = json!(pin);
         let output = fixture.tool(parameters);
@@ -335,7 +348,7 @@ impl Drop for ManagedFixture {
     }
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 #[ignore = "child process for the isolated interruption proof"]
 async fn enrolled_switch_controller() {
@@ -352,7 +365,7 @@ async fn enrolled_switch_controller() {
         .unwrap();
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 fn paused_controller(f: &Fixture, committed: bool) -> Host {
     let cut = if committed {
         "TELEX_TEST_HANDOFF_AFTER_COMMIT"
@@ -362,7 +375,7 @@ fn paused_controller(f: &Fixture, committed: bool) -> Host {
     pause_switch_at(f, cut)
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 fn pause_switch_at(f: &Fixture, cut: &str) -> Host {
     let iso = &f.isolation;
     let marker = iso.root.join(format!("{cut}-{}", uuid::Uuid::new_v4()));
@@ -392,7 +405,7 @@ fn pause_switch_at(f: &Fixture, cut: &str) -> Host {
     controller
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 fn await_recovery(f: &Fixture, committed: bool) {
     // No recovery CLI, Watcher ensure, login or new client.
     let iso = &f.isolation;
@@ -426,14 +439,14 @@ fn await_recovery(f: &Fixture, committed: bool) {
     }
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 fn activate_fixture(f: &Fixture) -> Host {
     let anchor = f
         .isolation
         .layout()
         .versions_dir
         .join("before")
-        .join("telex.exe");
+        .join(telex::install::exe_name());
     Host(
         f.process(&anchor)
             .args([
@@ -451,7 +464,7 @@ fn activate_fixture(f: &Fixture) -> Host {
     )
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
     let iso = &f.isolation;
     let mut stage = f.process(&iso.current_binary());
@@ -499,14 +512,14 @@ async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
     (host, original)
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repair() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
-    let _env = iso.apply_env();
+    let _env = f.enrolled_env();
     let (mut host, _) = start_enrolled(f, &bundle).await;
     for committed in [false, true] {
         let controller = paused_controller(f, committed);
@@ -571,7 +584,12 @@ async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repai
     );
     assert_eq!(read()["pending"]["repair_required"], true);
     std::fs::write(manifest("before"), original).unwrap();
-    let mut stop = f.process(&iso.layout().versions_dir.join("before").join("telex.exe"));
+    let mut stop = f.process(
+        &iso.layout()
+            .versions_dir
+            .join("before")
+            .join(telex::install::exe_name()),
+    );
     stop.args(["--json", "service", "stop"]);
     run_with_timeout(stop, Duration::from_secs(20)).assert_success("withdraw before repair");
     let result = switch("before").await.unwrap();
@@ -583,7 +601,7 @@ async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repai
     assert!(read()["child"].is_null());
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_offline_settlement_preserves_withdrawal_and_allows_removal() {
     let _guard = isolation::ENV_LOCK.lock().await;
@@ -591,13 +609,17 @@ async fn enrolled_offline_settlement_preserves_withdrawal_and_allows_removal() {
         let (fixture, bundle) = ManagedFixture::bundled(false);
         let f = &fixture.0;
         let iso = &f.isolation;
-        let _env = iso.apply_env();
+        let _env = f.enrolled_env();
         let (host, _) = start_enrolled(f, &bundle).await;
         fixture.stop();
         let controller = paused_controller(f, committed);
         drop(host);
         drop(controller);
-        let pinned = iso.layout().versions_dir.join("before").join("telex.exe");
+        let pinned = iso
+            .layout()
+            .versions_dir
+            .join("before")
+            .join(telex::install::exe_name());
         let service = |args: &[&str]| {
             let mut command = f.process(&pinned);
             command.args(["--json", "service"]).args(args);
@@ -673,7 +695,7 @@ async fn enrolled_offline_settlement_preserves_withdrawal_and_allows_removal() {
     }
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selection() {
     let _guard = isolation::ENV_LOCK.lock().await;
@@ -681,7 +703,7 @@ async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selecti
         let (fixture, bundle) = ManagedFixture::bundled(false);
         let f = &fixture.0;
         let iso = &f.isolation;
-        let _env = iso.apply_env();
+        let _env = f.enrolled_env();
         let (mut host, _) = start_enrolled(f, &bundle).await;
         let pinned = iso.current_binary();
         let switch = |tag: &'static str| {
@@ -727,7 +749,9 @@ async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selecti
         }
         let directory = iso.layout().versions_dir.join("after");
         let damaged = if broken_watcher {
-            directory.join("watcher").join("telex-watcher.exe")
+            directory
+                .join("watcher")
+                .join(telex::bundle::watcher_name())
         } else {
             directory.join("manifest.json")
         };
@@ -756,7 +780,10 @@ async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selecti
         let busy = std::fs::File::open(&f.registry).unwrap();
         assert!(switch("before").await.is_err(), "registry still open");
         drop(busy);
-        assert_eq!(iso.current_binary(), directory.join("telex.exe"));
+        assert_eq!(
+            iso.current_binary(),
+            directory.join(telex::install::exe_name())
+        );
         if broken_watcher {
             drop(pause_switch_at(f, "TELEX_TEST_RESCUE_AFTER_COMMIT"));
             let (interrupted, _) = telex::daemon::test_support::fixture_service_status()
@@ -798,14 +825,14 @@ async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selecti
     }
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_watcher_damage_does_not_take_the_daemon_offline() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, _) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
-    let mut env = iso.apply_env();
+    let mut env = f.enrolled_env();
     env.set(
         "PATH",
         std::env::join_paths(
@@ -934,14 +961,14 @@ async fn enrolled_watcher_damage_does_not_take_the_daemon_offline() {
     iso.stop_daemon();
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_watcher_damage_after_start_preserves_daemon_recovery() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
-    let _env = iso.apply_env();
+    let _env = f.enrolled_env();
     let (_host, original) = start_enrolled(f, &bundle).await;
     let first = iso.daemon_pid().unwrap();
     let watcher = u32::try_from(original["pid"].as_u64().unwrap()).unwrap();
@@ -1019,14 +1046,14 @@ async fn enrolled_watcher_damage_after_start_preserves_daemon_recovery() {
     iso.stop_daemon();
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_daemon_crashes_do_not_spend_a_live_watchers_budget() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
-    let _env = iso.apply_env();
+    let _env = f.enrolled_env();
     let (mut host, original) = start_enrolled(f, &bundle).await;
     let mut previous = None;
     // The first daemon may already have reached the stable window while
@@ -1079,14 +1106,14 @@ async fn enrolled_daemon_crashes_do_not_spend_a_live_watchers_budget() {
     fixture.stop();
 }
 
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
-    let _env = iso.apply_env();
+    let _env = f.enrolled_env();
     let (mut host, original) = start_enrolled(f, &bundle).await;
     let gate = iso.root.join("creators-exited");
     let registration = |id: &str, label: &str| {

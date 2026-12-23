@@ -15,7 +15,7 @@ use crate::output::emit;
 
 #[cfg(all(windows, feature = "self-update"))]
 mod managed_release;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::daemon::managed::handoff::Intent;
 
 const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; a failed drain can leave a marker. Inspect the original installation and run `telex watcher recover` with the same record before retrying if the marker exists";
@@ -38,7 +38,7 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
             "min_compatible_plugin_version": crate::commands::copilot::MIN_COMPATIBLE_PLUGIN_VERSION,
         }
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let out = {
         let mut report = out;
         report["managedRuntime"] = json!({"version": crate::daemon::managed::CONTRACT_VERSION,
@@ -82,7 +82,7 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
 
 pub async fn upgrade(ctx: &Ctx, args: UpgradeArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root.clone())?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::daemon::managed::service::managed_root(&layout.root)? {
         anyhow::ensure!(args.from.is_none() && !args.force && !args.skip_drain
             && args.repo == "lossyrob/telex",
@@ -170,10 +170,13 @@ async fn upgrade_release(
         )
     })?;
     let cfg = release::FetchConfig::from_repo(&args.repo);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if managed {
+        #[cfg(target_os = "macos")]
+        bail!("managed staging requires a verified official release source, unavailable in this preview");
+        #[cfg(windows)]
         managed_release::require_official_source(&cfg)?;
     }
 
@@ -312,7 +315,7 @@ async fn perform_upgrade(
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before install/switch: {error}")
             })?;
-    #[cfg(all(windows, not(feature = "self-update")))]
+    #[cfg(any(target_os = "macos", all(windows, not(feature = "self-update"))))]
     crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     #[cfg(all(windows, feature = "self-update"))]
     {
@@ -657,7 +660,7 @@ fn sweep_stale_staging(base: &Path) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn managed_switch(
     ctx: &Ctx,
     layout: &install::InstallLayout,
@@ -701,7 +704,7 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before rollback resolution: {error}")
             })?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let intent = if args.version.is_some() {
         Intent::ExplicitRollback
     } else {
@@ -714,7 +717,7 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .previous_tag
             .ok_or_else(|| anyhow!("no previous installed version recorded; pass --version"))?,
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::daemon::managed::service::managed_root(&layout.root)? {
         anyhow::ensure!(!args.skip_drain, "cannot bypass a managed handoff");
         return managed_switch(
@@ -825,7 +828,7 @@ pub async fn gc(ctx: &Ctx, args: GcArgs) -> Result<i32> {
         crate::daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
             .await
             .map_err(|error| anyhow!("acquire exclusive selector admission before gc: {error}"))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     let report = install::gc_with_bundle_removal(
         &layout,
@@ -923,16 +926,16 @@ fn source_metadata(source: &Path, root: &Path, managed: bool) -> Result<install:
             source.display()
         )
     })?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if managed {
         require_managed_contract(&value)?;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     debug_assert!(!managed);
     parse_source_metadata(&value)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn require_managed_contract(value: &serde_json::Value) -> Result<()> {
     let contract = &value["managedRuntime"];
     anyhow::ensure!(
@@ -1714,7 +1717,7 @@ fn print_station_intent_summary(drain: &serde_json::Value, reconcile: &serde_jso
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn managed_switch_requires_the_anchor_contract_before_staging() {
         let version = crate::daemon::managed::CONTRACT_VERSION;

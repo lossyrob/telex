@@ -94,22 +94,27 @@ impl Role {
     fn verified_program(
         &self,
         pin: &bootstrap::SelectionToken,
-    ) -> Result<(Installation, bootstrap::WindowsExecutableWitness)> {
+    ) -> Result<(Installation, bootstrap::ManagedExecutableWitness)> {
         let program = pin
             .trusted_root
             .join("versions")
             .join(&pin.tag)
             .join(crate::bundle::WATCHER_DIRECTORY)
             .join(crate::bundle::watcher_name());
-        // Hold the selected file against replacement before hashing it,
-        // through the status probe or launch.
-        let witness = bootstrap::open_windows_witness(&program)?;
+        // Windows denies replacement. Darwin retains a descriptor to
+        // the original inode and checks the selected path under admission.
+        let witness = bootstrap::open_managed_witness(&program)?;
         let installation = self
             .installation()
             .map_err(|part| anyhow::anyhow!("unverified Watcher {part}"))?;
         ensure!(
             same_path(&program, &installation.record.watcher_executable),
             "Watcher program is not the selected bundle member"
+        );
+        #[cfg(target_os = "macos")]
+        ensure!(
+            bootstrap::file_identity(&program)? == witness.identity,
+            "Watcher image changed"
         );
         Ok((installation, witness))
     }
@@ -163,6 +168,13 @@ impl WatcherGrant {
         let Some(role) = super::read_record(&paths)?.watcher else {
             return Ok(None);
         };
+        #[cfg(target_os = "macos")]
+        if registry.try_exists()? && role.registry.try_exists()? {
+            // Hard links have distinct canonical names on APFS.
+            if bootstrap::file_identity(registry)? == bootstrap::file_identity(&role.registry)? {
+                return Ok(Some(paths));
+            }
+        }
         if same_path(registry, &role.registry)
             || (registry.try_exists()?
                 && role.registry.try_exists()?
