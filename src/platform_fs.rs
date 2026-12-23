@@ -563,6 +563,38 @@ pub(crate) fn open_owner_private_dir(path: &Path) -> Result<PathBuf> {
     imp::open_owner_private_dir(path)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn open_owner_private_dir(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| io_err("opening managed directory", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| io_err("reading managed directory", e))?;
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(unsupported(
+            "managed directory",
+            "expected owner-private permissions",
+        ));
+    }
+    path.canonicalize()
+        .map_err(|e| io_err("canonicalizing managed directory", e))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_or_create_owner_private_dir(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(io_err("creating managed directory", e))
+        }
+        _ => open_owner_private_dir(path),
+    }
+}
+
 /// Windows SIDs this process token may stamp as an object's owner.
 ///
 /// Elevated tokens commonly use `Administrators` as their default owner even

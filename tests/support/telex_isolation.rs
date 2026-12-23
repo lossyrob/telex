@@ -510,7 +510,7 @@ impl Isolation {
         let drain_timeout_ms = timeout.as_millis().to_string();
         // Only this harness owns the private tree. An ordinary client must
         // never escalate a refused legacy drain into a service withdrawal.
-        if cfg!(windows) && self.home.join("managed-runtime").is_dir() {
+        if cfg!(any(windows, target_os = "macos")) && self.home.join("managed-runtime").is_dir() {
             command.args(["--json", "service", "stop"]);
         } else {
             command.args([

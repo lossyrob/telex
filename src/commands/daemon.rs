@@ -17,12 +17,12 @@ pub async fn run(ctx: &Ctx, cmd: DaemonCmd) -> Result<i32> {
             crate::daemon::serve().await?;
             Ok(0)
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         DaemonCmd::Supervise { generation } => {
             crate::daemon::managed::supervise(generation, &ctx.store_key()?, None).await?;
             Ok(0)
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         DaemonCmd::Activate { enrollment } => {
             crate::daemon::managed::service::activate(&enrollment).await?;
             Ok(0)
@@ -216,9 +216,9 @@ async fn session_end(ctx: &Ctx, args: DaemonSessionEndArgs) -> Result<i32> {
 
 async fn status(ctx: &Ctx) -> Result<i32> {
     let paths = crate::daemon::DaemonPaths::current()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let managed = crate::daemon::managed::status(&paths)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(exit) = managed
         .as_ref()
         .and_then(|m| crate::daemon::managed::report_conflict(ctx.fmt, m))
@@ -240,7 +240,7 @@ async fn status(ctx: &Ctx) -> Result<i32> {
                 match response {
                     Response::StatusReport { status } => {
                         let report = serde_json::to_value(&status)?;
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         let report = with_management(report, managed.as_ref());
                         emit(ctx.fmt, &report, || {
                             println!("daemon  running");
@@ -250,7 +250,7 @@ async fn status(ctx: &Ctx) -> Result<i32> {
                             println!("version {}", status.daemon_version);
                             println!("instance {}", status.instance_id);
                             println!("singleton {}", status.singleton_key);
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             print_management(managed.as_ref());
                         });
                         return Ok(0);
@@ -266,13 +266,13 @@ async fn status(ctx: &Ctx) -> Result<i32> {
             }
             Err(crate::daemon::DaemonError::NotRunning(_)) => {
                 let info = crate::daemon::local_status_metadata(&paths);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let info = with_management(info, managed.as_ref());
                 emit(ctx.fmt, &info, || {
                     println!("daemon  unverified (no authenticated status)");
                     println!("endpoint {}", paths.endpoint.display());
                     println!("cap      {}", paths.cap_path.display());
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     print_management(managed.as_ref());
                 });
                 return Ok(0);
@@ -285,7 +285,7 @@ async fn status(ctx: &Ctx) -> Result<i32> {
     Err(anyhow!("daemon status failed after retry"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn with_management(
     mut status: serde_json::Value,
     managed: Option<&serde_json::Value>,
@@ -302,7 +302,7 @@ fn with_management(
     status
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn print_management(managed: Option<&serde_json::Value>) {
     if let Some(m) = managed {
         println!(
@@ -431,7 +431,7 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
         .checked_add(Duration::from_millis(timeout_ms.max(1)))
         .ok_or_else(|| anyhow!("--drain-timeout-ms {timeout_ms} is too large"))?;
     let paths = crate::daemon::DaemonPaths::current()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let withdrawn = match intent {
         StopIntent::Portable => {
             crate::daemon::managed::require_legacy_drain(&paths)?;
@@ -450,7 +450,7 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
             withdrawal
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let StopIntent::Portable = intent;
     let cap = crate::daemon::read_cap_file(&paths.cap_path)?;
     let (Some(pid), Some(start_time)) = (cap.server_pid, cap.server_start_time) else {
@@ -464,7 +464,7 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
     })?;
     let store_key = ctx.store_key()?;
     let response = tokio::time::timeout_at(deadline.into(), async {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some((generation, selection)) = withdrawn {
             // The fixed entry can be older than the selected daemon. Bind
             // the drain to the exact child pinned when permission was revoked.
@@ -562,11 +562,11 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
 
 enum StopIntent {
     Portable,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Service,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn service_stop(ctx: &Ctx) -> Result<i32> {
     stop_drain(ctx, 10_000, StopIntent::Service).await
 }

@@ -1,7 +1,7 @@
 use telex::{cli, install};
 
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Err(error) = telex::daemon::prepare_managed_entry() {
         eprintln!("telex: {error:#}");
         std::process::exit(1);

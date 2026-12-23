@@ -9,31 +9,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Variant::VARIANT;
 
-#[derive(Debug)]
-pub(super) struct Task {
-    pub name: String,
-    pub sid: String,
-    pub executable: String,
-    pub arguments: String,
-    pub directory: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Operation {
-    Inspect,
-    CreateDisabled,
-    Enable,
-    Run,
-    Disable,
-    Remove,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum State {
-    Missing,
-    Disabled,
-    Enabled,
-}
+use super::registration::{Operation, State, Task};
 
 fn inspection_error(error: anyhow::Error) -> anyhow::Error {
     let Some(com) = error.downcast_ref::<windows::core::Error>() else {

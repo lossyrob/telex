@@ -7,7 +7,10 @@ use crate::session_watch::{self, ProcessExitWatch};
 
 #[path = "daemon_handoff.rs"]
 pub(crate) mod handoff;
-#[path = "daemon_scheduler.rs"]
+#[path = "daemon_registration.rs"]
+mod registration;
+#[cfg_attr(windows, path = "daemon_scheduler.rs")]
+#[cfg_attr(target_os = "macos", path = "daemon_launchd.rs")]
 mod scheduler;
 #[path = "daemon_service.rs"]
 pub(crate) mod service;
@@ -30,8 +33,19 @@ struct Permit {
 impl Permit {
     // SAFETY: GetTickCount64 takes no arguments. Both processes use the
     // same boot-relative clock, independent of wall-clock corrections.
+    #[cfg(windows)]
     fn ticks() -> u64 {
         unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ticks() -> u64 {
+        // Includes sleep. A wall-clock adjustment cannot extend a permit.
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+        }
+        // SAFETY: Darwin accepts CLOCK_MONOTONIC and takes no pointers.
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC) / 1_000_000 }
     }
 
     fn check(&self) -> Result<()> {
@@ -638,6 +652,7 @@ fn launch(
     spawn_daemon_process_bootstrap(
         resolved.spawn_executable(),
         &env,
+        #[cfg(windows)]
         Some(&resolved.exe_witness),
     )
 }
@@ -741,6 +756,16 @@ fn monitor_child(
         // that evidence even if this supervisor dies before the child does.
         if watch.wait_until(Instant::now()).map_err(refuse)? {
             return Ok(());
+        }
+        // A Darwin exit probe treats an unreadable identity as possibly
+        // alive. That is enough to forbid replacement, never to earn credit.
+        #[cfg(target_os = "macos")]
+        if !state.child.as_ref().is_some_and(|child| {
+            child.pid == watch.pid()
+                && session_watch::capture_process_start_time(child.pid) == Some(child.started)
+                && !session_watch::process_exited_with_start_time(child.pid, child.started)
+        }) {
+            return Err(refuse("cannot verify stable daemon identity"));
         }
         if state.starts != 0 || state.agent_reset_used {
             state.starts = 0;

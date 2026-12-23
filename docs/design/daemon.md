@@ -464,7 +464,18 @@ single-build exercise against each. The nonpublishing release workflow
 dispatch does not produce the tag-only release attestation. These checks
 cannot replace a switch between two independently authenticated releases.
 
-For a future **macOS** adapter, evaluate a per-user LaunchAgent in the
+**macOS shared core (#344).** The Rust owner, launch permits, admission,
+operator withdrawal, crash accounting and switch journal also build on macOS.
+Only isolated debug process fixtures can establish a managed owner in this
+increment. Registration and release staging refuse before native action.
+The Darwin implementation uses UID and canonical home, PID with process
+start time, mapped image identity and exclusive Unix socket binding.
+A connection refusal permits retry after confirmed death of the owner in
+the capability file. An inconclusive probe earns no stability credit.
+Offline Watcher repair takes the same open-file-description byte lock as
+the registry owner. The detector contract in ADRs 0054 and 0057 still applies.
+
+**Native activation plan.** Use a per-user LaunchAgent in the
 signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no
 `RunAtLoad` or unconditional `KeepAlive`, and demand without killing an
 existing instance. Check launchd's effective job identity, throttling,

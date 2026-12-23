@@ -1,4 +1,8 @@
-#![cfg(all(windows, feature = "sqlite", debug_assertions))]
+#![cfg(all(
+    any(windows, target_os = "macos"),
+    feature = "sqlite",
+    debug_assertions
+))]
 
 #[path = "support/telex_isolation.rs"]
 mod isolation;
@@ -650,7 +654,7 @@ async fn managed_rollback_without_receipt_is_a_preflight_refusal() {
     let before = serde_json::to_vec(&state).unwrap();
     std::fs::write(&record, &before).unwrap();
     let selected = iso.current_binary();
-    let launcher = iso.layout().bin_dir.join("telex.exe");
+    let launcher = iso.layout().bin_dir.join(telex::install::exe_name());
     let digest = telex::bundle::file_sha256(&launcher).unwrap();
     for args in [
         vec!["rollback"],
@@ -1315,5 +1319,43 @@ async fn managed_rejects_changed_selector_and_missing_enrollment_record() {
     .unwrap();
     refused(&iso, &["--address", "addr:broken", "attach"]);
     refused(&iso, &["daemon", "serve"]);
+    assert!(iso.cap_json().is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_home_aliases_preserve_withdrawal_and_insecure_directories_fail_closed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("mac-alias");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    iso.run_cli(["service", "stop"], LIMIT)
+        .assert_success("withdraw before first launch");
+    let alias = iso.root.join("alias");
+    symlink(&iso.home, &alias).unwrap();
+    let mut homes = vec![alias];
+    let folded = iso.root.join("HOME");
+    if folded.exists() {
+        homes.push(folded);
+    }
+    for home in homes {
+        let mut command = iso.command();
+        command
+            .env("TELEX_HOME", home)
+            .args(["--json", "--address", "addr:alias", "attach"]);
+        let out = isolation::run_with_timeout(command, LIMIT);
+        assert_eq!(out.code, Some(1), "{out:?}");
+        let reply: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(reply["reason"], "desired_stopped");
+    }
+    let parent = iso.home.join("managed-runtime");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    refused(&iso, &["--address", "addr:insecure", "attach"]);
+    assert_eq!(
+        std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(iso.cap_json().is_none());
 }

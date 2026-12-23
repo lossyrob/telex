@@ -590,8 +590,18 @@ pub(crate) fn validate_install_root_for_switch(
     }
 }
 
-/// Managed recovery never probes a candidate to fill in missing metadata.
+#[cfg(target_os = "macos")]
+pub(crate) use {
+    open_macos_witness as open_managed_witness, MacosExecutableWitness as ManagedExecutableWitness,
+};
 #[cfg(windows)]
+pub(crate) use {
+    open_windows_witness as open_managed_witness,
+    WindowsExecutableWitness as ManagedExecutableWitness,
+};
+
+/// Managed recovery never probes a candidate to fill in missing metadata.
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn managed_target(
     layout: &InstallLayout,
     tag: &str,

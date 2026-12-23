@@ -108,6 +108,48 @@ pub struct Installation {
     pub fingerprint: String,
 }
 
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn lock_registry(file: &std::fs::File, exclusive: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Darwin's whole-file flock conflicts with SQLite's POSIX locks. An OFD
+    // byte outside SQLite's range retains last-close lifetime and exclusion
+    // across separate opens, even in this process, without extending the file.
+    let lock = libc::flock {
+        l_start: i64::MAX - 1,
+        l_len: 1,
+        l_pid: 0,
+        l_type: if exclusive {
+            libc::F_WRLCK
+        } else {
+            libc::F_RDLCK
+        },
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    let result = unsafe {
+        libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_OFD_SETLK,
+            &lock as *const libc::flock,
+        )
+    };
+    if result == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn registry_file_identity(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(format!("unix:{}:{}", metadata.dev(), metadata.ino()))
+}
+
 #[cfg(windows)]
 #[doc(hidden)]
 pub fn registry_file_identity(file: &std::fs::File) -> std::io::Result<String> {
@@ -302,7 +344,7 @@ impl Installation {
 
     /// Identify the first unverified component without running a helper or
     /// following a path from a record that no longer matches enrollment.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn enrolled(path: &Path, expected: &str) -> std::result::Result<Self, &'static str> {
         let (record, fingerprint) = Self::record_at(path).map_err(|_| "record")?;
         if fingerprint != expected {

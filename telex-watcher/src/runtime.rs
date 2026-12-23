@@ -42,7 +42,7 @@ pub struct Runtime {
     registry: SharedRegistry,
     id: String,
     installation: Option<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     grant: Option<telex::daemon::WatcherGrant>,
     clients: Clients,
     requests: mpsc::Receiver<Request>,
@@ -135,7 +135,7 @@ impl Runtime {
             "concurrency must be 1..16"
         );
         let id = format!("watcher-runtime-{}", Uuid::new_v4());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let grant = {
             let root = match &config.daemon {
                 ApplicationDaemonBootstrap::InstalledCurrent { trusted_root } => {
@@ -174,7 +174,7 @@ impl Runtime {
                 registry: Arc::new(Mutex::new(registry)),
                 id,
                 installation: management.installation.clone(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 grant,
                 clients,
                 requests,
@@ -351,7 +351,7 @@ impl Runtime {
                     self.complete_observation(completed).await?;
                 }
                 _ = tick.tick() => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if let Some(grant) = &self.grant {
                         if !grant.authorized()? {
                             self.stopping = true;
@@ -1052,7 +1052,7 @@ impl Runtime {
                 if owner.state(now_ms()) != "healthy" {
                     return Ok(Response::HandoffRefused);
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Some(grant) = &self.grant {
                     grant.verify_handoff()?;
                 }
@@ -1068,7 +1068,7 @@ impl Runtime {
                 Ok(Response::Stopping)
             }
             Command::Shutdown => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Some(grant) = &self.grant {
                     grant.withdraw()?;
                 }

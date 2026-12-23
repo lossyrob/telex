@@ -387,12 +387,12 @@ pub(super) async fn repair_manifest(paths: &DaemonPaths, root: &Path, source: &P
     let exe = directory.join(install::exe_name());
     ensure!(exe == pin.target_exe, "unexpected executable");
     bootstrap::validate_exact_executable_authority(&exe)?;
-    let _cli = bootstrap::open_windows_witness(&exe)?;
+    let _cli = bootstrap::open_managed_witness(&exe)?;
     ensure!(
         bootstrap::file_identity(&exe)? == pin.file_identity,
         "selected image changed"
     );
-    let _watcher = bootstrap::open_windows_witness(
+    let _watcher = bootstrap::open_managed_witness(
         &directory
             .join(bundle::WATCHER_DIRECTORY)
             .join(bundle::watcher_name()),
@@ -468,8 +468,8 @@ fn repair(
         approved_digest(paths, state, prior)? == pending.before_digest,
         "unapproved predecessor"
     );
-    let _witness = bootstrap::open_windows_witness(&prior.target_exe)?;
-    let _watcher = bootstrap::open_windows_witness(
+    let _witness = bootstrap::open_managed_witness(&prior.target_exe)?;
+    let _watcher = bootstrap::open_managed_witness(
         &layout
             .versions_dir
             .join(tag)
@@ -578,8 +578,8 @@ fn rescue_settled(
         target.schema_min == from.schema_min && target.schema_max == from.schema_max,
         "incompatible offline rescue schema range"
     );
-    let _cli = bootstrap::open_windows_witness(&target.target_exe)?;
-    let _watcher = bootstrap::open_windows_witness(
+    let _cli = bootstrap::open_managed_witness(&target.target_exe)?;
+    let _watcher = bootstrap::open_managed_witness(
         &layout
             .versions_dir
             .join(tag)
@@ -752,8 +752,8 @@ pub(crate) async fn execute(
         );
         None
     };
-    let _cli = bootstrap::open_windows_witness(&target.target_exe)?;
-    let _watcher = bootstrap::open_windows_witness(
+    let _cli = bootstrap::open_managed_witness(&target.target_exe)?;
+    let _watcher = bootstrap::open_managed_witness(
         &layout
             .versions_dir
             .join(tag)

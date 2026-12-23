@@ -187,7 +187,7 @@ async fn wait_loop<C: WaitConnector>(
                 };
                 match result {
                     Ok(client) => client,
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     Err(e @ crate::daemon::DaemonError::Managed { .. }) => return Err(e.into()),
                     Err(crate::daemon::DaemonError::Timeout(e)) => {
                         return Ok(WaitTerminal::DaemonHung(e));
@@ -382,7 +382,7 @@ async fn connect_within_grace<C: WaitConnector>(
         let remaining = deadline.duration_since(now);
         match tokio::time::timeout(remaining, connector.connect_or_spawn(store_key)).await {
             Ok(Ok(client)) => return Ok(Some(client)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Ok(Err(e @ crate::daemon::DaemonError::Managed { .. })) => return Err(e.into()),
             Ok(Err(e @ crate::daemon::DaemonError::Incompatible(_))) => return Err(e.into()),
             Ok(Err(crate::daemon::DaemonError::Unauthorized(_))) => {

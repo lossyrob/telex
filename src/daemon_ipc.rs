@@ -77,7 +77,7 @@ pub const REQUIRED_CAPABILITIES: &[&str] = &[
 pub const ERROR_INCOMPATIBLE: &str = "Incompatible";
 pub const ERROR_UNAUTHORIZED: &str = "Unauthorized";
 pub const ERROR_NOT_RUNNING: &str = "DaemonNotRunning";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub const ERROR_MANAGED_STOP_REQUIRED: &str = "ManagedStopRequired";
 pub const ERROR_INTERNAL: &str = "Internal";
 pub const ERROR_NEEDS_ATTACH: &str = "NeedsAttach";
@@ -433,12 +433,12 @@ pub enum Request {
     },
     /// Complete an explicit, already durable service withdrawal. Never send
     /// this as an optional field on Drain: older servers ignore unknown fields.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ManagedDrain {
         proof: String,
         generation: u64,
     },
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ManagedHandoff {
         proof: String,
         operation: String,

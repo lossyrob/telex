@@ -1,6 +1,6 @@
-//! Windows enrollment and operator commands. The install-root index lets the
+//! Managed enrollment and operator commands. The install-root index lets the
 //! scheduler recover the exact client scope without inheriting a shell profile.
-use super::scheduler::{Operation, State, Task};
+use super::registration::{Operation, State, Task};
 use super::watcher;
 use super::{active, directory, enrolled, fs, lock, read, save, supervise, transition, Enrollment};
 use crate::cli::{Ctx, ServiceCmd};
@@ -36,6 +36,17 @@ struct Entry {
     phase: Phase,
 }
 
+#[cfg(target_os = "macos")]
+fn action_path(path: &Path) -> Result<String> {
+    let text = path.to_str().context("invalid action path")?;
+    ensure!(
+        path.is_absolute() && !text.chars().any(char::is_control),
+        "invalid launch path"
+    );
+    Ok(text.to_owned())
+}
+
+#[cfg(windows)]
 fn action_path(path: &Path) -> Result<String> {
     let text = path.to_str().context("invalid task path")?;
     let text = text.strip_prefix(r"\\?\").unwrap_or(text);
@@ -295,6 +306,8 @@ pub(super) fn reserved_home(root: &Path, home: &Path, major: u16) -> Result<bool
     let entry = Entry::load(root)?;
     // The singleton is scoped by canonical home, not by its mutable run dir.
     // Preparing and Removing also fence launch until explicit cleanup finishes.
+    #[cfg(target_os = "macos")]
+    let home = &home.canonicalize()?;
     Ok(entry.entry.protocol_major == major && bootstrap::same_path(&entry.home, home))
 }
 
@@ -368,7 +381,7 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
 fn preview_only() -> Result<()> {
     ensure!(
         cfg!(debug_assertions),
-        "managed activation is unavailable until Windows qualification is complete"
+        "managed activation is unavailable until native qualification is complete"
     );
     Ok(())
 }
@@ -1247,6 +1260,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn service_rejects_task_expansion_and_remote_paths() {
         for path in [
             r"\\host\share\telex.exe",
@@ -1289,15 +1303,29 @@ mod tests {
         std::fs::write(root.join("telex.cmd"), b"not a launcher")?;
         let shadowed = std::env::join_paths([&temp, &bin])?;
         assert!(verify_launchers(&selection, &temp, &shadowed).is_err());
-        std::fs::write(layout.bin_dir.join("telex.exe"), b"legacy")?;
+        std::fs::write(layout.bin_dir.join(crate::install::exe_name()), b"legacy")?;
         assert!(verify_launchers(&selection, &temp, bin.as_os_str()).is_err());
         std::fs::remove_dir_all(temp)?;
         Ok(())
     }
 
+    // Keep the socket below Darwin's sockaddr_un limit even with a long TMPDIR.
+    fn service_test_root(label: &str) -> Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir =
+                Path::new("/private/tmp").join(&random_token(label)?[label.len() + 1..][..30]);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            Ok(dir)
+        }
+        #[cfg(windows)]
+        Ok(std::env::temp_dir().join(random_token(label)?))
+    }
+
     #[tokio::test]
     async fn service_limits_agent_recovery_across_fresh_observations() -> Result<()> {
-        let temp = std::env::temp_dir().join(random_token("telex-agent-reset")?);
+        let temp = service_test_root("telex-agent-reset")?;
         let home = fs::ensure_owner_private_dir(&temp)?;
         let root = fs::ensure_owner_private_dir(&home.join("install"))?;
         let layout = crate::install::layout_for_root(&root);
@@ -1373,7 +1401,7 @@ mod tests {
         use crate::daemon::SingletonKey;
         use crate::install;
 
-        let temp = std::env::temp_dir().join(random_token("telex-service")?);
+        let temp = service_test_root("telex-service")?;
         let home = fs::ensure_owner_private_dir(&temp)?;
         let root = fs::ensure_owner_private_dir(&home.join("install"))?;
         let layout = install::layout_for_root(&root);

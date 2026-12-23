@@ -164,7 +164,7 @@ pub(crate) async fn state(installation: &Installation) -> Result<HandoffState> {
     Ok(state)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn ensure_enrolled(installation: &Installation, permit: &str) -> Result<String> {
     let record = &installation.record;
     let mut command = Command::new(&record.watcher_executable);

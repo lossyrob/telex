@@ -37,12 +37,12 @@ pub(crate) struct Reservation {
     from: String,
     to: String,
     guard: platform_fs::OwnerPrivateAdvisoryLock,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     expected_owner: Option<Option<String>>,
 }
 
 impl Reservation {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bind_enrolled(
         &mut self,
         fingerprint: &str,
@@ -92,7 +92,7 @@ impl Reservation {
             .map_err(|_| anyhow::anyhow!("cannot acquire shared Watcher preflight admission"))?;
         verify()?;
         let plan = preflight(&self.installation, &self.to).await?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(owner) = &self.expected_owner {
             ensure!(
                 &plan.state.runtime_id == owner,
@@ -249,7 +249,7 @@ impl Switch {
             from,
             to: tag.into(),
             guard,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             expected_owner: None,
         }))
     }
@@ -482,7 +482,7 @@ impl Switch {
 pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
     let installation = Installation::for_inspection(Some(path))?;
     let root = installation.record.install_root.clone();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::daemon::managed::service::reject_managed_switch(&root)?;
     let admission = daemon_bootstrap::SelectorAdmission::exclusive_async(root.clone())
         .await
@@ -518,7 +518,7 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
 /// The old program cannot even be probed during offline rescue. Exclude any
 /// other opener of the bound registry and derive new pins from the approved
 /// bundle without executing either side.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct OfflinePins {
     _guard: platform_fs::OwnerPrivateAdvisoryLock,
     _registry: std::fs::File,
@@ -527,7 +527,7 @@ pub(crate) struct OfflinePins {
     bytes: Vec<u8>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl OfflinePins {
     pub(crate) fn reserve(
         layout: &install::InstallLayout,
@@ -536,6 +536,7 @@ impl OfflinePins {
         target: &str,
         resumed: Option<&str>,
     ) -> Result<Self> {
+        #[cfg(windows)]
         use std::os::windows::fs::OpenOptionsExt;
         let guard =
             platform_fs::try_acquire_owner_private_advisory_lock(&sibling(path, ".switch.lock"))?;
@@ -560,6 +561,19 @@ impl OfflinePins {
             "separately pinned Watcher"
         );
         daemon_bootstrap::validate_exact_executable_authority(&record.watcher_registry)?;
+        #[cfg(target_os = "macos")]
+        let registry = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&record.watcher_registry)?;
+            crate::watcher_installation::lock_registry(&file, true)
+                .context("Watcher registry not exclusively available")?;
+            file
+        };
+        #[cfg(windows)]
         let registry = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -600,7 +614,7 @@ impl OfflinePins {
 
 /// Under exclusive selector admission, settle pins only. The elected owner,
 /// not the switching client, is responsible for proving runtime readiness.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn settle_enrolled(
     path: &Path,
     from: &str,
