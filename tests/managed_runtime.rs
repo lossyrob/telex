@@ -267,6 +267,35 @@ async fn managed_timeout_does_not_revoke_published_survivor() {
 }
 
 #[tokio::test]
+async fn managed_conflicting_portable_owner_is_neither_adopted_nor_drained() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-conflict");
+    let _env = iso.apply_env();
+    iso.run_cli(["--address", "addr:portable", "attach"], LIMIT)
+        .assert_success("start unrelated portable owner");
+    let original = status(&iso);
+    assert!(telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).is_err());
+    assert!(!iso.home.join("managed-runtime").exists());
+    assert_eq!(status(&iso)["instance_id"], original["instance_id"]);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn managed_stop_requires_endpoint_exclusion_even_without_a_child_record() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-unproven");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    let unrelated = telex::daemon::test_support::bind_listener(&paths).unwrap();
+    refused(&iso, &["--json", "daemon", "stop", "--drain"]);
+    drop(unrelated);
+    assert_eq!(status(&iso)["managed"]["desired"], "stopped");
+    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+        .assert_success("unbound scope now confirmed");
+}
+
+#[tokio::test]
 async fn managed_crash_budget_survives_supervisor_replacement() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-exhausted");

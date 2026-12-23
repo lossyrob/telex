@@ -207,10 +207,17 @@ pub(crate) fn withdraw(
         state.permit = None;
         save(paths, &state)?;
     }
-    Ok(state
+    if state
         .child
         .as_ref()
-        .is_none_or(|c| session_watch::process_exited_with_start_time(c.pid, c.started)))
+        .is_some_and(|c| !session_watch::process_exited_with_start_time(c.pid, c.started))
+    {
+        return Ok(false);
+    }
+    // Missing metadata does not establish absence. Require the same OS
+    // exclusion a new daemon would need, without sending a drain to a stranger.
+    let _endpoint = platform::Listener::bind(&paths.endpoint)?;
+    Ok(true)
 }
 
 pub(super) struct Publication {
@@ -440,6 +447,7 @@ pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
 #[cfg(all(debug_assertions, feature = "sqlite"))]
 pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
     let paths = DaemonPaths::current()?;
+    let _endpoint = platform::Listener::bind(&paths.endpoint)?;
     let selection =
         daemon_bootstrap::resolve_installed_current(root).map_err(DaemonError::Bootstrap)?;
     let dir = fs::open_or_create_owner_private_dir(&directory(&paths))?;
