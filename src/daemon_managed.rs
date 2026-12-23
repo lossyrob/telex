@@ -118,7 +118,7 @@ fn read(paths: &DaemonPaths) -> Result<Enrollment> {
     if !enrolled(paths)? {
         return Err(refuse("not enrolled"));
     }
-    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    let dir = fs::open_owner_private_dir(&directory(paths))?;
     let bytes = fs::read_owner_only_file(&dir.join(RECORD), 64 * 1024)?;
     let state: Enrollment = serde_json::from_slice(&bytes)?;
     if state.version != 1
@@ -148,7 +148,7 @@ fn lock(paths: &DaemonPaths, name: &str) -> Result<OwnerPrivateAdvisoryLock> {
     if !enrolled(paths)? {
         return Err(refuse("not enrolled"));
     }
-    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    let dir = fs::open_owner_private_dir(&directory(paths))?;
     fs::try_acquire_owner_private_advisory_lock(&dir.join(name)).map_err(Into::into)
 }
 

@@ -129,11 +129,10 @@ complete within the readiness window" as not-ready and retries within backoff.
 
 ### 2.4 Managed ownership
 
-The auto-spawn path above is the **portable** default. The Windows core in
-ADR 0058 has no production enrollment command yet. Only the isolated debug
-test fixture provisions it. The internal supervisor entry is not an installer.
-No task is created, no login behavior is enabled and no installed files are
-adopted by upgrading Telex.
+The auto-spawn path above is the **portable** default. The Windows implementation
+of ADR 0058 gates enrollment and activation to debug builds until coordinated
+upgrades are available. Upgrading Telex does not enroll a user, register a
+task or adopt a running daemon.
 
 The portable contract for future native adapters is:
 
@@ -165,11 +164,39 @@ The portable contract for future native adapters is:
   deadline. Supervisor exit requires an independent native activation, never a
   station hook. These limits do not extend client reconnect or Watcher budgets.
 
-`tests/managed_runtime.rs` exercises these behaviors with real processes, a
-private versioned installation and no Task Scheduler registration. Future
-adapters must also prove independent login activation, deliberate disable,
-owner-loss reactivation and cleanup. Application readiness, delivery and
-restored attendance require their own evidence.
+**Windows validation only.** In a disposable non-elevated user account, use
+the selected versioned CLI and the same home, configuration and runtime paths
+for every command. `service preview` shows the action without registering it.
+Stop any portable owner before `service install`. Installation reserves the
+scope, then creates a disabled `Telex-<random ID>` task. `service enable`
+enables both triggers and requests immediate startup. `service start` only
+starts an enabled registration. Both wait for authenticated readiness.
+
+The action executes the fixed versioned CLI directly with an enrollment ID,
+not a shell command. It restores the private scope rather than a terminal's
+environment. Task Scheduler uses the user's interactive token without stored
+credentials, at least privilege, at logon and independently every minute.
+The task ignores overlapping activations, runs on battery, has no execution
+time limit and does not wake the computer. A minute tick is a fallback for
+supervisor loss, **not** a three-second reconnect guarantee. There is no
+pre-login, post-logout or sleep guarantee.
+
+`service status` distinguishes the native task, registration phase, desired
+state, exhaustion and peer authentication. `service stop` withdraws restart
+permission across later triggers. `service disable` also disables the task.
+`service remove --restore-portable` requires a disabled, quiescent registration
+and preserves the installation and user data. A failed registration stays
+inert; inspect it and explicitly remove it before retrying. A missing or
+changed task is not automatically repaired. If ownership cannot be verified,
+inspect the discrepancy rather than deleting a same-named task. While enrolled,
+the preview refuses upgrade, rollback and GC rather than stranding its entry.
+
+`tests/managed_runtime.rs` exercises the ownership contract with real processes
+and a private versioned installation. Native definition tests use in-memory
+Task Scheduler XML; automated tests do not register a task. Standard-user
+registration, login, lock, requester exit and owner-loss reactivation still
+require interactive qualification. Application readiness, delivery and restored
+attendance require their own evidence.
 
 ## 3. Lifecycle contract
 

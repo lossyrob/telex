@@ -51,6 +51,27 @@ fn field<T: Default>(read: impl FnOnce(*mut T) -> windows::core::Result<()>) -> 
 }
 
 impl Task {
+    fn dacl(&self) -> String {
+        format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", self.sid)
+    }
+
+    fn verify_security(&self, owner: &BSTR, dacl: &BSTR) -> Result<()> {
+        ensure!(
+            owner == &BSTR::from(format!("O:{}", self.sid)) && dacl == &BSTR::from(self.dacl()),
+            "unexpected scheduled task owner or permissions"
+        );
+        Ok(())
+    }
+
+    fn matches_user(&self, value: BSTR) -> Result<bool> {
+        // Task Scheduler can normalize a SID to an unqualified account name.
+        // Compare the resolved user identity, never a display name.
+        if value == self.sid.as_str() {
+            return Ok(true);
+        }
+        Ok(crate::platform_fs::windows_account_sid(&String::from_utf16(&value)?)? == self.sid)
+    }
+
     fn definition(&self, service: &ITaskService) -> Result<ITaskDefinition> {
         // SAFETY: these interfaces stay in the calling COM apartment; strings
         // are allocated BSTRs, not command lines evaluated by a shell.
@@ -97,7 +118,7 @@ impl Task {
         unsafe {
             let principal = definition.Principal()?;
             ensure!(
-                field(|p| principal.UserId(p))? == self.sid.as_str()
+                self.matches_user(field(|p| principal.UserId(p))?)?
                     && field(|p| principal.LogonType(p))? == TASK_LOGON_INTERACTIVE_TOKEN
                     && field(|p| principal.RunLevel(p))? == TASK_RUNLEVEL_LUA,
                 "scheduled task principal changed"
@@ -115,6 +136,7 @@ impl Task {
             ensure!(
                 field(|p| settings.MultipleInstances(p))? == TASK_INSTANCES_IGNORE_NEW
                     && field(|p| settings.ExecutionTimeLimit(p))? == "PT0S"
+                    && field(|p| settings.RestartCount(p))? == 0
                     && field(|p| settings.AllowDemandStart(p))?.as_bool()
                     && !field(|p| settings.DisallowStartIfOnBatteries(p))?.as_bool()
                     && !field(|p| settings.StopIfGoingOnBatteries(p))?.as_bool()
@@ -139,12 +161,18 @@ impl Task {
                 );
             }
             let user: ILogonTrigger = login.cast()?;
+            let timer: ITimeTrigger = tick.cast()?;
             let repeat = tick.Repetition()?;
             ensure!(
-                field(|p| user.UserId(p))? == self.sid.as_str()
+                self.matches_user(field(|p| user.UserId(p))?)?
+                    && field(|p| user.Delay(p))?.is_empty()
+                    && field(|p| login.StartBoundary(p))?.is_empty()
+                    && field(|p| login.Repetition()?.Interval(p))?.is_empty()
+                    && field(|p| timer.RandomDelay(p))?.is_empty()
                     && field(|p| tick.Type(p))? == TASK_TRIGGER_TIME
                     && field(|p| repeat.Interval(p))? == "PT1M"
                     && field(|p| repeat.Duration(p))?.is_empty()
+                    && !field(|p| repeat.StopAtDurationEnd(p))?.as_bool()
                     && field(|p| tick.StartBoundary(p))? == self.first_tick.as_str(),
                 "scheduled login or recovery trigger changed"
             );
@@ -156,6 +184,7 @@ impl Task {
         let def = self.definition(service)?;
         self.verify(&def)?;
         let name = BSTR::from(&self.name);
+        let security = VARIANT::from(self.dacl().as_str());
         let mut registered = std::ptr::null_mut();
         // SAFETY: the generated wrapper discards success-with-warning HRESULTs
         // (including SCHED_S_SOME_TRIGGERS_FAILED). Use the very same ABI and
@@ -165,11 +194,12 @@ impl Task {
                 folder.as_raw(),
                 name.as_ptr() as *mut _,
                 def.as_raw(),
-                TASK_CREATE.0,
+                TASK_CREATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
                 VARIANT::default(),
                 VARIANT::default(),
                 TASK_LOGON_INTERACTIVE_TOKEN,
-                VARIANT::default(),
+                // Borrow the VARIANT for this call, like the generated wrapper.
+                std::mem::transmute_copy(&security),
                 &mut registered,
             );
             if !registered.is_null() {
@@ -204,10 +234,17 @@ impl Task {
             let get = || -> Result<Option<IRegisteredTask>> {
                 match folder.GetTask(&name) {
                     Ok(task) => {
+                        use windows_sys::Win32::Security::{
+                            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+                        };
                         ensure!(
                             task.Path()? == format!("\\{}", self.name).as_str(),
                             "unexpected scheduled task path"
                         );
+                        self.verify_security(
+                            &task.GetSecurityDescriptor(OWNER_SECURITY_INFORMATION as i32)?,
+                            &task.GetSecurityDescriptor(DACL_SECURITY_INFORMATION as i32)?,
+                        )?;
                         self.verify(&task.Definition()?)?;
                         Ok(Some(task))
                     }
@@ -275,6 +312,12 @@ mod tests {
             arguments: "daemon activate fixture".into(),
             first_tick: "2030-02-01T00:00:00Z".into(),
         };
+        let owner = BSTR::from(format!("O:{}", task.sid));
+        let acl = BSTR::from(task.dacl());
+        task.verify_security(&owner, &acl)?;
+        assert!(task.verify_security(&BSTR::from("O:SY"), &acl).is_err());
+        let extra = BSTR::from(format!("{}(A;;FA;;;WD)", task.dacl()));
+        assert!(task.verify_security(&owner, &extra).is_err());
         // SAFETY: this creates an in-memory definition only. No task folder
         // is opened and no registration or activation is performed.
         unsafe {
@@ -287,6 +330,13 @@ mod tests {
             let def = task.definition(&service)?;
             let copy = service.NewTask(0)?;
             copy.SetXmlText(&field(|p| def.XmlText(p))?)?;
+            task.verify(&copy)?;
+            copy.Principal()?.SetRunLevel(TASK_RUNLEVEL_HIGHEST)?;
+            assert!(task.verify(&copy).is_err());
+            copy.Principal()?.SetRunLevel(TASK_RUNLEVEL_LUA)?;
+            copy.Settings()?.SetStopIfGoingOnBatteries(true.into())?;
+            assert!(task.verify(&copy).is_err());
+            copy.Settings()?.SetStopIfGoingOnBatteries(false.into())?;
             task.verify(&copy)?;
             copy.Triggers()?.get_Item(2)?.SetEnabled(false.into())?;
             assert!(task.verify(&copy).is_err());

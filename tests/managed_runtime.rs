@@ -70,6 +70,29 @@ fn wait_at_barrier(process: &mut Owner, marker: &std::path::Path) {
     }
 }
 
+#[tokio::test]
+async fn managed_preview_and_unknown_activation_leave_the_install_portable() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-preview");
+    let _env = iso.apply_env();
+    let result = iso.run_cli(["--json", "service", "preview"], LIMIT);
+    result.assert_success("inspect the intended action");
+    let preview: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(preview["executable"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(iso.current_binary()).unwrap()
+    );
+    refused(&iso, &["daemon", "activate", "unknown"]);
+    refused(&iso, &["--json", "daemon", "activate", "unknown"]);
+    refused(&iso, &["service", "remove"]);
+    assert!(!iso.trusted_root().join("managed-entry.json").exists());
+    assert!(!iso.home.join("managed-runtime").exists());
+    assert!(iso.cap_json().is_none());
+    iso.run_cli(["--address", "addr:portable-preview", "attach"], LIMIT)
+        .assert_success("preview does not inhibit portable launch");
+    iso.stop_daemon();
+}
+
 fn delayed_publication(iso: &Isolation) -> Owner {
     let marker = iso.root.join("bound");
     let mut owner = Owner(

@@ -14,6 +14,14 @@ use std::time::{Duration, Instant};
 
 const INDEX: &str = "managed-entry.json";
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Preparing,
+    Registered,
+    Removing,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -24,7 +32,7 @@ struct Entry {
     sid: String,
     entry: SelectionToken,
     first_tick: String,
-    confirmed: bool,
+    phase: Phase,
 }
 
 fn action_path(path: &Path) -> Result<String> {
@@ -42,6 +50,14 @@ fn action_path(path: &Path) -> Result<String> {
 }
 
 impl Entry {
+    fn save(&self) -> Result<()> {
+        fs::replace_owner_only_file_atomic(
+            &self.entry.trusted_root.join(INDEX),
+            &serde_json::to_vec(self)?,
+        )?;
+        Ok(())
+    }
+
     fn task(&self) -> Result<Task> {
         ensure!(
             self.id.len() == 64 && self.id.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -77,12 +93,20 @@ impl Entry {
         Ok(entry)
     }
 
+    fn verify_paths(&self, paths: &DaemonPaths) -> Result<()> {
+        ensure!(
+            self.home == paths.singleton.config_root
+                && self.config == crate::profiles::config_path()?
+                && self.run_dir == paths.run_dir,
+            "registration belongs to a different scope"
+        );
+        Ok(())
+    }
+
     fn verify_scope(&self, paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
+        self.verify_paths(paths)?;
         ensure!(
             state.registration.as_ref() == Some(&self.id)
-                && self.home == paths.singleton.config_root
-                && self.config == state.config
-                && self.run_dir == state.run_dir
                 && self.entry.trusted_root == state.selection.trusted_root,
             "registration does not own this scope"
         );
@@ -122,7 +146,9 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, &state)?;
     ensure!(
-        entry.confirmed && entry.id == id && canonical_current_exe()? == entry.entry.target_exe,
+        entry.phase == Phase::Registered
+            && entry.id == id
+            && canonical_current_exe()? == entry.entry.target_exe,
         "entry no longer matches registration"
     );
     ensure!(
@@ -134,6 +160,10 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
 
 pub(crate) async fn activate(id: &str) -> Result<()> {
     preview_only()?;
+    ensure!(
+        std::env::args_os().skip(1).eq(["daemon", "activate", id]),
+        "activation requires the exact scheduled arguments"
+    );
     platform::require_interactive_user()?;
     let paths = DaemonPaths::current()?;
     let state = read(&paths)?;
@@ -162,6 +192,11 @@ fn proposed(paths: &DaemonPaths, root: &Path) -> Result<Entry> {
         canonical_current_exe()? == pin.target_exe,
         "run the installed selected CLI"
     );
+    bootstrap::validate_exact_executable_authority(&pin.target_exe)?;
+    new_entry(paths, pin)
+}
+
+fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
     let config = crate::profiles::config_path()?;
     ensure!(
         config.is_absolute(),
@@ -176,7 +211,7 @@ fn proposed(paths: &DaemonPaths, root: &Path) -> Result<Entry> {
         sid: paths.singleton.user_identity.clone(),
         first_tick: (chrono::Utc::now() + chrono::Duration::minutes(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        confirmed: false,
+        phase: Phase::Preparing,
     })
 }
 
@@ -189,19 +224,29 @@ fn preview_only() -> Result<()> {
 }
 
 async fn install(paths: &DaemonPaths, root: &Path) -> Result<()> {
-    preview_only()?;
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
-    ensure!(
-        !enrolled(paths)?,
-        "enrollment already exists; inspect service status"
-    );
-    let mut entry = proposed(paths, root)?;
+    let entry = proposed(paths, root)?;
+    register(paths, entry, |task| task.apply(Operation::CreateDisabled))
+}
+
+fn register(
+    paths: &DaemonPaths,
+    mut entry: Entry,
+    create: impl FnOnce(&Task) -> Result<State>,
+) -> Result<()> {
     let task = entry.task()?;
     // Hold the existing endpoint exclusion across the portable-to-managed
     // boundary. A live owner is never implicitly adopted or drained.
     let _endpoint = platform::Listener::bind(&paths.endpoint)?;
+    ensure!(
+        !enrolled(paths)?,
+        "enrollment already exists; inspect service status"
+    );
+    // Publish the recovery index before creating the scope. No trigger can
+    // activate a partially registered entry, even if the caller disappears.
+    entry.save()?;
     let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
     let _lock = transition(paths)?;
     let state = Enrollment {
@@ -221,13 +266,11 @@ async fn install(paths: &DaemonPaths, root: &Path) -> Result<()> {
         permit: None,
         registration: Some(entry.id.clone()),
     };
-    fs::write_owner_only_file_exact(&root.join(INDEX), &serde_json::to_vec(&entry)?)?;
-    fs::write_owner_only_file_exact(&dir.join(super::RECORD), &serde_json::to_vec(&state)?)?;
+    fs::replace_owner_only_file_atomic(&dir.join(super::RECORD), &serde_json::to_vec(&state)?)?;
     drop(_lock);
-    confirm_registration(task.apply(Operation::CreateDisabled))?;
-    entry.confirmed = true;
-    fs::replace_owner_only_file_atomic(&root.join(INDEX), &serde_json::to_vec(&entry)?)?;
-    Ok(())
+    confirm_registration(create(&task))?;
+    entry.phase = Phase::Registered;
+    entry.save()
 }
 
 fn confirm_registration(observed: Result<State>) -> Result<()> {
@@ -290,13 +333,16 @@ async fn wait_ready(paths: &DaemonPaths, generation: u64) -> Result<()> {
     }
 }
 
-async fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -> Result<()> {
-    preview_only()?;
+fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -> Result<u64> {
     ensure!(
-        entry.confirmed,
+        entry.phase == Phase::Registered,
         "remove the incomplete enrollment before trying again"
     );
     platform::require_interactive_user()?;
+    ensure!(
+        bootstrap::resolve_installed_current(&state.selection.trusted_root)? == state.selection,
+        "installed selection changed"
+    );
     let task = entry.task()?;
     let observed = task.apply(Operation::Inspect)?;
     if enable && observed == State::Disabled {
@@ -317,45 +363,83 @@ async fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: b
     }) {
         task.apply(Operation::Run)?;
     }
-    wait_ready(paths, generation).await
+    Ok(generation)
 }
 
-async fn remove(paths: &DaemonPaths, entry: &Entry) -> Result<()> {
-    let root = &entry.entry.trusted_root;
-    let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
-    let _owner = lock(paths, "owner.lock")?;
-    let _lock = transition(paths)?;
-    let state = read(paths)?;
-    entry.verify_scope(paths, &state)?;
-    ensure!(
-        !state.enabled && !state.running,
-        "disable the service before removal"
-    );
+fn remove(
+    paths: &DaemonPaths,
+    mut entry: Entry,
+    delete: impl FnOnce(&Task) -> Result<State>,
+) -> Result<()> {
+    entry.verify_paths(paths)?;
     let _endpoint = platform::Listener::bind(&paths.endpoint)?;
-    ensure!(
-        state
-            .child
-            .as_ref()
-            .is_none_or(|c| crate::session_watch::process_exited_with_start_time(c.pid, c.started)),
-        "daemon exit unconfirmed"
-    );
-    entry.task()?.apply(Operation::Remove)?;
     let dir = directory(paths);
-    std::fs::remove_file(dir.join(super::RECORD))?;
-    drop(_lock);
-    drop(_owner);
-    for name in ["owner.lock", "transition.lock"] {
-        std::fs::remove_file(dir.join(name))?;
+    let present = enrolled(paths)?;
+    let guards = if present {
+        Some((lock(paths, "owner.lock")?, transition(paths)?))
+    } else {
+        None
+    };
+    let record = dir.join(super::RECORD);
+    let has_record = present && fs::path_present(&record)?;
+    if has_record {
+        let state = read(paths)?;
+        entry.verify_scope(paths, &state)?;
+        ensure!(
+            !state.enabled && !state.running,
+            "disable the service before removal"
+        );
+        ensure!(
+            state.child.as_ref().is_none_or(|c| {
+                crate::session_watch::process_exited_with_start_time(c.pid, c.started)
+            }),
+            "daemon exit unconfirmed"
+        );
+    } else {
+        ensure!(
+            entry.phase != Phase::Registered,
+            "missing enrollment record"
+        );
     }
-    std::fs::remove_dir(&dir)?;
-    std::fs::remove_file(root.join(INDEX))?;
+    ensure!(
+        delete(&entry.task()?)? == State::Missing,
+        "task removal not confirmed"
+    );
+    entry.phase = Phase::Removing;
+    entry.save()?;
+    if has_record {
+        std::fs::remove_file(record)?;
+    }
+    drop(guards);
+    if present {
+        for name in ["owner.lock", "transition.lock"] {
+            std::fs::remove_file(dir.join(name))?;
+        }
+        std::fs::remove_dir(&dir)?;
+    }
+    std::fs::remove_file(entry.entry.trusted_root.join(INDEX))?;
     Ok(())
 }
 
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
+    if matches!(
+        cmd,
+        ServiceCmd::Install | ServiceCmd::Enable | ServiceCmd::Start
+    ) {
+        preview_only()?;
+    }
     let paths = DaemonPaths::current()?;
     let layout = crate::install::current_layout()?;
     let root = bootstrap::validate_install_root_for_switch(&layout.root)?;
+    // Serialize native changes, not daemon shutdown. A direct daemon stop
+    // can still invalidate any in-flight start by advancing the generation.
+    let operator = if matches!(cmd, ServiceCmd::Preview | ServiceCmd::Status) {
+        None
+    } else {
+        Some(fs::try_acquire_owner_private_advisory_lock(
+            &root.join("managed-operator.lock"),
+        )?)
+    };
     match cmd {
         ServiceCmd::Preview => {
             let task = proposed(&paths, &root)?.task()?;
@@ -372,28 +456,32 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             return Ok(0);
         }
         ServiceCmd::Install => install(&paths, &root).await?,
+        ServiceCmd::Remove { restore_portable } => {
+            ensure!(restore_portable, "explicit --restore-portable required");
+            let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
+            remove(&paths, Entry::load(&root)?, |task| {
+                task.apply(Operation::Remove)
+            })?;
+        }
         _ => {
             let state = read(&paths)?;
             let entry = Entry::load(&root)?;
             entry.verify_scope(&paths, &state)?;
             match cmd {
                 ServiceCmd::Enable | ServiceCmd::Start => {
-                    start(&paths, &entry, &state, matches!(cmd, ServiceCmd::Enable)).await?
+                    let generation =
+                        start(&paths, &entry, &state, matches!(cmd, ServiceCmd::Enable))?;
+                    drop(operator);
+                    wait_ready(&paths, generation).await?;
                 }
                 ServiceCmd::Stop => return crate::commands::daemon::stop_drain(ctx, 10_000).await,
                 ServiceCmd::Disable => {
                     change_intent(&paths, &entry, state.generation, false)?;
-                    let disabled = entry.task()?.apply(Operation::Disable);
-                    let result = crate::commands::daemon::stop_drain(ctx, 10_000).await;
-                    disabled?;
-                    return result;
+                    entry.task()?.apply(Operation::Disable).context(
+                        "restart permission withdrawn but task disable unconfirmed; use daemon stop --drain to confirm shutdown",
+                    )?;
+                    return crate::commands::daemon::stop_drain(ctx, 10_000).await;
                 }
-                ServiceCmd::Remove {
-                    restore_portable: true,
-                } => remove(&paths, &entry).await?,
-                ServiceCmd::Remove {
-                    restore_portable: false,
-                } => bail!("explicit --restore-portable required"),
                 ServiceCmd::Status => {
                     let native = entry.task()?.apply(Operation::Inspect)?;
                     let managed = super::status(&paths)?;
@@ -404,14 +492,16 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     };
                     emit(
                         ctx.fmt,
-                        &json!({"task":format!("{native:?}"),"managed":managed,"authenticated":ready}),
+                        &json!({"task":format!("{native:?}"),"registration":entry.phase,"managed":managed,"authenticated":ready}),
                         || {
-                            println!("Task: {native:?}, requested running: {}, authenticated: {ready}, exhausted: {}",state.running,state.exhausted);
+                            println!("Task: {native:?}, registration: {:?}, requested running: {}, authenticated: {ready}, exhausted: {}",entry.phase,state.running,state.exhausted);
                         },
                     );
                     return Ok(0);
                 }
-                ServiceCmd::Install | ServiceCmd::Preview => unreachable!(),
+                ServiceCmd::Install | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
+                    unreachable!()
+                }
             }
         }
     }
@@ -451,5 +541,64 @@ mod tests {
             assert!(confirm_registration(value).is_err());
         }
         confirm_registration(Ok(State::Disabled)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_registration_survives_denial_withdrawal_and_interrupted_removal() -> Result<()>
+    {
+        use crate::daemon::SingletonKey;
+        use crate::install;
+
+        let temp = std::env::temp_dir().join(random_token("telex-service")?);
+        let home = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&home.join("install"))?;
+        let layout = install::layout_for_root(&root);
+        let source = home.join("inert");
+        std::fs::write(&source, b"not executable")?;
+        install::install_binary(&layout, "v1", &source, "test", true, None)?;
+        let paths = DaemonPaths::for_key(
+            SingletonKey::from_parts(platform::current_user_identity()?, &home, 1),
+            home.join("run"),
+        );
+        let proposal = || new_entry(&paths, bootstrap::resolve_installed_current(&root)?);
+        let load = || Entry::load(&root);
+
+        let error = register(&paths, proposal()?, |_| bail!("access denied")).unwrap_err();
+        assert!(error.to_string().contains("unconfirmed"));
+        assert_eq!(load()?.phase, Phase::Preparing);
+        assert!(super::super::require_portable(&paths).is_err());
+        assert!(reject_managed_switch(&root).is_err());
+        remove(&paths, load()?, |_| Ok(State::Missing))?;
+        super::super::require_portable(&paths)?;
+
+        register(&paths, proposal()?, |_| {
+            let state = read(&paths)?;
+            assert!(!state.enabled && !state.running);
+            assert_eq!(load()?.phase, Phase::Preparing);
+            Ok(State::Disabled)
+        })?;
+        let entry = load()?;
+        assert_eq!(entry.phase, Phase::Registered);
+        let original = read(&paths)?.generation;
+        super::super::withdraw(&paths, None, Instant::now() + Duration::from_secs(1))?;
+        assert!(change_intent(&paths, &entry, original, true).is_err());
+        let enabled = change_intent(&paths, &entry, read(&paths)?.generation, true)?;
+        assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
+        change_intent(&paths, &entry, enabled, false)?;
+        assert!(remove(&paths, load()?, |_| Ok(State::Enabled)).is_err());
+        assert_eq!(load()?.phase, Phase::Registered);
+        let extra = directory(&paths).join("unrelated");
+        std::fs::write(&extra, b"keep")?;
+        assert!(remove(&paths, load()?, |_| Ok(State::Missing)).is_err());
+        assert_eq!(std::fs::read(&extra)?, b"keep");
+        assert_eq!(load()?.phase, Phase::Removing);
+        assert!(super::super::require_portable(&paths).is_err());
+        std::fs::remove_file(extra)?;
+        remove(&paths, load()?, |_| Ok(State::Missing))?;
+        super::super::require_portable(&paths)?;
+        reject_managed_switch(&root)?;
+        assert!(layout.current_path.is_file());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
     }
 }
