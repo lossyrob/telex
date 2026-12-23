@@ -245,8 +245,11 @@ All agents share one guarded budget reset per unresolved crash loop.
 The same transition that advances the generation persists `agent_reset_used`.
 Another exhaustion refuses guarded start with `agent_recovery_exhausted`,
 even for a fresh observation. A verified stable run or explicit operator
-reset clears it. Contract v2 adds this record field; never mix a v1 owner
-and v2 clients. An inaccessible task (`task_inspection_failed`), a scheduler
+reset clears it. Contract v2 requires `journal: offline-rescue-v2` on
+enrollment, candidate metadata and managed receipts. Its pending record
+requires `offline_rescue` even when false. Earlier preview shapes are
+incompatible; use their original CLI for removal. An inaccessible task
+(`task_inspection_failed`), a scheduler
 outage (`activation_unconfirmed`) and an externally disabled task
 (`task_disabled`) are not proof of a corrupt enrollment.
 
@@ -429,11 +432,16 @@ powershell.exe -NoProfile -File .\tests\windows_native_demand.ps1 -Native `
 ```
 
 Observe the desktop during launch and answer the single console question.
-The script takes no screenshots and does not inspect other windows. It
-checks the owner and daemon against the requester's kill-on-close job,
-closes that job, verifies a second client's delivery and ACK on the same
-instance, exercises deliberate stop and explicit restart, and disables and
-removes the task. If teardown cannot verify removal, retain the printed
+The script takes no screenshots and does not inspect other windows.
+It verifies process images, start times and identities in the private
+scope before inducing owner loss and checking guarded adoption. It then
+removes the fixture owner and child, checks `activation_due` and releases
+two gated attach callers inside one kill-on-close job. Both must observe
+one authenticated daemon and supervisor outside that job. After job closure,
+another client must exchange a fresh message and ACK on the same instance.
+It verifies withdrawal and stale guarded refusal before an intentional
+operator restart, then disables and removes the task. If teardown cannot
+verify removal, retain the printed
 private root and task identity for operator inspection. This exercise does
 not establish reboot, lock, bridge or cross-version behavior.
 

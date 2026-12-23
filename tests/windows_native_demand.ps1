@@ -16,7 +16,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$Native -and !$JobControl) {
-    'No registration. Native mode installs a private copy, enables one demand-only user task, closes the requester job, checks delivery and visible-console behavior, stops, restarts and removes the task.'
+    'No registration. Native mode uses one temporary user task, tests loss of its owner and child, guarded adoption and concurrent attach demand, closes the requester job, checks delivery and console visibility, stops, restarts and removes the task.'
     return
 }
 $argv = [Environment]::GetCommandLineArgs()
@@ -82,6 +82,9 @@ public static class RequestJob {
         if (!IsProcessInJob(process,job,out inside)) throw new Win32Exception();
         return inside;
     }
+    public static void Add(IntPtr job, IntPtr process) {
+        if (!AssignProcessToJobObject(job,process)) throw new Win32Exception();
+    }
     public static void Close(IntPtr job) { if (!CloseHandle(job)) throw new Win32Exception(); }
 }
 '@
@@ -93,7 +96,14 @@ function Invoke-Cli([string[]]$Arguments, [int]$Expected = 0) {
 }
 
 function Get-ReadyOwner {
-    $service = Invoke-Cli @('service','status')
+    # Attach may complete just before the supervisor publishes readiness.
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $service = Invoke-Cli @('service','status')
+        if ($service.authenticated -and $service.managed.supervisor_pid) { break }
+        if ($deadline.Elapsed.TotalSeconds -gt 15) { throw 'Supervision not confirmed' }
+        Start-Sleep -Milliseconds 100
+    } while ($true)
     $daemon = Invoke-Cli @('daemon','status')
     if (!$service.authenticated -or !$service.entry_verified -or
         $service.task -ne 'Enabled' -or $service.managed.desired -ne 'running' -or
@@ -105,13 +115,49 @@ function Get-ReadyOwner {
     $cap = Get-Content -LiteralPath $caps[0].FullName -Raw | ConvertFrom-Json
     $owner = Get-Process -Id $service.managed.supervisor_pid
     $child = Get-Process -Id $cap.server_pid
-    if ($cap.instance_id -ne $daemon.instance_id -or
+    $null = $owner.Handle
+    $null = $child.Handle
+    $records = @(Get-ChildItem -LiteralPath (Join-Path $env:TELEX_HOME 'managed-runtime') -Directory)
+    if ($records.Count -ne 1) { throw 'Expected a single private scope' }
+    $scope = Get-Content -LiteralPath (Join-Path $records[0].FullName 'enrollment.json') -Raw | ConvertFrom-Json
+    if ($scope.registration -cne $entry.id -or $owner.Id -ne $scope.supervisor[0] -or
+        $owner.StartTime.ToFileTimeUtc() -ne $scope.supervisor[1] -or
+        $child.Id -ne $scope.child.pid -or $cap.server_start_time -ne $scope.child.started -or
+        $scope.child.instance -ne $daemon.instance_id -or $cap.instance_id -ne $daemon.instance_id -or
         $child.StartTime.ToFileTimeUtc() -ne $cap.server_start_time -or
         $owner.Path -ne $exe -or $child.Path -ne $exe -or
         $child.SessionId -ne $session -or $owner.SessionId -ne $session) {
         throw 'Unexpected service identity'
     }
-    [pscustomobject]@{ owner=$owner; child=$child; instance=$daemon.instance_id }
+    [pscustomobject]@{ owner=$owner; child=$child; instance=$daemon.instance_id; generation=$service.managed.generation }
+}
+
+function Stop-FixtureProcess([Diagnostics.Process]$Process) {
+    # Get-ReadyOwner retained the handle and checked the published creation time.
+    $current = Get-Process -Id $Process.Id
+    if ($Process.HasExited -or $current.Path -ne $exe -or $current.SessionId -ne $session -or
+        $current.StartTime -ne $Process.StartTime) { throw 'Fixture process identity changed' }
+    Stop-Process -Id $Process.Id -Force -ErrorAction Stop
+    if (!$Process.WaitForExit(5000)) { throw 'Fixture process exit unconfirmed' }
+}
+
+function Wait-TaskExit {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($folder.GetTask($taskName).GetInstances(0).Count -ne 0) {
+        if ($deadline.Elapsed.TotalSeconds -gt 20) { throw "Owner exit unconfirmed; inspect $root" }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+function Assert-DemandDue($Previous, [bool]$SurvivingChild) {
+    $state = Invoke-Cli @('service','status')
+    if (!$state.activation_due -or $state.reason -ne 'activation_due' -or
+        $state.authenticated -ne $SurvivingChild -or !$state.entry_verified -or
+        $state.task -ne 'Enabled' -or $state.managed.desired -ne 'running' -or
+        $state.managed.generation -ne $Previous.generation -or $state.managed.supervisor_pid) {
+        throw 'Expected verified, eligible demand without a supervisor'
+    }
+    $state.managed.generation
 }
 
 function Test-Delivery {
@@ -133,16 +179,22 @@ function Test-Delivery {
 # observer owns a job handle. No task action inherits a handle or payload.
 $actor = @'
 $ErrorActionPreference='Stop'
-if ([Console]::ReadLine() -eq 'enable') {
-    & $env:TELEX_FIXTURE_CLI --json service enable | Out-Null
+[Console]::WriteLine('waiting')
+$role = [Console]::ReadLine()
+if ($role -eq 'control') {
+    [Console]::WriteLine('control')
+} else {
+    $result = & $env:TELEX_FIXTURE_CLI --json --address "lab:$role" attach --session $role
     if ($LASTEXITCODE -ne 0) { exit 1 }
+    $reply = $result | ConvertFrom-Json
+    if ($reply.session_id -ne $role -or $reply.address -ne "lab:$role") { exit 1 }
+    [Console]::WriteLine($reply.owner_instance_id)
 }
-[Console]::WriteLine('ready')
 Start-Sleep -Seconds 120
 '@
 $root = $null
 $createdRoot = $false
-$requester = $null
+$requesters = @()
 $job = [IntPtr]::Zero
 $registrationAttempted = $false
 $taskName = $null
@@ -188,8 +240,26 @@ try {
         if ($entry.id -notmatch '^[0-9a-f]{64}$') { throw 'Unexpected task identity' }
         $taskName = "Telex-$($entry.id)"
         Write-Host "Temporary task: $taskName"
+        $scheduler = New-Object -ComObject Schedule.Service
+        $scheduler.Connect()
+        $folder = $scheduler.GetFolder('\')
         $initial = Invoke-Cli @('service','status')
         if ($initial.task -ne 'Disabled' -or $initial.authenticated) { throw 'Expected disabled enrollment' }
+        $null = Invoke-Cli @('service','enable')
+        $first = Get-ReadyOwner
+        Stop-FixtureProcess $first.owner
+        Wait-TaskExit
+        $generation = Assert-DemandDue $first $true
+        $null = Invoke-Cli @('service','start','--expect-generation',"$generation")
+        $adopted = Get-ReadyOwner
+        if ($first.child.HasExited -or $adopted.instance -ne $first.instance -or
+            $adopted.child.Id -ne $first.child.Id -or $adopted.generation -ne $generation) {
+            throw 'Guarded recovery failed to adopt the original child'
+        }
+        Stop-FixtureProcess $adopted.owner
+        Wait-TaskExit
+        Stop-FixtureProcess $adopted.child
+        $null = Assert-DemandDue $adopted $false
     }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = (Get-Process -Id $PID).Path
@@ -198,51 +268,70 @@ try {
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.CreateNoWindow = $true
-    $requester = [Diagnostics.Process]::Start($info)
-    $job = [RequestJob]::Create($requester.Handle)
-    if (![RequestJob]::Contains($job,$requester.Handle)) { throw 'Requester escaped the fixture job' }
-    $requester.StandardInput.WriteLine($(if ($Native) {'enable'} else {'control'}))
-    $line = $requester.StandardOutput.ReadLineAsync()
-    if (!$line.Wait(30000) -or $line.Result -ne 'ready' -or $requester.HasExited) { throw 'Requester failed' }
+    foreach ($index in 1,2) {
+        $requester = [Diagnostics.Process]::Start($info)
+        $requesters += $requester
+        if ($index -eq 1) { $job = [RequestJob]::Create($requester.Handle) }
+        else { [RequestJob]::Add($job,$requester.Handle) }
+        if (![RequestJob]::Contains($job,$requester.Handle)) { throw 'Requester escaped the fixture job' }
+        $line = $requester.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(10000) -or $line.Result -ne 'waiting') { throw 'Requester failed to reach gate' }
+    }
+    for ($index=0; $index -lt $requesters.Count; $index++) {
+        $requesters[$index].StandardInput.WriteLine($(if ($Native) {"request$index"} else {'control'}))
+    }
+    $instances = foreach ($requester in $requesters) {
+        $line = $requester.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(30000) -or !$line.Result -or $requester.HasExited) { throw 'Requester failed' }
+        $line.Result
+    }
     if ($Native) {
         $before = Get-ReadyOwner
-        if ([RequestJob]::Contains($job,$before.owner.Handle) -or [RequestJob]::Contains($job,$before.child.Handle)) {
-            throw 'Service still belongs to the requester job'
+        if ($before.instance -eq $adopted.instance -or $before.generation -ne $generation -or
+            $instances[0] -ne $before.instance -or $instances[1] -ne $before.instance -or
+            $folder.GetTask($taskName).GetInstances(0).Count -ne 1 -or
+            [RequestJob]::Contains($job,$before.owner.Handle) -or [RequestJob]::Contains($job,$before.child.Handle)) {
+            throw 'Concurrent attaches did not share an independent supervised instance'
         }
     }
     [RequestJob]::Close($job)
     $job = [IntPtr]::Zero
-    if (!$requester.WaitForExit(5000)) { throw 'Requester survived job close' }
-    if (!$Native) { 'Requester job control passed. No Telex execution or task registration.'; return }
+    foreach ($requester in $requesters) {
+        if (!$requester.WaitForExit(5000)) { throw 'Requester survived job close' }
+    }
+    if (!$Native) { 'Both requester job controls passed. No Telex execution or task registration.'; return }
     Start-Sleep -Seconds 2
     if ($before.owner.HasExited -or $before.child.HasExited -or (Get-ReadyOwner).instance -ne $before.instance) {
         throw 'Instance did not survive requester job closure'
     }
     Test-Delivery
+    $after = Get-ReadyOwner
+    if ($before.owner.HasExited -or $before.child.HasExited -or $after.instance -ne $before.instance -or
+        $after.owner.Id -ne $before.owner.Id -or $after.child.Id -ne $before.child.Id) {
+        throw 'Independent delivery did not use the same owner and child'
+    }
     if ((Read-Host 'Did a new persistent Telex console appear? Type no only if you observed none') -cne 'no') {
         throw 'Visible console or inconclusive visual check'
     }
     $null = Invoke-Cli @('service','stop')
     $refused = Invoke-Cli @('--address','lab:receiver','attach','--session','receiver') 1
     if ($refused.reason -ne 'desired_stopped') { throw 'Demand overrode stop' }
+    $stale = Invoke-Cli @('service','start','--expect-generation',"$generation") 1
+    if ($stale.reason -ne 'desired_stopped') { throw 'Stale agent overrode stop' }
+    # Only this explicit final operator control reverses fixture withdrawal.
     $null = Invoke-Cli @('service','start')
     if ((Get-ReadyOwner).instance -eq $before.instance) { throw 'Expected a new instance after restart' }
     Test-Delivery
 } finally {
     if ($job -ne [IntPtr]::Zero) { [RequestJob]::Close($job) }
-    if ($requester -and !$requester.WaitForExit(5000)) { $requester.Kill(); $requester.WaitForExit() }
+    foreach ($requester in $requesters) {
+        if (!$requester.WaitForExit(5000)) { $requester.Kill(); $requester.WaitForExit() }
+    }
     if ($registrationAttempted) {
         # Failure leaves the isolated root for verified operator cleanup.
         $null = Invoke-Cli @('service','disable')
         if (!$taskName) { throw "Unconfirmed task identity; inspect $root" }
-        $scheduler = New-Object -ComObject Schedule.Service
-        $scheduler.Connect()
-        $folder = $scheduler.GetFolder('\')
-        $deadline = [Diagnostics.Stopwatch]::StartNew()
-        while ($folder.GetTask($taskName).GetInstances(0).Count -ne 0) {
-            if ($deadline.Elapsed.TotalSeconds -gt 20) { throw "Owner exit unconfirmed; inspect $root" }
-            Start-Sleep -Milliseconds 200
-        }
+        Wait-TaskExit
         $null = Invoke-Cli @('service','remove','--restore-portable')
         if ($folder.GetTasks(1) | Where-Object Name -eq $taskName) {
             throw 'Task removal not confirmed'
