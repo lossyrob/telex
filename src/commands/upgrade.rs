@@ -715,6 +715,23 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .ok_or_else(|| anyhow!("no previous installed version recorded; pass --version"))?,
     };
     #[cfg(windows)]
+    if let Some(expected) = args.offline_from {
+        Switch::check_pending(&layout, None)?;
+        let switched = crate::daemon::managed::service::select_offline(
+            &layout,
+            &selector_admission,
+            &expected,
+            &target,
+        )?;
+        emit(ctx.fmt, &json!({"offline":true,"switch":switched}), || {
+            println!(
+                "Selected {} offline; launcher and service unchanged",
+                switched.switched_to
+            )
+        });
+        return Ok(0);
+    }
+    #[cfg(windows)]
     if crate::daemon::managed::service::managed_root(&layout.root)? {
         anyhow::ensure!(!args.skip_drain, "cannot bypass a managed handoff");
         return managed_switch(

@@ -25,8 +25,8 @@ index or damaged record returns nonzero with `mode: unknown`. A known scope
 with different caller settings returns an informational diagnostic (exit 0),
 not an authenticated peer. Always inspect `reason` and `authenticated` before
 assuming readiness. An older CLI with no `mode` field does not establish
-portable ownership or authorize a drain. The managed preview is gated to
-validation builds. A managed scope rejects `daemon stop --drain` even when
+portable ownership or authorize a drain. Only the [opt-in Windows x64 RC trial](#windows-x64-rc-trial)
+opens daemon enrollment outside validation builds. A managed scope rejects `daemon stop --drain` even when
 offline. Do not escalate a refusal into a service stop. A service operator
 can explicitly use `telex service stop` to withdraw restart permission for
 **all sessions and stores in the scope** until `service start`. This guards
@@ -50,6 +50,540 @@ for shell-only credentials. A scheduler or RPC outage can produce
 inspection failed, not that the enrollment record is corrupt. `task_disabled`
 can mean the task was disabled outside Telex. Leave it disabled and ask
 the operator to reconcile it. None authorizes a private launch.
+
+### Windows x64 RC trial
+
+`v0.4.0-rc.1` targets **Windows x64 only**. This guide can go live before
+the public prerelease. Wait for the published ZIP and checksum. RC1 does not
+change GitHub Latest. Windows ARM64, macOS and Linux have no RC1 bundle;
+keep their existing stable installations. The optional Windows service
+is a **daemon-only, on-demand** trial. It does not enroll on
+upgrade, start at login, maintain an unloaded bridge, or supervise a Watcher.
+Numeric `rc.N` builds on Windows x64 require explicit consent. The version
+gate is not proof of origin. Stable releases remain portable by default.
+
+Use a non-elevated PowerShell outside an agent. After publication, download
+`telex-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip` and its `.sha256` sidecar
+from the [RC1 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.1).
+Do **not** run `install.ps1` or `telex upgrade --version v0.4.0-rc.1`
+before this procedure. An ordinary portable upgrade may replace the
+launcher, drain a live daemon and select the candidate immediately.
+First verify the Windows x64 ZIP and sidecar against the approved
+source revision and the [signing procedure](https://github.com/lossyrob/telex/blob/main/docs/developing/release-signing.md).
+Check both executables' signatures, timestamp and expected publisher profile
+before running them. For a published tag also check the release attestation.
+Use the matching x64 Visual C++ v14 runtime. Extract to a private directory
+and set `$bundle` to that directory. The CLI's local installer does **not**
+authenticate your source for you.
+
+#### Existing Desktop conversations
+
+Use this only for an approved maintenance window covering **all** stations
+in the ordinary user scope. No new conversations are necessary. Keep the
+original sessions, backend profiles, addresses, options and station intents.
+Do **not** detach, stop stations, reassign addresses or reset intent files.
+This is a change of daemon owner, not a live takeover of the old process.
+An eligible signed `v0.3.1` installation can stage this RC directly; no
+`v0.3.2` intermediate is required. Verify the actual installed version.
+Do not assume an older bridge has a later startup hook.
+If an earlier portable upgrade already selected the RC, stop here and
+follow [portable RC recovery](#already-selected-a-portable-rc).
+
+1. **Inventory before touching the installation.** Before the maintenance
+   window, inspect the selected predecessor's raw `versions\<tag>\manifest.json`.
+   Require exactly one top-level `application_bootstrap_admission_version`
+   with the JSON integer `1`. Check the staged target too if present.
+   Do not infer this from the executable's version output. A missing key
+   can support a verified **portable** client but not strict offline
+   selection, enrollment or backout. Explicit zero, duplicated or invalid
+   values are not probe-eligible. In either case stop **before draining**;
+   see [legacy installation recovery](../getting-started/install.md#upgrade-from-v021).
+   Never add or change the key yourself.
+
+   Check `Get-Command telex -All`
+   and the versioned root's `current` selector in the operator shell and
+   the original hosts. Require the standard user paths below,
+   no custom home/config/run/install overrides, the same portable selection,
+   and no prior service index, registration, orphan or handoff. Record the
+   current tag, build, original launcher hash and signature. Preserve a
+   different local launcher as inert evidence, not the default backout
+   executable. Verify the selected predecessor's publisher, timestamp,
+   executable digest and source independently. Stop if the older launcher
+   has a local-only behavior that the signed predecessor lacks. Retain both
+   version directories. Do not run GC or run unknown bytes. Set `$old`
+   to the verified selected executable as in step 4. Use `& $old --json
+   version` and `& $old --json daemon status` to confirm the original state.
+   A launcher can dispatch to a signed selection without itself being signed.
+   Keep a private list of each original session, backend, address, intent
+   generation, options and lease; exclude quarantined, revoked, detached
+   or transferred intents and confirm these remain unchanged throughout.
+2. **Verify clients and credentials.** Hooks must resolve the expected
+   launcher first. A fixed path to an older CLI, an old background waiter
+   or a stale launcher can still start a portable owner outside the new
+   contract. Plan the [maintenance barrier](#desktop-maintenance-barrier)
+   below. Do not kill processes to release a lock.
+   A matching 0.3.1 plugin already speaks bridge protocol 2; keep a working
+   loaded bridge. Its module lacks the 0.3.2 Windows startup notification.
+   An on-disk hash or a CLI upgrade is **not** proof of loaded code.
+   Check every profile for `password_env` (unsupported even if unused).
+   For Entra CLI, verify the same user's noninteractive sign-in, applicable
+   access and `az` resolution outside the shell. Verify actual backend
+   access again under the scheduled owner. In the same non-elevated
+   user's clean shell verify `Get-Command az` and the intended identity.
+   For **each** existing PostgreSQL profile and address, invoke the verified
+   old versioned CLI directly (not an unverified launcher):
+
+   ```powershell
+   & $old --backend $profileName --address $stationAddress --json status
+   ```
+
+   Require the intended backend, live lease and original member. For a push
+   station require `station_health: "attended_push"` and
+   `push_registered: true`; record pull coverage separately.
+   This v0.3.1 status command queries the store and an existing daemon.
+   `copilot push-status` is not a v0.3.1 command and requires the recipient
+   session on the RC. Do not print tokens. Neither the shell check nor a
+   successful enable proves scheduled access; require delivery through the
+   actual scheduled owner. Never copy shell credentials into a task.
+3. **Resolve Watcher first.** Check all explicit records as well as the
+   default. This path requires no remaining default record, pending handoff
+   or legacy client sharing the scope. See [parking a retired external
+   Watcher](#parking-a-retired-external-watcher). Do not just move a live record.
+4. **Stage without selecting.** Run each command separately. Inspect the
+   result and stop on any error, unexpected warning or change of ownership.
+   Use the recorded tag, not the mutable `previous` pointer. Set `$prior`
+   from the verified inventory, for example `v0.3.1`. Invoke the selected
+   executable directly so this call does not hold the launcher open. Set
+   `$oldHash` and `$rcHash` from the **independently approved executable**
+   SHA-256 values, not the ZIP hashes. Before staging, record `$beforeHash`
+   from the original launcher. Keep `$prior`, `$bundle`, `$oldHash`,
+   `$rcHash`, `$beforeHash` and the private inventory outside Desktop.
+   Establish the maintenance barrier and keep it through enable or backout.
+
+   **Re-enter from a fresh independent terminal:** as the same user,
+   restore those five values from the saved inventory (never recalculate
+   `$beforeHash` after staging). Verify no `TELEX_*` overrides or inherited
+   agent identity, then run just this path and hash block. Inspect the
+   selector, registration and task before choosing the recovery step.
+
+   ```powershell
+   $root = Join-Path $env:LOCALAPPDATA 'telex'
+   $tag = 'v0.4.0-rc.1'
+   $old = Join-Path $root "versions\$prior\telex.exe"
+   $entry = Join-Path $root "versions\$tag\telex.exe"
+   $launcher = Join-Path $root 'bin\telex.exe'
+   if ((Get-FileHash -LiteralPath $old).Hash -ne $oldHash) { throw 'Unexpected predecessor' }
+   if ((Get-FileHash -LiteralPath (Join-Path $bundle 'telex.exe')).Hash -ne $rcHash) { throw 'Unexpected candidate' }
+   ```
+
+   **First staging only**, with the predecessor selected and RC tag absent.
+   If the verified RC is already staged after portable recovery, skip this
+   block and use the launcher refresh below. Never overwrite an installed tag.
+
+   ```powershell
+   if ((Get-FileHash -LiteralPath $launcher).Hash -ne $beforeHash) { throw 'Launcher changed' }
+   & $old --json upgrade --from $bundle --version $tag --no-switch
+   ```
+
+   **`--no-switch` can replace the launcher.** Recheck `current`, the
+   complete installed bundle, and both `$entry` and `$launcher` against
+   the signed candidate hash. Verify `& $entry --json version` reports
+   the expected build. If staging fails or the launcher is stale, **do
+   not drain**. A mapped launcher can leave an immutable staged version
+   with exit 0 and a warning. Do not repeat staging, use `--force` or
+   overwrite the tag. For a fully verified staged RC, if only the launcher
+   needs refreshing and the blocker is gone, run:
+
+   ```powershell
+   & $entry --json service refresh-launcher --version $tag --expect-current $prior `
+     --expect-sha256 $beforeHash --source-sha256 $rcHash
+   if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $launcher).Hash -ne $rcHash) { throw 'Launcher not ready' }
+   ```
+
+   This does not switch versions. Check the launcher signature and verify
+   `& $launcher --json version` still dispatches to `$old`. Never change a
+   hash argument to accommodate unexpected bytes. On any unresolved
+   failure use the backout and restore original attendance, **even before
+   drain**. Keep the verified standalone RC available outside the install.
+5. **Switch once, offline.** Before any drain, recheck **both** raw
+   manifests (`$old` and `$entry` directories) for explicit admission `1`
+   as in step 1. Stop if either fails or has changed. Recheck quiescence,
+   then run the following
+   individually. Require authenticated drain and exit, a matching selector
+   and a successful existing-user preview before explicit enrollment.
+
+   ```powershell
+   & $old --json daemon stop --drain
+   & $entry --json rollback --offline-from $prior --version $tag
+   & $entry --json service preview --existing-user
+   & $entry --json service install --experimental-windows --existing-user
+   & $entry --json service status
+   ```
+
+   `--offline-from` checks the original selection and reserves the endpoint
+   during publication. It **never** drains, starts or reconciles a late
+   owner. Do not substitute ordinary rollback (which may do all three)
+   or `--skip-drain`. Enrollment competes for the endpoint again. If an
+   older hook wins either gap, leave the peer alone, inspect the actual
+   selection and index, and return to the operator for another coordinated
+   drain or backout. Do not loop. An unconfirmed registration requires
+   inspection and cleanup with the pinned CLI before any switch.
+6. **Activate and verify.** Only after status shows the expected disabled
+   registration, run `& $entry service enable`. Require an enabled verified
+   task, authenticated daemon and live supervisor. Only now release the
+   barrier, reopen the same sessions if closed and
+   [restore attendance](#restore-desktop-attendance).
+   Check each originally attended station with `telex --backend <profile>
+   --address <address> --json status`. Require its original session, a live
+   lease on this daemon, `attended_push` and `push_registered`. A new owner
+   may legitimately have a new epoch. Send a separate nonce to **each**
+   station from another attended sender and verify a pushed turn and its
+   matching ACK after idle as below. Do not reattach healthy members.
+   Even healthy members need their host watches verified. For an absent
+   binding, verify ownership and intent before [resuming and, if necessary,
+   reloading the same session](copilot-push.md#refresh-an-existing-session-bridge).
+   Recheck every binding sharing a refreshed module. Do not claim recovery
+   for a dormant or quarantined session. Test a full Desktop exit only
+   under the [separate field protocol](#full-desktop-exit-field-test).
+
+**Backout and later RCs.** Before interrupting either owner for a switch,
+recheck the source and destination raw manifests as in step 1. If either
+fails, stop the switch and seek operator recovery. This does not prevent
+emergency withdrawal. Re-establish the maintenance barrier. If registered, use
+the intact pinned `$entry` for `service disable`, verify exit and a disabled
+task, then `service remove --restore-portable` and verify removal. A partial
+registration or unknown owner is not permission to force removal. If
+`current` is the RC, run `& $entry --json rollback --offline-from $tag
+--version $prior` only after confirming the endpoint is free. If it still
+names `$prior`, skip selection. Stop on any other tag. Restore the signed
+predecessor as both launcher and selector, **not** an unsigned local backup.
+Use the verified standalone RC for recovery even if staging was incomplete.
+
+```powershell
+$repair = Join-Path $bundle 'telex.exe'
+if ((Get-FileHash -LiteralPath $repair).Hash -ne $rcHash) { throw 'Unexpected recovery binary' }
+$observed = (Get-FileHash -LiteralPath $launcher).Hash
+if ($observed -notin @($beforeHash, $rcHash, $oldHash)) { throw 'Unknown launcher' }
+& $repair --json service refresh-launcher --version $prior --expect-current $prior `
+  --expect-sha256 $observed --source-sha256 $oldHash
+if ($LASTEXITCODE) { throw 'Launcher restore not confirmed' }
+if ((Get-Command telex).Source -ne $launcher -or
+    (Get-FileHash -LiteralPath $launcher).Hash -ne $oldHash -or
+    (Get-AuthenticodeSignature -LiteralPath $launcher).Status -ne 'Valid') { throw 'Check PATH and signature' }
+& $launcher --json version
+```
+
+Confirm the predecessor publisher, selected tag, `current_exe` and build ID.
+If locked, missing or unverifiable, stop for manual repair. Restore any parked
+pair as described below. If the original portable peer was drained and it is
+safe to resume, run `& $old --json daemon reconcile` in the original context.
+Do not start a duplicate peer or reverse deliberate withdrawal. Release
+the barrier only once the original verified setup is ready. Complete
+[attendance recovery](#restore-desktop-attendance) on **every** exit path.
+Never roll back a database to undo a CLI switch. To try another RC, remove
+the current service first, then repeat the signed portable cutover. The
+trial does not qualify managed upgrade or rollback between releases.
+
+#### Already selected a portable RC
+
+An ordinary portable upgrade does **not** enroll the service. To remain
+on the portable RC, no cutover is required. An unversioned `telex upgrade`
+requests stable Latest, even when it is older. For an ordinary portable
+return to a verified compatible installed tag, coordinate the drain and
+use `telex rollback --version <prior>`; it does not restore launcher bytes.
+For the service trial, do not enroll over a live daemon or treat RC1 as
+its own predecessor.
+
+1. From an independent terminal, reconstruct the private inventory and
+   step 4 variables **without staging**. Use the independently verified
+   pre-upgrade tag for `$prior`, not a guess from `previous`. Confirm
+   the RC is selected. Use the verified `$entry` (not `$old`) for the
+   status checks in steps 1-2. Require explicit admission `1` in both
+   raw manifests **before any drain**, no registration or interrupted
+   handoff, and no remaining Watcher conflict. A key-absent portable RC
+   cannot use this procedure. Require the expected peer and live leases
+   if online. If confirmed offline, use the saved station inventory and
+   verify no ownership transfer or deliberate withdrawal; do not claim
+   live attendance until it is restored. Without the original launcher
+   hash, accept only a verified `$rcHash` or `$oldHash` match and use
+   `$beforeHash = $oldHash` for the recovery allow-list. Do not trust an
+   unknown hash by recording it as the original. Stop on any ambiguity.
+2. With downtime approved, establish the [maintenance barrier](#desktop-maintenance-barrier).
+   Drain only the identified portable RC peer with `& $entry --json daemon
+   stop --drain` and verify exit. If already offline, verify absence instead.
+   Use `& $entry --json rollback --offline-from $tag --version $prior`.
+   A late owner is a refusal, not permission for a second drain.
+3. Follow the **Backout and later RCs** launcher restoration and attendance
+   checks above. Verify the signed predecessor, original stations and fresh
+   delivery before a new attempt. Begin again at step 1 with a new inventory
+   and the restored signed predecessor's hash (`$beforeHash = $oldHash`).
+   The RC remains staged: verify the full bundle and refresh only its
+   launcher in step 4, without repeating `upgrade`.
+
+#### Desktop maintenance barrier
+
+Run the cutover from an independent non-elevated terminal with the approved
+signed binaries and a private copy of this runbook. It must not depend on an
+agent conversation staying alive. Before any change, record each binding's
+authorized watch or wait, original shell ID, PID/start time, image, parent
+launcher, backend and remaining timeout. Check every original session's own
+task list, not just `daemon status`: bridge watches are not pull waiters.
+
+Arrange a quiet period across **every affected Desktop session**. Pause
+automations, scheduled prompts, new turns and hook-producing activity with
+the owners' approval. Let current turns and their turn-stop hooks finish.
+Do not open retired sessions, reload extensions or trigger session-start
+hooks while the barrier is held. A turn-stop or session-start hook can
+launch a late portable daemon. A quiet task list is not a lock. If any
+activity resumes, recheck ownership before continuing.
+
+Only the **owning session**, with explicit maintenance approval, may stop its
+identified `copilot watch-bridge` or wait using its own task handle. Let
+in-flight deliveries finish. Preserve receipts and note any unacknowledged
+message. Do not use `station stop`, `copilot detach`, PID guessing or a
+process-name kill. A completion may wake a hook: wait for it to finish and
+recheck the inventory, including any launcher parent. Abort if a task cannot
+be identified, a client re-arms, or another writer is active.
+
+If individual quiescence cannot be guaranteed, a **separately approved**
+orderly Desktop exit can close the hosts together. First save work and
+handoff to the independent operator. Check shutdown and hook effects,
+including any withdrawal, and recheck remaining jobs; a Desktop exit does not
+prove all tasks stopped. Never close Desktop automatically or assume its
+session-end behavior preserved every binding. Defer if the operator cannot
+verify these conditions.
+
+**SessionEnd exception:** v0.3.1 may record `SessionEnd` during a full
+exit. Only if the binding was live in the pre-exit inventory, the withdrawal
+is attributable solely to that approved maintenance exit, and the same
+session still owns and explicitly wants it, authorize that original session
+to run `telex --backend <profile> --address <address> copilot resume` with
+all original options after the barrier is released. Verify the bridge,
+lease and replacement watch. Never undo an explicit detach, deliberate
+stop, handoff or ambiguous withdrawal. Do not recreate a conversation.
+
+#### Restore Desktop attendance
+
+On success, backout **and pre-drain failure**, return to the original
+sessions on the verified selection. No new conversations. Recheck saved
+authority and intent before any action. Do not resurrect an intentionally
+stopped, detached, revoked, quarantined or transferred station. If the
+original watch is still healthy on the unchanged peer, retain it. After a
+drain, confirm the old watch ended; `attended_push` alone is insufficient.
+
+For each authorized push binding whose watch ended, have the **recipient
+session** start exactly one replacement
+[unlimited bridge watch](copilot-push.md#keeping-a-windows-desktop-push-station-attended)
+with its own approved detached PowerShell task. In the original host use
+`$selectedExe = $entry` after successful RC activation, or
+`$selectedExe = $old` after verified backout (including pre-drain recovery).
+Resolve those paths from the inventory, not a stale host variable. Verify
+`telex --json version` reports that exact selected executable and build.
+The launcher remains first on PATH for hooks and normal commands. For the
+long-running watch only, invoke the identical selected version directly
+so a waiting launcher parent does not keep `bin\telex.exe` mapped:
+
+```powershell
+& $selectedExe --backend <profile> --address <address> copilot watch-bridge
+```
+
+Use the original scope; omit `--backend` for implicit SQLite. Require a new
+PID, `Watching authenticated push bridge PID ...`, a retained shell handle,
+and one live watch. A timed watch or a station not previously authorized
+for unattended monitoring needs explicit consent; never extend it silently.
+An external terminal cannot supply the host's session-retention guarantee.
+For pull, check the original inbox, ACK and deduplicate any completed
+delivery, then restore only the original authorized wait or prepare a
+new [single-shot fallback](copilot-push.md#fallback) in the same session.
+Never run a pull waiter alongside push.
+
+Let each receiver go idle beyond the observed host retirement interval,
+then send a new nonce from a peer. Require a distinct pushed turn and
+explicit matching ACK per recipient, unchanged daemon and supervisor
+where managed, and the expected session and lease. Repeat after backout.
+If idle duration or a delivery is unobserved, mark coverage unconfirmed.
+If recovery is incomplete, report the exact outstanding binding privately.
+Resume authorized automations only after checking coverage. Signing and
+packaging establish artifact identity, not these field results. Record the
+two original stations' idle push and ACK outcomes separately for forward
+and backout trials. A successful archive or offline rehearsal proves neither.
+
+#### Full Desktop exit field test
+
+This is a separately approved test **after enable and initial recovery**,
+not part of signing or permission to close anyone's Desktop. Use an
+independent terminal and another authorized PostgreSQL sender that will
+remain available. Record each recipient's original binding and watch.
+
+1. Record `instance_id` from `& $entry --json daemon status` and
+   `managed.supervisor_pid` and `authenticated` from `& $entry --json
+   service status`. Verify the supervisor's image, PID and creation time
+   and the unique child running the selected daemon image. Record the
+   child's PID and creation time separately; the supervisor PID is **not**
+   the daemon PID. If identity is uncertain, the test is inconclusive.
+2. With approval, exit Desktop fully. Do not stop the service or sign out.
+   Confirm the host exited. From the independent terminal repeat the
+   identity checks and direct PostgreSQL status queries. Require the same
+   instance, supervisor and daemon processes. From the independent sender,
+   send a distinct nonce to **each** original address while Desktop is
+   closed. Save the message IDs. A durable send is not a pushed turn.
+3. Reopen Desktop and the original sessions. Recheck those same identities.
+   Observe whether each closed-interval message produces a turn before
+   any prompt or repair. Record prompt, reload and explicit resume separately;
+   apply the `SessionEnd` rule above. Require receipt and a matching ACK
+   per message, restore authorized watches and repeat the idle nonce test.
+   Queued delivery after reopen is not wake while closed. A changed daemon
+   is recovery, not survival. Repeat the actual two-station delivery and ACK
+   checks on portable backout without expecting the managed owner to remain.
+
+#### Parking a retired external Watcher
+
+Only a verified external schema-1 **installation record** with no remaining
+work is eligible. It may point at a newer registry schema. Freeze registration
+and all independent launchers. Inventory additional explicit or archived
+records by registry identity. A differently named preserved record and tool
+are not proof of a second owner, nor proof there is no scheduled consumer.
+Leave confirmed archives alone. If a specific record may still launch an
+older client, identify it privately and stop the cutover until the owner
+confirms it is archival or independently isolates that consumer.
+Pin the original record, companion, Watcher,
+registry file identity, runtime ID and process creation time. Verify the
+tool and program hashes independently. Use the exact approved Watcher with
+`--registry <original-file> --json status` and `list --all`; do not invoke
+an unverified helper or rely on `list --active` alone. Preserve a verified
+backup and inventory of IDs, states, committed sequences, cursors and receipts.
+Stop on any nonterminal watch (including paused or blocked), active attempt,
+unresolved send, identity change, unsupported state or unaccounted consumer.
+
+With separate shutdown approval, recheck that inventory and use the same
+Watcher and registry with `shutdown`. Verify the exact process exited.
+Require exclusive access to the original registry file. Compare the stopped
+inventory with the snapshot before moving anything, including all receipts
+and outstanding operations. On any change or new work, abort. Preserve the
+original database and all sidecars **in place**. While holding exclusion,
+archive only `installation.json` then its verified `installation.ps1` in a
+new owner-private directory on the same volume, without overwriting files.
+Verify both hashes, confirm no replacement record or owner, and keep all
+legacy launchers stopped. Do not convert the registry or recreate watches.
+
+For backout, require unchanged, unowned registry evidence, intact archive
+hashes and empty destination paths. Restore the companion first, the record
+last. If interrupted, inspect each pin before completing either direction.
+Preserve any pre-existing selector drift: do not start a legacy owner unless
+the original pins and selected build match and the operator authorizes it.
+For active monitoring, use a separately qualified migration instead.
+
+#### Isolated test scope
+
+Use a clean account for the disposable comparison, **not** an existing
+Desktop process. Do not move other conversations into this test environment.
+
+```powershell
+# Fresh shell only. Use a new private local directory, never the normal root.
+$ErrorActionPreference = 'Stop'
+if (Get-ChildItem Env: | Where-Object Name -Match '^(TELEX_|COPILOT_)') { throw 'Use a clean non-agent shell' }
+$base = Join-Path $env:LOCALAPPDATA ('telex-rc-' + [guid]::NewGuid().ToString('N'))
+if (Test-Path -LiteralPath $base) { throw 'Trial directory already exists' }
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $null = [IO.Directory]::CreateDirectory($base, $acl)
+} else {
+    $null = [IO.FileSystemAclExtensions]::CreateDirectory($acl, $base)
+}
+# To re-enter in a clean shell, set $base to the retained absolute private
+# directory and repeat the following block through $entry. Never reinstall.
+$env:TELEX_INSTALL_ROOT = Join-Path $base 'install'
+$env:TELEX_HOME = Join-Path $base 'home'
+$env:TELEX_RUN_DIR = Join-Path $base 'run'
+$env:TELEX_CONFIG = Join-Path $base 'config.toml'
+$env:PATH = (Join-Path $env:TELEX_INSTALL_ROOT 'bin') + ';' + $env:PATH
+$entry = Join-Path $env:TELEX_INSTALL_ROOT 'versions\v0.4.0-rc.1\telex.exe'
+$base # Retain this path and these process-only settings for removal.
+& (Join-Path $bundle 'telex.exe') upgrade --from $bundle --version v0.4.0-rc.1 --root $env:TELEX_INSTALL_ROOT
+if ($LASTEXITCODE) { throw 'Trial installation failed' }
+& $entry --json version
+& $entry --json service preview
+```
+
+Confirm the build ID, selected path, `bin\telex.exe` hash and
+`Get-Command telex` resolution match the verified CLI. The preview must report the exact
+selected executable and `on_demand`. The parent directory must be owner-private;
+all four paths above must be siblings. Do not use a shared store or redirected
+paths. A profile with `password_env` anywhere in this config blocks enrollment.
+
+Before enrollment, for a PostgreSQL comparison use an authorized empty
+schema and `telex backend add trial --postgres <password-free-URL> --entra
+--schema <schema>`. Have the schema owner run `telex init --backend trial`
+before using the least-privileged runtime role. Never reuse production data.
+
+Run `& $entry service install --experimental-windows` only with operator
+approval. Check `& $entry --json service status` for a **disabled** task
+before running `& $entry service enable` separately. Stop on any failure.
+Verify `entry_verified`, `authenticated`, `task: Enabled`, desired `running`
+and a live supervisor. Preserve the original executable and its manifest.
+On a disposable desktop, run the [native job test](https://github.com/lossyrob/telex/blob/v0.4.0-rc.1/docs/design/daemon.md#25-native-owner-qualification-and-macos-handoff)
+**before** this trial, not alongside it.
+
+**Live PostgreSQL push is a separate test.** Use a new, authorized database
+or dedicated empty schema with a least-privileged test role. Configure a
+[named profile](postgres.md) in the trial config. Verify a noninteractive
+credential source from the scheduled user's context after restart, not just
+the launching shell. Use an approved absolute-path credential provider or
+an available Entra identity; do not embed passwords or rely on shell tokens.
+Do not change guest egress for this test.
+
+Use a clean test account with no other Telex plugin. Check out the reviewed
+source matching the binary's build ID separately; set `$plugin` to its
+absolute `copilot\plugin` directory. Verify `plugin.json` reports `0.4.0-rc.1`.
+`service enable` has **already started** the daemon. To prove on-demand
+startup, sign out and back in on the disposable desktop only. Re-enter the
+trial environment. Require `activation_due`, enabled/running intent, no
+supervisor and no authenticated peer before the first attach. In two
+fresh shells with the same trial settings, check `Get-Command telex -All`
+and `telex --json version`, then launch `copilot --plugin-dir $plugin` in each.
+This loads the plugin for the invocation; it does not replace an installed
+plugin. Enable `/experimental` extensions in Copilot CLI. If that option
+is unavailable or duplicate hooks are active, stop. Check `$env:TELEX_HOME`,
+`Get-Command telex` and `telex --json version` inside each host before attach.
+The bridge resolves `TELEX_INSTALL_ROOT\bin\telex.exe`; hooks use PATH.
+Existing Desktop sessions do not inherit these overrides. Do not replace
+their launcher, refresh their plugins or count them as RC participants.
+In A, then in B,
+use `telex --backend trial --address <unique-test-address> copilot attach --copilot-bridge`
+and [load and verify the bridge](copilot-push.md#bind-and-provision-the-bridge).
+Verify the supervisor starts after A's request and outside its job. If a
+hook already started it, the trigger is inconclusive. Confirm `attended_push`,
+`push_registered`, distinct session IDs, and the
+same authenticated daemon. Close only the first test requester. From an
+independent test sender on that profile, send a fresh nonce to the still-loaded
+second station. Require a new pushed turn with that nonce, then an explicit
+`ack` with the matching recipient, session, message ID and lease epoch.
+Confirm the original daemon and supervisor survived. A successful send,
+manual inbox read or pull delivery is not push evidence.
+
+For example, from an attended sender and then in the original receiving
+session, substituting its own profile and address:
+
+```powershell
+telex --backend trial --address <sender> send --session <sender-id> --to <receiver> --body <fresh-nonce>
+telex --backend trial --address <receiver> --json ack --session <receiver-id> --recipient <receiver> --id <message-id>
+```
+
+**Opt out:** detach only the test stations with `copilot detach` in the
+original profile and sessions. Close both test hosts before removing the
+task so hooks cannot reattach. From the same isolated shell run
+`& $entry service disable`, verify the disabled task and stopped children,
+then `& $entry service remove --restore-portable`. Confirm the exact task
+is gone. If removal fails, preserve the scope and original CLI for recovery.
+Close the test shells; do not change machine or user PATH. Retire only
+the approved disposable addresses, test directory and test schema/role
+after verifying no remaining consumers or evidence dependencies. No managed
+upgrade or rollback is available for this trial.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
@@ -114,6 +648,8 @@ and registration evidence is required; automatic orphan removal is not
 available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
+
+This section is for validation builds only, not the Windows x64 RC trial.
 
 Before replacing a validation build that registered automatic triggers
 or predates the `offline-rescue-v2` journal (even if it reports v2), use
@@ -194,11 +730,11 @@ daemon selection; inspect the top-level reason and journal first.
 
 The exit code and top-level `reason` still describe the daemon. Ordinary attach and guarded daemon
 startup remain available when otherwise eligible. Do not depend on
-monitoring or launch the unverified Watcher. A changed installation record
-or verification tool requires manual repair from a trusted matching backup;
-do not use executable rescue to bypass that evidence.
+monitoring or launch the unverified Watcher. A changed installation record,
+verification tool or registry requires manual repair from trusted matching
+evidence. Do not stop messaging for a rollback that cannot repair them.
 
-Without that backup, or if the selected Watcher executable is damaged,
+Without the exact **manifest** backup for a damaged selection, or if the selected Watcher executable is damaged,
 offline rollback requires stopping **messaging as well as monitoring**.
 Coordinate downtime across all stations first; stopping just the Watcher
 is not sufficient. A missing, damaged or replaced registry needs separate
@@ -307,7 +843,7 @@ default, or `--version <tag>`), selects this platform's asset, downloads the arc
 same versioned layout as the local path. It is **fail-closed**: a missing or mismatched
 checksum, a missing platform asset, an unsupported platform, an incompatible version, or a
 network/rate-limit error aborts without changing `current`. Set `GITHUB_TOKEN` to raise the API
-rate limit. Prebuilt binaries are published for Windows (x86_64, ARM64), Linux (x86_64), and
+rate limit. Stable binaries are published for Windows (x86_64, ARM64), Linux (x86_64), and
 macOS (Apple Silicon, Intel); on other platforms install from source with
 `cargo install --git https://github.com/lossyrob/telex --features entra`. If telex is already on
 the resolved release it reports "already current" and does nothing. `--force`

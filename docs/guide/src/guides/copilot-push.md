@@ -41,8 +41,11 @@ plain conversation clear is not an established first-time App loader.
 
 ## Install the plugin
 
+Pin the marketplace to your installed release (for example, stable
+v0.3.2). Without a pin, `main` may supply a prerelease plugin.
+
 ```sh
-copilot plugin marketplace add lossyrob/telex
+copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 ```
 
@@ -131,6 +134,11 @@ own PowerShell tool** (`mode: "async"`, `detach: true`, subject to host approval
 ```powershell
 telex --backend <profile> --address <station> copilot watch-bridge
 ```
+
+During an [approved Windows RC cutover](operating.md#restore-desktop-attendance),
+use the verified selected executable directly for this long-lived command
+instead of holding its launcher open. Recheck the selected version on
+every switch. Keep the ordinary launcher first on PATH for hooks.
 
 The installed Copilot skill makes this part of ordinary Windows Desktop push
 setup; users do not need to request it separately. Use the same binary and

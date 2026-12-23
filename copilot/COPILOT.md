@@ -284,6 +284,11 @@ recovery; reinstalling is not a drop-in replacement for reload.
    telex --backend <backend> --address <addr> copilot watch-bridge
    ```
 
+   When restoring an operator-approved Windows RC cutover or backout, use
+   the absolute selected executable verified for that outcome in place of
+   `telex` for this long-lived watch only. This keeps the launcher free
+   for maintenance. Never pin an old executable across a selector change.
+
    Check for `Watching authenticated push bridge PID ...` before claiming the
    watch is armed. Startup verifies the original push lease and finalizes the
    authenticated bridge's restart recovery record to `Live` if needed, without
@@ -326,6 +331,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `task_inspection_failed` or `task_disabled` to the operator. For
    `activation_unconfirmed`, inspect status again. Never loop on start
    or drop the guard if stopped or superseded.
+   The Windows x64 RC daemon trial has no managed upgrade, rollback,
+   settlement or Watcher enrollment. Only the operator can migrate an
+   existing scope. Leave healthy original bindings in place. The following
+   handoff guidance is for handoff-capable builds only.
    On `switch_pending` with no supervisor, use the same guarded start once
    for an interrupted handoff only if still enabled and desired running.
    Do not loop on attach or repeat the upgrade.
@@ -342,9 +351,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    maintainer may retry `rollback --version TAG` for the recorded
    `target` from the intact pinned entry while stopped. Record or verification
    tool damage requires manual repair. Never force a takeover.
-   Verify `authenticated: true` and `managed.supervisor_pid`, then run
-   `copilot resume` for the original backend and address and verify
-   `copilot push-status`. Do not undo stop, disable or Watcher withdrawal.
+   Verify `authenticated: true` and `managed.supervisor_pid`, then check
+   `copilot push-status` on each original binding. Resume only a missing,
+   still-owned binding with its original backend, address and options.
+   Do not undo stop, disable or Watcher withdrawal.
    For authorized managed upgrades use `telex upgrade`, inspect
    `managed_handoff`, then repeat the readiness and attendance checks. Never
    escalate a refused `daemon stop --drain` to `service stop` during session

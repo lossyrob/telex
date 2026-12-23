@@ -182,6 +182,7 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
     let state = read(paths)?;
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, &state)?;
+    verify_demand_scope(&entry, &state)?;
     entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered
@@ -197,7 +198,7 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
 }
 
 pub(crate) async fn activate(id: &str) -> Result<()> {
-    preview_only()?;
+    demand_build()?;
     ensure!(
         std::env::args_os().skip(1).eq(["daemon", "activate", id]),
         "activation requires the exact scheduled arguments"
@@ -368,9 +369,175 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
 fn preview_only() -> Result<()> {
     ensure!(
         cfg!(debug_assertions),
-        "managed activation is unavailable until Windows qualification is complete"
+        "managed handoff, repair and Watcher activation require a validation build"
     );
     Ok(())
+}
+
+fn demand_build() -> Result<()> {
+    ensure!(
+        cfg!(debug_assertions)
+            || (cfg!(all(
+                target_os = "windows",
+                target_arch = "x86_64",
+                feature = "sqlite"
+            )) && release_candidate(env!("CARGO_PKG_VERSION_PRE"))),
+        "experimental demand activation requires the Windows x64 release candidate"
+    );
+    Ok(())
+}
+
+fn release_candidate(prerelease: &str) -> bool {
+    prerelease
+        .strip_prefix("rc.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn isolated_scope(root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
+    let parent = root.parent().context("missing private trial directory")?;
+    ensure!(
+        root.is_absolute()
+            && bootstrap::same_path(root, &parent.join("install"))
+            && bootstrap::same_path(home, &parent.join("home"))
+            && bootstrap::same_path(run, &parent.join("run"))
+            && bootstrap::same_path(config, &parent.join("config.toml")),
+        "use isolated install, home, run and config.toml paths under one private trial directory"
+    );
+    let canonical = fs::open_owner_private_dir(parent)?;
+    ensure!(
+        bootstrap::same_path(parent, &canonical),
+        "redirected trial directory"
+    );
+    check_config_path(config)
+}
+
+fn check_config_path(config: &Path) -> Result<()> {
+    if !std::fs::symlink_metadata(config).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        ensure!(
+            bootstrap::same_path(config, &config.canonicalize()?),
+            "redirected trial configuration"
+        );
+    }
+    Ok(())
+}
+
+fn existing_scope(
+    root: &Path,
+    home: &Path,
+    run: &Path,
+    config: &Path,
+    profile: &Path,
+    local: &Path,
+) -> Result<()> {
+    // Use the OS account folders, not a caller-provided install or home override.
+    let expected = local.join("telex");
+    let expected_home = profile.join(".telex");
+    ensure!(
+        bootstrap::same_path(root, &expected)
+            && bootstrap::same_path(home, &expected_home)
+            && bootstrap::same_path(run, &expected.join("run"))
+            && bootstrap::same_path(config, &expected_home.join("config.toml")),
+        "existing-user enrollment requires the exact default install, home, run and config paths"
+    );
+    for dir in [root, home, run] {
+        ensure!(
+            bootstrap::same_path(dir, &bootstrap::validate_install_root_for_switch(dir)?),
+            "redirected existing-user directory"
+        );
+    }
+    check_config_path(config)
+}
+
+fn trial_scope(existing: bool, root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
+    if !existing {
+        return isolated_scope(root, home, run, config);
+    }
+    existing_scope(
+        root,
+        home,
+        run,
+        config,
+        &dirs::home_dir().context("unknown user profile")?,
+        &dirs::data_local_dir().context("unknown local application data directory")?,
+    )
+}
+
+fn verify_recorded_layout(root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
+    // The two layouts are disjoint. Infer the recorded choice on reactivation,
+    // never from a mutable flag or from the requesting shell's defaults.
+    trial_scope(
+        !root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new("install"))),
+        root,
+        home,
+        run,
+        config,
+    )
+}
+
+fn verify_trial_entry(entry: &Entry) -> Result<()> {
+    let pin = &entry.entry;
+    ensure!(
+        pin.package_version == env!("CARGO_PKG_VERSION")
+            && pin.tag == concat!("v", env!("CARGO_PKG_VERSION"))
+            && pin.build_id == crate::install::BUILD_ID,
+        "use the selected versioned RC executable and its matching launcher"
+    );
+    verify_recorded_layout(
+        &pin.trusted_root,
+        &entry.home,
+        &entry.run_dir,
+        &entry.config,
+    )
+}
+
+fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        demand_build()?;
+        verify_trial_entry(entry)?;
+        ensure!(
+            state.selection == entry.entry && state.watcher.is_none() && state.pending.is_none(),
+            "the Windows RC supports only its original daemon, without a Watcher or handoff"
+        );
+    }
+    Ok(())
+}
+
+/// The operator has already drained the portable owner. A late caller must
+/// lose this election or prevent selection, never trigger a second drain.
+pub(crate) fn select_offline(
+    layout: &crate::install::InstallLayout,
+    _selector: &SelectorAdmission,
+    expected: &str,
+    target: &str,
+) -> Result<crate::install::SwitchResult> {
+    demand_build()?;
+    reject_managed_switch(&layout.root)?;
+    let paths = DaemonPaths::current()?;
+    ensure!(!enrolled(&paths)?, "remove the disabled registration first");
+    ensure!(
+        !fs::path_present(&crate::watcher_installation::Installation::path(None)?)?,
+        "offline trial switch requires no default Watcher installation"
+    );
+    let from = bootstrap::resolve_installed_current(&layout.root)?;
+    ensure!(
+        from.tag == expected && expected != target,
+        "selection changed or already at target"
+    );
+    let to = bootstrap::managed_target(layout, target)?;
+    let caller = canonical_current_exe()?;
+    let entry = if caller == to.target_exe {
+        verify_consumers(&to, &to, None)?;
+        to
+    } else {
+        ensure!(caller == from.target_exe, "run the pinned trial entry");
+        from
+    };
+    verify_trial_entry(&new_entry(&paths, entry)?)?;
+    let _endpoint = platform::Listener::bind(&paths.endpoint)
+        .context("endpoint busy; selection unchanged, do not drain a late peer")?;
+    crate::install::switch_to(layout, target)
 }
 
 // Neither the bridge's fixed launcher nor a shell hook may fall through to
@@ -380,6 +547,19 @@ fn verify_launchers(
     bridge_root: &Path,
     search_path: &std::ffi::OsStr,
 ) -> Result<()> {
+    let launcher = verified_launcher_path(selection, bridge_root, search_path)?;
+    ensure!(
+        crate::bundle::file_sha256(&launcher)? == crate::bundle::file_sha256(&selection.target_exe)?,
+        "refresh the versioned launcher before enrollment; legacy launchers cannot honor withdrawal"
+    );
+    Ok(())
+}
+
+fn verified_launcher_path(
+    selection: &SelectionToken,
+    bridge_root: &Path,
+    search_path: &std::ffi::OsStr,
+) -> Result<PathBuf> {
     let layout = crate::install::layout_for_root(&selection.trusted_root);
     let launcher = layout.bin_dir.join(crate::install::exe_name());
     ensure!(
@@ -387,10 +567,6 @@ fn verify_launchers(
         "bridge launcher belongs to a different installation"
     );
     bootstrap::validate_exact_executable_authority(&launcher)?;
-    ensure!(
-        crate::bundle::file_sha256(&launcher)? == crate::bundle::file_sha256(&selection.target_exe)?,
-        "refresh the versioned launcher before enrollment; legacy launchers cannot honor withdrawal"
-    );
     for dir in std::env::split_paths(search_path) {
         ensure!(
             dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\"),
@@ -410,11 +586,78 @@ fn verify_launchers(
                     bootstrap::same_path(&candidate.canonicalize()?, &launcher),
                     "put this installation's bin directory ahead of other Telex commands on PATH"
                 );
-                return Ok(());
+                return Ok(launcher);
             }
         }
     }
     Err(anyhow::anyhow!("managed launcher missing from PATH"))
+}
+
+#[cfg(windows)]
+async fn refresh_launcher(
+    paths: &DaemonPaths,
+    root: &Path,
+    expected: &str,
+    version: &str,
+    old_hash: &str,
+    new_hash: &str,
+) -> Result<()> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
+    reject_managed_switch(root)?;
+    ensure!(!enrolled(paths)?, "remove the disabled registration first");
+    verify_recorded_layout(
+        root,
+        &paths.singleton.config_root,
+        &paths.run_dir,
+        &crate::profiles::config_path()?,
+    )?;
+    let current = bootstrap::resolve_installed_current(root)?;
+    ensure!(current.tag == expected, "current selection changed");
+    let source = bootstrap::managed_target(&crate::install::layout_for_root(root), version)?;
+    if source != current {
+        ensure!(
+            canonical_current_exe()? == source.target_exe,
+            "run the staged RC directly"
+        );
+        verify_trial_entry(&new_entry(paths, source.clone())?)?;
+    }
+    let launcher = verified_launcher_path(
+        &source,
+        &crate::install::default_install_root()?,
+        &std::env::var_os("PATH").context("missing PATH")?,
+    )?;
+    let bytes = std::fs::read(&source.target_exe)?;
+    ensure!(
+        fs::sha256_hex(&bytes).eq_ignore_ascii_case(new_hash),
+        "source hash mismatch"
+    );
+    // Require exclusive write access to detect a mapped image without truncating it.
+    // MoveFileEx needs the handle closed. Keep selector admission through readback.
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&launcher)
+        .context("launcher busy or not writable; leave the selection unchanged")?;
+    let mut original = Vec::new();
+    held.read_to_end(&mut original)?;
+    ensure!(
+        fs::sha256_hex(&original).eq_ignore_ascii_case(old_hash),
+        "launcher hash mismatch"
+    );
+    drop(held);
+    if original != bytes {
+        fs::replace_owner_only_file_atomic(&launcher, &bytes)?;
+    }
+    bootstrap::validate_exact_executable_authority(&launcher)?;
+    ensure!(
+        crate::bundle::file_sha256(&launcher)?.eq_ignore_ascii_case(new_hash),
+        "launcher replacement unconfirmed"
+    );
+    Ok(())
 }
 
 fn verify_consumers(
@@ -458,11 +701,19 @@ fn require_background_profiles(config: &crate::profiles::ConfigFile) -> Result<(
     Ok(())
 }
 
-async fn install(paths: &DaemonPaths, root: &Path, record: Option<PathBuf>) -> Result<()> {
+async fn install(
+    paths: &DaemonPaths,
+    root: &Path,
+    record: Option<PathBuf>,
+    trial: bool,
+) -> Result<()> {
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
+    if trial {
+        verify_trial_entry(&entry)?;
+    }
     verify_consumers(&entry.entry, &entry.entry, None)?;
     let watcher = match record {
         Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
@@ -607,6 +858,9 @@ pub(super) fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
 }
 
 fn require_activation_environment() -> Result<()> {
+    #[cfg(windows)]
+    demand_build()?;
+    #[cfg(not(windows))]
     preview_only()?;
     platform::require_interactive_user()
         .map_err(|e| super::refusal("activation_host_ineligible", e))?;
@@ -618,6 +872,18 @@ fn require_activation_environment() -> Result<()> {
 
 pub(super) fn run_task(task: &Task) -> Result<()> {
     require_activation_environment()?;
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) {
+        let entry = Entry::load(Path::new(&task.directory))?;
+        let paths = DaemonPaths::current()?;
+        let state = read(&paths)?;
+        entry.verify_scope(&paths, &state)?;
+        verify_demand_scope(&entry, &state)?;
+        ensure!(
+            entry.task()?.name == task.name,
+            "registration changed before demand"
+        );
+    }
     task.apply(Operation::Run)?;
     Ok(())
 }
@@ -1021,16 +1287,51 @@ fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u
 }
 
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
-    if matches!(
-        cmd,
-        ServiceCmd::Install { .. }
-            | ServiceCmd::Enable
-            | ServiceCmd::Start { .. }
-            | ServiceCmd::Settle
-            | ServiceCmd::RepairManifest { .. }
-            | ServiceCmd::WatcherStart
-    ) {
-        preview_only()?;
+    let scope_check = match &cmd {
+        #[cfg(windows)]
+        ServiceCmd::RefreshLauncher { .. } => {
+            demand_build()?;
+            None
+        }
+        ServiceCmd::Install {
+            experimental_windows,
+            existing_user,
+            watcher_record,
+        } => {
+            demand_build()?;
+            ensure!(
+                cfg!(debug_assertions) || *experimental_windows,
+                "experimental enrollment requires service install --experimental-windows"
+            );
+            if *experimental_windows {
+                ensure!(watcher_record.is_none(), "trial enrollment is daemon-only");
+            }
+            experimental_windows.then_some(*existing_user)
+        }
+        ServiceCmd::Preview {
+            existing_user: true,
+        } => {
+            demand_build()?;
+            Some(true)
+        }
+        ServiceCmd::Enable | ServiceCmd::Start { .. } => {
+            demand_build()?;
+            None
+        }
+        ServiceCmd::Settle | ServiceCmd::RepairManifest { .. } | ServiceCmd::WatcherStart => {
+            preview_only()?;
+            None
+        }
+        _ => None,
+    };
+    if let Some(existing) = scope_check {
+        trial_scope(
+            existing,
+            &crate::install::default_install_root()?,
+            &crate::config::telex_home()?,
+            &crate::daemon::resolved_runtime_dir()?,
+            &crate::profiles::config_path()?,
+        )?;
     }
     let paths = DaemonPaths::current()?;
     if matches!(cmd, ServiceCmd::Status) {
@@ -1085,7 +1386,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
     let layout = crate::install::current_layout()?;
     let root = bootstrap::validate_install_root_for_switch(&layout.root)?;
     // Release before waiting for readiness so service stop can supersede start.
-    let operator = if matches!(cmd, ServiceCmd::Preview | ServiceCmd::Status) {
+    let operator = if matches!(cmd, ServiceCmd::Preview { .. } | ServiceCmd::Status) {
         None
     } else {
         Some(fs::try_acquire_owner_private_advisory_lock(
@@ -1093,8 +1394,38 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         )?)
     };
     match cmd {
-        ServiceCmd::Preview => {
-            let task = proposed(&paths, &root)?.task()?;
+        #[cfg(windows)]
+        ServiceCmd::RefreshLauncher {
+            expect_current,
+            version,
+            expect_sha256,
+            source_sha256,
+        } => {
+            refresh_launcher(
+                &paths,
+                &root,
+                &expect_current,
+                &version,
+                &expect_sha256,
+                &source_sha256,
+            )
+            .await?;
+            emit(
+                ctx.fmt,
+                &json!({"launcher_verified":true,"current":expect_current,"launcher_version":version}),
+                || println!("Launcher verified against {version}; selection unchanged"),
+            );
+            return Ok(0);
+        }
+        ServiceCmd::Preview { existing_user } => {
+            let entry = proposed(&paths, &root)?;
+            if existing_user {
+                platform::require_interactive_user()?;
+                reject_managed_switch(&root)?;
+                verify_trial_entry(&entry)?;
+                verify_consumers(&entry.entry, &entry.entry, None)?;
+            }
+            let task = entry.task()?;
             emit(
                 ctx.fmt,
                 &json!({"executable":task.executable,"interactive":true,"activation":"on_demand"}),
@@ -1104,7 +1435,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             );
             return Ok(0);
         }
-        ServiceCmd::Install { watcher_record } => install(&paths, &root, watcher_record).await?,
+        ServiceCmd::Install {
+            watcher_record,
+            experimental_windows,
+            ..
+        } => install(&paths, &root, watcher_record, experimental_windows).await?,
         ServiceCmd::RepairManifest { from } => {
             super::handoff::repair_manifest(&paths, &root, &from).await?;
             emit(
@@ -1152,6 +1487,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             entry.verify_scope(&paths, &state)?;
             match cmd {
                 ServiceCmd::Enable | ServiceCmd::Start { .. } => {
+                    verify_demand_scope(&entry, &state)?;
                     if state.pending.is_some() {
                         super::handoff::recover(&paths).await?;
                         state = read(&paths)?;
@@ -1210,8 +1546,10 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     });
                     return Ok(exit);
                 }
+                #[cfg(windows)]
+                ServiceCmd::RefreshLauncher { .. } => unreachable!(),
                 ServiceCmd::Install { .. }
-                | ServiceCmd::Preview
+                | ServiceCmd::Preview { .. }
                 | ServiceCmd::Settle
                 | ServiceCmd::RepairManifest { .. }
                 | ServiceCmd::Remove { .. } => {
@@ -1230,6 +1568,56 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
 mod tests {
     use super::*;
     use anyhow::bail;
+
+    #[test]
+    fn release_consent_is_not_inherited_by_stable_or_nightly_builds() {
+        assert!(release_candidate("rc.2"));
+        for other in ["", "dev", "rc", "rc.", "rc.1.dev", "nightly.1"] {
+            assert!(!release_candidate(other));
+        }
+    }
+
+    #[test]
+    fn existing_user_admission_requires_one_complete_default_layout() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-existing")?);
+        let profile = fs::ensure_owner_private_dir(&temp)?;
+        let local = fs::ensure_owner_private_dir(&profile.join("local"))?;
+        let home = fs::ensure_owner_private_dir(&profile.join(".telex"))?;
+        let config = home.join("config.toml");
+        let root = fs::ensure_owner_private_dir(&local.join("telex"))?;
+        let run = fs::ensure_owner_private_dir(&root.join("run"))?;
+        let check =
+            |root, home, run, config| existing_scope(root, home, run, config, &profile, &local);
+        check(&root, &home, &run, &config)?;
+        assert!(isolated_scope(&root, &home, &run, &config).is_err());
+        assert!(check(&local, &home, &run, &config).is_err());
+        assert!(check(&root, &profile, &run, &config).is_err());
+        assert!(check(&root, &home, &local, &config).is_err());
+        assert!(check(&root, &home, &run, &profile.join("config.toml")).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn trial_scope_rejects_shared_paths_and_allows_an_isolated_profile() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-trial")?);
+        let base = fs::ensure_owner_private_dir(&temp)?;
+        let root = base.join("install");
+        let home = base.join("home");
+        let run = base.join("run");
+        let config = base.join("config.toml");
+        isolated_scope(&root, &home, &run, &config)?;
+        std::fs::write(&config, "[backends.trial]\nkind = 'postgres'\n")?;
+        isolated_scope(&root, &home, &run, &config)?;
+        let shared = base.join("telex");
+        assert!(isolated_scope(&shared, &home, &run, &config).is_err());
+        assert!(isolated_scope(&root, &shared, &run, &config).is_err());
+        assert!(isolated_scope(&root, &home, &shared, &config).is_err());
+        assert!(isolated_scope(&root, &home, &run, &shared.join("config.toml")).is_err());
+        std::fs::remove_file(config)?;
+        std::fs::remove_dir(base)?;
+        Ok(())
+    }
 
     #[test]
     fn service_refuses_password_environment_profiles_without_exposing_their_values() {
@@ -1396,6 +1784,14 @@ mod tests {
         assert!(super::super::require_portable(&paths, &preparing.entry.target_exe).is_err());
         super::super::require_portable(&other, &preparing.entry.target_exe)?;
         remove(&paths, load()?, |_| Ok(State::Missing))?;
+
+        let late_owner = platform::Listener::bind(&paths.endpoint)?;
+        assert!(register(&paths, proposal()?, None, |_| panic!(
+            "must not register over a late owner"
+        ))
+        .is_err());
+        assert!(!indexed(&root)? && !enrolled(&paths)?);
+        drop(late_owner);
 
         let error = register(&paths, proposal()?, None, |_| bail!("access denied")).unwrap_err();
         assert!(error.to_string().contains("unconfirmed"));

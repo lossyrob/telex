@@ -10,6 +10,8 @@ param(
     [Parameter(ParameterSetName='Native',Mandatory)][switch]$Native,
     [Parameter(ParameterSetName='Native',Mandatory)][string]$Computer,
     [Parameter(ParameterSetName='Native',Mandatory)][string]$UserSid,
+    [Parameter(ParameterSetName='Native')][string]$RuntimeDll,
+    [Parameter(ParameterSetName='Native')][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$RuntimeSha256,
     [Parameter(ParameterSetName='Native',Mandatory)][string]$Binary,
     [Parameter(ParameterSetName='Native',Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$Sha256
 )
@@ -43,6 +45,23 @@ if ($Native) {
     if ([IO.Path]::GetFileName($Binary) -ne 'telex.exe' -or
         (Get-FileHash -LiteralPath $Binary -Algorithm SHA256).Hash -ne $Sha256) {
         throw 'Provide the pinned standalone telex.exe.'
+    }
+    if ([bool]$RuntimeDll -ne [bool]$RuntimeSha256) { throw 'Supply both runtime path and approved digest.' }
+    if ($RuntimeDll) {
+        $RuntimeDll = (Resolve-Path -LiteralPath $RuntimeDll).ProviderPath
+        if ([IO.Path]::GetFileName($RuntimeDll) -ne 'vcruntime140.dll' -or
+            (Get-FileHash -LiteralPath $RuntimeDll -Algorithm SHA256).Hash -ne $RuntimeSha256) {
+            throw 'Expected the approved Microsoft x64 VCRUNTIME140.dll.'
+        }
+    }
+}
+
+function Copy-Runtime([string]$Directory) {
+    if (!$RuntimeDll) { return }
+    $target = Join-Path $Directory 'vcruntime140.dll'
+    [IO.File]::Copy($RuntimeDll,$target,$false)
+    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $RuntimeSha256) {
+        throw 'Runtime copy differs'
     }
 }
 
@@ -160,19 +179,86 @@ function Assert-DemandDue($Previous, [bool]$SurvivingChild) {
     $state.managed.generation
 }
 
-function Test-Delivery {
+function Start-Receiver {
+    $member = Invoke-Cli @('--address','lab:receiver','attach','--session','receiver')
+    $info = [Diagnostics.ProcessStartInfo]::new($exe,'--json --address lab:receiver wait --session receiver --timeout-ms 30000')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $script:receiver = [Diagnostics.Process]::Start($info)
+    $script:delivery = $receiver.StandardOutput.ReadToEndAsync()
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($receiver.HasExited -or $deadline.Elapsed.TotalSeconds -gt 10) { throw 'No live receiver' }
+        $status = Invoke-Cli @('--address','lab:receiver','status')
+        $live = @($status.live_waiters | Where-Object {
+            $_.session_id -eq 'receiver' -and $_.pid -eq $receiver.Id -and $_.alive
+        })
+        if ($live.Count -eq 1) { return $member }
+        Start-Sleep -Milliseconds 100
+    } while ($true)
+}
+
+function Test-Delivery($Member) {
+    if ($receiver.HasExited) { throw 'Receiver did not survive' }
     $body = [guid]::NewGuid().ToString('N')
-    foreach ($role in 'sender','receiver') {
-        $null = Invoke-Cli @('--address',"lab:$role",'attach','--session',$role)
-    }
+    $null = Invoke-Cli @('--address','lab:sender','attach','--session','sender')
     $message = Invoke-Cli @('--address','lab:sender','send','--session','sender','--from','lab:sender','--to','lab:receiver','--body',$body)
-    $received = Invoke-Cli @('--address','lab:receiver','wait','--session','receiver','--timeout-ms','5000')
-    if ($received.id -ne $message.id -or $received.body -cne $body -or $received.delivered_to -ne 'lab:receiver') {
+    if (!$receiver.WaitForExit(10000) -or $receiver.ExitCode -ne 0 -or !$delivery.Wait(5000)) { throw 'Live wait failed' }
+    $received = $delivery.Result | ConvertFrom-Json
+    if ($received.id -ne $message.id -or $received.body -cne $body -or $received.delivered_to -ne 'lab:receiver' -or
+        $received.lease_epoch -ne $Member.lease_epoch) {
         throw 'Fresh message did not reach the intended recipient'
     }
     $ack = Invoke-Cli @('--address','lab:receiver','ack','--session','receiver','--recipient','lab:receiver','--id',"$($message.id)")
     if ($ack.delivery_outcome -ne 'marked' -or $ack.message_id -ne $message.id -or
         $ack.lease_epoch -ne $received.lease_epoch) { throw 'No matching ACK' }
+}
+
+function Test-PortableControl($Info) {
+    $privateHome = $env:TELEX_HOME
+    $privateRun = $env:TELEX_RUN_DIR
+    $privateConfig = $env:TELEX_CONFIG
+    $env:TELEX_HOME = Join-Path $root 'control-home'
+    $env:TELEX_RUN_DIR = Join-Path $root 'control-run'
+    $env:TELEX_CONFIG = Join-Path $root 'control.toml'
+    $handle = [IntPtr]::Zero
+    $client = $null
+    try {
+        $client = [Diagnostics.Process]::Start($Info)
+        $handle = [RequestJob]::Create($client.Handle)
+        $line = $client.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(10000) -or $line.Result -ne 'waiting' -or ![RequestJob]::Contains($handle,$client.Handle)) {
+            throw 'Portable requester did not enter the job'
+        }
+        $client.StandardInput.WriteLine('portable')
+        $line = $client.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(30000) -or !$line.Result -or $client.HasExited) { throw 'Portable attach failed' }
+        $caps = @(Get-ChildItem -LiteralPath $env:TELEX_RUN_DIR -Filter 'daemon-*.cap' -File)
+        if ($caps.Count -ne 1) { throw 'Expected one portable capability publication' }
+        $cap = Get-Content -LiteralPath $caps[0].FullName -Raw | ConvertFrom-Json
+        $daemon = Get-Process -Id $cap.server_pid
+        $null = $daemon.Handle
+        if ($daemon.Path -ne $exe -or $daemon.SessionId -ne $session -or
+            $daemon.StartTime.ToFileTimeUtc() -ne $cap.server_start_time -or
+            $cap.instance_id -ne $line.Result -or ![RequestJob]::Contains($handle,$daemon.Handle)) {
+            throw 'Portable containment unproven; do not infer requester-loss behavior'
+        }
+        [RequestJob]::Close($handle)
+        $handle = [IntPtr]::Zero
+        if (!$client.WaitForExit(5000) -or !$daemon.WaitForExit(5000)) { throw 'Portable job closure not confirmed' }
+        Write-Host 'Portable control: verified requester and daemon were in the same job and both exited.'
+    } catch {
+        $script:createdRoot = $false
+        Write-Warning "Portable control inconclusive; retain $root for inspection."
+        throw
+    } finally {
+        if ($handle -ne [IntPtr]::Zero) { [RequestJob]::Close($handle) }
+        if ($client -and !$client.WaitForExit(5000)) { $client.Kill(); $client.WaitForExit() }
+        $env:TELEX_HOME = $privateHome
+        $env:TELEX_RUN_DIR = $privateRun
+        $env:TELEX_CONFIG = $privateConfig
+    }
 }
 
 # Hold the requester at a stdin gate until it is inside the job. Only the
@@ -192,15 +278,26 @@ if ($role -eq 'control') {
 }
 Start-Sleep -Seconds 120
 '@
+function New-RequesterInfo {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = (Get-Process -Id $PID).Path
+    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($actor))
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.CreateNoWindow = $true
+    $info
+}
 $root = $null
 $createdRoot = $false
 $requesters = @()
+$receiver = $null
 $job = [IntPtr]::Zero
 $registrationAttempted = $false
 $taskName = $null
 try {
     if ($Native) {
-        $root = Join-Path ([IO.Path]::GetPathRoot($env:LOCALAPPDATA)) ('telex-demand-' + [guid]::NewGuid().ToString('N'))
+        $root = Join-Path $env:LOCALAPPDATA ('telex-demand-' + [guid]::NewGuid().ToString('N'))
         if (Test-Path -LiteralPath $root) { throw 'Fixture collision' }
         $acl = [Security.AccessControl.DirectorySecurity]::new()
         $acl.SetOwner($identity.User)
@@ -224,15 +321,22 @@ try {
         $exe = Join-Path $root 'telex.exe'
         Copy-Item -LiteralPath $Binary -Destination $exe
         if ((Get-FileHash -LiteralPath $exe).Hash -ne $Sha256) { throw 'Staged copy differs' }
-        $null = Invoke-Cli @('upgrade','--from',$exe,'--version','fixture','--root',$env:TELEX_INSTALL_ROOT)
-        $exe = Join-Path $env:TELEX_INSTALL_ROOT 'versions\fixture\telex.exe'
+        Copy-Runtime $root
+        $version = (Invoke-Cli @('version')).version
+        if ($version.package_version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid package version' }
+        $tag = 'v' + $version.package_version
+        $null = Invoke-Cli @('upgrade','--from',$exe,'--version',$tag,'--root',$env:TELEX_INSTALL_ROOT)
+        $exe = Join-Path $env:TELEX_INSTALL_ROOT "versions\$tag\telex.exe"
+        Copy-Runtime (Split-Path -Parent $exe)
+        Copy-Runtime (Join-Path $env:TELEX_INSTALL_ROOT 'bin')
         if ((Get-FileHash -LiteralPath $exe).Hash -ne $Sha256) { throw 'Installed copy differs' }
         $env:TELEX_FIXTURE_CLI = $exe
         $preview = Invoke-Cli @('service','preview')
         if ($preview.activation -ne 'on_demand' -or $preview.executable -ne $exe) { throw 'Unexpected action' }
         Write-Host "Temporary scope: $root"
+        Test-PortableControl (New-RequesterInfo)
         try {
-            $null = Invoke-Cli @('service','install')
+            $null = Invoke-Cli @('service','install','--experimental-windows')
         } finally {
             $registrationAttempted = Test-Path -LiteralPath (Join-Path $env:TELEX_INSTALL_ROOT 'managed-entry.json')
         }
@@ -261,13 +365,7 @@ try {
         Stop-FixtureProcess $adopted.child
         $null = Assert-DemandDue $adopted $false
     }
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = (Get-Process -Id $PID).Path
-    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($actor))
-    $info.UseShellExecute = $false
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
-    $info.CreateNoWindow = $true
+    $info = New-RequesterInfo
     foreach ($index in 1,2) {
         $requester = [Diagnostics.Process]::Start($info)
         $requesters += $requester
@@ -295,6 +393,10 @@ try {
         }
         # One caller may have reused the other's already-published peer.
         Write-Host 'Two attach replies agree. Native demand contention: inconclusive (Run overlap not measured).'
+        $member = Start-Receiver
+        if ($member.owner_instance_id -ne $before.instance -or [RequestJob]::Contains($job,$receiver.Handle)) {
+            throw 'Receiver is not independently attending the same owner'
+        }
     }
     [RequestJob]::Close($job)
     $job = [IntPtr]::Zero
@@ -306,7 +408,7 @@ try {
     if ($before.owner.HasExited -or $before.child.HasExited -or (Get-ReadyOwner).instance -ne $before.instance) {
         throw 'Instance did not survive requester job closure'
     }
-    Test-Delivery
+    Test-Delivery $member
     $after = Get-ReadyOwner
     if ($before.owner.HasExited -or $before.child.HasExited -or $after.instance -ne $before.instance -or
         $after.owner.Id -ne $before.owner.Id -or $after.child.Id -ne $before.child.Id) {
@@ -323,9 +425,10 @@ try {
     # Only this explicit final operator control reverses fixture withdrawal.
     $null = Invoke-Cli @('service','start')
     if ((Get-ReadyOwner).instance -eq $before.instance) { throw 'Expected a new instance after restart' }
-    Test-Delivery
+    Test-Delivery (Start-Receiver)
 } finally {
     if ($job -ne [IntPtr]::Zero) { [RequestJob]::Close($job) }
+    if ($receiver -and !$receiver.HasExited) { $receiver.Kill(); $receiver.WaitForExit() }
     foreach ($requester in $requesters) {
         if (!$requester.WaitForExit(5000)) { $requester.Kill(); $requester.WaitForExit() }
     }

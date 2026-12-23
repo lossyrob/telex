@@ -252,6 +252,10 @@ Report `activation_host_ineligible`, `activation_profile_unavailable`,
 `task_inspection_failed` or `task_disabled` without changing the task.
 On `activation_unconfirmed`, inspect status again; do not loop on start.
 If superseded or stopped, inspect again; never retry without the guard.
+The Windows x64 RC daemon trial does not support managed `upgrade`,
+`rollback`, `service settle` or Watcher enrollment. Leave maintenance to
+the operator; never change an existing user's scope or registration.
+The handoff instructions below apply only to handoff-capable builds.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
 guarded start once. Do not repeat the upgrade or loop on attach.
