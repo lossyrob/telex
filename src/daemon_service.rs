@@ -135,6 +135,19 @@ impl Entry {
     }
 }
 
+pub(super) fn verify_index(paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    ensure!(
+        state.registration.as_ref() == Some(&entry.id)
+            && paths.singleton.config_root == entry.home
+            && entry.entry.protocol_major == paths.singleton.protocol_major
+            && state.config == entry.config
+            && state.run_dir == entry.run_dir,
+        "conflicting registration index"
+    );
+    Ok(())
+}
+
 pub(crate) fn prepare_entry() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 3 || args[0] != "daemon" || args[1] != "activate" {
@@ -502,7 +515,12 @@ async fn report(
         Ok(state) => format!("{state:?}"),
         Err(_) => "Unverified".into(),
     };
-    let failure = if native.is_err() || !verified_image {
+    let failure = if native.is_err()
+        || !verified_image
+        || *phase != Phase::Registered
+        || matches!(native, Ok(State::Missing))
+        || matches!(native, Ok(State::Enabled)) != state.enabled
+    {
         Some("conflicting_enrollment")
     } else {
         failure
@@ -663,6 +681,21 @@ fn remove(
     Ok(())
 }
 
+// An intact scope can revoke permission without the installation index.
+// It does not independently establish which task or peer is safe to stop.
+fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u64>> {
+    let _lock = super::transition_until(paths, Instant::now() + Duration::from_secs(10))?;
+    let mut state = read(paths)?;
+    if state.registration.is_none() || verify_index(paths, &state).is_ok() {
+        return Ok(None);
+    }
+    if disable {
+        state.enabled = false;
+    }
+    super::revoke_launch(paths, &mut state)?;
+    Ok(Some(state.generation))
+}
+
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
     if matches!(
         cmd,
@@ -671,6 +704,38 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         preview_only()?;
     }
     let paths = DaemonPaths::current()?;
+    if matches!(cmd, ServiceCmd::Status) {
+        let Some(managed) = super::status(&paths)? else {
+            emit(
+                ctx.fmt,
+                &json!({"mode":"portable", "registration":"absent"}),
+                || println!("Portable scope; no service registration"),
+            );
+            return Ok(0);
+        };
+        if let Some(exit) = super::report_conflict(ctx.fmt, &managed) {
+            return Ok(exit);
+        }
+    }
+    if matches!(cmd, ServiceCmd::Stop | ServiceCmd::Disable)
+        && read(&paths).is_ok_and(|s| s.registration.is_some() && verify_index(&paths, &s).is_err())
+    {
+        if let Some(generation) =
+            withdraw_without_index(&paths, matches!(cmd, ServiceCmd::Disable))?
+        {
+            emit(
+                ctx.fmt,
+                &json!({
+                    "mode":"unknown","reason":"unverified_index","withdrawn":true,
+                    "generation":generation,"task":"Unverified","exited":null
+                }),
+                || {
+                    println!("Restart permission withdrawn; index unavailable. Native task and process exit unverified.")
+                },
+            );
+            return Ok(1);
+        }
+    }
     let layout = crate::install::current_layout()?;
     let root = bootstrap::validate_install_root_for_switch(&layout.root)?;
     // Release before waiting for readiness so service stop can supersede start.
@@ -705,13 +770,6 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             })?;
         }
         _ => {
-            if matches!(cmd, ServiceCmd::Status)
-                && super::status(&paths)?
-                    .as_ref()
-                    .is_some_and(|m| super::report_conflict(ctx.fmt, m))
-            {
-                return Ok(0);
-            }
             if matches!(cmd, ServiceCmd::Disable) && super::read_record(&paths).is_err() {
                 // The independent private index and native definition can
                 // authorize stopping future triggers, never a guessed PID.
@@ -877,6 +935,13 @@ mod tests {
         assert!(change_intent(&paths, Some(&entry), original, true).is_err());
         let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
+        std::fs::remove_file(root.join(INDEX))?;
+        assert_eq!(withdraw_without_index(&paths, false)?, Some(enabled + 1));
+        let withdrawn = read(&paths)?;
+        assert!(!withdrawn.running && withdrawn.enabled && withdrawn.permit.is_none());
+        assert!(!root.join(INDEX).exists());
+        entry.save()?;
+        let enabled = change_intent(&paths, Some(&entry), withdrawn.generation, true)?;
         let image = &entry.entry.target_exe;
         let original_image = image.with_extension("retained");
         std::fs::rename(image, &original_image)?;

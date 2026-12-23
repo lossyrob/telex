@@ -226,7 +226,7 @@ fn transition_until(paths: &DaemonPaths, deadline: Instant) -> Result<OwnerPriva
 fn requires_owner(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
     Ok(enrolled(paths)?
         || service::reserved(paths, executable)
-            .map_err(|error| refusal("conflicting_enrollment", error))?)
+            .map_err(|error| refusal("unverified_index", error))?)
 }
 
 /// Extend only the existing-peer probe. Never create a second launch budget
@@ -239,6 +239,16 @@ pub(super) fn awaiting_owner(deadline: Instant) -> Result<bool> {
     let state = read(&paths)?;
     active(&state, state.generation)?;
     if Instant::now() >= deadline {
+        let starting = state.permit.as_ref().is_some_and(|p| p.check().is_ok())
+            || state.supervisor.is_some_and(|(pid, started)| {
+                session_watch::capture_process_start_time(pid) == Some(started)
+            });
+        if !starting {
+            return Err(refusal(
+                "managed_owner_required",
+                "no verified activation in progress; inspect service status",
+            ));
+        }
         return Err(refusal(
             "managed_restarting",
             "managed owner not yet ready; retry later",
@@ -284,27 +294,38 @@ pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
         Ok(state) => state,
         Err(_) => return Ok(Some(conflict("unverified_record"))),
     };
+    if state.registration.is_some() && service::verify_index(paths, &state).is_err() {
+        return Ok(Some(conflict("unverified_index")));
+    }
     if let Some(reason) = scope_mismatch(paths, &state)? {
         return Ok(Some(conflict(reason)));
     }
     Ok(Some(describe(&state)))
 }
 
-pub(crate) fn report_conflict(fmt: crate::output::Format, managed: &serde_json::Value) -> bool {
+pub(crate) fn report_conflict(
+    fmt: crate::output::Format,
+    managed: &serde_json::Value,
+) -> Option<i32> {
     if managed["reason"] != "conflicting_enrollment" {
-        return false;
+        return None;
     }
+    let known = matches!(
+        managed["detail"].as_str(),
+        Some("run_dir_mismatch" | "config_mismatch")
+    );
+    let mode = if known { "managed" } else { "unknown" };
     let out = serde_json::json!({
-        "mode":"managed", "authenticated":false, "readiness":"unverified",
+        "mode":mode, "authenticated":false, "readiness":"unverified",
         "reason":managed["reason"], "managed":managed,
     });
     crate::output::emit(fmt, &out, || {
         println!(
-            "Managed daemon unverified ({}): {}",
+            "Daemon mode {mode}, readiness unverified ({}): {}",
             managed["detail"], managed["action"]
         );
     });
-    true
+    Some(i32::from(!known))
 }
 
 fn describe(state: &Enrollment) -> serde_json::Value {
@@ -370,13 +391,7 @@ pub(super) fn verify_withdrawal(
     Ok(())
 }
 
-/// Only service lifecycle commands call this. None means withdrawal is
-/// durable and endpoint exclusion proves there is no child left to drain.
-pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<u64>> {
-    // Publication holds this lock through the capability write. Use the
-    // caller's remaining drain budget, not the short peer-connect timeout.
-    let _lock = transition_until(paths, deadline)?;
-    let mut state = read(paths)?;
+fn revoke_launch(paths: &DaemonPaths, state: &mut Enrollment) -> Result<()> {
     state.generation = state
         .generation
         .checked_add(1)
@@ -384,7 +399,17 @@ pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<
     state.running = false;
     state.permit = None;
     state.supervisor = None;
-    save(paths, &state)?;
+    save(paths, state)
+}
+
+/// Only service lifecycle commands call this. None means withdrawal is
+/// durable and endpoint exclusion proves there is no child left to drain.
+pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<u64>> {
+    // Publication holds this lock through the capability write. Use the
+    // caller's remaining drain budget, not the short peer-connect timeout.
+    let _lock = transition_until(paths, deadline)?;
+    let mut state = read(paths)?;
+    revoke_launch(paths, &mut state)?;
     if state
         .child
         .as_ref()
@@ -586,12 +611,22 @@ fn monitor_child(
 ) -> Result<()> {
     #[cfg(debug_assertions)]
     test_barrier("TELEX_TEST_BEFORE_EXIT_OBSERVATION")?;
-    while Instant::now() < stable_at {
-        if watch.wait_until(stable_at).map_err(refuse)? {
+    let mut credited = false;
+    loop {
+        let poll = Instant::now() + Duration::from_millis(500);
+        let deadline = if credited { poll } else { poll.min(stable_at) };
+        if watch.wait_until(deadline).map_err(refuse)? {
             return Ok(());
         }
-    }
-    {
+        // A stop can be interrupted after revocation but before drain. The
+        // surviving child must not keep the old election alive indefinitely.
+        let current = read(paths)?;
+        if !current.running || current.generation != generation {
+            return Ok(());
+        }
+        if credited || Instant::now() < stable_at {
+            continue;
+        }
         let _lock = transition(paths)?;
         let mut state = read(paths)?;
         if !state.running || state.generation != generation {
@@ -608,12 +643,8 @@ fn monitor_child(
             state.last_failure = None;
             save(paths, &state)?;
         }
+        credited = true;
     }
-    while !watch
-        .wait_until(Instant::now() + Duration::from_secs(60))
-        .map_err(refuse)?
-    {}
-    Ok(())
 }
 
 pub(crate) async fn supervise(

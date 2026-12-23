@@ -219,11 +219,11 @@ async fn status(ctx: &Ctx) -> Result<i32> {
     #[cfg(windows)]
     let managed = crate::daemon::managed::status(&paths)?;
     #[cfg(windows)]
-    if managed
+    if let Some(exit) = managed
         .as_ref()
-        .is_some_and(|m| crate::daemon::managed::report_conflict(ctx.fmt, m))
+        .and_then(|m| crate::daemon::managed::report_conflict(ctx.fmt, m))
     {
-        return Ok(0);
+        return Ok(exit);
     }
     let store_key = ctx.store_key()?;
     for attempt in 0..2 {

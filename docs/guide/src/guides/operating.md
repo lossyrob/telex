@@ -20,7 +20,12 @@ telex daemon stop --drain      # portable only; wait for the exact daemon to exi
 ```
 
 **Check ownership before maintenance.** On Windows `telex --json daemon status`
-reports `mode: portable` or `mode: managed`. The managed preview is gated to
+reports `mode: portable` or `mode: managed` for a verified scope. An unreadable
+index or damaged record returns nonzero with `mode: unknown`. A known scope
+with different caller settings returns an informational diagnostic (exit 0),
+not an authenticated peer. Always inspect `reason` and `authenticated` before
+assuming readiness. An older CLI with no `mode` field does not establish
+portable ownership or authorize a drain. The managed preview is gated to
 validation builds. A managed scope rejects `daemon stop --drain` even when
 offline. Do not escalate a refusal into a service stop. A service operator
 can explicitly use `telex service stop` to withdraw restart permission for
@@ -37,8 +42,8 @@ Client retries and scheduled triggers do not replenish the budget. A successful
 offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
 and no `server_pid`. It has not drained a live process.
 
-Keep private portable tests on separate home, runtime, installation and
-store paths. Enrollment checks the selected build, its matching `bin` launcher,
+Keep unattended portable tests on separate private home, runtime, installation
+and store paths, and use the matching CLI throughout. Enrollment checks the selected build, its matching `bin` launcher,
 the bridge install root, the first Telex command on the current PATH and the
 default Watcher record if present. Restart shells and Desktop with those same
 settings. Isolate or retire other copies, old application clients and pinned
@@ -54,6 +59,17 @@ error because the damaged record cannot prove withdrawal or process exit.
 Preserve the evidence, end the affected login sessions under operator control
 and recover only from a known stopped, matching private backup before removal.
 If that evidence is unavailable, keep the scope offline for manual repair.
+
+For `unverified_index`, run the trusted standalone CLI with the original
+home, configuration and runtime directories. If the scope record still
+verifies, `service stop` or `service disable` can persist `withdrawn: true`
+even when the install root is missing. The command returns nonzero:
+`task: Unverified` and `exited: null` mean no native task or process was
+changed. Restore the matching private index and installation from a trusted
+backup, then verify status and disable before removal. If the home itself was
+lost, do not delete a task based on its name. Independent owner, definition
+and registration evidence is required; automatic orphan removal is not
+available in this preview.
 
 Runtime state (the IPC socket and lease state) lives in a per-user runtime
 directory: on Windows under `%LOCALAPPDATA%\telex\run`, on Unix a per-user socket

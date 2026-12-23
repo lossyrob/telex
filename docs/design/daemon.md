@@ -152,7 +152,7 @@ use the installation portably. The private record lives under
 and protocol major. The install index is also compared against the major.
 The same installation root permits only one native enrollment.
 
-`daemon status` reports `mode` (`portable` or `managed`) on Windows. Managed
+`daemon status` reports `mode` (`portable`, `managed` or `unknown`) on Windows. Managed
 refusals in JSON mode include `ok: false`, `mode: managed` and a stable `reason`:
 `managed_owner_required`, `managed_restarting`, `desired_stopped`, `restart_exhausted`,
 `conflicting_enrollment`, `peer_mismatch` or `managed_stop_required`.
@@ -222,10 +222,15 @@ The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's
 environment. Task Scheduler uses the user's interactive token without stored
 credentials, at least privilege, at logon and independently every minute.
-The task ignores overlapping activations, runs on battery, has no execution
+The task ignores overlapping activations, requests priority 5 (normal),
+runs on battery, has no execution
 time limit and does not wake the computer. A minute tick is a fallback for
 supervisor loss, **not** a three-second reconnect guarantee. There is no
 pre-login, post-logout or sleep guarantee.
+
+The owner rechecks the generation at least once per 500 ms wait interval, even
+after stability. If withdrawal is interrupted before drain, the old owner
+relinquishes its election and a new generation can adopt the surviving child.
 
 `service status` distinguishes the native task, registration phase, entry
 identity, desired state, exhaustion and peer authentication. A 500 ms peer
@@ -248,7 +253,10 @@ the preview refuses upgrade, rollback and GC rather than stranding its entry.
 and a private versioned installation. Native definition tests use in-memory
 Task Scheduler XML; automated tests do not register a task. Standard-user
 registration, login, lock, requester exit and owner-loss reactivation still
-require interactive qualification. Application readiness, delivery and restored
+require interactive qualification. Also verify that the foreground action
+does not leave a visible console and that an orphaned task can be diagnosed
+and removed with independent ownership evidence after loss of the home.
+There is no force-delete path. Application readiness, delivery and restored
 attendance require their own evidence.
 
 ## 3. Lifecycle contract

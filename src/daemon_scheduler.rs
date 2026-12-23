@@ -84,6 +84,7 @@ impl Task {
             let settings = definition.Settings()?;
             settings.SetEnabled(false.into())?;
             settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
+            settings.SetPriority(5)?;
             settings.SetDisallowStartIfOnBatteries(false.into())?;
             settings.SetStopIfGoingOnBatteries(false.into())?;
             settings.SetRunOnlyIfIdle(false.into())?;
@@ -135,6 +136,7 @@ impl Task {
             let settings = definition.Settings()?;
             ensure!(
                 field(|p| settings.MultipleInstances(p))? == TASK_INSTANCES_IGNORE_NEW
+                    && field(|p| settings.Priority(p))? == 5
                     && field(|p| settings.ExecutionTimeLimit(p))? == "PT0S"
                     && field(|p| settings.RestartCount(p))? == 0
                     && field(|p| settings.AllowDemandStart(p))?.as_bool()
@@ -337,6 +339,9 @@ mod tests {
             let copy = service.NewTask(0)?;
             copy.SetXmlText(&field(|p| def.XmlText(p))?)?;
             task.verify(&copy)?;
+            copy.Settings()?.SetPriority(7)?;
+            assert!(task.verify(&copy).is_err());
+            copy.Settings()?.SetPriority(5)?;
             copy.Principal()?.SetRunLevel(TASK_RUNLEVEL_HIGHEST)?;
             assert!(task.verify(&copy).is_err());
             copy.Principal()?.SetRunLevel(TASK_RUNLEVEL_LUA)?;

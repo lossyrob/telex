@@ -1137,7 +1137,7 @@ pub async fn run() -> i32 {
             {
                 if fmt == Format::Json {
                     crate::output::print_json(&serde_json::json!({
-                        "ok":false, "mode":"managed", "reason":reason,
+                        "ok":false, "mode": if *reason == "unverified_index" { "unknown" } else { "managed" }, "reason":reason,
                         "retryable": *reason == "managed_restarting",
                     }));
                 }

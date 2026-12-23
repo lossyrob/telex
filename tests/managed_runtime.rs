@@ -470,7 +470,7 @@ async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_
     enroll(&iso);
     refused(&iso, &["daemon", "serve"]);
     refused(&iso, &["--address", "addr:no-fallback", "attach"]);
-    application_cannot_launch(&iso, "managed_restarting").await;
+    application_cannot_launch(&iso, "managed_owner_required").await;
     let mut owner = Owner(owner_command(&iso).spawn().unwrap());
     let first = ready(&iso, &mut owner, None);
     let original = status(&iso);
@@ -791,6 +791,50 @@ async fn managed_delayed_exit_observer_cannot_credit_a_dead_adopted_child() {
 }
 
 #[tokio::test]
+async fn managed_interrupted_stop_after_stability_releases_owner_for_adoption() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-stable-rearm");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut old = Owner(owner_command(&iso).spawn().unwrap());
+    let pid = ready(&iso, &mut old, None);
+    let original = status(&iso)["instance_id"].clone();
+    let deadline = Instant::now() + telex::daemon::CRASHLOOP_WINDOW + LIMIT;
+    std::thread::sleep(telex::daemon::CRASHLOOP_WINDOW);
+    while status(&iso)["managed"]["charged_starts"] != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Interrupt after revocation: no client ever asks the daemon to exit.
+    let disabled = telex::daemon::test_support::set_fixture_intent(1, false).unwrap();
+    let generation = telex::daemon::test_support::set_fixture_intent(disabled, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while old.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "old supervisor retained the election"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut next = Owner(
+        iso.command()
+            .args([
+                "daemon",
+                "supervise",
+                "--generation",
+                &generation.to_string(),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(ready(&iso, &mut next, None), pid);
+    let view = status(&iso);
+    assert_eq!(view["instance_id"], original);
+    assert_eq!(view["managed"]["charged_starts"], 0);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_stable_child_replenishes_the_budget_before_supervisor_turnover() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-stable");
@@ -819,12 +863,12 @@ async fn managed_status_reports_scope_drift_and_damage_without_trusting_a_peer()
     enroll(&iso);
     let mut owner = Owner(owner_command(&iso).spawn().unwrap());
     let daemon = ready(&iso, &mut owner, None);
-    let check = |mut command: Command, detail: &str| {
+    let check = |mut command: Command, detail: &str, known: bool| {
         command.args(["--json", "daemon", "status"]);
         let output = isolation::run_with_timeout(command, LIMIT);
-        output.assert_success("inspect the conflict without peer access");
+        assert_eq!(output.code, Some(i32::from(!known)));
         let report: Value = serde_json::from_str(&output.stdout).unwrap();
-        assert_eq!(report["mode"], "managed");
+        assert_eq!(report["mode"], if known { "managed" } else { "unknown" });
         assert_eq!(report["reason"], "conflicting_enrollment");
         assert_eq!(report["managed"]["detail"], detail);
         assert_eq!(report["authenticated"], false);
@@ -836,7 +880,7 @@ async fn managed_status_reports_scope_drift_and_damage_without_trusting_a_peer()
     ] {
         let mut command = iso.command();
         command.env(name, iso.root.join(name));
-        check(command, reason);
+        check(command, reason, true);
     }
     let paths = telex::daemon::DaemonPaths::current().unwrap();
     let record = iso
@@ -846,13 +890,44 @@ async fn managed_status_reports_scope_drift_and_damage_without_trusting_a_peer()
         .join("enrollment.json");
     let valid = std::fs::read(&record).unwrap();
     std::fs::write(&record, b"{}").unwrap();
-    check(iso.command(), "unverified_record");
+    check(iso.command(), "unverified_record", false);
     refused(&iso, &["service", "stop"]);
     assert_eq!(std::fs::read(&record).unwrap(), b"{}");
     std::fs::write(&record, valid).unwrap();
     assert_eq!(iso.daemon_pid(), Some(daemon));
     assert_eq!(status(&iso)["managed"]["generation"], 1);
     iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn managed_status_never_confirms_ownership_from_a_damaged_index() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-bad-index");
+    let _env = iso.apply_env();
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    let path = iso.trusted_root().join("managed-entry.json");
+    std::fs::write(&path, b"{}").unwrap();
+    for verb in ["daemon", "service"] {
+        let result = iso.run_cli(["--json", verb, "status"], LIMIT);
+        assert_eq!(result.code, Some(1));
+        let report: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(report["mode"], "unknown");
+        assert_eq!(report["managed"]["detail"], "unverified_index");
+        assert_eq!(report["authenticated"], false);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    std::fs::remove_file(&path).unwrap();
+    for (generation, command) in [(2, "stop"), (3, "disable")] {
+        let result = iso.run_cli(["--json", "service", command], LIMIT);
+        assert_eq!(result.code, Some(1));
+        let report: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(report["generation"], generation);
+        assert_eq!(report["withdrawn"], true);
+        assert_eq!(report["task"], "Unverified");
+        assert_eq!(report["exited"], Value::Null);
+        assert!(!path.exists());
+    }
+    assert!(iso.cap_path().is_none());
 }
 
 #[tokio::test]
