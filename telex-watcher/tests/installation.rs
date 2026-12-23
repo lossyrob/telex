@@ -462,16 +462,17 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
         std::thread::sleep(Duration::from_millis(250));
     };
     let gate = iso.root.join("creators-exited");
-    for id in ["one", "two"] {
-        let detector = iso.root.join(format!("{id}-detector.json"));
-        let event = json!({"schemaVersion":2,"outcome":"event","nextState":{"sent":id},
-                "event":{"kind":"fixture.changed","subject":"Changed","body":id}});
+    let registration = |id: &str, label: &str| {
+        let detector = iso.root.join(format!("{label}-detector.json"));
+        let event = json!({"schemaVersion":2,"outcome":"event","nextState":{"sent":label},
+                "event":{"kind":"fixture.changed","subject":"Changed","body":label}});
         std::fs::write(
             &detector,
-            json!({"waitForFile":gate,"stdout":event.to_string()}).to_string(),
+            json!({"waitForFile":gate,"idleWhenState":{"sent":label},"stdout":event.to_string()})
+                .to_string(),
         )
         .unwrap();
-        let registration = iso.root.join(format!("{id}.json"));
+        let registration = iso.root.join(format!("{label}.json"));
         std::fs::write(
             &registration,
             json!({
@@ -482,28 +483,38 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
             .to_string(),
         )
         .unwrap();
+        registration
+    };
+    for id in ["one", "two"] {
         let mut command = f.process(&iso.current_binary());
         command
             .env("TELEX_SESSION_ID", id)
             .args(["--json", "watcher", "register"])
-            .arg(registration);
+            .arg(registration(id, id));
         run_with_timeout(command, Duration::from_secs(75))
             .assert_success("register independent route");
     }
     // Neither detector can return an event until both registration clients
     // have exited. Observe receipts before opening a recipient CLI.
     std::fs::write(&gate, b"release").unwrap();
-    for id in ["one", "two"] {
+    let accepted = |id: &str, count: usize| {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let events = f.management(&["events", id, "--limit", "1"]);
-            if events["result"]["value"][0]["status"] == "accepted" {
+            let events = f.management(&["events", id, "--limit", "10"]);
+            if events["result"]["value"].as_array().is_some_and(|rows| {
+                rows.len() == count && rows.iter().all(|row| row["status"] == "accepted")
+            }) {
                 break;
             }
-            assert!(Instant::now() < deadline, "{events}");
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} accepted events for {id}"
+            );
             std::thread::sleep(Duration::from_millis(200));
         }
-    }
+    };
+    accepted("one", 1);
+    accepted("two", 1);
     for id in ["one", "two"] {
         let mut command = f.process(&iso.current_binary());
         command.env("TELEX_SESSION_ID", id).args([
@@ -537,6 +548,37 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
     let remaining = f.telex_watcher(&["list", "--active"]);
     assert_eq!(remaining["result"]["value"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["result"]["value"][0]["id"], "two");
+    assert_eq!(f.telex_watcher(&["pause", "two"])["ok"], true);
+    let updated = registration("two", "after-switch");
+    assert_eq!(
+        f.telex_watcher(&["update", "two", updated.to_str().unwrap()])["ok"],
+        true
+    );
+    assert_eq!(f.telex_watcher(&["resume", "two"])["ok"], true);
+    accepted("two", 2);
+    let inbox = iso.run_cli(
+        [
+            "--json",
+            "--backend",
+            "fixture",
+            "--address",
+            "agent:two",
+            "inbox",
+            "--all",
+        ],
+        Duration::from_secs(30),
+    );
+    inbox.assert_success("delivery to the surviving route on the new selection");
+    let inbox: Value = serde_json::from_str(&inbox.stdout).unwrap();
+    let items = inbox["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["body"] == "after-switch")
+            .count(),
+        1
+    );
     let rollback =
         telex::daemon::test_support::switch_managed_fixture(&iso.trusted_root(), "before")
             .await

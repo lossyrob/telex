@@ -994,6 +994,21 @@ mod tests {
     use anyhow::bail;
 
     #[test]
+    fn service_refuses_password_environment_profiles_without_exposing_their_values() {
+        let mut config = crate::profiles::ConfigFile::default();
+        require_background_profiles(&config).unwrap();
+        let mut profile = crate::profiles::implicit_sqlite(None);
+        profile.kind = "postgres".into();
+        profile.password_env = Some("FIXTURE_ONLY_SECRET_NAME".into());
+        config.backends.insert("fixture".into(), profile);
+        let error = require_background_profiles(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("password_env"));
+        assert!(!error.contains("FIXTURE_ONLY_SECRET_NAME"));
+    }
+
+    #[test]
     fn service_rejects_task_expansion_and_remote_paths() {
         for path in [
             r"\\host\share\telex.exe",

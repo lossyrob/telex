@@ -32,6 +32,13 @@ can explicitly use `telex service stop` to withdraw restart permission for
 **all sessions and stores in the scope** until `service start`. This guards
 against accidental cleanup, not other code running as the same user.
 
+For a legacy portable installation, confirm it is the private home and
+installation you provisioned, with no enrollment history, no `managed-runtime`
+under that home and no `managed-entry.json` in the install root. Missing
+files alone are not proof if a service previously existed. A newer portable
+`service status` reports `registration: records_absent`, not confirmation that
+the scheduler has no orphaned tasks.
+
 If the mode or ownership is uncertain, stop and inspect the registration.
 `conflicting_enrollment` and `peer_mismatch` require investigation, not a
 second daemon. Respect `desired_stopped`. Only `managed_restarting` invites
@@ -41,7 +48,11 @@ the operator run `telex service start` once for an enabled registration.
 Alternatively, an enabled service that still requests running gets three
 fresh attempts once at the next verified new Windows login. Unlock, resume,
 reconnecting to the same desktop, scheduled ticks and client retries do not
-count. A deliberate stop or disable survives login. If Windows cannot prove
+count. `managed_owner_required` means no current activation was proven.
+Inspect `service status`: `activation_due` means the next timer can recover
+an enabled owner. Wait for that evidence rather than relaunching it yourself.
+`switch_pending` means to inspect the existing handoff, and `superseded`
+means a later request won. A deliberate stop or disable survives login. If Windows cannot prove
 the new login, the budget stays exhausted. A successful
 offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
 and no `server_pid`. It has not drained a live process.
@@ -68,12 +79,40 @@ For `unverified_index`, run the trusted standalone CLI with the original
 home, configuration and runtime directories. If the scope record still
 verifies, `service stop` or `service disable` can persist `withdrawn: true`
 even when the install root is missing. The command returns nonzero:
-`task: Unverified` and `exited: null` mean no native task or process was
-changed. Restore the matching private index and installation from a trusted
+`task: Unverified` means the CLI did not touch a native task. It can still
+drain a live child if the stored generation, exact image, process identity
+and authenticated capability all match. Only `exited: true` confirms exit.
+For `exited: null`, the daemon may still be serving. Restore the matching private index and installation from a trusted
 backup, then verify status and disable before removal. If the home itself was
 lost, do not delete a task based on its name. Independent owner, definition
 and registration evidence is required; automatic orphan removal is not
 available in this preview.
+
+### Managed upgrade and recovery (gated Windows preview)
+
+Only the official release source is supported. Managed upgrades require an
+authenticated system GitHub CLI in `%ProgramFiles%\GitHub CLI`, access to
+GitHub attestations and Windows signature verification, and immutable
+version directories. `--from`, `--force`, `--skip-drain`, custom mirrors and
+local installer replacement are refused. The verifier does not inherit token,
+proxy or custom CA environment overrides. If that prevents verification, no
+candidate is executed. Enrollment also refuses `password_env` in any profile,
+including unused profiles, because a desktop task cannot rely on a shell's
+environment. Keep those profiles in a separate portable home.
+
+`telex upgrade --no-switch` stages a verified bundle without changing the
+launcher or runtime. `telex upgrade` requests a handoff to a new release.
+Use `telex rollback --version TAG` for a compatible previously staged target.
+Only the original entry bundle or an authenticated managed release with a
+matching private receipt qualifies. A previous portable tag alone is not proof.
+GC remains disabled while enrolled; reserve disk space for retained versions.
+
+The managed result uses `upgrade`, `rollback` and `managed_handoff` with
+`operation`, `selected`, `authenticated` and `watcher`, not the portable
+drain and reconcile report. Check `pending_switch` and `last_switch` under
+`managed` after an interruption. A selector commit is not a readiness receipt.
+Never run an old installer, force a selector, or drain a different owner to
+clear a pending transition.
 
 Runtime state (the IPC socket and lease state) lives in a per-user runtime
 directory: on Windows under `%LOCALAPPDATA%\telex\run`, on Unix a per-user socket

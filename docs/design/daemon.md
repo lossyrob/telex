@@ -153,14 +153,22 @@ and protocol major. The install index is also compared against the major.
 The same installation root permits only one native enrollment.
 
 `daemon status` reports `mode` (`portable`, `managed` or `unknown`) on Windows. Managed
-refusals in JSON mode include `ok: false`, `mode: managed` and a stable `reason`:
+refusals in JSON mode include `ok: false`, the mode and a stable `reason`:
 `managed_owner_required`, `managed_restarting`, `desired_stopped`, `restart_exhausted`,
-`conflicting_enrollment`, `peer_mismatch` or `managed_stop_required`.
+`conflicting_enrollment`, `peer_mismatch`, `managed_stop_required`, `switch_pending`,
+`superseded` or `unverified_index`. An unverifiable index reports `mode: unknown`,
+not confirmed managed or portable ownership. `service status` can report
+`activation_due` when an enabled task has no verified supervisor. A portable
+`registration: records_absent` with `task: Unverified` does not rule out an
+orphaned native task.
 An unreadable enrollment is not permission to switch to portable mode.
 Attach-capable clients retry an existing peer within the readiness budget.
 Only `managed_restarting` is retryable. Application Client registration
 reports a `RejectedBeforeAcceptance` with the same code and retryability.
-An initial pull wait with no daemon still exits 3 and never starts one.
+With no existing daemon, an initial pull wait ordinarily exits 3. During a
+handoff it may reconnect within its own grace. Permanent managed refusals
+such as `desired_stopped` and `restart_exhausted` return exit 1 with a reason
+for wait and ACK. Neither operation starts a daemon or resolves an ambiguous ACK.
 
 **Scope-wide stop requires explicit intent.** Legacy `daemon stop --drain`
 and the generic admin-authenticated `Drain` cannot change managed intent, even
@@ -195,8 +203,8 @@ The portable contract for future native adapters is:
   supervisor does not prove child death. Never replace an unresponsive live
   owner or launch on ambiguous discovery.
 - **Bound recovery.** On proven exit, check withdrawal, wait 100 ms and recheck
-  under the lock. Allow three launches without a stable run; the next attempt
-  latches exhaustion. After ten seconds from authenticated readiness, the
+  under the lock. Three unsuccessful launches or observed early exits latch
+  exhaustion. After ten seconds from authenticated readiness, the
   supervisor must observe the same process handle still unsignaled before it
   clears the durable charge count (`charged_starts`). A delayed exit observation
   or time spent offline never restores credit. The last failure distinguishes
@@ -252,7 +260,8 @@ standalone CLI outside a versioned layout, set `TELEX_INSTALL_ROOT` to the
 original root and use the original private scope. Disable and removal still
 check the root identity, scope, task owner, permissions and definition; they
 do not require the lost image to run. While enrolled,
-the preview refuses upgrade, rollback and GC rather than stranding its entry.
+the preview refuses GC, unverified sources and incompatible selector changes.
+Only the authenticated managed handoff may upgrade or roll back.
 
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory

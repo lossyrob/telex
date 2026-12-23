@@ -623,6 +623,15 @@ guidance for this binding. Other bindings MAY choose different names;
 they MUST preserve the semantic contract stated above and MUST NOT
 expose raw daemon IPC as a supported application API.
 
+On Windows an enrolled scope does not delegate launch to an application.
+After bounded existing-peer retries, `RejectedBeforeAcceptance` distinguishes
+transient `managed_restarting` from `managed_owner_required`, `desired_stopped`,
+`restart_exhausted`, `conflicting_enrollment`, `peer_mismatch`, `unverified_index`,
+`switch_pending` and `superseded`. Do not retry the latter as fresh work or
+launch privately. Inspect the service: a verified enabled task can still
+recover at a later scheduled activation. An unavailable index does not prove
+ownership. These pre-acceptance reasons do not resolve an uncertain send.
+
 On Windows, ExactExecutable spawn also carries the restricted launch
 witness through capability publication. A fresh exact policy refuses a
 prestarted peer whose mapped image identity does not match the newly

@@ -228,7 +228,9 @@ async fn host(
             match result {
                 Ok(Ok(())) => task_result(owner.await, "runtime run"),
                 result => {
-                    let _ = management.execute(Command::Shutdown).await;
+                    // A failed listener is not an operator withdrawal. Close
+                    // the last sender so the owner performs ordinary teardown.
+                    drop(management);
                     let _ = owner.await;
                     task_result(result, "management server")
                 }
