@@ -161,8 +161,8 @@ the original session, binding and configuration; do not automatically reattach.
 
 While the producer runs, the watch checks the original
 member and lease epoch in daemon memory every five seconds. If the daemon demotes the receiver,
-answers that the member is no longer current, has stopped (its pipe or capability
-file is gone), or returns an unexpected response, the watch ends immediately. If
+answers that the member is no longer current, or returns an unexpected response,
+the watch ends. A missing pipe alone never authorizes a restart. If
 the daemon cannot confirm the member (a check times out after three seconds, the
 pipe is busy or broken, or the daemon returns an error response), the watch keeps
 retrying and ends with an error after 30 seconds without confirmation. It does not poll the remote mailbox
@@ -232,10 +232,32 @@ readiness line and test delivery after idle. If proof is missing, report the
 gap. Do not loop or extend a timed watch. The same-daemon recovery steps
 below are not for a daemon replacement.
 
-**If another session loses the shared Windows daemon**, your bridge may
-stay up without a session-start event. A missing endpoint or a different
-daemon ends the old watch. Its completion notice names the binding. In the
-receiving session, check each original backend separately, even for the same
+#### Another session loses the shared Windows daemon
+
+An unlimited watch can recover without a prompt or hook when the original
+daemon process exits unexpectedly but your bridge and its host stay alive.
+Both the daemon and watch must support this recovery. The task suspends
+coverage, authenticates the same producer and checks the unchanged live
+binding, fresh original lease and absence of withdrawal. One watch or matching
+hook can launch the replacement using normal bootstrap. The replacement
+inherits its launcher's host restrictions; Telex does not escape a Windows
+job or install a service. Keep the original task running.
+
+Other watches have five seconds total to wait for the direct successor to
+publish its identity and complete the handshake. A watch that times out
+reports the affected binding and releases its lock. Push can still recover
+on that binding without the watch.
+
+Normal reconciliation waits for the old lease to expire rather than stealing
+it. The task accepts only the direct recovery successor, and prints
+`Verified fresh push watch` only after independently verifying the new
+attended member, next lease epoch, bridge and binding. A timed watch,
+missing host identity, unrelated replacement or unverified proof cannot
+renew coverage. If the replacement exits within a minute of renewal the
+watch stops instead of restarting in a loop.
+
+If recovery fails, the task reports the gap. In the receiving session,
+check each original backend separately, even for the same
 address, using the same overrides and liveness window as at attach:
 
 ```powershell
@@ -259,10 +281,10 @@ and credentials, even if SQLite is attended. A deferred lease may belong
 to another owner; do not force takeover. Confirm actual delivery with a
 new pushed turn and acknowledge on that same backend.
 
-`daemon stop --drain` ends that instance; it does not withdraw bindings
-or set a persistent stop flag. As before, a matching Windows `sessionStart`
-or enabled `agentStop` hook can start a replacement for a verified armed
-binding. The hook cannot tell a completed stop from a crash. Detach a binding
+On Windows an authenticated drain revokes automatic restart before releasing
+leases. This includes `daemon stop --drain` and upgrade drains. Even a
+failed drain can leave automatic restart disabled. An explicit start or
+upgrade can still launch a successor; the old watch ends. Detach a binding
 to withdraw it. The daemon reconciles each store independently. The drain hook log
 includes missing members by address and store label (kind and opaque ID,
 also shown by `push-status`). If the hook's `sessionId` disagrees with
@@ -274,8 +296,10 @@ does not start a missing daemon or finalize a pending binding.
 With drain and guard nudges enabled, the turn guard reports the mismatch
 once when either ID has a bridge registry, then allows subsequent turns
 until the IDs agree. The notice does not identify either session's stations.
-Check the host's session routing; do not substitute IDs. With no matching hook, the
-watch alone cannot restart anything. Use an authorized `telex daemon reconcile`
+Check the host's session routing; do not substitute IDs. A mismatched drain
+logs the hook process ID and truncated SHA-256 fingerprints of the selected
+and environment IDs, not the raw IDs. If automatic recovery is unavailable,
+use an authorized `telex daemon reconcile`
 in the original environment if needed; it does not bypass retry or ownership
 checks. Do not resume a stopped, withdrawn or transferred binding.
 
@@ -642,6 +666,13 @@ It checks mismatched and matching turn stops, a deliberately credential-limited
 replacement, new pushed turns and ACKs after configured replacement, detach
 and takeover. It does not unload a real Desktop session or establish why a
 daemon exited.
+`--owner-loss` uses the same disposable stores plus x64 Python on Windows.
+It runs a local upgrade in a kill-on-close job, checks the successor while
+the job stays open, then closes the job. No hook, prompt or Telex command
+initiates recovery. It verifies that both original watches retain exclusive
+coverage, that each store gets a separate pushed turn and ACK, and that a
+deliberate drain does not trigger a restart.
+This exercises Windows job semantics, not Desktop's decision to unload a host.
 `--watch-rotation-refusals` checks a descriptor change before process exit, a
 timed watch, no successor, a foreign session, stale lease, supersession and
 session end on SQLite or the configured disposable PostgreSQL database.
