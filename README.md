@@ -15,9 +15,9 @@ bootstrap skill). All Copilot-specific content is nested under `copilot/`
 (`COPILOT.md`, the `bridge/` source, and `plugin/`), so the repository root stays
 harness-neutral with room for future sibling harness plugins. The plugin maps Copilot
 session env into generic telex session inputs, handles CLI and Copilot App
-`sessionEnd` semantics, and guards turn-end re-arming. The [Windows RC2
-plugin](docs/guide/src/guides/copilot-push.md) pauses these PowerShell
-hooks by default; the skill and push bridge still work independently.
+`sessionEnd` semantics, and guards turn-end re-arming. Windows hooks stay
+on unless you [opt out](docs/guide/src/guides/operating.md#windows-trial-hook-opt-out);
+the skill and push bridge work independently.
 
 ## Documentation
 

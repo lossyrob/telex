@@ -59,9 +59,8 @@ RC2 bundle. The same demand-only Windows task can now supervise both the
 daemon and an explicitly enrolled Watcher. Neither installation nor login
 starts the task. Closing Desktop need not stop monitoring, but a Watcher
 cannot load a bridge or attend a conversation.
-The [matching RC2 plugin](copilot-push.md) disables PowerShell lifecycle
-actions by default. Restore attendance explicitly; updating the CLI alone
-does not disable hooks in a running host.
+PowerShell lifecycle hooks remain enabled by default. On each Windows
+trial machine [opt out explicitly](#windows-trial-hook-opt-out) before cutover.
 Numeric `rc.N` builds on Windows x64 require explicit consent. The version
 gate is not proof of origin. Stable releases remain portable by default.
 
@@ -78,6 +77,42 @@ before running them. For a published tag also check the release attestation.
 Use the matching x64 Visual C++ v14 runtime. Extract to a private directory
 and set `$bundle` to that directory. The CLI's local installer does **not**
 authenticate your source for you.
+
+#### Windows trial hook opt-out
+
+For the trial account on **each machine**, record the previous User value
+and set only Telex's hook switch. This affects all of that user's Windows
+Copilot hosts with the updated plugin, not other users, Bash or other plugins.
+
+```powershell
+$previousHooks = [Environment]::GetEnvironmentVariable('TELEX_COPILOT_HOOKS', 'User')
+[Environment]::SetEnvironmentVariable('TELEX_COPILOT_HOOKS', 'off', 'User')
+$env:TELEX_COPILOT_HOOKS = 'off'
+```
+
+Save `$previousHooks` outside the shell for reversal. Refresh the Telex
+plugin, not just the CLI: for an existing marketplace tracking the RC2
+source run `copilot plugin marketplace update telex` then
+`copilot plugin update telex@telex`. For an older pinned source, use the
+[plugin installation steps](copilot-push.md#install-the-plugin) with
+`lossyrob/telex#v0.4.0-rc.2` instead. Verify the installed `hooks.json`
+checks `TELEX_COPILOT_HOOKS` before invoking Telex. An older or already
+loaded plugin can ignore the switch. Keep existing local hook disables
+in place until the refreshed plugin and environment are confirmed.
+
+After saving work and coordinating downtime, fully quit Desktop (not just
+its window) and restart the affected hosts from a refreshed environment.
+Verify `$env:TELEX_COPILOT_HOOKS` is `off` in the new host and a prompt
+does not invoke Telex through the hook. PowerShell can still run. Check
+each original `copilot push-status`, resume only authorized missing
+bindings and re-arm pull manually. Keep `watch-bridge` separate. Without
+hooks, verify an unattended message remains unacknowledged until the
+original recipient resumes and consumes it. Deferred pushes may be slower.
+
+To reverse, restore the saved value (`$null` if originally absent) with
+`[Environment]::SetEnvironmentVariable('TELEX_COPILOT_HOOKS', $previousHooks, 'User')`
+and `$env:TELEX_COPILOT_HOOKS = $previousHooks`. Fully restart again and
+confirm a lifecycle invocation in the host hook log.
 
 #### RC1 to RC2 and Watcher opt-in
 
@@ -197,16 +232,14 @@ and ACKs separately. `service watcher-stop` suspends just monitoring;
 only an authorized `service watcher-start` restores it. A damaged Watcher
 does not require stopping healthy messaging.
 
-**Backout:** freeze clients again. Disable and remove the RC2 registration
-as above using `$entry`. Verify both roles exited. Include the current
-record even if newly created or deliberately withdrawn, so it follows
-the selector without starting. Run `& $entry --json rollback --offline-from
-$tag --version $prior @pins`. Restore the launcher using **Backout and
-later RCs** below. Recheck the original registry and station identities.
-Use `& $old service install --experimental-windows --existing-user`
-for the original daemon-only task, and enable only if previously
-authorized. RC1 cannot supervise Watcher; keep portable Watcher clients
-quiescent. Do not revert databases or silently restore archived records.
+**Backout to RC1:** follow [backout and later RCs](#backout-and-later-rcs)
+below, including the compatibility check before disabling the task.
+If RC1 was portable or its registration failed, return to **portable RC1**;
+do not retry the failed registration. Only for a previously working RC1
+task, with fresh approval, use `& $old service install --experimental-windows
+--existing-user` and restore the prior intent. RC1 cannot supervise Watcher.
+Require `unowned` after backout. A later authorized `watcher ensure` or
+`register` can start a portable owner; inspect its identity before reuse.
 
 #### Existing Desktop conversations
 
@@ -382,17 +415,60 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    for a dormant or quarantined session. Test a full Desktop exit only
    under the [separate field protocol](#full-desktop-exit-field-test).
 
-**Backout and later RCs.** Before interrupting either owner for a switch,
-recheck the source and destination raw manifests as in step 1. If either
+#### Backout and later RCs
+
+Before interrupting either owner for a switch, recheck the source and
+destination raw manifests as in step 1. If either
 fails, stop the switch and seek operator recovery. This does not prevent
-emergency withdrawal. Re-establish the maintenance barrier. If registered, use
-the intact pinned `$entry` for `service disable`, verify exit and a disabled
+emergency withdrawal. Re-establish the maintenance barrier. If `current`
+already names `$prior`, skip to launcher restoration. Stop on any unexpected tag.
+
+**Before disabling RC2**, identify the exact record (default or explicit)
+and original registry. With no Watcher record use `$pins = @()` and skip
+the Watcher-specific steps, not service removal. Otherwise
+verify both bundles, the record and companion hashes, registry identity
+and absence of a pending handoff. Save the inventory of watches, cursors,
+pending sends, receipts and revision. Run the read-only compatibility check:
+
+```powershell
+& $entry --json watcher --record $record preflight --version $prior
+```
+
+- **Compatible target (including RC1):** require successful preflight.
+  Set `$pins = @('--watcher-record', $record)` even for a newly created
+  or withdrawn role. The stopped record will follow the selector.
+- **v0.3.0 through v0.3.2:** the old Watcher lacks `handoff-info`. Expect
+  `handoff-incompatible` with `candidate has no compatible Watcher handoff
+  metadata`. Do **not** pass the record to rollback. Prepare the parking
+  procedure below and set `$pins = @()`. If the shell stops on nonzero
+  exit, inspect the JSON before continuing. Never treat any other error
+  as evidence of this known incompatibility.
+
+If registered, use the intact pinned `$entry` for `service disable`, verify exit and a disabled
 task, then `service remove --restore-portable` and verify removal. A partial
-registration or unknown owner is not permission to force removal. If
-`current` is the RC, run `& $entry --json rollback --offline-from $tag
---version $prior @pins` only after confirming the endpoint is free. Include
-the stopped record even if it was first created on RC2. If it still
-names `$prior`, skip selection. Stop on any other tag. Restore the signed
+registration or unknown owner is not permission to force removal.
+For a portable Watcher, stop only its verified owner. Set `$watcher` and
+`$registry` to the verified record's `watcherExecutable` and `watcherRegistry`
+paths. Confirm the stopped state:
+
+```powershell
+& $watcher --json --registry $registry --install-root $root handoff-status --record $record
+```
+
+Require `runtimeId: null`, `summary.inFlight: 0`, the same registry ID and
+a reconciled inventory. Keep the database, sidecars and all history in place.
+
+**Only for a v0.3.x target:** freeze every launcher and confirm exclusive
+access to the stopped registry. For a default v2 record, move
+`installation.json` first, then its `installation.ps1` companion to a
+new owner-private directory on the same volume, without overwriting.
+Verify both hashes. Do not move the enclosing directory or any registry.
+For a non-default explicit record, leave the verified pair in place,
+unused and still pinned to RC2. Require no default record or handoff
+marker in either case. Do not run the old Watcher against the RC2 registry.
+
+With the endpoint free, run `& $entry --json rollback --offline-from $tag
+--version $prior @pins` (no Watcher arguments for v0.3.x). Restore the signed
 predecessor as both launcher and selector, **not** an unsigned local backup.
 Use the verified standalone RC for recovery even if staging was incomplete.
 
@@ -411,8 +487,19 @@ if ((Get-Command telex).Source -ne $launcher -or
 ```
 
 Confirm the predecessor publisher, selected tag, `current_exe` and build ID.
-If locked, missing or unverifiable, stop for manual repair. Restore any parked
-pair as described below. If the original portable peer was drained and it is
+If locked, missing or unverifiable, stop for manual repair. Restore only
+the predecessor's [retired external pair](#parking-a-retired-external-watcher)
+if applicable and authorized. **Keep any RC2 pair parked or inactive.**
+To re-enter RC2 from v0.3.x, park any restored external pair again, verify
+the retained bundles and refresh the RC2 launcher. Drain the identified
+portable daemon as in step 5 if running. Select RC2 offline
+without Watcher arguments. Only then restore a parked RC2 companion first
+and its record last to empty original paths. For an explicit record use its
+unchanged path. Verify both hashes, registry identity, revision, retained
+work and unowned status before any fresh enrollment. Never run `create`
+again or replay the old registry from backup.
+
+If the original portable peer was drained and it is
 safe to resume, run `& $old --json daemon reconcile` in the original context.
 Do not start a duplicate peer or reverse deliberate withdrawal. Release
 the barrier only once the original verified setup is ready. Complete

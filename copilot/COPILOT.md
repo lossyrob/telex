@@ -6,15 +6,16 @@ document (from your installed `telex`) is the source of truth** for the Copilot 
 For exact flags, run the `--help` commands listed at the end rather than trusting any
 static copy of the syntax.
 
-**Windows RC2:** the matching plugin's PowerShell lifecycle hooks return
-neutral JSON by default. Do not depend on automatic prompt checks, resume,
+**Windows:** the plugin's PowerShell lifecycle hooks run by default.
+With `TELEX_COPILOT_HOOKS=off` the updated plugin returns neutral JSON
+without invoking Telex. Do not depend on automatic prompt checks, resume,
 session-end cleanup, turn guard or immediate turn-stop drain. Check each
 binding with `copilot push-status`, use `copilot resume` only for a
 still-authorized missing binding, and keep the independent `watch-bridge`
 running. Re-arm pull waits manually and detach explicitly when leaving.
 Deferred push can wait for the daemon backstop. Hook instructions below
-apply only with hooks enabled. Operators can set `TELEX_RC2_ENABLE_HOOKS=1`
-before starting Copilot to opt back in; unset it and restart to disable.
+apply only with hooks enabled. To restore hooks, remove the opt-out and
+fully restart Copilot from a refreshed environment.
 
 ## Choose delivery by host capability
 

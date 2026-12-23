@@ -116,10 +116,19 @@ fn hook_manifest_wires_session_end_and_agent_stop_adapters() {
 
 #[cfg(windows)]
 #[test]
-fn rc2_powershell_hooks_are_neutral_without_invoking_telex_by_default() {
+fn powershell_hooks_run_by_default_and_skip_telex_only_on_opt_out() {
     let hooks: Value = serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).unwrap();
     let root = launcher_test_root();
-    write_fake_telex(&root);
+    std::fs::write(
+        root.join("telex.cmd"),
+        concat!(
+            "@echo off\r\n",
+            ">> \"%TELEX_FAKE_CAPTURE%\" echo %*\r\n",
+            "if \"%1\"==\"--version\" (echo telex %TELEX_FAKE_VERSION%& exit /b 0)\r\n",
+            "echo {}\r\n"
+        ),
+    )
+    .unwrap();
     let capture = root.join("capture.txt");
     let shell = pwsh_path();
     for entries in hooks["hooks"].as_object().unwrap().values() {
@@ -131,13 +140,22 @@ fn rc2_powershell_hooks_are_neutral_without_invoking_telex_by_default() {
                 "-Command",
                 hook["powershell"].as_str().unwrap(),
             ])
-            .env_remove("TELEX_RC2_ENABLE_HOOKS")
+            .env_remove("TELEX_COPILOT_DRAIN")
             .env("PATH", &root)
-            .env("TELEX_FAKE_CAPTURE", &capture)
-            .env("TELEX_FAKE_EXIT", "1");
-            let output = run_with_stdin(cmd, r#"{"sessionId":"fixture"}"#);
-            assert_neutral_decision(&output);
-            assert!(!capture.exists(), "disabled adapter invoked Telex");
+            .env("TELEX_FAKE_CAPTURE", &capture);
+            for version in ["0.3.2", env!("CARGO_PKG_VERSION")] {
+                cmd.env("TELEX_FAKE_VERSION", version)
+                    .env_remove("TELEX_COPILOT_HOOKS");
+                assert_neutral_decision(&cmd.output().unwrap());
+                let invocation =
+                    std::fs::read_to_string(&capture).expect("default hook must invoke Telex");
+                assert_eq!(invocation.lines().count(), 1);
+                assert!(invocation.starts_with("--json copilot "));
+                std::fs::remove_file(&capture).unwrap();
+                cmd.env("TELEX_COPILOT_HOOKS", "off");
+                assert_neutral_decision(&cmd.output().unwrap());
+                assert!(!capture.exists(), "disabled adapter invoked Telex");
+            }
         }
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -1013,7 +1031,7 @@ fn run_drain_hook(
         .expect("PowerShell hook command");
     let mut command = Command::new(powershell);
     command
-        .env("TELEX_RC2_ENABLE_HOOKS", "1")
+        .env_remove("TELEX_COPILOT_HOOKS")
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -1050,7 +1068,7 @@ fn run_drain_hook_with_execution_policy(
         .expect("PowerShell hook command");
     let mut command = Command::new(pwsh_path());
     command
-        .env("TELEX_RC2_ENABLE_HOOKS", "1")
+        .env_remove("TELEX_COPILOT_HOOKS")
         .args([
             "-NoLogo",
             "-NoProfile",
