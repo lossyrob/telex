@@ -263,6 +263,9 @@ Report the damaged selection to the operator. If only
 `managed.watcher.reason` is `watcher_unverified`, monitoring is degraded:
 report it and do not start the Watcher. You can still attach to a verified
 daemon or request eligible guarded daemon recovery. Do not rely on wakes.
+Service status exit 0 alone does not verify monitoring. Missing
+`managed.watcher.verified` during a switch means unknown. Use the read-only
+`managed.watcher.detail` check, not `watcher-start`, to diagnose a failure.
 If `managed.pending_switch.offline_rescue` is true, only the
 recorded `target` can be retried with explicit `rollback --version TAG`
 from the intact pinned entry while stopped. A changed record, verification

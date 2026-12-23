@@ -83,9 +83,11 @@ impl Role {
         })
     }
 
-    pub(super) fn installation(&self) -> Result<Installation> {
-        let installation = Installation::read(Some(&self.path))?;
-        ensure!(self.matches(&installation), "Watcher record changed");
+    pub(super) fn installation(&self) -> std::result::Result<Installation, &'static str> {
+        let installation = Installation::enrolled(&self.path, &self.fingerprint)?;
+        if !self.matches(&installation) {
+            return Err("record");
+        }
         Ok(installation)
     }
 
@@ -102,7 +104,9 @@ impl Role {
         // Hold the selected file against replacement before hashing it,
         // through the status probe or launch.
         let witness = bootstrap::open_windows_witness(&program)?;
-        let installation = self.installation()?;
+        let installation = self
+            .installation()
+            .map_err(|part| anyhow::anyhow!("unverified Watcher {part}"))?;
         ensure!(
             same_path(&program, &installation.record.watcher_executable),
             "Watcher program is not the selected bundle member"

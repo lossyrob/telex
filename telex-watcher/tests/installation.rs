@@ -512,6 +512,12 @@ async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repai
         let controller = paused_controller(f, committed);
         drop(host);
         drop(controller);
+        let (pending, code) = telex::daemon::test_support::fixture_service_status()
+            .await
+            .unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(pending["reason"], "switch_pending");
+        assert!(pending["managed"]["watcher"].get("verified").is_none());
         // Model only the next native activation, never a client fallback.
         host = activate_fixture(f);
         await_recovery(f, committed);
@@ -814,6 +820,25 @@ async fn enrolled_watcher_damage_does_not_take_the_daemon_offline() {
     )
     .await
     .unwrap();
+    for (path, detail) in [
+        (f.record_path(), "record"),
+        (
+            f.record_path().with_file_name("installation.ps1"),
+            "verification_tool",
+        ),
+        (f.registry.clone(), "registry"),
+    ] {
+        let backup = path.with_extension("retained");
+        std::fs::rename(&path, &backup).unwrap();
+        let observed = telex::daemon::test_support::fixture_service_status().await;
+        std::fs::rename(backup, path).unwrap();
+        let (report, code) = observed.unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(report["reason"], "activation_due");
+        assert_eq!(report["managed"]["watcher"]["detail"], detail);
+        assert_eq!(report["managed"]["watcher"]["charged_starts"], 0);
+        assert!(iso.daemon_pid().is_none());
+    }
     let saved = f.watcher.with_extension("retained");
     std::fs::rename(&f.watcher, &saved).unwrap();
     struct Restore<'a>(&'a Path, &'a Path);
@@ -837,6 +862,7 @@ async fn enrolled_watcher_damage_does_not_take_the_daemon_offline() {
         .unwrap();
     assert_eq!(code, 0);
     assert_eq!(offline["reason"], "activation_due");
+    assert_eq!(offline["managed"]["watcher"]["detail"], "program");
     check(&offline);
     let manifest = iso.current_binary().with_file_name("manifest.json");
     let original = std::fs::read(&manifest).unwrap();
@@ -852,6 +878,7 @@ async fn enrolled_watcher_damage_does_not_take_the_daemon_offline() {
     assert!(refused.is_err());
     assert_eq!(code, 1);
     assert_eq!(damaged["reason"], "selection_unverified");
+    assert_eq!(damaged["managed"]["watcher"]["detail"], "selection");
     let mut owner = None;
     telex::daemon::test_support::guarded_fixture_start(1, || {
         owner.get_or_insert_with(|| activate_fixture(f));

@@ -752,10 +752,11 @@ async fn report(
     let mut managed = super::describe(state);
     if let Some(role) = &state.watcher {
         if state.pending.is_none() {
-            let verified = role.installation().is_ok();
-            managed["watcher"]["verified"] = json!(verified);
-            if !verified {
+            let check = role.installation();
+            managed["watcher"]["verified"] = json!(check.is_ok());
+            if let Err(component) = check {
                 managed["watcher"]["reason"] = json!("watcher_unverified");
+                managed["watcher"]["detail"] = json!(component);
                 managed["watcher"]["startup_confirmed"] = json!(false);
             }
         }
@@ -1201,7 +1202,10 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                         println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
                             out["task"], entry.phase, out["entry_verified"], state.running, out["readiness"], state.exhausted);
                         if out["managed"]["watcher"]["reason"] == "watcher_unverified" {
-                            println!("Watcher unverified; monitoring is degraded. Check the independent Watcher record and program.");
+                            println!(
+                                "Watcher unverified ({}); monitoring is degraded.",
+                                out["managed"]["watcher"]["detail"]
+                            );
                         }
                     });
                     return Ok(exit);

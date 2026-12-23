@@ -175,9 +175,24 @@ image and bundle. It cannot replace damaged programs or change the selector.
 `selection_unverified` means the selection could not be verified, not
 that a foreign daemon answered. `peer_mismatch` concerns the peer.
 
-`telex --json service status` reports Watcher damage separately under
-`managed.watcher.reason: watcher_unverified`. The exit code and top-level
-`reason` still describe the daemon. Ordinary attach and guarded daemon
+Use the trusted, pinned CLI with the original scope to run
+`telex --json service status`. This reads the private record and checks
+the recorded files without starting or executing the Watcher. Exit 0
+alone does **not** prove monitoring is healthy. During a pending switch,
+an absent `managed.watcher.verified` means **unknown**; inspect
+`managed.pending_switch` before taking action. A verified installation
+still needs a desired, confirmed runtime and fresh delivery evidence.
+
+For `managed.watcher.reason: watcher_unverified`, read `managed.watcher.detail`
+for the first check that failed. `record` and `verification_tool` concern
+the original record and its companion script. `registry` means the bound
+file or physical identity could not be verified. Preserve these artifacts
+for manual repair; do not run a suspect script, recreate a database or
+use `watcher-start` as a diagnostic. `program` identifies an unverified
+Watcher executable. `selection` indicates a mismatch with the current
+daemon selection; inspect the top-level reason and journal first.
+
+The exit code and top-level `reason` still describe the daemon. Ordinary attach and guarded daemon
 startup remain available when otherwise eligible. Do not depend on
 monitoring or launch the unverified Watcher. A changed installation record
 or verification tool requires manual repair from a trusted matching backup;

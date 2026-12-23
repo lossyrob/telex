@@ -334,8 +334,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    For `selection_unverified` or `repair_required`, do not attach or start.
    Report the failure. A separate `managed.watcher.reason` of
    `watcher_unverified` means monitoring is degraded. Report it, avoid
-   Watcher startup and do not rely on wakes. It does not prevent normal
-   verified attach or guarded daemon recovery. If
+   Watcher    startup and do not rely on wakes. It does not prevent normal
+   verified attach or guarded daemon recovery. Service status exit 0 is
+   not a monitoring check. Missing `managed.watcher.verified` during a
+   switch means unknown. Consult `managed.watcher.detail` read-only. If
    `managed.pending_switch.offline_rescue` is true, only an authorized
    maintainer may retry `rollback --version TAG` for the recorded
    `target` from the intact pinned entry while stopped. Record or verification

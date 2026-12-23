@@ -358,6 +358,91 @@ async fn managed_station_cleanup_cannot_withdraw_a_shared_daemon() {
 }
 
 #[tokio::test]
+async fn managed_invalid_selection_fences_new_attach_not_existing_wait_or_ack() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-live-peer");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+    let pid = ready(&iso, &mut owner, None);
+    for (address, session) in [("addr:sender", "sender"), ("addr:reader", "reader")] {
+        iso.run_cli(
+            ["--address", address, "attach", "--session", session],
+            LIMIT,
+        )
+        .assert_success("attach before selection drift");
+    }
+    let sent = iso.run_cli(
+        [
+            "--json",
+            "--address",
+            "addr:sender",
+            "send",
+            "--session",
+            "sender",
+            "--from",
+            "addr:sender",
+            "--to",
+            "addr:reader",
+            "--body",
+            "already accepted",
+        ],
+        LIMIT,
+    );
+    sent.assert_success("send before selection drift");
+    let id = serde_json::from_str::<Value>(&sent.stdout).unwrap()["id"].clone();
+    let manifest = iso.current_binary().with_file_name("manifest.json");
+    let original = std::fs::read(&manifest).unwrap();
+    let mut changed = original.clone();
+    changed.push(b' ');
+    std::fs::write(&manifest, changed).unwrap();
+    managed_refusal(
+        &iso,
+        &["--address", "addr:new", "attach"],
+        "selection_unverified",
+    );
+    let received = iso.run_cli(
+        [
+            "--json",
+            "--address",
+            "addr:reader",
+            "wait",
+            "--session",
+            "reader",
+            "--timeout-ms",
+            "2000",
+        ],
+        LIMIT,
+    );
+    received.assert_success("existing member can receive from the same authenticated peer");
+    assert_eq!(
+        serde_json::from_str::<Value>(&received.stdout).unwrap()["id"],
+        id
+    );
+    let ack = iso.run_cli(
+        [
+            "--json",
+            "--address",
+            "addr:reader",
+            "ack",
+            "--session",
+            "reader",
+            "--id",
+            &id.to_string(),
+        ],
+        LIMIT,
+    );
+    ack.assert_success("existing peer can mark its own delivery");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ack.stdout).unwrap()["delivery_outcome"],
+        "marked"
+    );
+    assert_eq!(iso.daemon_pid(), Some(pid));
+    std::fs::write(&manifest, original).unwrap();
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_disable_commits_during_pending_publication_before_native_disable() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-disable");
