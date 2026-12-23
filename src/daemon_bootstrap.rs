@@ -2969,7 +2969,7 @@ pub(crate) async fn child_validate_bootstrap_env(
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("TELEX_TEST_CHILD_BEFORE_ADMISSION_DELAY_MS") {
         if let Ok(marker) = std::env::var("TELEX_TEST_CHILD_BEFORE_ADMISSION_MARKER") {
-            let _ = std::fs::write(marker, b"waiting");
+            let _ = std::fs::write(marker, std::process::id().to_string());
         }
         if let Ok(delay_ms) = raw.parse::<u64>() {
             tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))).await;

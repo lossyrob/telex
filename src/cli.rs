@@ -446,6 +446,12 @@ pub struct ExportArgs {
 pub enum DaemonCmd {
     /// Run the daemon server loop.
     Serve,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long)]
+        generation: u64,
+    },
     /// Show daemon singleton status.
     Status,
     /// Show daemon/protocol version metadata.
