@@ -15754,7 +15754,7 @@ pub mod test_support {
     }
 
     #[cfg(all(windows, debug_assertions))]
-    pub use managed::service::{set_fixture_intent, wait_fixture_ready};
+    pub use managed::service::{fixture_service_status, set_fixture_intent, wait_fixture_ready};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

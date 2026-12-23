@@ -368,6 +368,19 @@ async fn managed_timeout_does_not_revoke_published_survivor() {
     let survivor = iso
         .daemon_pid()
         .expect("published before the slow HelloAck");
+    let (report, exit) = tokio::time::timeout(
+        Duration::from_millis(1800),
+        telex::daemon::test_support::fixture_service_status(),
+    )
+    .await
+    .expect("service diagnostics must not wait for the delayed HelloAck")
+    .unwrap();
+    assert_ne!(exit, 0);
+    assert_eq!(report["readiness"], "timeout");
+    assert_eq!(report["authenticated"], false);
+    assert_eq!(report["task"], "Enabled");
+    assert_eq!(report["registration"], "registered");
+    assert_eq!(report["managed"]["desired"], "running");
     let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
     assert_eq!(ready(&iso, &mut replacement, None), survivor);
     iso.stop_daemon();

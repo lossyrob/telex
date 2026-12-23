@@ -355,6 +355,61 @@ fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
     })
 }
 
+async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
+    use crate::daemon::{DaemonError, CONNECT_ATTEMPT_TIMEOUT};
+    let selection = &state.selection;
+    tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, async {
+        let _admission = SelectorAdmission::shared_async(selection.trusted_root.clone())
+            .await
+            .map_err(DaemonError::Bootstrap)?;
+        if &bootstrap::resolve_installed_current(&selection.trusted_root)
+            .map_err(DaemonError::Bootstrap)?
+            != selection
+        {
+            return Err(super::refuse("installed selection changed"));
+        }
+        crate::daemon::connect_existing_with_selection("managed", selection).await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| DaemonError::Timeout("service handshake timed out".into()))?
+}
+
+async fn report(
+    state: &Enrollment,
+    phase: &Phase,
+    native: Result<State>,
+    verified_image: bool,
+) -> (serde_json::Value, i32) {
+    use crate::daemon::DaemonError;
+    let (readiness, uncertain) = match probe(state).await {
+        Ok(()) => ("authenticated", false),
+        Err(DaemonError::NotRunning(_)) => ("not_running", false),
+        Err(DaemonError::Timeout(_)) => ("timeout", true),
+        Err(_) => ("unverified", true),
+    };
+    let task = match &native {
+        Ok(state) => format!("{state:?}"),
+        Err(_) => "Unverified".into(),
+    };
+    let exit = i32::from(uncertain || native.is_err() || !verified_image);
+    (
+        json!({
+            "task":task, "registration":phase, "entry_verified":verified_image,
+            "managed":super::describe(state), "readiness":readiness,
+            "authenticated":readiness == "authenticated",
+        }),
+        exit,
+    )
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub async fn fixture_service_status() -> Result<(serde_json::Value, i32)> {
+    let state = read(&DaemonPaths::current()?)?;
+    ensure!(state.registration.is_none(), "not a test fixture");
+    Ok(report(&state, &Phase::Registered, Ok(State::Enabled), true).await)
+}
+
 #[cfg(all(debug_assertions, feature = "sqlite"))]
 pub async fn wait_fixture_ready(generation: u64, demand: impl FnMut() -> Result<()>) -> Result<()> {
     let paths = DaemonPaths::current()?;
@@ -378,11 +433,8 @@ async fn wait_ready(
         let state = read(paths)?;
         active(&state, generation)?;
         if let Some(owner) = live_supervisor(&state) {
-            let policy = bootstrap::BootstrapPolicy::installed_current(
-                state.selection.trusted_root.clone(),
-            )?;
-            match crate::daemon::connect_existing_with_bootstrap("managed", &policy).await {
-                Ok(_) => {
+            match probe(&state).await {
+                Ok(()) => {
                     let current = read(paths)?;
                     active(&current, generation)?;
                     if live_supervisor(&current) == Some(owner)
@@ -561,21 +613,14 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     return crate::commands::daemon::stop_drain(ctx, 10_000).await;
                 }
                 ServiceCmd::Status => {
-                    let native = entry.task()?.apply(Operation::Inspect)?;
-                    let managed = super::status(&paths)?;
-                    let ready = match crate::daemon::connect_existing("managed").await {
-                        Ok(_) => true,
-                        Err(crate::daemon::DaemonError::NotRunning(_)) => false,
-                        Err(e) => return Err(e.into()),
-                    };
-                    emit(
-                        ctx.fmt,
-                        &json!({"task":format!("{native:?}"),"registration":entry.phase,"managed":managed,"authenticated":ready}),
-                        || {
-                            println!("Task: {native:?}, registration: {:?}, requested running: {}, authenticated: {ready}, exhausted: {}",entry.phase,state.running,state.exhausted);
-                        },
-                    );
-                    return Ok(0);
+                    let native = entry.task()?.apply(Operation::Inspect);
+                    let (out, exit) =
+                        report(&state, &entry.phase, native, entry.verify_image().is_ok()).await;
+                    emit(ctx.fmt, &out, || {
+                        println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
+                            out["task"], entry.phase, out["entry_verified"], state.running, out["readiness"], state.exhausted);
+                    });
+                    return Ok(exit);
                 }
                 ServiceCmd::Install | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
                     unreachable!()

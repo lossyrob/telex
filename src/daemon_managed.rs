@@ -180,11 +180,14 @@ pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
     if !enrolled(paths)? {
         return Ok(None);
     }
-    let state = read(paths)?;
+    Ok(Some(describe(&read(paths)?)))
+}
+
+fn describe(state: &Enrollment) -> serde_json::Value {
     let supervisor = state.supervisor.and_then(|(pid, start)| {
         (session_watch::capture_process_start_time(pid) == Some(start)).then_some(pid)
     });
-    Ok(Some(serde_json::json!({
+    serde_json::json!({
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
@@ -192,7 +195,7 @@ pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
         "enabled": state.enabled,
         "enrolled_version": state.selection.tag,
         "supervisor_pid": supervisor,
-    })))
+    })
 }
 
 pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile) -> Result<()> {

@@ -170,7 +170,10 @@ for every command. `service preview` shows the action without registering it.
 Stop any portable owner before `service install`. Installation reserves the
 scope, then creates a disabled `Telex-<random ID>` task. `service enable`
 enables both triggers and requests immediate startup. `service start` only
-starts an enabled registration. Both wait for authenticated readiness.
+starts an enabled registration. Both wait for authenticated readiness and a
+live supervisor of the requested generation. While the old task exits,
+`IgnoreNew` can discard a demand start. The CLI retries at one-second
+intervals within its 15-second startup window; a request is not proof of launch.
 
 The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's
@@ -181,14 +184,21 @@ time limit and does not wake the computer. A minute tick is a fallback for
 supervisor loss, **not** a three-second reconnect guarantee. There is no
 pre-login, post-logout or sleep guarantee.
 
-`service status` distinguishes the native task, registration phase, desired
-state, exhaustion and peer authentication. `service stop` withdraws restart
+`service status` distinguishes the native task, registration phase, entry
+identity, desired state, exhaustion and peer authentication. A 500 ms peer
+probe timeout returns nonzero with the registration details and `timeout`,
+not a claim of absence. `service stop` withdraws restart
 permission across later triggers. `service disable` also disables the task.
 `service remove --restore-portable` requires a disabled, quiescent registration
 and preserves the installation and user data. A failed registration stays
 inert; inspect it and explicitly remove it before retrying. A missing or
 changed task is not automatically repaired. If ownership cannot be verified,
-inspect the discrepancy rather than deleting a same-named task. While enrolled,
+inspect the discrepancy rather than deleting a same-named task. If the entry
+image is missing or changed, do not run the suspect launcher. From a trusted
+standalone CLI outside a versioned layout, set `TELEX_INSTALL_ROOT` to the
+original root and use the original private scope. Disable and removal still
+check the root identity, scope, task owner, permissions and definition; they
+do not require the lost image to run. While enrolled,
 the preview refuses upgrade, rollback and GC rather than stranding its entry.
 
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
