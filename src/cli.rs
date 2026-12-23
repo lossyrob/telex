@@ -456,6 +456,20 @@ pub enum ServiceCmd {
         #[arg(long)]
         existing_user: bool,
     },
+    /// Windows RC maintenance: replace only the idle launcher from an approved installed image.
+    #[cfg(windows)]
+    RefreshLauncher {
+        /// The exact tag that must still be selected.
+        #[arg(long)]
+        expect_current: String,
+        /// The staged RC or the selected predecessor to restore.
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        expect_sha256: String,
+        #[arg(long)]
+        source_sha256: String,
+    },
     /// Register a disabled task for this selected installation.
     Install {
         /// Opt into the Windows x64 RC daemon (isolated installation by default).

@@ -145,10 +145,35 @@ async fn release_trial_offline_switch_refuses_late_owner_and_backs_out_without_l
         stage.stderr.contains("could not refresh launcher"),
         "{stage:?}"
     );
-    drop(held);
     assert_eq!(iso.current_binary(), original);
     assert_eq!(std::fs::read(&launcher).unwrap(), backup);
     let rc = layout.versions_dir.join(tag).join("telex.exe");
+    let digest = |path: &Path| telex::bundle::file_sha256(path).unwrap();
+    let refresh = |version: &str, expected: &str, source: &str| {
+        let mut cmd = iso.command_for(&rc);
+        cmd.env("PATH", &layout.bin_dir).args([
+            "--json",
+            "service",
+            "refresh-launcher",
+            "--version",
+            version,
+            "--expect-current",
+            "prior",
+            "--expect-sha256",
+            expected,
+            "--source-sha256",
+            source,
+        ]);
+        isolation::run_with_timeout(cmd, Duration::from_secs(10))
+    };
+    let stale_hash = digest(&launcher);
+    let rc_hash = digest(&rc);
+    let locked = refresh(tag, &stale_hash, &rc_hash);
+    assert!(locked.stderr.contains("launcher busy"), "{locked:?}");
+    drop(held);
+    assert_eq!(refresh(tag, &rc_hash, &rc_hash).code, Some(1));
+    assert_eq!(refresh(tag, &stale_hash, &stale_hash).code, Some(1));
+    assert_eq!(digest(&launcher), stale_hash);
     let select = |from: &str, to: &str| {
         let mut cmd = iso.command_for(&rc);
         cmd.env("PATH", &layout.bin_dir).args([
@@ -167,7 +192,7 @@ async fn release_trial_offline_switch_refuses_late_owner_and_backs_out_without_l
         "{stale:?}"
     );
     assert_eq!(iso.current_binary(), original);
-    std::fs::copy(&rc, &launcher).unwrap();
+    refresh(tag, &stale_hash, &rc_hash).assert_success("refresh without re-staging");
     let late = ForeignBinder::bind(&telex::daemon::DaemonPaths::current().unwrap());
     let busy = select("prior", tag);
     assert!(busy.stderr.contains("endpoint busy"), "{busy:?}");
@@ -178,10 +203,9 @@ async fn release_trial_offline_switch_refuses_late_owner_and_backs_out_without_l
     assert_eq!(select("prior", tag).code, Some(1));
     select(tag, "prior").assert_success("restore previous selection offline");
     assert_eq!(iso.current_binary(), original);
-    let digest = |path: &Path| Sha256::digest(std::fs::read(path).unwrap());
     assert_eq!(digest(&launcher), digest(&rc));
-    std::fs::write(&launcher, &backup).unwrap();
-    assert_eq!(std::fs::read(&launcher).unwrap(), backup);
+    refresh("prior", &rc_hash, &digest(&original)).assert_success("verify selected launcher");
+    assert_eq!(digest(&launcher), digest(&original));
     assert!(iso.cap_json().is_none());
     assert!(!iso.home.join("managed-runtime").exists());
 }

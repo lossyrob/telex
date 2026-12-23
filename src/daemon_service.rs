@@ -462,6 +462,20 @@ fn trial_scope(existing: bool, root: &Path, home: &Path, run: &Path, config: &Pa
     )
 }
 
+fn verify_recorded_layout(root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
+    // The two layouts are disjoint. Infer the recorded choice on reactivation,
+    // never from a mutable flag or from the requesting shell's defaults.
+    trial_scope(
+        !root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new("install"))),
+        root,
+        home,
+        run,
+        config,
+    )
+}
+
 fn verify_trial_entry(entry: &Entry) -> Result<()> {
     let pin = &entry.entry;
     ensure!(
@@ -470,12 +484,7 @@ fn verify_trial_entry(entry: &Entry) -> Result<()> {
             && pin.build_id == crate::install::BUILD_ID,
         "use the selected versioned RC executable and its matching launcher"
     );
-    // The two layouts are disjoint. Infer the recorded choice on reactivation,
-    // never from a mutable flag or from the requesting shell's defaults.
-    trial_scope(
-        !pin.trusted_root
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new("install"))),
+    verify_recorded_layout(
         &pin.trusted_root,
         &entry.home,
         &entry.run_dir,
@@ -538,6 +547,19 @@ fn verify_launchers(
     bridge_root: &Path,
     search_path: &std::ffi::OsStr,
 ) -> Result<()> {
+    let launcher = verified_launcher_path(selection, bridge_root, search_path)?;
+    ensure!(
+        crate::bundle::file_sha256(&launcher)? == crate::bundle::file_sha256(&selection.target_exe)?,
+        "refresh the versioned launcher before enrollment; legacy launchers cannot honor withdrawal"
+    );
+    Ok(())
+}
+
+fn verified_launcher_path(
+    selection: &SelectionToken,
+    bridge_root: &Path,
+    search_path: &std::ffi::OsStr,
+) -> Result<PathBuf> {
     let layout = crate::install::layout_for_root(&selection.trusted_root);
     let launcher = layout.bin_dir.join(crate::install::exe_name());
     ensure!(
@@ -545,10 +567,6 @@ fn verify_launchers(
         "bridge launcher belongs to a different installation"
     );
     bootstrap::validate_exact_executable_authority(&launcher)?;
-    ensure!(
-        crate::bundle::file_sha256(&launcher)? == crate::bundle::file_sha256(&selection.target_exe)?,
-        "refresh the versioned launcher before enrollment; legacy launchers cannot honor withdrawal"
-    );
     for dir in std::env::split_paths(search_path) {
         ensure!(
             dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\"),
@@ -568,11 +586,78 @@ fn verify_launchers(
                     bootstrap::same_path(&candidate.canonicalize()?, &launcher),
                     "put this installation's bin directory ahead of other Telex commands on PATH"
                 );
-                return Ok(());
+                return Ok(launcher);
             }
         }
     }
     Err(anyhow::anyhow!("managed launcher missing from PATH"))
+}
+
+#[cfg(windows)]
+async fn refresh_launcher(
+    paths: &DaemonPaths,
+    root: &Path,
+    expected: &str,
+    version: &str,
+    old_hash: &str,
+    new_hash: &str,
+) -> Result<()> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
+    reject_managed_switch(root)?;
+    ensure!(!enrolled(paths)?, "remove the disabled registration first");
+    verify_recorded_layout(
+        root,
+        &paths.singleton.config_root,
+        &paths.run_dir,
+        &crate::profiles::config_path()?,
+    )?;
+    let current = bootstrap::resolve_installed_current(root)?;
+    ensure!(current.tag == expected, "current selection changed");
+    let source = bootstrap::managed_target(&crate::install::layout_for_root(root), version)?;
+    if source != current {
+        ensure!(
+            canonical_current_exe()? == source.target_exe,
+            "run the staged RC directly"
+        );
+        verify_trial_entry(&new_entry(paths, source.clone())?)?;
+    }
+    let launcher = verified_launcher_path(
+        &source,
+        &crate::install::default_install_root()?,
+        &std::env::var_os("PATH").context("missing PATH")?,
+    )?;
+    let bytes = std::fs::read(&source.target_exe)?;
+    ensure!(
+        fs::sha256_hex(&bytes).eq_ignore_ascii_case(new_hash),
+        "source hash mismatch"
+    );
+    // Require exclusive write access to detect a mapped image without truncating it.
+    // MoveFileEx needs the handle closed. Keep selector admission through readback.
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&launcher)
+        .context("launcher busy or not writable; leave the selection unchanged")?;
+    let mut original = Vec::new();
+    held.read_to_end(&mut original)?;
+    ensure!(
+        fs::sha256_hex(&original).eq_ignore_ascii_case(old_hash),
+        "launcher hash mismatch"
+    );
+    drop(held);
+    if original != bytes {
+        fs::replace_owner_only_file_atomic(&launcher, &bytes)?;
+    }
+    bootstrap::validate_exact_executable_authority(&launcher)?;
+    ensure!(
+        crate::bundle::file_sha256(&launcher)?.eq_ignore_ascii_case(new_hash),
+        "launcher replacement unconfirmed"
+    );
+    Ok(())
 }
 
 fn verify_consumers(
@@ -1203,6 +1288,11 @@ fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u
 
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
     let scope_check = match &cmd {
+        #[cfg(windows)]
+        ServiceCmd::RefreshLauncher { .. } => {
+            demand_build()?;
+            None
+        }
         ServiceCmd::Install {
             experimental_windows,
             existing_user,
@@ -1304,6 +1394,29 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         )?)
     };
     match cmd {
+        #[cfg(windows)]
+        ServiceCmd::RefreshLauncher {
+            expect_current,
+            version,
+            expect_sha256,
+            source_sha256,
+        } => {
+            refresh_launcher(
+                &paths,
+                &root,
+                &expect_current,
+                &version,
+                &expect_sha256,
+                &source_sha256,
+            )
+            .await?;
+            emit(
+                ctx.fmt,
+                &json!({"launcher_verified":true,"current":expect_current,"launcher_version":version}),
+                || println!("Launcher verified against {version}; selection unchanged"),
+            );
+            return Ok(0);
+        }
         ServiceCmd::Preview { existing_user } => {
             let entry = proposed(&paths, &root)?;
             if existing_user {
@@ -1433,6 +1546,8 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     });
                     return Ok(exit);
                 }
+                #[cfg(windows)]
+                ServiceCmd::RefreshLauncher { .. } => unreachable!(),
                 ServiceCmd::Install { .. }
                 | ServiceCmd::Preview { .. }
                 | ServiceCmd::Settle
