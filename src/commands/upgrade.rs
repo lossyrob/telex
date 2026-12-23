@@ -13,6 +13,9 @@ use crate::daemon_ipc::{
 use crate::install;
 use crate::output::emit;
 
+#[cfg(all(windows, feature = "self-update"))]
+mod managed_release;
+
 const HANDOFF_RECOVERY: &str = "Watcher handoff not confirmed; a failed drain can leave a marker. Inspect the original installation and run `telex watcher recover` with the same record before retrying if the marker exists";
 
 pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
@@ -33,6 +36,12 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
             "min_compatible_plugin_version": crate::commands::copilot::MIN_COMPATIBLE_PLUGIN_VERSION,
         }
     });
+    #[cfg(windows)]
+    let out = {
+        let mut report = out;
+        report["managedRuntime"] = json!({"version": 1, "explicitDrain": true});
+        report
+    };
     emit(ctx.fmt, &out, || {
         println!("telex {}", info.package_version);
         println!("build {}", info.build_id);
@@ -70,7 +79,11 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
 pub async fn upgrade(ctx: &Ctx, args: UpgradeArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root.clone())?;
     #[cfg(windows)]
-    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
+    if crate::daemon::managed::service::managed_root(&layout.root)? {
+        anyhow::ensure!(args.from.is_none() && !args.force && !args.skip_drain
+            && args.repo == "lossyrob/telex" && args.no_switch,
+            "managed staging requires an official release and --no-switch; local, forced and skip-drain operations are not allowed");
+    }
     if !args.no_switch {
         Switch::check_pending(&layout, args.watcher_record.as_deref())?;
     }
@@ -92,6 +105,8 @@ struct InstallPlan {
     #[cfg_attr(not(feature = "self-update"), allow(dead_code))]
     expected_version: Option<String>,
     bundle_required: bool,
+    #[cfg(all(windows, feature = "self-update"))]
+    authenticated: Option<managed_release::Authenticated>,
 }
 
 /// Local/manual upgrade path (`telex upgrade --from <binary>`).
@@ -121,6 +136,8 @@ async fn upgrade_local(
         release: None,
         expected_version: None,
         bundle_required,
+        #[cfg(all(windows, feature = "self-update"))]
+        authenticated: None,
     };
     perform_upgrade(ctx, layout, plan, args).await
 }
@@ -149,6 +166,12 @@ async fn upgrade_release(
         )
     })?;
     let cfg = release::FetchConfig::from_repo(&args.repo);
+    #[cfg(windows)]
+    let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
+    #[cfg(windows)]
+    if managed {
+        managed_release::require_official_source(&cfg)?;
+    }
 
     progress(
         ctx,
@@ -214,7 +237,18 @@ async fn upgrade_release(
     // Stage the verified binary before promoting it through the versioned installer. `Staging`
     // cleans itself up on drop (including the early-return path below).
     let staging = staging_dir(layout)?;
+    #[cfg(windows)]
+    let proof = if managed {
+        Some(
+            managed_release::verify_archive(&staging.path, &archive, &tag, &selected.archive_name)
+                .await?,
+        )
+    } else {
+        None
+    };
     let staged = release::safe_extract_bundle(kind, &archive, &staging.path)?;
+    #[cfg(windows)]
+    let authenticated = proof.map(|proof| proof.bind(&staging.path)).transpose()?;
     let plan = InstallPlan {
         tag: tag.clone(),
         source: staged,
@@ -229,6 +263,8 @@ async fn upgrade_release(
         })),
         expected_version: Some(tag.clone()),
         bundle_required: true,
+        #[cfg(windows)]
+        authenticated,
     };
     perform_upgrade(ctx, layout, plan, args).await
     // `staging` is dropped here (after install copies the staged binary), removing the temp dir.
@@ -272,9 +308,26 @@ async fn perform_upgrade(
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before install/switch: {error}")
             })?;
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "self-update")))]
     crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
-    let mut source_metadata = source_metadata(&plan.source, &layout.root)?;
+    #[cfg(all(windows, feature = "self-update"))]
+    {
+        let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
+        anyhow::ensure!(managed == plan.authenticated.is_some(),
+            "enrollment changed or authenticated release evidence missing; refusing source execution");
+        if let Some(proof) = &plan.authenticated {
+            proof.check_source(&plan.source, &plan.tag)?;
+            anyhow::ensure!(
+                !layout.versions_dir.join(&plan.tag).try_exists()?,
+                "managed targets are immutable"
+            );
+        }
+    }
+    #[cfg(all(windows, feature = "self-update"))]
+    let managed = plan.authenticated.is_some();
+    #[cfg(not(all(windows, feature = "self-update")))]
+    let managed = false;
+    let mut source_metadata = source_metadata(&plan.source, &layout.root, managed)?;
     if plan.bundle_required {
         let directory = plan
             .source
@@ -362,6 +415,19 @@ async fn perform_upgrade(
                 "{error}; additionally failed to remove rejected candidate: {cleanup_error}"
             )),
         };
+    }
+    #[cfg(all(windows, feature = "self-update"))]
+    if let Some(proof) = &plan.authenticated {
+        proof.record(layout, &plan.tag)?;
+        let output = json!({"upgrade":true,"installed":installed,"release":plan.release,"runtime_changed":false,
+            "switch":null,"drain":{"skipped":true},"provenance_verified":true});
+        emit(ctx.fmt, &output, || {
+            println!(
+                "Verified and staged {}; launcher and runtime unchanged",
+                plan.tag
+            )
+        });
+        return Ok(0);
     }
     let reservation = if args.no_switch {
         None
@@ -739,7 +805,7 @@ fn strip_sensitive_env(cmd: &mut Command) {
     }
 }
 
-fn source_metadata(source: &Path, root: &Path) -> Result<install::SourceMetadata> {
+fn source_metadata(source: &Path, root: &Path, managed: bool) -> Result<install::SourceMetadata> {
     if !source.is_file() {
         bail!("upgrade source is not a file: {}", source.display());
     }
@@ -793,6 +859,13 @@ fn source_metadata(source: &Path, root: &Path) -> Result<install::SourceMetadata
             source.display()
         )
     })?;
+    if managed {
+        anyhow::ensure!(
+            value["managedRuntime"]["version"] == 1
+                && value["managedRuntime"]["explicitDrain"] == true,
+            "candidate predates managed handoff and explicit service withdrawal"
+        );
+    }
     parse_source_metadata(&value)
 }
 

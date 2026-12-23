@@ -412,6 +412,45 @@ async fn application_cannot_launch(iso: &Isolation, expected: &str) {
 }
 
 #[tokio::test]
+async fn managed_staging_rejects_untrusted_sources_before_probe_or_disruption() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-stage");
+    let _env = iso.apply_env();
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    let before = status(&iso);
+    let inert = iso.root.join("not-a-release.exe");
+    std::fs::write(&inert, b"never execute").unwrap();
+    for args in [
+        vec!["upgrade", "--from", inert.to_str().unwrap(), "--no-switch"],
+        vec!["upgrade", "--repo", "fixture/other", "--no-switch"],
+        vec!["upgrade", "--force", "--no-switch"],
+        vec!["upgrade", "--skip-drain", "--no-switch"],
+    ] {
+        let result = iso.run_cli(&args, LIMIT);
+        assert_eq!(result.code, Some(1));
+        assert!(
+            result.stderr.contains("managed staging requires"),
+            "{result:?}"
+        );
+    }
+    #[cfg(feature = "self-update")]
+    {
+        let mut command = iso.command();
+        command
+            .env("TELEX_UPGRADE_API_BASE", "https://example.invalid")
+            .args(["upgrade", "--no-switch"]);
+        let result = isolation::run_with_timeout(command, LIMIT);
+        assert_eq!(result.code, Some(1));
+        assert!(
+            result.stderr.contains("official release source"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(status(&iso)["managed"], before["managed"]);
+    assert!(iso.cap_path().is_none());
+}
+
+#[tokio::test]
 async fn managed_index_fences_missing_scope_before_spawn_and_after_bind() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-index");

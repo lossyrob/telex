@@ -223,6 +223,23 @@ fn indexed(root: &Path) -> Result<bool> {
     }
 }
 
+pub(crate) fn managed_root(root: &Path) -> Result<bool> {
+    if !indexed(root)? {
+        return Ok(false);
+    }
+    preview_only()?;
+    let paths = DaemonPaths::current()?;
+    let entry = Entry::load(root)?;
+    let state = read(&paths)?;
+    entry.verify_scope(&paths, &state)?;
+    entry.verify_image()?;
+    ensure!(
+        entry.phase == Phase::Registered,
+        "incomplete service registration"
+    );
+    Ok(true)
+}
+
 pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
     // InstalledCurrent callers can be a different executable (e.g. Station).
     // Use the daemon image, not the application or a caller-supplied override.
