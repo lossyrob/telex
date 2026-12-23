@@ -180,7 +180,8 @@ The coordinator session does not send or receive on behalf of the workers. It on
    - DONE sender reports reply verification and ack outcomes.
    - daemon status has the expected backend store.
    - daemon status has no unexpected `recent_errors`.
-6. Stop the daemon:
+6. Stop only this run's private portable daemon. Never substitute a managed
+   service stop for fixture cleanup:
    ```powershell
    target\debug\telex.exe --json daemon stop --drain
    ```

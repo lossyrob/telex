@@ -500,7 +500,7 @@ pub enum DaemonCmd {
     Reconcile(DaemonReconcileArgs),
     /// Inspect or reclaim station intents offline on supported local storage.
     RecoverIntents(DaemonRecoverIntentsArgs),
-    /// Stop the daemon.
+    /// Drain a portable daemon. Not a station cleanup or managed service stop.
     Stop(DaemonStopArgs),
 }
 
@@ -1131,6 +1131,16 @@ pub async fn run() -> i32 {
     match result {
         Ok(code) => code,
         Err(e) => {
+            #[cfg(windows)]
+            if let Some(crate::daemon::DaemonError::Managed { reason, .. }) =
+                e.downcast_ref::<crate::daemon::DaemonError>()
+            {
+                if fmt == Format::Json {
+                    crate::output::print_json(&serde_json::json!({
+                        "ok":false, "mode":"managed", "reason":reason,
+                    }));
+                }
+            }
             eprintln!("telex: {e:#}");
             1
         }

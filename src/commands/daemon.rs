@@ -37,7 +37,7 @@ pub async fn run(ctx: &Ctx, cmd: DaemonCmd) -> Result<i32> {
             if !args.drain {
                 return Err(anyhow!("only `telex daemon stop --drain` is supported"));
             }
-            stop_drain(ctx, args.drain_timeout_ms).await
+            stop_drain(ctx, args.drain_timeout_ms, StopIntent::Portable).await
         }
     }
 }
@@ -51,7 +51,7 @@ async fn recover_intents(ctx: &Ctx, args: DaemonRecoverIntentsArgs) -> Result<i3
         Ok(_) => {
             return Err(anyhow!(
                 "refusing offline station-intent recovery while the daemon is running; \
-                 stop it with `telex daemon stop --drain` and stop other intent writers first"
+                 coordinate a scope-wide stop with the operator and stop other intent writers first"
             ))
         }
         Err(crate::daemon::DaemonError::NotRunning(_)) => {}
@@ -283,6 +283,12 @@ fn with_management(
     mut status: serde_json::Value,
     managed: Option<&serde_json::Value>,
 ) -> serde_json::Value {
+    status["mode"] = if managed.is_some() {
+        "managed"
+    } else {
+        "portable"
+    }
+    .into();
     if let Some(managed) = managed {
         status["managed"] = managed.clone();
     }
@@ -413,19 +419,30 @@ async fn reconcile_attempt(
 /// watch is opened and identity-checked *before* the drain, from the same capability record whose
 /// admin capability authenticates the drain, so the exit observed is the drained instance's own.
 /// `timeout_ms` is one end-to-end deadline across connect, `Ack`, and exit.
-pub(crate) async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
+async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i32> {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(timeout_ms.max(1)))
         .ok_or_else(|| anyhow!("--drain-timeout-ms {timeout_ms} is too large"))?;
     let paths = crate::daemon::DaemonPaths::current()?;
     #[cfg(windows)]
-    if crate::daemon::managed::withdraw(&paths, None, deadline)? {
-        let out = serde_json::json!({"draining": false, "withdrawn": true, "exited": true});
-        emit(ctx.fmt, &out, || {
-            println!("managed daemon stopped; no active child")
-        });
-        return Ok(0);
-    }
+    let withdrawn = match intent {
+        StopIntent::Portable => {
+            crate::daemon::managed::require_legacy_drain(&paths)?;
+            None
+        }
+        StopIntent::Service => match crate::daemon::managed::withdraw(&paths, deadline)? {
+            Some(generation) => Some(generation),
+            None => {
+                let out = serde_json::json!({"draining": false, "withdrawn": true, "exited": true});
+                emit(ctx.fmt, &out, || {
+                    println!("managed daemon stopped; no active child")
+                });
+                return Ok(0);
+            }
+        },
+    };
+    #[cfg(not(windows))]
+    let StopIntent::Portable = intent;
     let cap = crate::daemon::read_cap_file(&paths.cap_path)?;
     let (Some(pid), Some(start_time)) = (cap.server_pid, cap.server_start_time) else {
         return Err(anyhow!(
@@ -439,6 +456,15 @@ pub(crate) async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
     let store_key = ctx.store_key()?;
     let response = tokio::time::timeout_at(deadline.into(), async {
         let mut client = crate::daemon::connect_existing(&store_key).await?;
+        #[cfg(windows)]
+        if let Some(generation) = withdrawn {
+            return client
+                .request(&Request::ManagedDrain {
+                    proof: cap.admin_cap,
+                    generation,
+                })
+                .await;
+        }
         client
             .request(&Request::Drain {
                 proof: Some(cap.admin_cap),
@@ -518,4 +544,15 @@ pub(crate) async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
         Response::Error { code, message, .. } => Err(anyhow!("{code}: {message}")),
         other => Err(anyhow!("unexpected daemon drain response: {other:?}")),
     }
+}
+
+enum StopIntent {
+    Portable,
+    #[cfg(windows)]
+    Service,
+}
+
+#[cfg(windows)]
+pub(crate) async fn service_stop(ctx: &Ctx) -> Result<i32> {
+    stop_drain(ctx, 10_000, StopIntent::Service).await
 }

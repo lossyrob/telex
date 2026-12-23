@@ -2973,8 +2973,8 @@ updates the shipping documentation. The docs PR closes #252, not #172.
 
 ## 0058 - Separate managed daemon ownership from station attendance
 
-**Status:** Core implemented for Windows (#335). User enrollment and OS
-registration are not available in this increment. See #334 for qualification.
+**Status:** Core implemented for Windows (#335). The Windows registration
+preview (#337) is gated to validation builds. See #334 for qualification.
 
 **Context.** The owner of a client process can disappear with the client.
 In isolated headless Windows trials a scheduled action survived its requester's
@@ -2987,7 +2987,18 @@ only the elected supervisor can authorize launch. Reuse the installed-current
 proofs (0053), endpoint exclusion (0018), OS process identity and authenticated
 status. A replacement supervisor adopts a verified surviving daemon. Revoke
 launch authority before deliberate drain. Bound repeated failures across owner
-turnover. See [the lifecycle contract](daemon.md#24-managed-ownership).
+turnover. Legacy `Drain` must not change managed intent. Only explicit service
+withdrawal authorizes a generation-bound managed drain. This prevents accidental
+scope-wide shutdown by station cleanup; it is not an isolation boundary between
+same-user agents. See [the lifecycle contract](daemon.md#24-managed-ownership).
+
+The owner is infrastructure, not a particular session or necessarily a login
+manager. A future container could use a foreground entrypoint or sidecar.
+Neither an image nor a mounted home constitutes enrollment. Portable clients
+can use separate private roots. Durable delivery without a connected client
+does not imply a turn, ACK or restored attendance. Cross-host recovery still
+requires proven handoff or a backend-clock stale lease and a fresh fenced
+epoch, never a matching session ID alone.
 
 **Consequences.** This changes neither lease epochs nor producer proof (0052).
 An authenticated successor may still have no restored stations. Native adapters

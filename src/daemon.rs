@@ -106,6 +106,11 @@ pub enum DaemonError {
     },
     Json(serde_json::Error),
     Incompatible(String),
+    #[cfg(windows)]
+    Managed {
+        reason: &'static str,
+        message: String,
+    },
     Unauthorized(String),
     NotRunning(String),
     AlreadyRunning(String),
@@ -164,6 +169,10 @@ impl fmt::Display for DaemonError {
             DaemonError::Io { action, source } => write!(f, "{action}: {source}"),
             DaemonError::Json(e) => write!(f, "JSON framing failed: {e}"),
             DaemonError::Incompatible(msg) => write!(f, "incompatible daemon IPC: {msg}"),
+            #[cfg(windows)]
+            DaemonError::Managed { reason, message } => {
+                write!(f, "managed daemon ({reason}): {message}")
+            }
             DaemonError::Unauthorized(msg) => write!(f, "unauthorized daemon IPC request: {msg}"),
             DaemonError::NotRunning(msg) => write!(f, "daemon is not running: {msg}"),
             DaemonError::AlreadyRunning(msg) => {
@@ -2281,6 +2290,8 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         .await
         {
             Ok(Ok((client, _))) => return Ok(client),
+            #[cfg(windows)]
+            Ok(Err(e @ DaemonError::Managed { .. })) => return Err(e),
             Ok(Err(e @ (DaemonError::Unauthorized(_) | DaemonError::Incompatible(_)))) => {
                 return Err(e)
             }
@@ -2688,6 +2699,8 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
     loop {
         match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, connect_existing(store_key)).await {
             Ok(Ok(client)) => return Ok(client),
+            #[cfg(windows)]
+            Ok(Err(e @ DaemonError::Managed { .. })) => return Err(e),
             Ok(Err(e @ (DaemonError::Unauthorized(_) | DaemonError::Incompatible(_)))) => {
                 return Err(e)
             }
@@ -5034,6 +5047,29 @@ async fn handle_request(state: Arc<DaemonState>, request: Request) -> (Response,
     handle_request_with_capabilities(state, request, true).await
 }
 
+async fn drain_authenticated(state: Arc<DaemonState>) -> (Response, ClientAction) {
+    #[cfg(windows)]
+    if let Some(history) = state.lifecycle_history.get() {
+        history.record(lifecycle::Observation::AuthenticatedDrainRequested);
+    }
+    // Capture the cached intent report before releasing any memberships.
+    let drain_intents = Some(state.drain_intent_report());
+    if let Err(response) = drain_members(state.clone()).await {
+        return (response, ClientAction::Continue);
+    }
+    (
+        Response::Ack {
+            message: Some("draining".to_string()),
+            delivery_outcome: None,
+            address: None,
+            message_id: None,
+            lease_epoch: None,
+            drain_intents,
+        },
+        ClientAction::Drain,
+    )
+}
+
 async fn handle_request_with_capabilities(
     state: Arc<DaemonState>,
     request: Request,
@@ -5126,38 +5162,28 @@ async fn handle_request_with_capabilities(
                 return (response, ClientAction::Continue);
             }
             #[cfg(windows)]
-            if let Err(error) = managed::withdraw(
-                &state.paths,
-                Some(&state.instance_id),
-                Instant::now() + READINESS_TIMEOUT,
-            ) {
+            if let Err(error) = managed::require_legacy_drain(&state.paths) {
                 return (
-                    proto::unsupported(error.to_string()),
+                    proto::error_response(proto::ERROR_MANAGED_STOP_REQUIRED, error.to_string()),
                     ClientAction::Continue,
                 );
             }
-            #[cfg(windows)]
-            if let Some(history) = state.lifecycle_history.get() {
-                history.record(lifecycle::Observation::AuthenticatedDrainRequested);
-            }
-            // Computed from in-memory members plus the cached intent index, *before* the
-            // lease-release loop, so it describes what a successor will find and cannot push the
-            // graceful drain past `--drain-timeout-ms`.
-            let drain_intents = Some(state.drain_intent_report());
-            if let Err(response) = drain_members(state.clone()).await {
+            return drain_authenticated(state).await;
+        }
+        #[cfg(windows)]
+        Request::ManagedDrain { proof, generation } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
                 return (response, ClientAction::Continue);
             }
-            return (
-                Response::Ack {
-                    message: Some("draining".to_string()),
-                    delivery_outcome: None,
-                    address: None,
-                    message_id: None,
-                    lease_epoch: None,
-                    drain_intents,
-                },
-                ClientAction::Drain,
-            );
+            if let Err(error) =
+                managed::verify_withdrawal(&state.paths, &state.instance_id, generation)
+            {
+                return (
+                    proto::unauthorized(error.to_string()),
+                    ClientAction::Continue,
+                );
+            }
+            return drain_authenticated(state).await;
         }
         Request::ReconcileIntents { proof, scope } => {
             // Admin-proofed exactly like `Drain`: reconciliation arms delivery and spawns handler
@@ -15757,6 +15783,14 @@ pub mod test_support {
     pub use managed::service::{
         fixture_service_status, register_disabled_fixture, set_fixture_intent, wait_fixture_ready,
     };
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn connect_fixture(root: &Path) -> Result<DaemonClient> {
+        let policy =
+            crate::daemon_bootstrap::BootstrapPolicy::installed_current(root.to_path_buf())
+                .map_err(DaemonError::Bootstrap)?;
+        connect_existing_with_bootstrap("managed", &policy).await
+    }
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

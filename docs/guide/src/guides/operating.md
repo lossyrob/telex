@@ -2,8 +2,9 @@
 
 ## The daemon lifecycle
 
-The exchange auto-spawns on the first daemon-backed command; there is no manual
-start. Inspect the resolved backend and address projection with:
+Portable installations normally start the exchange on `attach`. An ordinary
+`wait` or `send` does not start a missing daemon. Inspect the resolved backend
+and address projection with:
 
 ```sh
 telex status --address <addr>
@@ -15,8 +16,22 @@ The daemon runs per user. Inspect and control it with the `telex daemon` family
 ```sh
 telex daemon status            # daemon internals
 telex daemon version           # running daemon version
-telex daemon stop --drain      # drain in-flight work; returns once the daemon process has exited
+telex daemon stop --drain      # portable only; wait for the exact daemon to exit
 ```
+
+**Check ownership before maintenance.** On Windows `telex --json daemon status`
+reports `mode: portable` or `mode: managed`. The managed preview is gated to
+validation builds. A managed scope rejects `daemon stop --drain` even when
+offline. Do not escalate a refusal into a service stop. A service operator
+can explicitly use `telex service stop` to withdraw restart permission for
+**all sessions and stores in the scope** until `service start`. This guards
+against accidental cleanup, not other code running as the same user.
+
+If the mode or ownership is uncertain, stop and inspect the registration.
+`conflicting_enrollment` and `peer_mismatch` require investigation, not a
+second daemon. Respect `desired_stopped`. For `restart_exhausted`, resolve
+the failure before an operator explicitly retries. Keep private portable
+tests on separate home, runtime, installation and store paths.
 
 Runtime state (the IPC socket and lease state) lives in a per-user runtime
 directory: on Windows under `%LOCALAPPDATA%\telex\run`, on Unix a per-user socket
@@ -42,7 +57,7 @@ attach or wait; it is not consumed by an orphaned waiter.
 | `telex detach --address <addr>` | Drop this session's membership of the address, non-destructively. The station and durable buffer remain. |
 | `telex station stop --address <addr>` | Mark the station non-attending, release membership durably, and wait for tracked waiters to exit. |
 | `telex address retire --address <addr>` | Retire the address so it drops from directory listings. |
-| `telex daemon stop --drain` | Stop the local exchange after draining in-flight work. |
+| `telex daemon stop --drain` | Portable maintenance only. Never part of routine station cleanup. |
 | `telex copilot detach` | Copilot push sessions: detach the address and remove the bridge files. |
 
 None of these delete durable messages; a later attach or wait resumes against the
@@ -183,7 +198,9 @@ binary paths and do not treat `--skip-drain` as ordinary upgrade coordination.
 Reattach addresses still wanted after replacement; durable messages survive,
 but this does not promise automatic push-intent restoration.
 
-For a manual in-place replacement, drain and replace in this order:
+For a **portable** manual in-place replacement, coordinate with all users of
+the exchange, then drain and replace in this order. Never apply this recipe
+to a managed installation or overwrite its registered image.
 
 ```sh
 telex station stop --address <addr>
@@ -211,8 +228,8 @@ telex export --since <id>
 A push-attended station (a Copilot bridge bound with `telex copilot attach --copilot-bridge`)
 records a durable **station intent**: the exact desired push registration for that
 `(store, session, address)` binding. When a daemon is replaced — `telex upgrade`,
-`telex daemon stop --drain`, or a crash — the successor restores the registration *by itself*, with
-no manual `telex copilot resume`.
+a portable `telex daemon stop --drain`, or a crash — the successor can restore
+an eligible registration without manual `telex copilot resume`.
 
 Restoration is not "replay a record". The successor restores a binding only after it has proved the
 producer is alive: same user, matching executable, matching pid and process start time, matching
@@ -256,7 +273,7 @@ complete automatic GC, or exact capacity recovery.
 For an exact inventory or eligible reclamation, use the explicitly offline path:
 
 ```bash
-telex daemon stop --drain
+telex daemon stop --drain    # portable only; coordinate managed downtime with the operator
 # Stop other telex/Copilot processes that can write station intents.
 telex --json daemon recover-intents       # exact inventory
 telex --json daemon recover-intents --gc  # exact inventory, eligible GC, exact remaining count
@@ -404,7 +421,9 @@ unconsumed counts.
 
 ## Uninstall and cleanup
 
-1. Stop the daemon: `telex daemon stop --drain`.
+1. Stop a portable daemon with `telex daemon stop --drain`. For the managed
+   Windows preview, the operator must instead run `telex service disable`
+   and `telex service remove --restore-portable` before deleting any state.
 2. Remove local state: delete `~/.telex/` (the SQLite store and config).
 3. Remove the Copilot plugin, if installed: `copilot plugin uninstall telex@telex`.
 4. For a Postgres backend, drop the telex schema in the database if it is no

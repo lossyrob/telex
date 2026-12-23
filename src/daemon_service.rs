@@ -418,19 +418,29 @@ async fn report(
     verified_image: bool,
 ) -> (serde_json::Value, i32) {
     use crate::daemon::DaemonError;
-    let (readiness, uncertain) = match probe(state).await {
-        Ok(()) => ("authenticated", false),
-        Err(DaemonError::NotRunning(_)) => ("not_running", false),
-        Err(DaemonError::Timeout(_)) => ("timeout", true),
-        Err(_) => ("unverified", true),
+    let (readiness, failure) = match probe(state).await {
+        Ok(()) => ("authenticated", None),
+        Err(DaemonError::NotRunning(_)) => ("not_running", None),
+        Err(DaemonError::Timeout(_)) => ("timeout", Some("handshake_timeout")),
+        Err(DaemonError::Managed { reason, .. }) => ("unverified", Some(reason)),
+        Err(DaemonError::Unauthorized(_) | DaemonError::Bootstrap(_)) => {
+            ("unverified", Some("peer_mismatch"))
+        }
+        Err(_) => ("unverified", Some("unverified_peer")),
     };
     let task = match &native {
         Ok(state) => format!("{state:?}"),
         Err(_) => "Unverified".into(),
     };
-    let exit = i32::from(uncertain || native.is_err() || !verified_image);
+    let failure = if native.is_err() || !verified_image {
+        Some("conflicting_enrollment")
+    } else {
+        failure
+    };
+    let exit = i32::from(failure.is_some());
     (
         json!({
+            "mode":"managed", "reason":failure.or_else(|| super::launch_blocker(state)),
             "task":task, "registration":phase, "entry_verified":verified_image,
             "managed":super::describe(state), "readiness":readiness,
             "authenticated":readiness == "authenticated",
@@ -626,6 +636,10 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         }
         _ => {
             let state = read(&paths)?;
+            #[cfg(all(debug_assertions, feature = "sqlite"))]
+            if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
+                return crate::commands::daemon::service_stop(ctx).await;
+            }
             let entry = Entry::load(&root)?;
             entry.verify_scope(&paths, &state)?;
             match cmd {
@@ -640,13 +654,13 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     })
                     .await?;
                 }
-                ServiceCmd::Stop => return crate::commands::daemon::stop_drain(ctx, 10_000).await,
+                ServiceCmd::Stop => return crate::commands::daemon::service_stop(ctx).await,
                 ServiceCmd::Disable => {
                     change_intent(&paths, Some(&entry), state.generation, false)?;
                     entry.task()?.apply(Operation::Disable).context(
-                        "restart permission withdrawn but task disable unconfirmed; use daemon stop --drain to confirm shutdown",
+                        "restart permission withdrawn but task disable unconfirmed; use service stop to confirm shutdown",
                     )?;
-                    return crate::commands::daemon::stop_drain(ctx, 10_000).await;
+                    return crate::commands::daemon::service_stop(ctx).await;
                 }
                 ServiceCmd::Status => {
                     let native = entry.task()?.apply(Operation::Inspect);
@@ -747,7 +761,7 @@ mod tests {
         let entry = load()?;
         assert_eq!(entry.phase, Phase::Registered);
         let original = read(&paths)?.generation;
-        super::super::withdraw(&paths, None, Instant::now() + Duration::from_secs(1))?;
+        super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
         assert!(change_intent(&paths, Some(&entry), original, true).is_err());
         let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());

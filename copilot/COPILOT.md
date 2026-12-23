@@ -314,7 +314,11 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `daemon_present`, `daemon_instance_id`, `attended_push` and `detail`.
    A sibling's success is not proof for this binding. Report any false or
    unknown attendance and its backend-specific reason. Respect stops, drains,
-   withdrawal and handoff. A matching enabled turn-stop hook can recover
+   withdrawal and handoff. On Windows, `telex --json daemon status` reports
+   the ownership mode. In managed mode the service owns restart. Never
+   escalate a refused `daemon stop --drain` to `service stop` during session
+   cleanup. Stop only your station, or use `copilot detach` for deliberate
+   push withdrawal. In portable mode a matching enabled turn-stop hook can recover
    previously armed bindings even after a completed daemon drain, which
    does not withdraw them. A session mismatch skips recovery and turn-end
    drain. Report it; do not change identities. A running daemon can retry

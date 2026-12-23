@@ -81,6 +81,13 @@ fn refuse(reason: impl std::fmt::Display) -> DaemonError {
     DaemonError::Incompatible(format!("managed daemon: {reason}"))
 }
 
+fn refusal(reason: &'static str, message: impl std::fmt::Display) -> DaemonError {
+    DaemonError::Managed {
+        reason,
+        message: message.to_string(),
+    }
+}
+
 #[cfg(debug_assertions)]
 pub(super) fn test_barrier(variable: &str) -> Result<()> {
     let Some(marker) = std::env::var_os(variable).map(PathBuf::from) else {
@@ -115,6 +122,10 @@ fn enrolled(paths: &DaemonPaths) -> Result<bool> {
 }
 
 fn read(paths: &DaemonPaths) -> Result<Enrollment> {
+    read_record(paths).map_err(|error| refusal("conflicting_enrollment", error))
+}
+
+fn read_record(paths: &DaemonPaths) -> Result<Enrollment> {
     if !enrolled(paths)? {
         return Err(refuse("not enrolled"));
     }
@@ -170,14 +181,30 @@ fn transition_until(paths: &DaemonPaths, deadline: Instant) -> Result<OwnerPriva
 }
 
 fn requires_owner(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
-    Ok(enrolled(paths)? || service::reserved(paths, executable).map_err(refuse)?)
+    Ok(enrolled(paths)?
+        || service::reserved(paths, executable)
+            .map_err(|error| refusal("conflicting_enrollment", error))?)
 }
 
 pub(super) fn require_portable(paths: &DaemonPaths, executable: &Path) -> Result<()> {
     if requires_owner(paths, executable)? {
-        return Err(refuse("client launch is disabled; inspect daemon status"));
+        let state = read(paths)?;
+        return Err(refusal(
+            launch_blocker(&state).unwrap_or("managed_owner_required"),
+            "client launch is disabled; inspect service status",
+        ));
     }
     Ok(())
+}
+
+fn launch_blocker(state: &Enrollment) -> Option<&'static str> {
+    if !state.running {
+        Some("desired_stopped")
+    } else if state.exhausted {
+        Some("restart_exhausted")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
@@ -192,6 +219,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         (session_watch::capture_process_start_time(pid) == Some(start)).then_some(pid)
     });
     serde_json::json!({
+        "reason": launch_blocker(state),
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
@@ -205,56 +233,74 @@ fn describe(state: &Enrollment) -> serde_json::Value {
 pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
     if requires_owner(paths, executable)? {
         let state = read(paths)?;
-        let child = state.child.ok_or_else(|| refuse("no admitted daemon"))?;
+        let child = state
+            .child
+            .ok_or_else(|| refusal("peer_mismatch", "no admitted daemon"))?;
         if cap.server_pid != Some(child.pid)
             || cap.server_start_time != Some(child.started)
             || cap.instance_id != child.instance
         {
-            return Err(refuse("peer differs from enrolled instance"));
+            return Err(refusal(
+                "peer_mismatch",
+                "peer differs from enrolled instance",
+            ));
         }
     }
     Ok(())
 }
 
-/// True only when withdrawal is durable and no admitted daemon remains to drain.
-pub(crate) fn withdraw(
-    paths: &DaemonPaths,
-    instance: Option<&str>,
-    deadline: Instant,
-) -> Result<bool> {
-    if !requires_owner(paths, &canonical_current_exe()?)? {
-        return Ok(false);
+pub(crate) fn require_legacy_drain(paths: &DaemonPaths) -> Result<()> {
+    if requires_owner(paths, &canonical_current_exe()?)? {
+        return Err(refusal(
+            "managed_stop_required",
+            "legacy drain cannot stop a managed daemon; use station stop for session cleanup",
+        ));
     }
+    Ok(())
+}
+
+pub(super) fn verify_withdrawal(
+    paths: &DaemonPaths,
+    instance: &str,
+    generation: u64,
+) -> Result<()> {
+    let _lock = transition(paths)?;
+    let state = read(paths)?;
+    if state.running
+        || state.generation != generation
+        || state.child.as_ref().map(|child| child.instance.as_str()) != Some(instance)
+    {
+        return Err(refuse("no matching service withdrawal for this daemon"));
+    }
+    Ok(())
+}
+
+/// Only service lifecycle commands call this. None means withdrawal is
+/// durable and endpoint exclusion proves there is no child left to drain.
+pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<u64>> {
     // Publication holds this lock through the capability write. Use the
     // caller's remaining drain budget, not the short peer-connect timeout.
     let _lock = transition_until(paths, deadline)?;
     let mut state = read(paths)?;
-    if let Some(instance) = instance {
-        if state.child.as_ref().map(|child| child.instance.as_str()) != Some(instance) {
-            return Err(refuse("drain addressed a different generation"));
-        }
-    }
-    if state.running || instance.is_none() {
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| refuse("generation overflow"))?;
-        state.running = false;
-        state.permit = None;
-        state.supervisor = None;
-        save(paths, &state)?;
-    }
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| refuse("generation overflow"))?;
+    state.running = false;
+    state.permit = None;
+    state.supervisor = None;
+    save(paths, &state)?;
     if state
         .child
         .as_ref()
         .is_some_and(|c| !session_watch::process_exited_with_start_time(c.pid, c.started))
     {
-        return Ok(false);
+        return Ok(Some(state.generation));
     }
     // Missing metadata does not establish absence. Require the same OS
     // exclusion a new daemon would need, without sending a drain to a stranger.
     let _endpoint = platform::Listener::bind(&paths.endpoint)?;
-    Ok(true)
+    Ok(None)
 }
 
 pub(super) struct Publication {
@@ -322,11 +368,14 @@ impl Publication {
 }
 
 fn active(state: &Enrollment, generation: u64) -> Result<()> {
-    if state.generation != generation || !state.running {
-        return Err(refuse("activation withdrawn"));
+    if !state.running {
+        return Err(refusal("desired_stopped", "activation withdrawn"));
+    }
+    if state.generation != generation {
+        return Err(refusal("superseded", "activation generation superseded"));
     }
     if state.exhausted {
-        return Err(refuse("restart budget exhausted"));
+        return Err(refusal("restart_exhausted", "restart budget exhausted"));
     }
     Ok(())
 }
