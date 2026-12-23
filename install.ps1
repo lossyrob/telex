@@ -31,6 +31,10 @@ $installRoot = if ($env:TELEX_INSTALL_ROOT) {
 }
 $binDir = Join-Path $installRoot 'bin'
 
+if (Test-Path -LiteralPath (Join-Path $installRoot 'managed-entry.json')) {
+    throw 'This installation has a managed service record. Inspect telex --json service status and use the managed upgrade path, not install.ps1.'
+}
+
 $arch = $env:PROCESSOR_ARCHITECTURE
 switch ($arch) {
     'AMD64' { $target = 'x86_64-pc-windows-msvc' }
@@ -70,8 +74,12 @@ try {
 
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
     $payload = Join-Path $tmp 'telex.exe'
-    $metadata = & $payload --json version --root $installRoot | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw 'downloaded Telex metadata probe failed' }
+    $probe = & $payload --json version --root $installRoot
+    if ($LASTEXITCODE -in -1073741515, 3221225781) {
+        throw "Windows could not load a required DLL (0xC0000135). If VCRUNTIME140.dll is missing, install or repair the Microsoft Visual C++ v14 Redistributable for $arch, then retry: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist"
+    }
+    if ($LASTEXITCODE -ne 0) { throw "downloaded Telex metadata probe failed (exit $LASTEXITCODE)" }
+    $metadata = $probe | ConvertFrom-Json
     $bundled = $null -ne $metadata.version.install.PSObject.Properties['current_watcher']
     if ($bundled) {
         foreach ($member in @('telex.exe', 'telex-watcher.exe', 'bundle.json')) {

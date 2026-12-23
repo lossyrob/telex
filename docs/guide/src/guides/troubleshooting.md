@@ -1,5 +1,16 @@
 # Troubleshooting
 
+## Windows cannot load a required DLL
+
+Exit `0xC0000135` (`-1073741515`) means the Windows loader could not find
+a dependency. It does not identify which one. If Windows names
+`VCRUNTIME140.dll`, install or repair the [Microsoft Visual C++ v14
+Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+for the **binary's** architecture through your normal administrator or
+image provisioning process. Do not download individual DLLs from a mirror.
+Verify `telex --json version` before retrying startup. A loader failure is
+not a reason to clear service records or repeatedly reset the crash budget.
+
 ## `no session id available`
 
 `send`, `reply`, `ack`, and the disposition verbs need a stable session id. Pass

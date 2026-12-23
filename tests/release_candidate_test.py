@@ -6,6 +6,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -37,6 +39,39 @@ def workflow_script(name):
 
 
 class ReleaseProofTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows installer")
+    def test_windows_installer_refuses_managed_root_and_reports_missing_dll(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = proof.clean_environment(root)
+            tag = "v1.0.0"
+            target = {"AMD64": "x86_64", "ARM64": "aarch64"}[env["PROCESSOR_ARCHITECTURE"]]
+            exe = root / "telex.exe"
+            subprocess.run(["rustc", "-", "-o", exe], cwd=root, check=True, timeout=60,
+                           input=b"fn main(){std::process::exit(-1073741515);}")
+            archive = root / "fixture.zip"
+            with zipfile.ZipFile(archive, "w") as package:
+                package.write(exe, "telex.exe")
+            command = [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File",
+                       proof.ROOT / "install.ps1"]
+            with proof.CandidateServer(archive, tag, f"{target}-pc-windows-msvc") as server:
+                env.update(TELEX_VERSION=tag, TELEX_UPGRADE_DOWNLOAD_BASE=server.url,
+                           TELEX_UPGRADE_API_BASE=server.url, NO_COLOR="1")
+                install = Path(env["TELEX_INSTALL_ROOT"])
+                install.mkdir()
+                marker = install / "managed-entry.json"
+                marker.write_text("{}", encoding="ascii")
+                refused = subprocess.run(command, env=env, capture_output=True, timeout=30)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(b"managed service record", refused.stderr)
+                self.assertEqual(server.requests, [])
+                marker.unlink()
+                failed = subprocess.run(command, env=env, capture_output=True, timeout=30)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(b"0xC0000135", failed.stderr)
+                self.assertIn(b"VCRUNTIME140.dll", failed.stderr)
+                self.assertFalse((install / "current").exists())
+
     def test_bridge_cleanup_keeps_primary_error_attempts_other_owners_and_retains_unproven_root(self):
         smoke_spec = importlib.util.spec_from_file_location(
             "bridge_windows_smoke", Path(__file__).with_name("bridge_windows_smoke.py"))
