@@ -21,7 +21,7 @@ pub(in crate::daemon) struct Role {
     registry: PathBuf,
     pub(super) fingerprint: String,
     pub(super) desired: bool,
-    starts: usize,
+    pub(super) starts: usize,
     pub(super) child: Option<Child>,
     pub(super) permit: Option<Permit>,
     pub(super) ready: bool,
@@ -77,7 +77,7 @@ impl Role {
         json!({
             "desired": self.desired,
             "charged_starts": self.starts,
-            "restart_exhausted": self.starts >= CRASHLOOP_MAX && !self.live(),
+            "restart_exhausted": self.starts >= CRASHLOOP_MAX && self.stopped(),
             "runtime_id": self.child.as_ref().filter(|_| self.live()).map(|c| &c.instance),
             "startup_confirmed": self.confirmed(),
         })
@@ -251,6 +251,25 @@ impl WatcherGrant {
                 save(&self.paths, &state)?;
             }
         }
+        Ok(())
+    }
+
+    pub fn verify_handoff(&self) -> Result<()> {
+        let state = read(&self.paths)?;
+        ensure!(
+            state.running
+                && state.generation == self.generation
+                && state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.permits_drain(self.generation))
+                && state
+                    .watcher
+                    .as_ref()
+                    .is_some_and(|r| r.desired
+                        && r.child.as_ref().is_some_and(|c| c.instance == self.runtime)),
+            "no authorized Watcher handoff in this generation"
+        );
         Ok(())
     }
 }

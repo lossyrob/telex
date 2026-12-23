@@ -2973,8 +2973,8 @@ updates the shipping documentation. The docs PR closes #252, not #172.
 
 ## 0058 - Separate managed daemon ownership from station attendance
 
-**Status:** Core implemented for Windows (#335). The Windows registration
-preview (#337) is gated to validation builds. See #334 for qualification.
+**Status:** Core implemented for Windows (#335). Windows registration (#337)
+and managed handoff (#336) are gated to validation builds. See #334 for qualification.
 
 **Context.** The owner of a client process can disappear with the client.
 In isolated headless Windows trials a scheduled action survived its requester's
@@ -3005,6 +3005,15 @@ records the renewal under the same generation lock as withdrawal. A timer,
 client retry, supervisor replacement, resume, unlock or reconnect to the
 same login is not a new login. Unknown evidence cannot renew the budget.
 Explicit stop and disable always take precedence.
+
+The fixed enrollment entry also recovers a managed upgrade. The requester
+records both approved bundles and the Watcher pins before drain. Until
+`current` changes, loss of the requester leaves the original version
+selected. After that commit the owner completes the new selection, never a
+second switch. This avoids another scheduled worker or loading code from an
+unverified target to recover a failed upgrade. Retain the entry and require
+contract compatibility with it. If the selected bundle cannot be verified,
+only an operator can request restoration of the recorded, verified predecessor.
 
 The owner is infrastructure, not a particular session or necessarily a login
 manager. A future container could use a foreground entrypoint or sidecar.

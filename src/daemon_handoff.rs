@@ -29,6 +29,7 @@ pub(super) struct Pending {
     before_digest: String,
     after_digest: String,
     watcher_after: Option<String>,
+    pub(super) repair_required: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,8 +41,21 @@ pub(super) struct Outcome {
 }
 
 impl Pending {
+    pub(super) fn permits_drain(&self, generation: u64) -> bool {
+        !self.repair_required && self.generation == generation
+    }
+
+    pub(super) fn reason(&self) -> &'static str {
+        if self.repair_required {
+            "repair_required"
+        } else {
+            "switch_pending"
+        }
+    }
+
     pub(super) fn status(&self) -> Value {
-        json!({"id":self.id,"target":self.target.tag,"generation":self.generation})
+        json!({"id":self.id,"target":self.target.tag,"generation":self.generation,
+            "reason":self.reason()})
     }
 }
 
@@ -131,7 +145,7 @@ pub(in crate::daemon) fn verify_drain(
     ensure!(
         state.running
             && pending.id == operation
-            && state.generation == pending.generation
+            && pending.permits_drain(state.generation)
             && state.child.as_ref().is_some_and(|c| c.instance == instance),
         "stale managed handoff request"
     );
@@ -193,6 +207,10 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     let state = read(paths)?;
     let root = &state.selection.trusted_root;
     let pending = state.pending.context("missing managed operation")?;
+    ensure!(
+        !pending.repair_required,
+        "operator repair required; use the verified pinned entry"
+    );
     let deadline = Instant::now() + Duration::from_secs(180);
     let _writer = loop {
         match fs::try_acquire_owner_private_advisory_lock(&root.join("managed-switch.lock")) {
@@ -206,20 +224,19 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
         }
     };
     let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
-    let selected = bootstrap::resolve_installed_current(root)?;
+    let selected = match verified_side(root, &state.selection, &pending) {
+        Ok(selected) => selected,
+        Err(error) => {
+            let _transition = transition(paths)?;
+            let mut current = read(paths)?;
+            if let Some(operation) = current.pending.as_mut().filter(|p| p.id == pending.id) {
+                operation.repair_required = true;
+                save(paths, &current)?;
+            }
+            return Err(error.context("cannot prove selected bundle; operator repair required"));
+        }
+    };
     let committed = selected == pending.target;
-    ensure!(
-        committed || selected == state.selection,
-        "unrecognized selector during managed recovery"
-    );
-    verify_bundle(
-        &selected,
-        if committed {
-            &pending.after_digest
-        } else {
-            &pending.before_digest
-        },
-    )?;
     if let Some(role) = &state.watcher {
         switch::settle_enrolled(
             &role.path,
@@ -271,6 +288,133 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     Ok(())
 }
 
+fn verified_side(root: &Path, from: &SelectionToken, pending: &Pending) -> Result<SelectionToken> {
+    let selected = bootstrap::resolve_installed_current(root)?;
+    let digest = if selected == pending.target {
+        &pending.after_digest
+    } else {
+        ensure!(
+            selected == *from,
+            "unrecognized selector during managed recovery"
+        );
+        &pending.before_digest
+    };
+    verify_bundle(&selected, digest)?;
+    Ok(selected)
+}
+
+/// Explicit rescue is narrower than normal rollback: only the exact prior
+/// approved bundle, and only with both roles proven quiescent. The failed
+/// target is never used as an executable or as an authority for its own undo.
+fn repair(
+    paths: &DaemonPaths,
+    layout: &install::InstallLayout,
+    state: &Enrollment,
+    pending: &Pending,
+    tag: &str,
+    explicit: Option<&Path>,
+) -> Result<Value> {
+    let prior = &state.selection;
+    ensure!(
+        pending.repair_required && prior.tag == tag && prior.trusted_root == layout.root,
+        "repair requires the exact recorded predecessor"
+    );
+    ensure!(
+        state.permit.is_none()
+            && state
+                .child
+                .as_ref()
+                .is_none_or(|c| session_watch::process_exited_with_start_time(c.pid, c.started))
+            && state.watcher.as_ref().is_none_or(|role| role.stopped()),
+        "unconfirmed role exit during repair"
+    );
+    let _owner = super::lock(paths, "owner.lock")?;
+    let _endpoint = daemon::platform::Listener::bind(&paths.endpoint)?;
+    let selected = bootstrap::read_current_tag(layout)?;
+    ensure!(
+        selected == pending.target.tag || selected == prior.tag,
+        "unexpected selector; no repair attempted"
+    );
+    ensure!(
+        approved_digest(paths, state, prior)? == pending.before_digest,
+        "unapproved predecessor"
+    );
+    let _witness = bootstrap::open_windows_witness(&prior.target_exe)?;
+    let _watcher = bootstrap::open_windows_witness(
+        &layout
+            .versions_dir
+            .join(tag)
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name()),
+    )?;
+    if state.registration.is_some() {
+        service::verify_recovery_task(paths, state)?;
+    }
+    if let Some(path) = explicit {
+        ensure!(
+            state
+                .watcher
+                .as_ref()
+                .is_some_and(|r| bootstrap::same_path(path, &r.path)),
+            "not the enrolled Watcher"
+        );
+    }
+    if let Some(role) = &state.watcher {
+        let record = crate::watcher_installation::Installation::for_inspection(Some(&role.path))?;
+        ensure!(
+            record.fingerprint == role.fingerprint,
+            "original Watcher authority cannot be proven"
+        );
+    }
+    let _transition = transition(paths)?;
+    let mut current = read(paths)?;
+    ensure!(
+        current.generation == state.generation
+            && current.selection == *prior
+            && current
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.id == pending.id && p.repair_required),
+        "repair superseded"
+    );
+    verify_bundle(prior, &pending.before_digest)?;
+    if selected != prior.tag {
+        install::switch_to(layout, tag)?;
+    }
+    ensure!(
+        bootstrap::resolve_installed_current(&layout.root)? == *prior,
+        "repair selector unconfirmed"
+    );
+    if let Some(role) = &mut current.watcher {
+        switch::settle_enrolled(
+            &role.path,
+            tag,
+            &pending.target.tag,
+            &role.fingerprint,
+            pending
+                .watcher_after
+                .as_deref()
+                .context("missing accepted Watcher evidence")?,
+            tag,
+        )?;
+        role.ready = false;
+    }
+    current.pending = None;
+    current.last_switch = Some(Outcome {
+        id: pending.id.clone(),
+        selected: tag.to_owned(),
+        committed: false,
+    });
+    current.supervisor = None;
+    current.child = None;
+    save(paths, &current)?;
+    Ok(
+        json!({"operation": pending.id, "selected":tag, "authenticated":false,
+        "repaired":true, "activation_required":true, "desired_running":current.running,
+        "watcher":current.watcher.as_ref().map(|r| r.status())}),
+    )
+}
+
 pub(crate) async fn execute(
     layout: &install::InstallLayout,
     mut selector: SelectorAdmission,
@@ -283,6 +427,13 @@ pub(crate) async fn execute(
     let writer =
         fs::try_acquire_owner_private_advisory_lock(&layout.root.join("managed-switch.lock"))?;
     let state = read(&paths)?;
+    if let Some(pending) = &state.pending {
+        ensure!(
+            intent == Intent::ExplicitRollback && pending.repair_required,
+            "a managed handoff is pending; inspect service status"
+        );
+        return repair(&paths, layout, &state, pending, tag, explicit);
+    }
     let offline = state.exhausted && intent == Intent::ExplicitRollback;
     if !offline {
         active(&state, state.generation)?;
@@ -296,6 +447,10 @@ pub(crate) async fn execute(
     );
     let target = bootstrap::managed_target(layout, tag)
         .context("managed switch refused before disruption: incompatible target")?;
+    ensure!(
+        target.schema_min == from.schema_min && target.schema_max == from.schema_max,
+        "managed switch refused before disruption: incompatible storage schema range"
+    );
     let after_digest = approved_digest(&paths, &state, &target)
         .context("managed switch refused before disruption: target not approved")?;
     let before_digest = approved_digest(&paths, &state, from)
@@ -317,6 +472,10 @@ pub(crate) async fn execute(
             daemon::platform::Listener::bind(&paths.endpoint)?,
         ))
     } else {
+        ensure!(
+            state.child.is_some(),
+            "no admitted daemon for managed handoff"
+        );
         let (pid, started) = state.supervisor.context("no active service supervisor")?;
         ensure!(
             session_watch::capture_process_start_time(pid) == Some(started),
@@ -367,6 +526,15 @@ pub(crate) async fn execute(
         ensure!(
             now.selection == *from
                 && now.supervisor == state.supervisor
+                && now.child == state.child
+                && now
+                    .watcher
+                    .as_ref()
+                    .map(|role| (role.desired, &role.child, &role.permit))
+                    == state
+                        .watcher
+                        .as_ref()
+                        .map(|role| (role.desired, &role.child, &role.permit))
                 && now.permit.is_none()
                 && now.running
                 && now.enabled
@@ -382,6 +550,7 @@ pub(crate) async fn execute(
             before_digest,
             after_digest: after_digest.clone(),
             watcher_after,
+            repair_required: false,
         });
         save(&paths, &now)?;
     }
@@ -405,6 +574,30 @@ pub(crate) async fn execute(
     }
     if let Some(switch) = &watcher {
         switch.confirm_selection_target(layout, tag).await?;
+    }
+    if !offline {
+        // These exact owners acknowledged maintenance and released their
+        // resources. Undo only their current charges, not prior failures.
+        let _transition = transition(&paths)?;
+        let mut now = read(&paths)?;
+        ensure!(
+            now.generation == state.generation
+                && now.pending.as_ref().is_some_and(|p| p.id == id)
+                && now.child == state.child
+                && now.child.as_ref().is_some_and(|child| {
+                    session_watch::process_exited_with_start_time(child.pid, child.started)
+                }),
+            "cannot confirm the exact maintenance exit"
+        );
+        now.starts = now.starts.saturating_sub(1);
+        now.exhausted_since_ms = None;
+        if let Some((role, previous)) = now.watcher.as_mut().zip(state.watcher.as_ref()) {
+            if previous.desired && previous.ready && role.stopped() && previous.child == role.child
+            {
+                role.starts = role.starts.saturating_sub(1);
+            }
+        }
+        save(&paths, &now)?;
     }
     #[cfg(all(debug_assertions, feature = "sqlite"))]
     if state.registration.is_none() {
@@ -435,6 +628,9 @@ pub(crate) async fn execute(
             .await
             .context("selector committed; offline pin recovery unconfirmed")?;
         let current = read(&paths)?;
+        if current.pending.as_ref().is_some_and(|p| p.repair_required) {
+            bail!("selector committed but bundle verification failed; operator repair required");
+        }
         ensure!(
             current.selection == target
                 && current.exhausted
@@ -448,6 +644,9 @@ pub(crate) async fn execute(
     let deadline = Instant::now() + Duration::from_secs(100);
     loop {
         let current = read(&paths)?;
+        if current.pending.as_ref().is_some_and(|p| p.repair_required) {
+            bail!("selector committed but bundle verification failed; operator repair required");
+        }
         ensure!(
             current.running && current.generation == state.generation,
             "managed startup withdrawn"

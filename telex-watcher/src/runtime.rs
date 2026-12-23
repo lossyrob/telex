@@ -1052,6 +1052,10 @@ impl Runtime {
                 if owner.state(now_ms()) != "healthy" {
                     return Ok(Response::HandoffRefused);
                 }
+                #[cfg(windows)]
+                if let Some(grant) = &self.grant {
+                    grant.verify_handoff()?;
+                }
                 if !self.attempts.is_empty() {
                     // Completions still take the normal durable path. A lost
                     // controller must not leave scheduling paused indefinitely.

@@ -41,8 +41,9 @@ the scheduler has no orphaned tasks.
 
 If the mode or ownership is uncertain, stop and inspect the registration.
 `conflicting_enrollment` and `peer_mismatch` require investigation, not a
-second daemon. Respect `desired_stopped`. Only `managed_restarting` invites
-a retry. For `restart_exhausted`, check `managed.last_failure`: a startup
+second daemon. Respect `desired_stopped`. Clients may retry within their
+existing deadlines on `managed_restarting` or `switch_pending`.
+For `restart_exhausted`, check `managed.last_failure`: a startup
 timeout differs from an observed process exit. Resolve the cause, then have
 the operator run `telex service start` once for an enabled registration.
 Alternatively, an enabled service that still requests running gets three
@@ -51,9 +52,11 @@ reconnecting to the same desktop, scheduled ticks and client retries do not
 count. `managed_owner_required` means no current activation was proven.
 Inspect `service status`: `activation_due` means the next timer can recover
 an enabled owner. Wait for that evidence rather than relaunching it yourself.
-`switch_pending` means to inspect the existing handoff, and `superseded`
-means a later request won. A deliberate stop or disable survives login. If Windows cannot prove
-the new login, the budget stays exhausted. A successful
+On `switch_pending`, inspect the existing handoff rather than repeating it.
+`superseded` means a later request won. A deliberate stop or disable survives
+login. If Windows cannot prove the new login, the budget stays exhausted.
+The Watcher budget is separate: only `service watcher-start` resets an
+exhausted Watcher in this preview. A successful
 offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
 and no `server_pid`. It has not drained a live process.
 
@@ -117,6 +120,17 @@ bundle is a refusal, not permission to terminate or re-enable anything.
 An offline rollback reports `authenticated: false` and `activation_required:
 true`. It changes the selection, not the exhausted budget. Inspect the cause
 before an explicit `service start`. There is no automatic downgrade.
+
+If `telex --json service status` reports `repair_required`, the pending
+switch could not verify the selected bundle. Use the original pinned
+enrollment CLI with the original scope, not the damaged target. Check
+`managed.enrolled_version` for the exact approved predecessor, then run
+`rollback --version TAG` with that tag. Both roles must have exited. The
+command rechecks the original approval and Watcher evidence. It reports
+`repaired: true`, `authenticated: false` on success. A stopped or disabled
+service stays that way. If still enabled and desired running, its next
+authorized activation can recover it. If verification fails, preserve the
+journal and keep the scope offline for manual repair.
 
 The managed result uses `upgrade`, `rollback` and `managed_handoff` with
 `operation`, `selected`, `authenticated` and `watcher`, not the portable

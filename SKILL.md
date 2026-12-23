@@ -387,7 +387,9 @@ not just exit status. Reuse the existing owner. Never create a private copy
 or stop a shared runtime for a single watch.
 
 On a managed installation, `telex watcher register FILE` starts the owner
-if authorized. Supply a trusted local detector in a v2 JSON registration:
+if authorized. If the Watcher is enrolled in the Windows service, only the
+service may start it. Report a stopped or exhausted role to the operator;
+do not restart it as session cleanup. Supply a trusted local detector in a v2 JSON registration:
 `schemaVersion: 2`, a stable `id`, `command` as an argv array, `timeoutSeconds`
 and your `target` address. The record supplies backend, sender and default
 interval. Explicitly allowlist only environment names the detector needs.

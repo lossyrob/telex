@@ -716,7 +716,7 @@ fn validate_installed_target(
     })
 }
 
-fn read_current_tag(layout: &InstallLayout) -> Result<String, DaemonBootstrapFailure> {
+pub(crate) fn read_current_tag(layout: &InstallLayout) -> Result<String, DaemonBootstrapFailure> {
     match std::fs::symlink_metadata(&layout.current_path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

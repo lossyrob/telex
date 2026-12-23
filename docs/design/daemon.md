@@ -156,14 +156,15 @@ The same installation root permits only one native enrollment.
 refusals in JSON mode include `ok: false`, the mode and a stable `reason`:
 `managed_owner_required`, `managed_restarting`, `desired_stopped`, `restart_exhausted`,
 `conflicting_enrollment`, `peer_mismatch`, `managed_stop_required`, `switch_pending`,
-`superseded` or `unverified_index`. An unverifiable index reports `mode: unknown`,
+`repair_required`, `superseded` or `unverified_index`. An unverifiable index reports `mode: unknown`,
 not confirmed managed or portable ownership. `service status` can report
 `activation_due` when an enabled task has no verified supervisor. A portable
 `registration: records_absent` with `task: Unverified` does not rule out an
 orphaned native task.
 An unreadable enrollment is not permission to switch to portable mode.
 Attach-capable clients retry an existing peer within the readiness budget.
-Only `managed_restarting` is retryable. Application Client registration
+Only `managed_restarting` and `switch_pending` invite bounded client retries.
+Neither is permission to repeat an upgrade. Application Client registration
 reports a `RejectedBeforeAcceptance` with the same code and retryability.
 With no existing daemon, an initial pull wait ordinarily exits 3. During a
 handoff it may reconnect within its own grace. Permanent managed refusals
@@ -214,7 +215,10 @@ The portable contract for future native adapters is:
   enabled registration. An enabled, desired-running exhausted scope also
   gets three fresh attempts once at a genuinely new interactive login. Windows
   verifies the token session and its account SID, then checks WTS `LogonTime`
-  against both exhaustion and the last consumed renewal. It does not use
+  against both the final charge and the last consumed renewal. The owner
+  records the charge before spawn. If it dies before recording exhaustion,
+  the next activation must prove the child absent before renewing. A surviving
+  child is adopted without a refund. The owner does not use
   `ConnectTime`, a session number alone, a command argument or task start time.
   Missing or ambiguous evidence leaves the latch set. An activation has a five-second readiness
   deadline. Supervisor exit requires an independent native activation, never a
@@ -283,6 +287,20 @@ decision, not readiness. An explicit stop supersedes activation on either
 side. When the runtime is exhausted, an explicit compatible rollback may
 take the vacant election and endpoint, settle pins offline and preserve
 exhaustion. It never starts a process as a substitute for the login task.
+
+A confirmed maintenance drain retires only the current launch charge for
+each exact owner, never previous failures. The Watcher has its own budget.
+The supervisor checks the runtime identity and process start time before
+reporting `startup_confirmed`; this is not evidence of current delivery.
+An unconfirmed exit earns no credit.
+
+If recovery cannot verify the selected bundle, it persists `repair_required`
+instead of retrying indefinitely. Only explicit `rollback --version TAG`
+to the journal's exact predecessor can repair the selector. The pinned
+entry must verify the original approval, manifest digest, Watcher record,
+native registration and quiescence. The repair runs no target code and
+does not change desired state, enable the task or start either role.
+If the original evidence is missing, preserve the journal for manual repair.
 
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory

@@ -330,9 +330,13 @@ pub(super) fn verify_recovery_task(paths: &DaemonPaths, state: &Enrollment) -> R
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, state)?;
     entry.verify_image()?;
+    let expected = if state.enabled {
+        State::Enabled
+    } else {
+        State::Disabled
+    };
     ensure!(
-        entry.phase == Phase::Registered
-            && entry.task()?.apply(Operation::Inspect)? == State::Enabled,
+        entry.phase == Phase::Registered && entry.task()?.apply(Operation::Inspect)? == expected,
         "the independent recovery task is not ready"
     );
     Ok(())
@@ -685,7 +689,9 @@ async fn report(
         Ok(state) => format!("{state:?}"),
         Err(_) => "Unverified".into(),
     };
-    let failure = if native.is_err()
+    let failure = if let Some(pending) = &state.pending {
+        Some(pending.reason())
+    } else if native.is_err()
         || !verified_image
         || *phase != Phase::Registered
         || matches!(native, Ok(State::Missing))

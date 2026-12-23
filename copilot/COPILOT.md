@@ -597,7 +597,9 @@ Start with `telex --json watcher inspect`, not a new runtime. For an explicit
 installation put `--record PATH` after `watcher` on every command. Check
 `result.value.installation.management` and `result.value.state`. On a managed
 installation, `telex watcher register FILE` handles authorized startup and
-reuse. An externally managed installation needs its existing operator-run
+reuse. For a Watcher enrolled in the Windows service, reuse the ready owner
+only. Report a stopped or exhausted role instead of starting a replacement.
+An externally managed installation needs its existing operator-run
 owner. If verification fails, report it rather than starting another copy.
 
 Use one stable watch ID per subscription and your own Telex address as

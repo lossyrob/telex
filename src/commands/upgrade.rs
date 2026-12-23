@@ -675,6 +675,10 @@ async fn managed_switch(
     emit(ctx.fmt, &out, || {
         if evidence["authenticated"] == true {
             println!("Managed runtime authenticated on {tag}")
+        } else if evidence["repaired"] == true {
+            println!(
+                "Restored the approved selector {tag}; no roles started. Inspect service status."
+            );
         } else {
             println!("Selected {tag} offline; restart remains exhausted. Inspect the cause before service start.")
         }

@@ -59,7 +59,7 @@ impl Permit {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Child {
     pid: u32,
@@ -331,6 +331,8 @@ pub(super) fn require_portable(paths: &DaemonPaths, executable: &Path) -> Result
 fn launch_blocker(state: &Enrollment) -> Option<&'static str> {
     if !state.running {
         Some("desired_stopped")
+    } else if state.pending.as_ref().is_some_and(|p| p.repair_required) {
+        Some("repair_required")
     } else if state.exhausted {
         Some("restart_exhausted")
     } else {
@@ -392,13 +394,20 @@ fn describe(state: &Enrollment) -> serde_json::Value {
     let supervisor = state.supervisor.and_then(|(pid, start)| {
         (session_watch::capture_process_start_time(pid) == Some(start)).then_some(pid)
     });
+    let action = if state.pending.as_ref().is_some_and(|p| p.repair_required) {
+        Some("use the pinned entry to roll back explicitly to enrolled_version; do not delete the journal")
+    } else {
+        state.exhausted.then_some(
+            "inspect the failure; explicitly run service start or wait for a verified new login",
+        )
+    };
     serde_json::json!({
         "reason": launch_blocker(state),
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
         "last_failure": state.last_failure,
-        "action": state.exhausted.then_some("inspect the failure; explicitly run service start or wait for a verified new login"),
+        "action": action,
         "charged_starts": state.starts,
         "enabled": state.enabled,
         "watcher": state.watcher.as_ref().map(watcher::Role::status),
@@ -560,14 +569,18 @@ fn active(state: &Enrollment, generation: u64) -> Result<()> {
     if state.generation != generation {
         return Err(refusal("superseded", "activation generation superseded"));
     }
+    if let Some(pending) = &state.pending {
+        return Err(refusal(
+            pending.reason(),
+            if pending.repair_required {
+                "cannot verify the selected bundle; inspect service status for repair"
+            } else {
+                "managed selector handoff in progress"
+            },
+        ));
+    }
     if state.exhausted {
         return Err(refusal("restart_exhausted", "restart budget exhausted"));
-    }
-    if state.pending.is_some() {
-        return Err(refusal(
-            "switch_pending",
-            "managed selector handoff in progress",
-        ));
     }
     Ok(())
 }

@@ -625,9 +625,9 @@ expose raw daemon IPC as a supported application API.
 
 On Windows an enrolled scope does not delegate launch to an application.
 After bounded existing-peer retries, `RejectedBeforeAcceptance` distinguishes
-transient `managed_restarting` from `managed_owner_required`, `desired_stopped`,
+transient `managed_restarting` and `switch_pending` from `managed_owner_required`, `desired_stopped`,
 `restart_exhausted`, `conflicting_enrollment`, `peer_mismatch`, `unverified_index`,
-`switch_pending` and `superseded`. Do not retry the latter as fresh work or
+`repair_required` and `superseded`. Do not retry permanent refusals as fresh work or
 launch privately. Inspect the service: a verified enabled task can still
 recover at a later scheduled activation. An unavailable index does not prove
 ownership. These pre-acceptance reasons do not resolve an uncertain send.
