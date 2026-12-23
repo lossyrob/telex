@@ -126,6 +126,33 @@ async fn managed_busy_publication_keeps_the_supervisor_for_the_next_crash() {
 }
 
 #[tokio::test]
+async fn managed_disable_commits_during_pending_publication_before_native_disable() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-disable");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = delayed_publication(&iso);
+    let disabled = telex::daemon::test_support::set_fixture_intent(1, false).unwrap();
+    assert_eq!(disabled, 2);
+    let out = iso.run_cli(["--json", "daemon", "stop", "--drain"], LIMIT);
+    out.assert_success("drain after durable disable");
+    let stopped: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(stopped["exited"], true);
+    assert!(stopped["server_pid"].is_number());
+    let deadline = Instant::now() + LIMIT;
+    while owner.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let view = status(&iso);
+    assert_eq!(view["managed"]["enabled"], false);
+    assert_eq!(view["managed"]["desired"], "stopped");
+    let current = view["managed"]["generation"].as_u64().unwrap().to_string();
+    refused(&iso, &["daemon", "supervise", "--generation", &current]);
+    assert_eq!(status(&iso)["running"], false);
+}
+
+#[tokio::test]
 async fn managed_stop_waits_for_publication_within_drain_budget() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-bound");

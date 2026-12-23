@@ -284,10 +284,30 @@ fn confirm_registration(observed: Result<State>) -> Result<()> {
     Ok(())
 }
 
-fn change_intent(paths: &DaemonPaths, entry: &Entry, expected: u64, enabled: bool) -> Result<u64> {
-    let _lock = transition(paths)?;
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn set_fixture_intent(generation: u64, enabled: bool) -> Result<u64> {
+    change_intent(&DaemonPaths::current()?, None, generation, enabled)
+}
+
+fn change_intent(
+    paths: &DaemonPaths,
+    entry: Option<&Entry>,
+    expected: u64,
+    enabled: bool,
+) -> Result<u64> {
+    // A publishing child holds the transition lock through its capability
+    // write. Disable is a withdrawal, not a short peer-connect attempt.
+    let _lock = if enabled {
+        transition(paths)?
+    } else {
+        super::transition_until(paths, Instant::now() + Duration::from_secs(10))?
+    };
     let mut state = read(paths)?;
-    entry.verify_scope(paths, &state)?;
+    if let Some(entry) = entry {
+        entry.verify_scope(paths, &state)?;
+    } else {
+        ensure!(state.registration.is_none(), "not a test fixture");
+    }
     ensure!(
         state.generation == expected,
         "newer service intent superseded this request"
@@ -356,7 +376,7 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -
     let generation = if state.running && !state.exhausted {
         state.generation
     } else {
-        change_intent(paths, entry, state.generation, true)?
+        change_intent(paths, Some(entry), state.generation, true)?
     };
     if !state.supervisor.is_some_and(|(pid, start)| {
         crate::session_watch::capture_process_start_time(pid) == Some(start)
@@ -476,7 +496,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 }
                 ServiceCmd::Stop => return crate::commands::daemon::stop_drain(ctx, 10_000).await,
                 ServiceCmd::Disable => {
-                    change_intent(&paths, &entry, state.generation, false)?;
+                    change_intent(&paths, Some(&entry), state.generation, false)?;
                     entry.task()?.apply(Operation::Disable).context(
                         "restart permission withdrawn but task disable unconfirmed; use daemon stop --drain to confirm shutdown",
                     )?;
@@ -581,10 +601,10 @@ mod tests {
         assert_eq!(entry.phase, Phase::Registered);
         let original = read(&paths)?.generation;
         super::super::withdraw(&paths, None, Instant::now() + Duration::from_secs(1))?;
-        assert!(change_intent(&paths, &entry, original, true).is_err());
-        let enabled = change_intent(&paths, &entry, read(&paths)?.generation, true)?;
+        assert!(change_intent(&paths, Some(&entry), original, true).is_err());
+        let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
-        change_intent(&paths, &entry, enabled, false)?;
+        change_intent(&paths, Some(&entry), enabled, false)?;
         assert!(remove(&paths, load()?, |_| Ok(State::Enabled)).is_err());
         assert_eq!(load()?.phase, Phase::Registered);
         let extra = directory(&paths).join("unrelated");

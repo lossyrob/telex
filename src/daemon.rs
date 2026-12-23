@@ -15753,6 +15753,9 @@ pub mod test_support {
         managed::enroll_fixture(root)
     }
 
+    #[cfg(all(windows, debug_assertions))]
+    pub use managed::service::set_fixture_intent;
+
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     pub async fn connect_with_hello(hello: &proto::Hello) -> Result<DaemonClient> {
