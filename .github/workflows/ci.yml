@@ -2,7 +2,12 @@ name: CI
 
 on:
   workflow_dispatch:
-  workflow_call:
+    inputs:
+      coverage:
+        description: Additional CI coverage (full includes Linux and all Macs)
+        type: choice
+        options: [windows, linux, macos, full]
+        default: windows
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   push:
@@ -10,25 +15,27 @@ on:
       - main
 
 concurrency:
-  group: telex-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  # A non-CI label must not supersede the active run for this PR.
+  group: telex-ci-${{ github.event_name }}-${{ github.event.action == 'labeled' && !contains(fromJSON('["ci:macos","ci:linux","ci:full"]'), github.event.label.name) && github.run_id || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  macos-coverage:
-    name: Select native macOS coverage
-    runs-on: ubuntu-latest
+  coverage:
+    name: Select CI platforms
+    if: github.event.action != 'labeled' || contains(fromJSON('["ci:macos","ci:linux","ci:full"]'), github.event.label.name)
+    runs-on: windows-latest
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          sparse-checkout: .github/scripts
+          persist-credentials: false
       - id: plan
-        run: |
-          python3 .github/scripts/test_mac_matrix.py
-          python3 .github/scripts/mac_matrix.py
+        run: python .github/scripts/test_ci_platforms.py && python .github/scripts/ci_platforms.py
 
   build-test:
+    needs: coverage
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Keep GitHub's existing 360-minute default on the other axis.
@@ -36,9 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+        os: ${{ fromJSON(needs.coverage.outputs.plan).platforms }}
 
     steps:
       - name: Checkout
@@ -376,14 +381,13 @@ jobs:
           if-no-files-found: error
 
   station-intent-lock:
+    needs: coverage
     name: Station-intent lock boundary (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+        os: ${{ fromJSON(needs.coverage.outputs.plan).platforms }}
     steps:
       - name: Checkout exact source head
         uses: actions/checkout@v4
@@ -413,6 +417,7 @@ jobs:
       - uses: ./.github/actions/station-intent
 
   copilot-fallback:
+    needs: coverage
     name: Copilot fallback E2E (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -443,8 +448,8 @@ jobs:
 
   macos-short-proofs:
     name: Native macOS short proofs
-    needs: macos-coverage
-    if: fromJSON(needs.macos-coverage.outputs.plan).short
+    needs: coverage
+    if: fromJSON(needs.coverage.outputs.plan).macs[0] != null
     runs-on: macos-26
     # Step deadlines total 112 minutes. Leave room for teardown and cache saves
     # even if independent groups exhaust their budgets on the same runner.
@@ -581,46 +586,20 @@ jobs:
           TELEX_CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: .\tests\watcher_macos_management.ps1 -Phase Run -ExpectedSourceHead $env:TELEX_CI_EVENT_HEAD_SHA
 
-  # Retain each native check name/result without another macOS acquisition.
-  macos-proof-results:
-    needs: [macos-coverage, macos-short-proofs]
-    if: always() && needs.macos-coverage.result == 'success' && fromJSON(needs.macos-coverage.outputs.plan).short
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - proof: station
-            name: Station-intent lock boundary (macos-latest)
-          - proof: fallback
-            name: Copilot fallback E2E (macos-latest)
-          - proof: diagnostics
-            name: Watcher runtime diagnostics (macOS)
-          - proof: credential
-            name: Credential invocation lifecycle (macOS)
-    name: ${{ matrix.name }}
-    steps:
-      - name: Require successful native proof
-        env:
-          OUTCOME: ${{ needs.macos-short-proofs.outputs[matrix.proof] }}
-        run: |
-          echo "Native proof outcome: ${OUTCOME:-missing}"
-          test "$OUTCOME" = success
-
   watcher-containment-macos:
     # Native conformance for the macOS assigned-process-group guard (#172,
     # ADR 0054 as amended by ADR 0057). Each run is evidence for the image it
     # ran on only; the set of images here is coverage, never a runtime
     # allowlist. Admission has no OS-version gate.
     name: Watcher containment conformance (${{ matrix.os }})
-    needs: macos-coverage
-    if: fromJSON(needs.macos-coverage.outputs.plan).labels[0] != null
+    needs: coverage
+    if: fromJSON(needs.coverage.outputs.plan).macs[0] != null
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.macos-coverage.outputs.plan).labels }}
+        os: ${{ fromJSON(needs.coverage.outputs.plan).macs }}
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -757,8 +736,8 @@ jobs:
 
   daemon-bootstrap-identity-macos:
     name: Daemon bootstrap image identity (macOS)
-    needs: macos-coverage
-    if: fromJSON(needs.macos-coverage.outputs.plan).bootstrap
+    needs: coverage
+    if: fromJSON(needs.coverage.outputs.plan).macs[0] != null
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -890,9 +869,9 @@ jobs:
 
   macos-result:
     name: Native macOS coverage
-    needs: [macos-coverage, macos-short-proofs, macos-proof-results, watcher-containment-macos, daemon-bootstrap-identity-macos]
-    if: always()
-    runs-on: ubuntu-latest
+    needs: [coverage, macos-short-proofs, watcher-containment-macos, daemon-bootstrap-identity-macos]
+    if: always() && needs.coverage.result != 'skipped'
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -900,9 +879,10 @@ jobs:
           persist-credentials: false
       - env:
           NEEDS: ${{ toJSON(needs) }}
-        run: python3 .github/scripts/mac_matrix.py validate
+        run: python .github/scripts/ci_platforms.py validate
 
   windows-token-user:
+    needs: coverage
     name: Windows token-user alignment (${{ matrix.profile }})
     runs-on: windows-latest
     strategy:
@@ -938,6 +918,8 @@ jobs:
         run: cargo test --lib ${{ matrix.flags }} windows_token_user_alignment
 
   feature-check:
+    needs: coverage
+    if: contains(fromJSON(needs.coverage.outputs.plan).platforms, 'ubuntu-latest')
     name: Feature combinations build
     runs-on: ubuntu-latest
     env:
@@ -1090,6 +1072,8 @@ jobs:
           echo "ok: core telex has no ratatui/crossterm"
 
   postgres-live:
+    needs: coverage
+    if: contains(fromJSON(needs.coverage.outputs.plan).platforms, 'ubuntu-latest')
     name: Live Postgres parity tests
     runs-on: ubuntu-latest
     services:
@@ -1181,6 +1165,7 @@ jobs:
           echo "ok: the Postgres Application Client leg fails closed without credentials"
 
   installed-current-postgres-windows:
+    needs: coverage
     name: InstalledCurrent Postgres process proofs (Windows)
     runs-on: windows-latest
     steps:
@@ -1246,6 +1231,7 @@ jobs:
           }
 
   released-v021-upgrade-windows:
+    needs: coverage
     name: Released v0.2.1 upgrade proof (Windows)
     runs-on: windows-latest
     timeout-minutes: 30
@@ -1327,6 +1313,7 @@ jobs:
           if-no-files-found: error
 
   windows-heap-diagnostics:
+    needs: coverage
     name: Windows heap diagnostics
     runs-on: windows-latest
     timeout-minutes: 45
