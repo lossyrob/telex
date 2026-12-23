@@ -286,7 +286,7 @@ async fn ensure(paths: &DaemonPaths, generation: u64, store: &str) -> Result<Pro
     let result = paths
         .run_dir
         .join(format!("{}.json", random_token("managed-start")?));
-    let mut launched = false;
+    let mut may_launch = true;
     loop {
         if let Some(error) = daemon_bootstrap::take_child_bootstrap_failure(&result) {
             return Err(DaemonError::Bootstrap(error));
@@ -320,11 +320,17 @@ async fn ensure(paths: &DaemonPaths, generation: u64, store: &str) -> Result<Pro
                 drop(client);
                 return Ok(watch);
             }
-            Err(DaemonError::NotRunning(_)) if !launched => {
+            Err(DaemonError::NotRunning(_)) if may_launch => {
                 launch(paths, generation, &resolved, &result)?;
-                launched = true;
+                may_launch = false;
             }
-            Err(DaemonError::NotRunning(_) | DaemonError::PeerCapabilityPending(_)) => {}
+            // The first pre-publication probe can occupy the only pipe
+            // instance until accept starts. Neither this nor a pending cap
+            // authorizes another launch, even if the endpoint then vanishes.
+            Err(DaemonError::Timeout(_) | DaemonError::PeerCapabilityPending(_)) => {
+                may_launch = false;
+            }
+            Err(DaemonError::NotRunning(_)) => {}
             Err(error) => return Err(error),
         }
         active(&read(paths)?, generation)?;

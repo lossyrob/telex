@@ -81,6 +81,20 @@ fn delayed_publication(iso: &Isolation) -> Owner {
 }
 
 #[tokio::test]
+async fn managed_busy_publication_keeps_the_supervisor_for_the_next_crash() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-busy");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = delayed_publication(&iso);
+    let first = ready(&iso, &mut owner, None);
+    isolation::terminate_process(first);
+    let second = ready(&iso, &mut owner, Some(first));
+    assert_ne!(first, second);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_stop_waits_for_publication_within_drain_budget() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-bound");
