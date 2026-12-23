@@ -66,13 +66,15 @@ record. A minimal registration for a trusted detector looks like this:
 {
   "schemaVersion": 2,
   "id": "my-watch",
-  "command": ["python", "my_detector.py"],
+  "command": ["/absolute/path/to/python3", "/absolute/path/to/my_detector.py"],
   "timeoutSeconds": 20,
   "target": "agent:project/recipient"
 }
 ```
 
-Register from the detector's directory or specify its canonical absolute
+Replace both paths with the actual interpreter and script. On enrolled Macs,
+registration warns about a relative executable. Inspect earlier registrations
+separately before enrollment. Register from the detector's directory or specify its canonical absolute
 `workingDirectory`. Set `environmentAllowlist` explicitly if the detector
 needs launch variables. `--address`, `--db` and `--backend` do not redirect
 the record or the registration. For `external` installations supply a full

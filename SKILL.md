@@ -284,8 +284,12 @@ Respect stop, disable and separate Watcher withdrawal. Never substitute
 
 On macOS the preview requires a compatible activation build, online
 notarization and GitHub's signed CLI in `$HOME/.local/bin/gh` or at the
-canonical path in `TELEX_MANAGED_GH`. Stop on failed verification. Never
-substitute a portable release. Leave enrollment and removal to the operator.
+canonical path in `TELEX_MANAGED_GH`. Use a user-owned copy of `bin/gh`
+from the official macOS zip, mode 0755, with protected parents. Symlinks
+are refused. Verify `gh auth status` for the default profile in a GUI session.
+The verifier drops token, profile, proxy and CA overrides. Stop on failed
+verification. Keep portable installs portable. Leave enrollment and removal
+to the operator.
 
 For authorized managed maintenance, verify supervision first, then use
 `telex upgrade` or `telex rollback

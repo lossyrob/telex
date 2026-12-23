@@ -382,6 +382,42 @@ mod tests {
             .denied(r#""org.telex.Telex-test-extra" => disabled"#)
             .unwrap());
         assert!(task.denied(r#""org.telex.Telex-test" => unknown"#).is_err());
+        for invalid in [
+            r#""org.telex.Telex-test" => true"#,
+            r#""org.telex.Telex-test" => false"#,
+            r#""org.telex.Telex-test" => enabled
+"org.telex.Telex-test" => disabled"#,
+        ] {
+            let err = task.denied(invalid).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<crate::daemon::DaemonError>(),
+                Some(crate::daemon::DaemonError::Managed {
+                    reason: "task_inspection_failed",
+                    ..
+                })
+            ));
+        }
+        // Enrollment may outlive the CLI that authored the private plist.
+        // Freeze the full v1 bytes, including argument boundaries and escaping.
+        const ENABLED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>org.telex.Telex-test</string>
+<key>Disabled</key><false/>
+<key>ProgramArguments</key><array><string>/private/A &amp; B/telex</string><string>daemon</string><string>activate</string><string>abc</string></array>
+<key>WorkingDirectory</key><string>/private/A &amp; B</string>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>ProcessType</key><string>Interactive</string>
+<key>ThrottleInterval</key><integer>1</integer>
+<key>AbandonProcessGroup</key><true/>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+</dict></plist>
+"#;
+        assert_eq!(super::super::ACTIVATION_ID, "launchd-gui-v1");
+        assert_eq!(task.definition(true), ENABLED);
+        assert_eq!(
+            task.definition(false),
+            ENABLED.replace("<false/>", "<true/>")
+        );
         let plist = task.definition(true);
         assert!(plist.contains("<string>/private/A &amp; B/telex</string>"));
         for key in [
