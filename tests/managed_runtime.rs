@@ -96,6 +96,46 @@ async fn enroll_pull_continuity_fixture() {
     telex::daemon::test_support::enroll_managed_fixture(&install).unwrap();
 }
 
+/// The pull harness owns only this disposable installation. Re-read its
+/// publication and authenticate the process before inducing daemon loss.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "fault helper for windows_pull_continuity.py on macOS"]
+fn lose_pull_fixture_daemon() {
+    let Ok(expected) = std::env::var("TELEX_TEST_PULL_LOSS") else {
+        return;
+    };
+    let root = std::env::current_dir().unwrap();
+    assert_eq!(root.parent(), Some(std::path::Path::new("/private/tmp")));
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("tr-"));
+    let run = root.join("run");
+    let mut paths = std::fs::read_dir(run)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "cap"));
+    let cap = telex::daemon::read_cap_file(&paths.next().unwrap()).unwrap();
+    assert!(paths.next().is_none());
+    assert_eq!(cap.instance_id, expected);
+    let pid = cap.server_pid.unwrap();
+    let start = cap.server_start_time.unwrap();
+    let watch = telex::session_watch::ProcessExitWatch::open(pid, start).unwrap();
+    assert_eq!(
+        telex::platform_fs::process_exe_path(pid).unwrap(),
+        root.join("install/versions/fixture/telex")
+    );
+    assert_eq!(
+        telex::session_watch::capture_process_start_time(pid),
+        Some(start)
+    );
+    isolation::terminate_process(pid);
+    assert!(watch.wait_until(Instant::now() + LIMIT).unwrap());
+}
+
 fn wait_at_barrier(process: &mut Owner, marker: &std::path::Path) {
     let deadline = Instant::now() + LIMIT;
     while !marker.is_file() {
