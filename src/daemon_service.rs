@@ -74,23 +74,44 @@ impl Entry {
     }
 
     fn load(root: &Path) -> Result<Self> {
-        let root = bootstrap::validate_install_root_for_switch(root)?;
+        let policy = bootstrap::BootstrapPolicy::installed_current(root.to_owned())?;
+        let bootstrap::BootstrapPolicy::InstalledCurrent {
+            trusted_root: root,
+            root_identity,
+        } = policy.as_ref()
+        else {
+            unreachable!()
+        };
         let entry: Self =
             serde_json::from_slice(&fs::read_owner_only_file(&root.join(INDEX), 64 * 1024)?)?;
+        let tag = Path::new(&entry.entry.tag);
         ensure!(
-            entry.entry.trusted_root == root
+            entry.entry.trusted_root == *root
+                && entry.entry.root_identity == *root_identity
+                && tag.file_name() == Some(tag.as_os_str())
+                && entry.entry.target_exe
+                    == root
+                        .join("versions")
+                        .join(tag)
+                        .join(crate::install::exe_name())
                 && entry.sid == platform::current_user_identity()?
                 && entry.config.is_absolute()
                 && entry.home.is_absolute()
                 && entry.run_dir.is_absolute(),
             "conflicting managed installation"
         );
-        bootstrap::validate_exact_executable_authority(&entry.entry.target_exe)?;
+        Ok(entry)
+    }
+
+    // A lost image must prevent activation, not withdrawal. Offline cleanup
+    // still verifies the root, private scope and exact native task definition.
+    fn verify_image(&self) -> Result<()> {
+        bootstrap::validate_exact_executable_authority(&self.entry.target_exe)?;
         ensure!(
-            bootstrap::file_identity(&entry.entry.target_exe)? == entry.entry.file_identity,
+            bootstrap::file_identity(&self.entry.target_exe)? == self.entry.file_identity,
             "registered image changed"
         );
-        Ok(entry)
+        Ok(())
     }
 
     fn verify_paths(&self, paths: &DaemonPaths) -> Result<()> {
@@ -123,6 +144,7 @@ pub(crate) fn prepare_entry() -> Result<()> {
     let root =
         crate::install::infer_install_root_from_exe(&exe).context("not an installed entry")?;
     let entry = Entry::load(&root)?;
+    entry.verify_image()?;
     ensure!(
         args[2].to_str() == Some(entry.id.as_str()) && exe == entry.entry.target_exe,
         "wrong scheduled entry"
@@ -145,6 +167,7 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
     let state = read(paths)?;
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, &state)?;
+    entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered
             && entry.id == id
@@ -388,6 +411,7 @@ async fn wait_ready(
 }
 
 fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -> Result<u64> {
+    entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered,
         "remove the incomplete enrollment before trying again"
@@ -523,6 +547,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     drop(operator);
                     let task = entry.task()?;
                     wait_ready(&paths, generation, || {
+                        entry.verify_image()?;
                         task.apply(Operation::Run).map(|_| ())
                     })
                     .await?;
@@ -637,7 +662,21 @@ mod tests {
         assert!(change_intent(&paths, Some(&entry), original, true).is_err());
         let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
-        change_intent(&paths, Some(&entry), enabled, false)?;
+        let image = &entry.entry.target_exe;
+        let original_image = image.with_extension("retained");
+        std::fs::rename(image, &original_image)?;
+        assert!(load()?.verify_image().is_err());
+        change_intent(&paths, Some(&load()?), enabled, false)?;
+        assert!(!read(&paths)?.enabled);
+        std::fs::copy(&original_image, image)?;
+        assert!(load()?.verify_image().is_err());
+        assert!(remove(&paths, load()?, |_| bail!("foreign task")).is_err());
+        let mut foreign = load()?;
+        foreign.id = "a".repeat(64);
+        assert!(remove(&paths, foreign, |_| panic!(
+            "must not delete a foreign task"
+        ))
+        .is_err());
         assert!(remove(&paths, load()?, |_| Ok(State::Enabled)).is_err());
         assert_eq!(load()?.phase, Phase::Registered);
         let extra = directory(&paths).join("unrelated");
@@ -651,6 +690,7 @@ mod tests {
         super::super::require_portable(&paths)?;
         reject_managed_switch(&root)?;
         assert!(layout.current_path.is_file());
+        assert!(image.is_file() && original_image.is_file());
         std::fs::remove_dir_all(temp)?;
         Ok(())
     }
