@@ -346,6 +346,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    Verify `authenticated: true` and `managed.supervisor_pid`, then run
    `copilot resume` for the original backend and address and verify
    `copilot push-status`. Do not undo stop, disable or Watcher withdrawal.
+   Managed macOS upgrades require an activated preview contract, a
+   GitHub-signed CLI and online notarization. Report a verification refusal
+   and preserve the current selection. Never fall back to a portable install.
    For authorized managed upgrades use `telex upgrade`, inspect
    `managed_handoff`, then repeat the readiness and attendance checks. Never
    escalate a refused `daemon stop --drain` to `service stop` during session

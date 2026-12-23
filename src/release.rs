@@ -579,6 +579,35 @@ fn extract_zip(archive: &[u8], expected: &str, dest: &Path, cap: u64) -> Result<
 }
 
 fn extract_tar_gz(archive: &[u8], expected: &str, dest: &Path, cap: u64) -> Result<()> {
+    read_tar_member(archive, expected, cap, |entry| {
+        let mut out = std::fs::File::create(dest)
+            .with_context(|| format!("creating staged binary {}", dest.display()))?;
+        copy_capped(entry, &mut out, cap)?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn authenticated_manifest(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_tar_member(
+        archive,
+        crate::bundle::MANIFEST_NAME,
+        MAX_EXTRACTED_BYTES,
+        |entry| {
+            copy_capped(entry, &mut bytes, 65536)?;
+            Ok(())
+        },
+    )?;
+    Ok(bytes)
+}
+
+fn read_tar_member(
+    archive: &[u8],
+    expected: &str,
+    cap: u64,
+    mut read: impl FnMut(&mut dyn Read) -> Result<()>,
+) -> Result<()> {
     // Cap total decompressed bytes across ALL scanned entries so a gzip bomb (or a bomb entry
     // placed before `telex`) cannot decompress unbounded through the non-seekable stream.
     let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive));
@@ -605,9 +634,7 @@ fn extract_tar_gz(archive: &[u8], expected: &str, dest: &Path, cap: u64) -> Resu
             bail!("archive contains multiple `{expected}` entries (ambiguous); refusing");
         }
         found = true;
-        let mut out = std::fs::File::create(dest)
-            .with_context(|| format!("creating staged binary {}", dest.display()))?;
-        copy_capped(&mut entry, &mut out, cap)?;
+        read(&mut entry)?;
         // Keep scanning (bounded by the cumulative cap) to detect a duplicate entry.
     }
     if !found {
@@ -780,6 +807,23 @@ mod tests {
             w.finish().unwrap();
         }
         buf
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn managed_manifest_requires_one_bounded_top_level_entry() {
+        let name = crate::bundle::MANIFEST_NAME;
+        assert_eq!(
+            authenticated_manifest(&build_tar_gz(&[(name, b"ok")])).unwrap(),
+            b"ok"
+        );
+        for archive in [
+            build_tar_gz(&[("nested/bundle.json", b"bad")]),
+            build_tar_gz(&[(name, b"a"), (name, b"b")]),
+            build_tar_gz(&[(name, &vec![0; 65537])]),
+        ] {
+            assert!(authenticated_manifest(&archive).is_err());
+        }
     }
 
     fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {

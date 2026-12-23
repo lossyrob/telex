@@ -1,4 +1,6 @@
-"""Windows pull attendance qualification for #338, not a managed launcher.
+"""Windows and macOS pull attendance qualification for #338 and #344.
+
+    python3 -B tests/windows_pull_continuity.py --binary target/debug/telex --managed-test PATH
 
     python -B tests\\windows_pull_continuity.py --binary target\\debug\\telex.exe
     python -B tests\\windows_pull_continuity.py --binary target\\debug\\telex.exe --pg-bin PATH
@@ -22,6 +24,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -31,6 +34,10 @@ from release_candidate import (
 from watcher_release_archive import OwnedDaemon
 
 
+def executable(name):
+    return name + ".exe" if os.name == "nt" else name
+
+
 @contextmanager
 def postgres(root, tools, env):
     data = root / "data"
@@ -38,7 +45,7 @@ def postgres(root, tools, env):
     pwfile = root / "password"
     pwfile.write_text(password, encoding="ascii")
     try:
-        subprocess.run([tools / "initdb.exe", "-D", data, "-A", "scram-sha-256",
+        subprocess.run([tools / executable("initdb"), "-D", data, "-A", "scram-sha-256",
                         "-U", "fixture", "--pwfile", pwfile, "--no-locale", "-E", "UTF8"],
                        cwd=root, env=env, stdout=subprocess.DEVNULL, check=True, timeout=45)
     finally:
@@ -46,10 +53,13 @@ def postgres(root, tools, env):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    ctl = [tools / "pg_ctl.exe", "-D", data, "-w", "-t", "30"]
+    ctl = [tools / executable("pg_ctl"), "-D", data, "-w", "-t", "30"]
+    options = f"-h 127.0.0.1 -p {port}"
+    if sys.platform == "darwin":
+        options += f" -k {root}"
     try:
         subprocess.run([*ctl, "start", "-l", root / "postgres.log",
-                        "-o", f"-h 127.0.0.1 -p {port}"], cwd=root, env=env,
+                        "-o", options], cwd=root, env=env,
                        stdout=subprocess.DEVNULL, check=True, timeout=40)
         yield f"postgresql://fixture@127.0.0.1:{port}/postgres", password
     finally:
@@ -71,6 +81,8 @@ def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
     foreign = clean_environment(root / "peer")
     for env in (local, foreign):
         Path(env["LOCALAPPDATA"]).mkdir()
+        if sys.platform == "darwin":
+            Path(env["HOME"]).mkdir(mode=0o700)
     foreign["TELEX_DB"] = local["TELEX_DB"]
     if pg_bin:
         url, password = stack.enter_context(postgres(root, pg_bin, local))
@@ -84,7 +96,7 @@ def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
 
     if managed_test:
         proof.telex(binary, local, "upgrade", "--from", binary, "--version", "fixture")
-        binary = root / "install" / "versions" / "fixture" / "telex.exe"
+        binary = root / "install" / "versions" / "fixture" / executable("telex")
         proof.run([managed_test, "--ignored", "--exact", "enroll_pull_continuity_fixture"],
                   dict(local, TELEX_TEST_PULL_SETUP="1"))
         require((root / "home" / "managed-runtime").is_dir(), "missing fixture enrollment")
@@ -100,6 +112,8 @@ def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
             [binary, "daemon", "supervise", "--generation", str(generation)], env=local, cwd=root,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
+    observations = []
+
     def managed_child(previous=None):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -109,6 +123,10 @@ def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
                 current = status(local)
                 if (current.get("instance_id") == identity["instance_id"]
                         and current["managed"]["supervisor_pid"] == supervisor.pid):
+                    if sys.platform == "darwin":
+                        observations.append({key: identity[key] for key in
+                                             ("instance_id", "server_pid", "server_start_time")})
+                        return identity["instance_id"]
                     daemon = OwnedDaemon(identity, binary)
                     stack.callback(daemon.close)
                     return daemon
@@ -211,8 +229,13 @@ def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
         supervisor.kill()
         supervisor.wait(timeout=10)
         require(status(local)["instance_id"] == before["instance_id"], "lost surviving child")
-    predecessor.kill()
-    predecessor.wait(timeout=10)
+    if managed_test and sys.platform == "darwin":
+        require(predecessor == before["instance_id"], "macOS predecessor changed")
+        proof.run([managed_test, "--ignored", "--exact", "lose_pull_fixture_daemon"],
+                  dict(local, TELEX_TEST_PULL_LOSS=predecessor))
+    else:
+        predecessor.kill()
+        predecessor.wait(timeout=10)
     lost = time.monotonic()
     if managed_test:
         if owner_loss:
@@ -265,7 +288,8 @@ def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
     receipts[other] = receive(a, other, foreign, peer_waiter, epochs(peer)[other],
                               send(local, a, other))
     require(len(set(receipts.values())) == 4, "expected distinct message receipts")
-    return {"backend": "postgres" if pg_bin else "sqlite", "ready_ms": ready_ms,
+    evidence = {"instances": observations, "original_epochs": epochs(before)} if observations else {}
+    return {**evidence, "backend": "postgres" if pg_bin else "sqlite", "ready_ms": ready_ms,
             "activation": ("fixture_reactivation" if owner_loss else
                            "fixture_supervisor" if managed_test else "portable_control"),
             "attendance": "suspended_until_explicit_rearm", "rearmed_ms": rearmed_ms,
@@ -280,7 +304,7 @@ def main():
     parser.add_argument("--owner-loss", action="store_true")
     parser.add_argument("--pg-bin", type=Path)
     args = parser.parse_args()
-    require(os.name == "nt", "native Windows required")
+    require(os.name == "nt" or sys.platform == "darwin", "native Windows or macOS required")
     require(not args.owner_loss or args.managed_test, "--owner-loss needs --managed-test")
     root = create_fixture_root()
     try:

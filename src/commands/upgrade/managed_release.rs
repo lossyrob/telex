@@ -2,11 +2,15 @@
 //! The verifier is installed independently of Telex, never taken from PATH.
 use crate::{bundle, daemon_bootstrap as bootstrap, install, platform_fs, release};
 use anyhow::{ensure, Context, Result};
+#[cfg(windows)]
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Stdio;
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::Security::WinTrust::*;
 
 const REPO: &str = "lossyrob/telex";
@@ -22,6 +26,7 @@ pub(super) fn require_official_source(config: &release::FetchConfig) -> Result<(
     Ok(())
 }
 
+#[cfg(windows)]
 fn verifier() -> Result<PathBuf> {
     use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
     let mut raw = std::ptr::null_mut();
@@ -47,6 +52,7 @@ fn verifier() -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(windows)]
 fn verify_signature(path: &Path) -> Result<()> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: all optional fields are null, the selected union member and
@@ -78,39 +84,14 @@ fn verify_signature(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct VerifiedArchive {
-    tag: String,
-    digest: String,
-    bundle: bundle::BundleManifest,
-}
-
-pub(super) async fn verify_archive(
-    directory: &Path,
-    archive: &[u8],
-    tag: &str,
-    asset: &str,
-) -> Result<VerifiedArchive> {
-    let (target, kind) = release::current_target().context("unknown managed target")?;
-    ensure!(
-        release::normalize_tag(tag)? == tag && asset == release::asset_name(tag, target, kind),
-        "unexpected managed release tag or platform asset"
-    );
-    let path = directory.join(asset);
-    platform_fs::write_owner_only_file_exact(&path, archive)?;
-    let _archive = bootstrap::open_windows_witness(&path)?;
-    let digest = platform_fs::sha256_hex(archive);
-    ensure!(
-        bundle::file_sha256(&path)? == digest,
-        "archive changed before verification"
-    );
-    let gh = verifier()?;
-    let _verifier = bootstrap::open_windows_witness(&gh)?;
-    let mut command = tokio::process::Command::new(&gh);
+#[cfg(windows)]
+async fn attest(gh: &Path, path: &Path, tag: &str) -> Result<()> {
+    let mut command = tokio::process::Command::new(gh);
     command
         .env_clear()
         .current_dir(gh.parent().context("verifier directory")?)
         .args(["attestation", "verify"])
-        .arg(&path)
+        .arg(path)
         .args([
             "--repo",
             REPO,
@@ -147,14 +128,62 @@ pub(super) async fn verify_archive(
         status.success(),
         "release attestation unverified; check GitHub CLI authentication and release provenance"
     );
-    // Read the approved member digests from the authenticated bytes, not
-    // from a second, independently replaceable copy of bundle.json on disk.
+    Ok(())
+}
+
+#[cfg(windows)]
+fn zip_manifest(archive: &[u8]) -> Result<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))?;
     let mut bytes = Vec::new();
     zip.by_name(bundle::MANIFEST_NAME)?
         .take(65537)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 65536, "release bundle manifest too large");
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::{verifier, verify_signature};
+
+pub(super) struct VerifiedArchive {
+    tag: String,
+    digest: String,
+    bundle: bundle::BundleManifest,
+}
+
+pub(super) async fn verify_archive(
+    directory: &Path,
+    archive: &[u8],
+    tag: &str,
+    asset: &str,
+) -> Result<VerifiedArchive> {
+    let (target, kind) = release::current_target().context("unknown managed target")?;
+    ensure!(
+        release::normalize_tag(tag)? == tag && asset == release::asset_name(tag, target, kind),
+        "unexpected managed release tag or platform asset"
+    );
+    let path = directory.join(asset);
+    platform_fs::write_owner_only_file_exact(&path, archive)?;
+    let _archive = bootstrap::open_managed_witness(&path)?;
+    let digest = platform_fs::sha256_hex(archive);
+    ensure!(
+        bundle::file_sha256(&path)? == digest,
+        "archive changed before verification"
+    );
+    let gh = verifier()?;
+    let _verifier_image = bootstrap::open_managed_witness(&gh)?;
+    #[cfg(windows)]
+    attest(&gh, &path, tag).await?;
+    #[cfg(target_os = "macos")]
+    macos::attest(&gh, &_verifier_image, &path, tag, asset, &digest)?;
+    // Read the approved member digests from the authenticated bytes, not
+    // from a second, independently replaceable copy of bundle.json on disk.
+    #[cfg(windows)]
+    let bytes = zip_manifest(archive)?;
+    #[cfg(target_os = "macos")]
+    let bytes = release::authenticated_manifest(archive)?;
     let bundle: bundle::BundleManifest = serde_json::from_slice(&bytes)?;
     bundle.validate(&bundle.build_id)?;
     Ok(VerifiedArchive {
@@ -166,22 +195,29 @@ pub(super) async fn verify_archive(
 
 pub(super) struct Authenticated {
     archive: VerifiedArchive,
-    _witnesses: Vec<bootstrap::WindowsExecutableWitness>,
+    #[cfg_attr(windows, allow(dead_code))]
+    witnesses: Vec<bootstrap::ManagedExecutableWitness>,
 }
 
 impl VerifiedArchive {
     pub(super) fn bind(self, directory: &Path) -> Result<Authenticated> {
+        self.bundle
+            .verify(directory, &self.bundle.build_id, false)?;
         let mut witnesses = Vec::new();
         for name in bundle::member_names() {
             let member = directory.join(name);
-            witnesses.push(bootstrap::open_windows_witness(&member)?);
+            let witness = bootstrap::open_managed_witness(&member)?;
+            #[cfg(windows)]
             verify_signature(&member)?;
+            #[cfg(target_os = "macos")]
+            verify_signature(&member, &witness)?;
+            witnesses.push(witness);
         }
         self.bundle
             .verify(directory, &self.bundle.build_id, false)?;
         Ok(Authenticated {
             archive: self,
-            _witnesses: witnesses,
+            witnesses,
         })
     }
 }
@@ -228,7 +264,7 @@ impl Authenticated {
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[tokio::test]
     #[ignore = "requires a local signed v0.3.2 archive, network and an authenticated system GitHub CLI"]
     async fn managed_release_attestation_and_native_signatures_without_execution() -> Result<()> {
@@ -271,6 +307,7 @@ mod tests {
             token: None,
         };
         assert!(require_official_source(&config).is_err());
+        #[cfg(windows)]
         assert!(verify_signature(&std::env::current_exe().unwrap()).is_err());
     }
 }

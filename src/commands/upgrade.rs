@@ -13,7 +13,7 @@ use crate::daemon_ipc::{
 use crate::install;
 use crate::output::emit;
 
-#[cfg(all(windows, feature = "self-update"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
 mod managed_release;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::daemon::managed::handoff::Intent;
@@ -114,7 +114,7 @@ struct InstallPlan {
     #[cfg_attr(not(feature = "self-update"), allow(dead_code))]
     expected_version: Option<String>,
     bundle_required: bool,
-    #[cfg(all(windows, feature = "self-update"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
     authenticated: Option<managed_release::Authenticated>,
 }
 
@@ -145,7 +145,7 @@ async fn upgrade_local(
         release: None,
         expected_version: None,
         bundle_required,
-        #[cfg(all(windows, feature = "self-update"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
         authenticated: None,
     };
     perform_upgrade(ctx, layout, plan, args).await
@@ -179,9 +179,6 @@ async fn upgrade_release(
     let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
     #[cfg(any(windows, target_os = "macos"))]
     if managed {
-        #[cfg(target_os = "macos")]
-        bail!("managed staging requires a verified official release source, unavailable in this preview");
-        #[cfg(windows)]
         managed_release::require_official_source(&cfg)?;
     }
 
@@ -248,8 +245,25 @@ async fn upgrade_release(
 
     // Stage the verified binary before promoting it through the versioned installer. `Staging`
     // cleans itself up on drop (including the early-return path below).
+    #[cfg(target_os = "macos")]
+    let staging = if managed {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = crate::platform_fs::open_or_create_owner_private_dir(
+            &layout.root.join(".managed-staging"),
+        )?;
+        let path = base.join(format!(
+            "upgrade-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Staging { path }
+    } else {
+        staging_dir(layout)?
+    };
+    #[cfg(not(target_os = "macos"))]
     let staging = staging_dir(layout)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let proof = if managed {
         Some(
             managed_release::verify_archive(&staging.path, &archive, &tag, &selected.archive_name)
@@ -259,7 +273,7 @@ async fn upgrade_release(
         None
     };
     let staged = release::safe_extract_bundle(kind, &archive, &staging.path)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let authenticated = proof.map(|proof| proof.bind(&staging.path)).transpose()?;
     let plan = InstallPlan {
         tag: tag.clone(),
@@ -275,7 +289,7 @@ async fn upgrade_release(
         })),
         expected_version: Some(tag.clone()),
         bundle_required: true,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         authenticated,
     };
     perform_upgrade(ctx, layout, plan, args).await
@@ -320,9 +334,9 @@ async fn perform_upgrade(
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before install/switch: {error}")
             })?;
-    #[cfg(any(target_os = "macos", all(windows, not(feature = "self-update"))))]
+    #[cfg(all(any(windows, target_os = "macos"), not(feature = "self-update")))]
     crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
-    #[cfg(all(windows, feature = "self-update"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
     {
         let managed = crate::daemon::managed::service::managed_root(&layout.root)?;
         anyhow::ensure!(managed == plan.authenticated.is_some(),
@@ -335,11 +349,22 @@ async fn perform_upgrade(
             );
         }
     }
-    #[cfg(all(windows, feature = "self-update"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
     let managed = plan.authenticated.is_some();
-    #[cfg(not(all(windows, feature = "self-update")))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "self-update")))]
     let managed = false;
-    let mut source_metadata = source_metadata(&plan.source, &layout.root, managed)?;
+    #[cfg(all(target_os = "macos", feature = "self-update"))]
+    let verified_metadata = plan
+        .authenticated
+        .as_ref()
+        .map(|proof| proof.probe(&plan.source, &layout.root))
+        .transpose()?;
+    #[cfg(not(all(target_os = "macos", feature = "self-update")))]
+    let verified_metadata = None;
+    let mut source_metadata = match verified_metadata {
+        Some(value) => value,
+        None => source_metadata(&plan.source, &layout.root, managed)?,
+    };
     if plan.bundle_required {
         let directory = plan
             .source
@@ -428,7 +453,7 @@ async fn perform_upgrade(
             )),
         };
     }
-    #[cfg(all(windows, feature = "self-update"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "self-update"))]
     if let Some(proof) = &plan.authenticated {
         proof.record(layout, &plan.tag)?;
         if !args.no_switch {
