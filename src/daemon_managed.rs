@@ -8,6 +8,40 @@ use crate::session_watch::{self, ProcessExitWatch};
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Permit {
+    nonce: String,
+    expires: u64,
+}
+
+impl Permit {
+    // SAFETY: GetTickCount64 takes no arguments. Both processes use the
+    // same boot-relative clock, independent of wall-clock corrections.
+    fn ticks() -> u64 {
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    }
+
+    fn check(&self) -> Result<()> {
+        if Self::ticks() >= self.expires {
+            return Err(refuse("launch permit expired"));
+        }
+        Ok(())
+    }
+
+    fn revoke(&self, paths: &DaemonPaths) -> Result<()> {
+        let _lock = transition(paths)?;
+        let mut state = read(paths)?;
+        // An admitted child already consumed this permit. It must remain
+        // available for adoption even if its first HelloAck was too slow.
+        if state.permit.as_ref() == Some(self) {
+            state.permit = None;
+            save(paths, &state)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Child {
@@ -31,7 +65,7 @@ struct Enrollment {
     // replacement supervisor must not reset the failure budget.
     starts: usize,
     exhausted: bool,
-    permit: Option<String>,
+    permit: Option<Permit>,
     child: Option<Child>,
     supervisor: Option<(u32, u64)>,
 }
@@ -202,7 +236,7 @@ impl Publication {
         let evidence = evidence.ok_or_else(|| refuse("missing installed-current admission"))?;
         if !state.running
             || state.exhausted
-            || state.permit.as_ref() != Some(&permit)
+            || state.permit.as_ref().map(|p| &p.nonce) != Some(&permit)
             || evidence.admission_version.is_none()
             || evidence.startup_executable_file_identity != state.selection.file_identity
             || daemon_bootstrap::resolve_installed_current(&state.selection.trusted_root)
@@ -211,6 +245,11 @@ impl Publication {
         {
             return Err(refuse("withdrawn or stale launch"));
         }
+        state
+            .permit
+            .as_ref()
+            .ok_or_else(|| refuse("missing permit"))?
+            .check()?;
         Ok(Some(Self { state, _lock }))
     }
 
@@ -219,13 +258,19 @@ impl Publication {
         paths: &DaemonPaths,
         cap: &CapFile,
     ) -> Result<OwnerPrivateAdvisoryLock> {
+        // A child can be suspended after bind while holding the transition
+        // lock. The deadline must also be enforced here, not just by its owner.
+        self.state
+            .permit
+            .take()
+            .ok_or_else(|| refuse("missing permit"))?
+            .check()?;
         let (pid, started) = cap_required_peer_identity(cap)?;
         self.state.child = Some(Child {
             pid,
             started,
             instance: cap.instance_id.clone(),
         });
-        self.state.permit = None;
         save(paths, &self.state)?;
         Ok(self._lock)
     }
@@ -246,6 +291,7 @@ fn launch(
     generation: u64,
     resolved: &ResolvedBootstrap,
     result: &Path,
+    permit: &Permit,
 ) -> Result<()> {
     let _lock = transition(paths)?;
     let mut state = read(paths)?;
@@ -264,14 +310,14 @@ fn launch(
         save(paths, &state)?;
         return Err(refuse("restart budget exhausted"));
     }
-    let token = random_token("launch")?;
+    permit.check()?;
     state.starts += 1;
     state.child = None;
     state.supervisor = None;
-    state.permit = Some(token.clone());
+    state.permit = Some(permit.clone());
     save(paths, &state)?;
     let mut env = daemon_bootstrap::spawn_env(&state.selection, result);
-    env.push((PERMIT.into(), token.into()));
+    env.push((PERMIT.into(), permit.nonce.clone().into()));
     spawn_daemon_process_bootstrap(
         resolved.spawn_executable(),
         &env,
@@ -279,7 +325,12 @@ fn launch(
     )
 }
 
-async fn ensure(paths: &DaemonPaths, generation: u64, store: &str) -> Result<ProcessExitWatch> {
+async fn ensure(
+    paths: &DaemonPaths,
+    generation: u64,
+    store: &str,
+    permit: &Permit,
+) -> Result<ProcessExitWatch> {
     let state = read(paths)?;
     active(&state, generation)?;
     let resolved = resolve_managed_selection(state.selection).await?;
@@ -321,7 +372,7 @@ async fn ensure(paths: &DaemonPaths, generation: u64, store: &str) -> Result<Pro
                 return Ok(watch);
             }
             Err(DaemonError::NotRunning(_)) if may_launch => {
-                launch(paths, generation, &resolved, &result)?;
+                launch(paths, generation, &resolved, &result, permit)?;
                 may_launch = false;
             }
             // The first pre-publication probe can occupy the only pipe
@@ -343,9 +394,23 @@ pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
     read(&paths)?;
     let _owner = lock(&paths, "owner.lock")?;
     loop {
-        let watch = tokio::time::timeout(READINESS_TIMEOUT, ensure(&paths, generation, store))
-            .await
-            .map_err(|_| refuse("authenticated readiness deadline expired"))??;
+        let permit = Permit {
+            nonce: random_token("launch")?,
+            expires: Permit::ticks().saturating_add(READINESS_TIMEOUT.as_millis() as u64),
+        };
+        let outcome = tokio::time::timeout(
+            READINESS_TIMEOUT,
+            ensure(&paths, generation, store, &permit),
+        )
+        .await
+        .unwrap_or_else(|_| Err(refuse("authenticated readiness deadline expired")));
+        let watch = match outcome {
+            Ok(watch) => watch,
+            Err(error) => {
+                permit.revoke(&paths)?;
+                return Err(error);
+            }
+        };
         // Do not retain selector admission while waiting for a drain or exit.
         let ready = Instant::now();
         tokio::task::spawn_blocking(move || loop {

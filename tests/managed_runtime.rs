@@ -178,16 +178,11 @@ async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_
     assert_eq!(status(&iso)["running"], false);
 }
 
-#[tokio::test]
-async fn managed_withdrawal_revokes_an_unpublished_child() {
-    let _guard = ENV_LOCK.lock().await;
-    let iso = Isolation::new("managed-withdraw");
-    let _env = iso.apply_env();
-    enroll(&iso);
+fn pending_child(iso: &Isolation, delay: &str) -> (Owner, telex::session_watch::ProcessExitWatch) {
     let marker = iso.root.join("pending");
     let mut pending = Owner(
-        owner_command(&iso)
-            .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_DELAY_MS", "1500")
+        owner_command(iso)
+            .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_DELAY_MS", delay)
             .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_MARKER", &marker)
             .spawn()
             .unwrap(),
@@ -205,6 +200,17 @@ async fn managed_withdrawal_revokes_an_unpublished_child() {
     };
     let start = telex::session_watch::capture_process_start_time(pid).unwrap();
     let child = telex::session_watch::ProcessExitWatch::open(pid, start).unwrap();
+    (pending, child)
+}
+
+#[tokio::test]
+async fn managed_withdrawal_revokes_an_unpublished_child() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-withdraw");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let (mut pending, child) = pending_child(&iso, "1500");
+    let deadline = Instant::now() + LIMIT;
     iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
         .assert_success("withdraw pending launch");
     while pending.0.try_wait().unwrap().is_none() {
@@ -218,6 +224,46 @@ async fn managed_withdrawal_revokes_an_unpublished_child() {
     assert!(iso.cap_json().is_none(), "withdrawn child published");
     refused(&iso, &["daemon", "supervise", "--generation", "1"]);
     assert_eq!(status(&iso)["managed"]["generation"], 2);
+}
+
+#[tokio::test]
+async fn managed_timeout_fences_late_child_but_allows_new_activation() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-late");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let (mut pending, child) = pending_child(&iso, "6500");
+    let deadline = Instant::now() + LIMIT;
+    while pending.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(!pending.0.wait().unwrap().success());
+    assert!(child.wait_until(deadline).unwrap());
+    assert!(iso.cap_json().is_none(), "expired child published");
+    let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
+    ready(&iso, &mut replacement, None);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn managed_timeout_does_not_revoke_published_survivor() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-published");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut command = owner_command(&iso);
+    command
+        .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_DELAY_MS", "3300")
+        .env("TELEX_TEST_HELLO_ACK_DELAY_MS", "2500");
+    let failed = isolation::run_with_timeout(command, LIMIT);
+    assert!(!failed.timed_out && failed.code.is_some_and(|code| code != 0));
+    let survivor = iso
+        .daemon_pid()
+        .expect("published before the slow HelloAck");
+    let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
+    assert_eq!(ready(&iso, &mut replacement, None), survivor);
+    iso.stop_daemon();
 }
 
 #[tokio::test]
