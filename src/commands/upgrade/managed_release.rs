@@ -234,24 +234,33 @@ impl Authenticated {
             .verify(directory, &self.archive.bundle.build_id, false)
     }
 
-    pub(super) fn record(&self, layout: &install::InstallLayout, tag: &str) -> Result<()> {
-        let directory = layout.versions_dir.join(tag);
-        let manifest = install::read_manifest(layout, tag)?;
+    pub(super) fn record(
+        &self,
+        directory: &Path,
+        manifest: &install::VersionManifest,
+    ) -> Result<()> {
+        let raw = serde_json::to_vec_pretty(manifest)?;
         ensure!(
-            tag == self.archive.tag
-                && manifest.tag == tag
-                && manifest.bundle.as_ref() == Some(&self.archive.bundle),
+            manifest.tag == self.archive.tag
+                && manifest.bundle.as_ref() == Some(&self.archive.bundle)
+                && std::fs::read(directory.join("manifest.json"))? == raw,
             "installed manifest differs from authenticated release"
         );
         self.archive
             .bundle
-            .verify(&directory, &manifest.build_id, true)?;
+            .verify(directory, &manifest.build_id, true)?;
         let receipt = serde_json::json!({
             "version":1, "managed_runtime":crate::daemon::managed::CONTRACT_VERSION,
             "journal":crate::daemon::managed::JOURNAL,
-            "tag":tag, "archive_sha256":self.archive.digest,
-            "manifest_sha256":bundle::file_sha256(&directory.join("manifest.json"))?,
+            "tag":manifest.tag, "archive_sha256":self.archive.digest,
+            "manifest_sha256":platform_fs::sha256_hex(&raw),
         });
+        #[cfg(target_os = "macos")]
+        let receipt = {
+            let mut receipt = receipt;
+            receipt["activation"] = serde_json::json!(crate::daemon::managed::ACTIVATION_ID);
+            receipt
+        };
         platform_fs::write_owner_only_file_exact(
             &directory.join("managed-release.json"),
             &serde_json::to_vec(&receipt)?,
@@ -295,6 +304,51 @@ mod tests {
         let verified = proof.bind(&staging.path)?;
         verified.check_source(&source, "v0.3.2")?;
         assert!(verified.check_source(&source, "v0.3.3").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_receipt_is_published_with_the_verified_manifest() -> Result<()> {
+        let scratch = std::env::temp_dir().join(format!(
+            "telex-receipt-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        let root = super::super::Staging {
+            path: platform_fs::open_or_create_owner_private_dir(&scratch)?,
+        };
+        let layout = install::layout_for_root(&root.path);
+        let (source, metadata) = install::tests::bundled_source(&root.path);
+        // Exercise publication only. No fixture image is probed or executed.
+        let proof = Authenticated {
+            archive: VerifiedArchive {
+                tag: "candidate".into(),
+                digest: "a".repeat(64),
+                bundle: metadata.bundle.clone().unwrap(),
+            },
+            witnesses: Vec::new(),
+        };
+        install::install_binary_without_launcher(
+            &layout,
+            "candidate",
+            &source,
+            "fixture",
+            Some(metadata),
+            |dir, manifest| proof.record(dir, manifest),
+        )?;
+        let directory = layout.versions_dir.join("candidate");
+        let raw = platform_fs::read_owner_only_file(&directory.join("managed-release.json"), 4096)?;
+        let receipt: serde_json::Value = serde_json::from_slice(&raw)?;
+        assert_eq!(
+            receipt["manifest_sha256"],
+            bundle::file_sha256(&directory.join("manifest.json"))?
+        );
+        assert_eq!(receipt["archive_sha256"], "a".repeat(64));
+        #[cfg(target_os = "macos")]
+        assert_eq!(receipt["activation"], crate::daemon::managed::ACTIVATION_ID);
+        #[cfg(windows)]
+        assert!(receipt.get("activation").is_none());
+        assert!(!layout.current_path.exists());
         Ok(())
     }
 

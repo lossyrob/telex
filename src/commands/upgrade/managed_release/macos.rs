@@ -15,9 +15,25 @@ pub(super) fn verifier() -> Result<PathBuf> {
             PathBuf::from(std::env::var_os("HOME").context("missing HOME")?).join(".local/bin/gh"),
         );
     ensure!(path.is_absolute(), "TELEX_MANAGED_GH must be absolute");
-    bootstrap::validate_exact_executable_authority(&path)
-        .context("provide an owner-controlled, canonical path to GitHub's signed macOS CLI using TELEX_MANAGED_GH")?;
+    verify_cli_path(&path)?;
     Ok(path)
+}
+
+fn verify_cli_path(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)
+        .context("provide GitHub's signed macOS CLI with TELEX_MANAGED_GH")?;
+    ensure!(
+        !metadata.file_type().is_symlink(),
+        "use a regular copy of GitHub's signed gh, not a symlink"
+    );
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() },
+        "use a user-owned copy of GitHub's signed gh from the official macOS zip"
+    );
+    bootstrap::validate_exact_executable_authority(path)
+        .context("provide an owner-controlled, canonical path to GitHub's signed macOS CLI using TELEX_MANAGED_GH")?;
+    Ok(())
 }
 
 fn signed_image(
@@ -26,22 +42,36 @@ fn signed_image(
     id: &str,
     image: &bootstrap::ManagedExecutableWitness,
 ) -> Result<()> {
-    let tool = Path::new("/usr/bin/codesign");
-    use std::{process::Stdio, time::Instant};
     let requirement = format!(
         r#"-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}" and identifier "{id}""#
     );
+    if !codesign(path, &requirement, true)? {
+        ensure!(
+            codesign(path, &requirement, false)?,
+            "signature, Developer ID or identifier rejected for {id}"
+        );
+        anyhow::bail!(
+            "online notarization unconfirmed for {id}; check network and ticket availability"
+        );
+    }
+    ensure!(
+        bootstrap::file_identity(path)? == image.identity,
+        "signed image changed"
+    );
+    Ok(())
+}
+
+fn codesign(path: &Path, requirement: &str, notarization: bool) -> Result<bool> {
+    let tool = Path::new("/usr/bin/codesign");
+    use std::{process::Stdio, time::Instant};
     let mut command = Command::new(tool);
     command
         .env_clear()
-        .args([
-            "--verify",
-            "--strict",
-            "--all-architectures",
-            "--check-notarization",
-        ])
-        .arg(requirement)
-        .arg(path);
+        .args(["--verify", "--strict", "--all-architectures"]);
+    if notarization {
+        command.arg("--check-notarization");
+    }
+    command.arg(requirement).arg(path);
     // The sealed system tool is protected against mapped-image inspection.
     // Only the OS tool gets this path. The verifier and candidate must pass
     // the suspended-image check below.
@@ -63,15 +93,7 @@ fn signed_image(
             }
         }
     };
-    ensure!(
-        status.success(),
-        "Developer ID or online notarization unconfirmed for {id}"
-    );
-    ensure!(
-        bootstrap::file_identity(path)? == image.identity,
-        "signed image changed"
-    );
-    Ok(())
+    Ok(status.success())
 }
 
 pub(super) fn verify_signature(
@@ -127,7 +149,7 @@ pub(super) fn attest(
             "[.[].verificationResult.statement.subject[]]",
         ]);
     let out = bootstrap::managed_probe(command, image, Duration::from_secs(60)).context(
-        "release attestation unverified; check GitHub CLI authentication and release provenance",
+        "release attestation unverified; check the default GitHub CLI login under HOME, keychain access and release provenance",
     )?;
     check_subject(&out, asset, digest)
 }
@@ -172,10 +194,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_verifier_rejects_a_symlink_and_a_system_owned_file() {
+        let path = std::env::temp_dir().join(format!(
+            "telex-gh-link-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &path).unwrap();
+        let err = verify_cli_path(&path).unwrap_err();
+        std::fs::remove_file(path).unwrap();
+        assert!(err.to_string().contains("symlink"));
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(verify_cli_path(Path::new("/usr/bin/codesign"))
+                .unwrap_err()
+                .to_string()
+                .contains("user-owned"));
+        }
+    }
+
+    #[test]
     fn managed_refuses_an_unsigned_verifier() {
         let path = std::env::current_exe().unwrap();
         let witness = bootstrap::open_managed_witness(&path).unwrap();
-        assert!(signed_image(&path, GITHUB, "gh", &witness).is_err());
+        let err = signed_image(&path, GITHUB, "gh", &witness).unwrap_err();
+        assert!(err.to_string().contains("Developer ID"), "{err}");
     }
 
     #[test]

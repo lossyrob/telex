@@ -337,9 +337,8 @@ pub fn install_binary(
         tag,
         source_binary,
         source_label,
-        switch_current,
         source_metadata,
-        true,
+        Publication::Launcher { switch_current },
     )
 }
 
@@ -349,16 +348,21 @@ pub(crate) fn install_binary_without_launcher(
     source_binary: &Path,
     source_label: &str,
     source_metadata: Option<SourceMetadata>,
+    finalize: impl Fn(&Path, &VersionManifest) -> Result<()>,
 ) -> Result<InstallResult> {
     install_binary_inner(
         layout,
         tag,
         source_binary,
         source_label,
-        false,
         source_metadata,
-        false,
+        Publication::Staged(&finalize),
     )
+}
+
+enum Publication<'a> {
+    Launcher { switch_current: bool },
+    Staged(&'a dyn Fn(&Path, &VersionManifest) -> Result<()>),
 }
 
 fn install_binary_inner(
@@ -366,10 +370,16 @@ fn install_binary_inner(
     tag: &str,
     source_binary: &Path,
     source_label: &str,
-    switch_current: bool,
     source_metadata: Option<SourceMetadata>,
-    refresh_path_launcher: bool,
+    publication: Publication<'_>,
 ) -> Result<InstallResult> {
+    let switch_current = matches!(
+        publication,
+        Publication::Launcher {
+            switch_current: true
+        }
+    );
+    let refresh_path_launcher = matches!(publication, Publication::Launcher { .. });
     validate_tag(tag)?;
     if !source_binary.is_file() {
         bail!("upgrade source is not a file: {}", source_binary.display());
@@ -427,6 +437,11 @@ fn install_binary_inner(
         );
         let raw = serde_json::to_string_pretty(&manifest)?;
         atomic_write(&staging_dir.join("manifest.json"), &raw)?;
+        // Publish the receipt and immutable files as one directory. A crash
+        // before rename may leave private scratch files but never claims TAG.
+        if let Publication::Staged(finalize) = publication {
+            finalize(&staging_dir, &manifest)?;
+        }
         std::fs::rename(&staging_dir, &version_dir).with_context(|| {
             format!(
                 "publishing immutable version directory {}",
@@ -972,7 +987,7 @@ fn validate_tag(tag: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -993,7 +1008,7 @@ mod tests {
         path
     }
 
-    fn bundled_source(root: &Path) -> (PathBuf, SourceMetadata) {
+    pub(crate) fn bundled_source(root: &Path) -> (PathBuf, SourceMetadata) {
         let source = source_binary(root, "bundle");
         let directory = source.parent().unwrap();
         let members = bundle::member_names()
@@ -1024,6 +1039,74 @@ mod tests {
         let mut metadata = current_source_metadata();
         metadata.bundle = Some(bundle);
         (source, metadata)
+    }
+
+    #[test]
+    fn managed_publication_never_strands_an_unreceipted_tag() {
+        const CUT: &str = "TELEX_TEST_CUT_BEFORE_PUBLISH";
+        let child = std::env::var_os(CUT);
+        let root = child
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| temp_root("receipt"));
+        let layout = layout_for_root(&root);
+        let (source, metadata) = bundled_source(&root);
+        let target = layout.versions_dir.join("candidate");
+        let stage = |fail: bool| {
+            install_binary_without_launcher(
+                &layout,
+                "candidate",
+                &source,
+                "test",
+                Some(metadata.clone()),
+                |directory, manifest| {
+                    assert!(!target.exists());
+                    assert_eq!(manifest.tag, "candidate");
+                    verify_installed_bundle(directory, manifest)?;
+                    assert!(directory.join("manifest.json").is_file());
+                    if child.is_some() {
+                        // Terminate without unwinding, before the receipt is written.
+                        std::process::exit(73);
+                    }
+                    if fail {
+                        bail!("receipt write refused");
+                    }
+                    fs::write(directory.join("managed-release.json"), b"fixture")?;
+                    Ok(())
+                },
+            )
+        };
+        if child.is_some() {
+            stage(false).unwrap();
+            panic!("fault not reached");
+        }
+        install_binary(&layout, "original", &source, "test", true, None).unwrap();
+        assert!(stage(true)
+            .unwrap_err()
+            .to_string()
+            .contains("receipt write refused"));
+        assert!(!target.exists());
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "install::tests::managed_publication_never_strands_an_unreceipted_tag",
+            ])
+            .env(CUT, &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        assert!(!target.exists());
+        stage(false).unwrap();
+        assert_eq!(
+            fs::read(target.join("managed-release.json")).unwrap(),
+            b"fixture"
+        );
+        assert!(stage(false).is_err());
+        assert_eq!(
+            read_tag_file(&layout.current_path).unwrap().as_deref(),
+            Some("original")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1205,7 +1288,8 @@ mod tests {
                     "bad",
                     &source,
                     "test",
-                    Some(metadata.clone())
+                    Some(metadata.clone()),
+                    |_, _| Ok(())
                 )
                 .is_err());
                 assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());

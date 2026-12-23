@@ -25,6 +25,8 @@ const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 // Bump for incompatible enrollment, launcher, Watcher grant or drain changes.
 pub(crate) const CONTRACT_VERSION: u32 = 2;
+#[cfg(target_os = "macos")]
+pub(crate) const ACTIVATION_ID: &str = "launchd-gui-v1";
 pub(crate) const JOURNAL: &str = "offline-rescue-v2";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
