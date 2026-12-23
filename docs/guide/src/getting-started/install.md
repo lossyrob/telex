@@ -134,18 +134,54 @@ before upgrading or installing on hosts that use runtime-only roles;
 until then, commands that open that store fail. See the
 [v0.3.0 PostgreSQL warning](https://github.com/lossyrob/telex/blob/main/docs/releases/v0.3.0.md).
 
-**Run `telex upgrade` twice for stable.** For a published Windows x64
-portable RC1 upgrade, use `telex upgrade --version v0.4.0-rc.1` on
-**both** invocations; an unversioned second command requests stable Latest.
-This is not the managed trial cutover. The v0.2.1 updater installs only the new
-Telex executable on the first invocation. The second invocation through the
-ordinary installed launcher runs the new version, verifies the matching archive again
-and completes its Watcher bundle: it prints `completed bundle <tag>`, or reports
-the status `bundle_completed` with `telex --json upgrade`. Then confirm that
-`telex --json version` reports `version.install.current_watcher`. Do not run
-the retained v0.2.1 executable directly with `--force`; it reinstalls the
-Telex-only version. Upgrading from published RC3 also takes two invocations;
-later RCs complete the bundle in one.
+**Do not run the same stable upgrade twice from v0.2.1.** That updater
+installs only Telex and omits `application_bootstrap_admission_version`.
+Completing the same tag with the v0.3.0-v0.3.2 updater can write an explicit
+`0`. A Watcher path in `telex --json version` does not prove that an
+`InstalledCurrent` client can attach.
+
+**Stable Windows x64, starting at v0.2.1:** coordinate downtime and back up
+first. With both target tags available and not already installed, use the
+installed launcher for two **different** tags, checking the selected
+version and build after each command. Stop on failure or unexpected changes.
+
+```powershell
+telex upgrade --version v0.3.1
+# Confirm v0.3.1 is selected. Do not repeat the first command.
+telex upgrade --version v0.3.2
+```
+
+The second command creates a new complete v0.3.2 installation with explicit
+admission `1`. Verify its raw manifest, `version.install.current_watcher`
+and an actual client attach. This sequence was checked on Windows x64;
+do not infer coverage on other platforms.
+
+**Portable Windows x64 RC1, once published:** if opting directly into the
+RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.1` on **both**
+launcher invocations. The second runs RC1, reports `bundle_completed` and
+preserves the absent key. An unversioned command requests stable Latest.
+The portable client can verify the exact executable on demand. This is
+**not** a [managed trial](../guides/operating.md#windows-x64-rc-trial)
+installation: its strict offline switch requires an explicit `1` on both
+sides. Do not use the retained v0.2.1 executable to force a reinstall.
+
+**If the key is already zero or invalid:** stop. `installed-current manifest
+is incompatible` can block an ordinary upgrade away from that version.
+Do not edit the manifest, skip a drain, or force an overwrite. Preserve
+the original installation and stores. With operator approval, verify a
+complete signed stable bundle and use its own CLI to install into a new,
+empty private root with a **separate** home, config, run directory and
+test store. For example, with those isolated settings in a clean shell:
+
+```powershell
+& (Join-Path $bundle 'telex.exe') upgrade --from $bundle --version v0.3.2 --root $env:TELEX_INSTALL_ROOT
+```
+
+Verify explicit admission `1` and a fresh client attach there before
+considering a separately coordinated migration. This is not an in-place
+repair, a way to take over an active store, or permission to redirect
+existing sessions. If you cannot isolate it, leave the original intact
+and request operator recovery.
 
 Pin the CLI plugin marketplace to the installed release, for example
 `copilot plugin marketplace add lossyrob/telex#<tag>`, followed by

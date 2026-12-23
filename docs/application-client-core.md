@@ -235,6 +235,8 @@ Every connect-or-spawn cycle:
    version and capability negotiation, and a successful `HelloAck`; and
 5. releases only after the connection is established.
 
+**Current rule (ADR 0053).** This supersedes the 0.3.x-only wording in
+the [design-only publication checkpoint](design/application-client.md).
 The admission field is normally explicit. Older writers such as the
 published v0.2.1 updater omit it even for newer binaries. Only an absent
 key permits a probe, independent of release number. An explicit zero,
@@ -242,7 +244,8 @@ malformed, duplicate or unsupported value is refused. The client
 drops shared admission, takes exclusive selector admission, holds the
 exact selected executable, and runs a bounded credential-stripped
 `--json version` probe. Only admission version 1 and an exact package
-version, build, protocol, schema and capability match create an in-memory completion.
+version, build, protocol, schema and capability match create an in-memory
+completion.
 Nothing is written to the immutable manifest. The client then
 reacquires shared admission and revalidates the full selector,
 manifest, target path, and file identities. An exact-key process cache
@@ -295,8 +298,8 @@ typed failure surfaces to the caller so it can act on the specific
 condition.
 
 For an invalid selection, a present-invalid admission key or a failed
-compatibility probe, keep refusing the
-selection. An admission-aware updater may install/reselect a NEW immutable
+compatibility probe, keep refusing the selection. An admission-aware
+updater may install/reselect a NEW immutable
 manifest as remediation; never edit the old manifest or fall back to another
 bootstrap policy. This does not replace the required compatibility proof for
 an eligible manifest genuinely written by the official v0.2.1 updater.

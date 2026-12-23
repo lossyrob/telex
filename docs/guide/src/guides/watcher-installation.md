@@ -101,10 +101,11 @@ Choose and record the exact trusted binaries before running bootstrap:
   response. It names the verified selected bundle's immutable
   `versions/<tag>/watcher/telex-watcher(.exe)` path. A null value means no complete
   bundle, even if a leftover directory exists. Never search PATH or pin an
-  unpublished directory. From v0.2.1 or published RC3, invoke
-  `telex upgrade` twice through the installed launcher: the old updater
-  installs only Telex, then the successor completes the bundle.
-  Bootstrap starts only after `current_watcher` is non-null.
+  unpublished directory. From v0.2.1 follow the [version-specific upgrade
+  instructions](../getting-started/install.md#upgrade-from-v021); do not
+  repeat the same stable upgrade. Published RC3 installs only Telex on its
+  first hop; use the successor through the launcher to complete the bundle.
+  Require a non-null `current_watcher` and a successful client attach.
 - Alternatively build Watcher from a trusted pinned checkout and retain it
   outside `target` and outside the Telex versions tree, so later builds cannot
   replace a running binary. Record the source/archive commit and build command

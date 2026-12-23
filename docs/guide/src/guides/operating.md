@@ -89,7 +89,18 @@ Do not assume an older bridge has a later startup hook.
 If an earlier portable upgrade already selected the RC, stop here and
 follow [portable RC recovery](#already-selected-a-portable-rc).
 
-1. **Inventory before touching the installation.** Check `Get-Command telex -All`
+1. **Inventory before touching the installation.** Before the maintenance
+   window, inspect the selected predecessor's raw `versions\<tag>\manifest.json`.
+   Require exactly one top-level `application_bootstrap_admission_version`
+   with the JSON integer `1`. Check the staged target too if present.
+   Do not infer this from the executable's version output. A missing key
+   can support a verified **portable** client but not strict offline
+   selection, enrollment or backout. Explicit zero, duplicated or invalid
+   values are not probe-eligible. In either case stop **before draining**;
+   see [legacy installation recovery](../getting-started/install.md#upgrade-from-v021).
+   Never add or change the key yourself.
+
+   Check `Get-Command telex -All`
    and the versioned root's `current` selector in the operator shell and
    the original hosts. Require the standard user paths below,
    no custom home/config/run/install overrides, the same portable selection,
@@ -194,7 +205,10 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    hash argument to accommodate unexpected bytes. On any unresolved
    failure use the backout and restore original attendance, **even before
    drain**. Keep the verified standalone RC available outside the install.
-5. **Switch once, offline.** Recheck quiescence, then run the following
+5. **Switch once, offline.** Before any drain, recheck **both** raw
+   manifests (`$old` and `$entry` directories) for explicit admission `1`
+   as in step 1. Stop if either fails or has changed. Recheck quiescence,
+   then run the following
    individually. Require authenticated drain and exit, a matching selector
    and a successful existing-user preview before explicit enrollment.
 
@@ -232,7 +246,10 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    for a dormant or quarantined session. Test a full Desktop exit only
    under the [separate field protocol](#full-desktop-exit-field-test).
 
-**Backout and later RCs.** Re-establish the maintenance barrier. If registered, use
+**Backout and later RCs.** Before interrupting either owner for a switch,
+recheck the source and destination raw manifests as in step 1. If either
+fails, stop the switch and seek operator recovery. This does not prevent
+emergency withdrawal. Re-establish the maintenance barrier. If registered, use
 the intact pinned `$entry` for `service disable`, verify exit and a disabled
 task, then `service remove --restore-portable` and verify removal. A partial
 registration or unknown owner is not permission to force removal. If
@@ -269,19 +286,28 @@ trial does not qualify managed upgrade or rollback between releases.
 
 #### Already selected a portable RC
 
-An ordinary portable upgrade does **not** enroll the service. If you want
-only the portable CLI, no cutover is required. Otherwise, do not enroll over
-a live daemon or treat RC1 as its own predecessor.
+An ordinary portable upgrade does **not** enroll the service. To remain
+on the portable RC, no cutover is required. An unversioned `telex upgrade`
+requests stable Latest, even when it is older. For an ordinary portable
+return to a verified compatible installed tag, coordinate the drain and
+use `telex rollback --version <prior>`; it does not restore launcher bytes.
+For the service trial, do not enroll over a live daemon or treat RC1 as
+its own predecessor.
 
 1. From an independent terminal, reconstruct the private inventory and
    step 4 variables **without staging**. Use the independently verified
    pre-upgrade tag for `$prior`, not a guess from `previous`. Confirm
    the RC is selected. Use the verified `$entry` (not `$old`) for the
-   status checks in steps 1-2. Require the expected portable peer or
-   confirmed absence, no registration or interrupted handoff, and no
-   remaining Watcher conflict. If the original selection, ownership,
-   stations or launcher cannot be verified, stop: this installation is
-   not eligible for the trial.
+   status checks in steps 1-2. Require explicit admission `1` in both
+   raw manifests **before any drain**, no registration or interrupted
+   handoff, and no remaining Watcher conflict. A key-absent portable RC
+   cannot use this procedure. Require the expected peer and live leases
+   if online. If confirmed offline, use the saved station inventory and
+   verify no ownership transfer or deliberate withdrawal; do not claim
+   live attendance until it is restored. Without the original launcher
+   hash, accept only a verified `$rcHash` or `$oldHash` match and use
+   `$beforeHash = $oldHash` for the recovery allow-list. Do not trust an
+   unknown hash by recording it as the original. Stop on any ambiguity.
 2. With downtime approved, establish the [maintenance barrier](#desktop-maintenance-barrier).
    Drain only the identified portable RC peer with `& $entry --json daemon
    stop --drain` and verify exit. If already offline, verify absence instead.
@@ -289,7 +315,8 @@ a live daemon or treat RC1 as its own predecessor.
    A late owner is a refusal, not permission for a second drain.
 3. Follow the **Backout and later RCs** launcher restoration and attendance
    checks above. Verify the signed predecessor, original stations and fresh
-   delivery before a new attempt. Begin again at step 1 with a new inventory.
+   delivery before a new attempt. Begin again at step 1 with a new inventory
+   and the restored signed predecessor's hash (`$beforeHash = $oldHash`).
    The RC remains staged: verify the full bundle and refresh only its
    launcher in step 4, without repeating `upgrade`.
 

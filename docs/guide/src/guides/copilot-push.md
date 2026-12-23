@@ -41,8 +41,11 @@ plain conversation clear is not an established first-time App loader.
 
 ## Install the plugin
 
+Pin the marketplace to your installed release (for example, stable
+v0.3.2). Without a pin, `main` may supply a prerelease plugin.
+
 ```sh
-copilot plugin marketplace add lossyrob/telex
+copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 ```
 

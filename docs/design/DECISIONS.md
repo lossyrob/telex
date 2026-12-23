@@ -2507,7 +2507,9 @@ mapping predicate; that remains inside the existing same-user exclusion.
 Unsupported or indeterminate identity never falls back to path, PID alone,
 or a successful handshake.
 
-Older installers such as the published v0.2.1 updater omit the admission
+This version-independent rule supersedes the 0.3.x restriction in the
+design-only [publication checkpoint](application-client.md). Older
+installers such as the published v0.2.1 updater omit the admission
 key even when the selected binary supports child admission. The writer's
 manifest format, not the target's release number, explains the omission.
 An otherwise valid manifest with a raw-absent key permits a probe, not
