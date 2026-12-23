@@ -473,7 +473,7 @@ pub enum ServiceCmd {
     /// Register a disabled task for this selected installation.
     Install {
         /// Opt into the Windows x64 RC daemon (isolated installation by default).
-        #[arg(long, conflicts_with = "watcher_record")]
+        #[arg(long)]
         experimental_windows: bool,
         /// Include this user's ordinary installation and all its stations in the trial.
         #[arg(long, requires = "experimental_windows")]
@@ -702,7 +702,7 @@ pub struct UpgradeArgs {
 pub struct RollbackArgs {
     /// Windows RC cutover only: require this current tag and an idle endpoint. Never drain or start.
     #[cfg(windows)]
-    #[arg(long, requires = "version", conflicts_with_all = ["skip_drain", "watcher_record"])]
+    #[arg(long, requires = "version", conflicts_with = "skip_drain")]
     pub offline_from: Option<String>,
     /// Use this absolute Watcher record instead of the default for this installation.
     #[arg(long)]

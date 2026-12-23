@@ -84,8 +84,9 @@ impl Task {
     }
 
     fn verify_security(&self, owner: &BSTR, dacl: &BSTR) -> Result<()> {
+        let descriptor = [&owner[..], &dacl[..]].concat();
         ensure!(
-            owner == &BSTR::from(format!("O:{}", self.sid)) && dacl == &BSTR::from(self.dacl()),
+            crate::platform_fs::task_security_matches(&descriptor, &self.sid)?,
             "unexpected scheduled task owner or permissions"
         );
         Ok(())
@@ -311,6 +312,118 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_security_accepts_equivalent_protected_grants_only() -> Result<()> {
+        let task = Task {
+            sid: "S-1-5-21-1-2-3-1001".into(),
+            name: "in-memory-only".into(),
+            executable: "telex.exe".into(),
+            directory: "fixture".into(),
+            arguments: "daemon activate fixture".into(),
+        };
+        let owner = BSTR::from(format!("O:{}", task.sid));
+        let observed = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)";
+        task.verify_security(&owner, &BSTR::from(observed))?;
+        task.verify_security(&owner, &BSTR::from(task.dacl()))?;
+        task.verify_security(
+            &owner,
+            &BSTR::from(
+                "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;FA;;;S-1-5-32-544)(A;;FA;;;S-1-5-18)",
+            ),
+        )?;
+        assert!(task
+            .verify_security(&BSTR::from("O:SY"), &BSTR::from(observed))
+            .is_err());
+        for altered in [
+            observed.replace("PAI", "AI"),
+            observed.replace("PAI", "PAR"),
+            observed.replace("(A;;FA;;;SY)", "(A;ID;FA;;;SY)"),
+            observed.replace("(A;;FA;;;BA)", ""),
+            observed.replace(";;;BA)", ";;;SY)"),
+            observed.replace("(A;;FA;;;BA)", "(D;;FA;;;BA)"),
+            observed.replace(";;FA;;;SY", ";;GA;;;SY"),
+            observed.replace(";;FA;;;S-1", ";;FR;;;S-1"),
+            observed.replace("1001", "1002"),
+            format!("{observed}(A;;FA;;;WD)"),
+            format!("{observed}\0(A;;FA;;;WD)"),
+            "D:P(not an ACE)".into(),
+            "D:NO_ACCESS_CONTROL".into(),
+            String::new(),
+        ] {
+            assert!(
+                task.verify_security(&owner, &BSTR::from(&altered)).is_err(),
+                "{altered}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opt-in: creates and removes one disabled inert current-user task"]
+    fn native_disabled_task_round_trip() -> Result<()> {
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+        crate::daemon::platform::require_interactive_user()?;
+        let name = crate::daemon::random_token("Telex-ACL-fixture")?;
+        let dir = crate::platform_fs::ensure_owner_private_dir(&std::env::temp_dir().join(&name))?;
+        let task = Task {
+            name,
+            sid: crate::daemon::platform::current_user_identity()?,
+            executable: dir
+                .join("never-created.exe")
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .into(),
+            directory: dir.to_string_lossy().trim_start_matches(r"\\?\").into(),
+            arguments: "inert".into(),
+        };
+        eprintln!("Disabled test task: {}", task.name);
+        ensure!(
+            task.apply(Operation::Inspect)? == State::Missing,
+            "name in use"
+        );
+        // SAFETY: keep all COM references on this thread. Use the production
+        // definition and registration, but read the actual descriptor before
+        // comparing both verifiers. Never enable or run the action.
+        let result = (|| -> Result<()> {
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                let _apartment = Apartment;
+                let service: ITaskService =
+                    CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+                let empty = VARIANT::default();
+                service.Connect(&empty, &empty, &empty, &empty)?;
+                let folder = service.GetFolder(&BSTR::from("\\"))?;
+                task.create(&service, &folder)?;
+                let registered = folder.GetTask(&BSTR::from(&task.name))?;
+                ensure!(!registered.Enabled()?.as_bool(), "unexpected enabled task");
+                let owner = registered.GetSecurityDescriptor(OWNER_SECURITY_INFORMATION as i32)?;
+                let acl = registered.GetSecurityDescriptor(DACL_SECURITY_INFORMATION as i32)?;
+                let rc1 = owner == BSTR::from(format!("O:{}", task.sid))
+                    && acl == BSTR::from(task.dacl());
+                let control = String::from_utf16(&acl)?;
+                let rc2 = task.verify_security(&owner, &acl);
+                eprintln!(
+                    "DACL control: {}; RC1 accepted: {rc1}; RC2 accepted: {}",
+                    control.split('(').next().unwrap_or_default(),
+                    rc2.is_ok()
+                );
+                rc2?;
+                task.verify(&registered.Definition()?)?;
+                ensure!(
+                    task.apply(Operation::Inspect)? == State::Disabled,
+                    "task changed"
+                );
+            }
+            Ok(())
+        })();
+        ensure!(
+            task.apply(Operation::Remove)? == State::Missing,
+            "task removal failed"
+        );
+        std::fs::remove_dir(dir)?;
+        result
+    }
 
     #[test]
     fn service_inspection_separates_unavailability_from_definition_drift() {

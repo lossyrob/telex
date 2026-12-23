@@ -369,7 +369,7 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
 fn preview_only() -> Result<()> {
     ensure!(
         cfg!(debug_assertions),
-        "managed handoff, repair and Watcher activation require a validation build"
+        "managed handoff and repair require a validation build"
     );
     Ok(())
 }
@@ -391,6 +391,17 @@ fn release_candidate(prerelease: &str) -> bool {
     prerelease
         .strip_prefix("rc.")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// An unsigned source trial must occupy its own immutable version slot.
+// No CLI flag or runtime environment setting can opt a public binary into it.
+fn local_trial_build() -> bool {
+    let revision = env!("TELEX_SOURCE_REVISION");
+    revision != crate::install::UNKNOWN_BUILD_ID
+        && revision == crate::install::BUILD_ID
+        && env!("CARGO_PKG_VERSION")
+            .split_once("+local.")
+            .is_some_and(|(_, id)| id == revision)
 }
 
 fn isolated_scope(root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
@@ -497,8 +508,8 @@ fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
         demand_build()?;
         verify_trial_entry(entry)?;
         ensure!(
-            state.selection == entry.entry && state.watcher.is_none() && state.pending.is_none(),
-            "the Windows RC supports only its original daemon, without a Watcher or handoff"
+            state.selection == entry.entry && state.pending.is_none(),
+            "the Windows RC supports only its original selection without a managed handoff"
         );
     }
     Ok(())
@@ -506,19 +517,22 @@ fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
 
 /// The operator has already drained the portable owner. A late caller must
 /// lose this election or prevent selection, never trigger a second drain.
-pub(crate) fn select_offline(
+pub(crate) fn admit_offline(
     layout: &crate::install::InstallLayout,
     _selector: &SelectorAdmission,
     expected: &str,
     target: &str,
-) -> Result<crate::install::SwitchResult> {
+    record: Option<&Path>,
+) -> Result<(SelectionToken, platform::Listener)> {
     demand_build()?;
     reject_managed_switch(&layout.root)?;
     let paths = DaemonPaths::current()?;
     ensure!(!enrolled(&paths)?, "remove the disabled registration first");
+    let default = crate::watcher_installation::Installation::path(None)?;
     ensure!(
-        !fs::path_present(&crate::watcher_installation::Installation::path(None)?)?,
-        "offline trial switch requires no default Watcher installation"
+        !fs::path_present(&default)?
+            || record.is_some_and(|path| bootstrap::same_path(path, &default)),
+        "offline trial switch requires --watcher-record naming the stopped default installation"
     );
     let from = bootstrap::resolve_installed_current(&layout.root)?;
     ensure!(
@@ -528,16 +542,16 @@ pub(crate) fn select_offline(
     let to = bootstrap::managed_target(layout, target)?;
     let caller = canonical_current_exe()?;
     let entry = if caller == to.target_exe {
-        verify_consumers(&to, &to, None)?;
+        verify_consumer_environment(&to, &to)?;
         to
     } else {
         ensure!(caller == from.target_exe, "run the pinned trial entry");
-        from
+        from.clone()
     };
     verify_trial_entry(&new_entry(&paths, entry)?)?;
-    let _endpoint = platform::Listener::bind(&paths.endpoint)
+    let endpoint = platform::Listener::bind(&paths.endpoint)
         .context("endpoint busy; selection unchanged, do not drain a late peer")?;
-    crate::install::switch_to(layout, target)
+    Ok((from, endpoint))
 }
 
 // Neither the bridge's fixed launcher nor a shell hook may fall through to
@@ -660,11 +674,7 @@ async fn refresh_launcher(
     Ok(())
 }
 
-fn verify_consumers(
-    selection: &SelectionToken,
-    anchor: &SelectionToken,
-    enrolled: Option<&watcher::Role>,
-) -> Result<()> {
+fn verify_consumer_environment(selection: &SelectionToken, anchor: &SelectionToken) -> Result<()> {
     require_background_profiles(&crate::profiles::load()?)?;
     ensure!(
         selection.build_id == crate::install::BUILD_ID,
@@ -675,7 +685,15 @@ fn verify_consumers(
         anchor,
         &bridge_root,
         &std::env::var_os("PATH").context("missing PATH")?,
-    )?;
+    )
+}
+
+fn verify_consumers(
+    selection: &SelectionToken,
+    anchor: &SelectionToken,
+    enrolled: Option<&watcher::Role>,
+) -> Result<()> {
+    verify_consumer_environment(selection, anchor)?;
     let record = crate::watcher_installation::Installation::path(None)?;
     // An enrolled role verifies its own record and program before launch.
     // A separate default registry still needs the legacy consumer check.
@@ -714,9 +732,27 @@ async fn install(
     if trial {
         verify_trial_entry(&entry)?;
     }
+    crate::commands::watcher_handoff::switch::Switch::check_pending(
+        &crate::install::layout_for_root(root),
+        record.as_deref(),
+    )?;
     verify_consumers(&entry.entry, &entry.entry, None)?;
     let watcher = match record {
-        Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
+        Some(path) => {
+            let program = entry
+                .entry
+                .target_exe
+                .parent()
+                .context("missing bundle directory")?
+                .join(crate::bundle::WATCHER_DIRECTORY)
+                .join(crate::bundle::watcher_name());
+            let _witness = bootstrap::open_windows_witness(&program)?;
+            if !cfg!(debug_assertions) && !local_trial_build() {
+                crate::bundle::verify_signature(&entry.entry.target_exe)?;
+                crate::bundle::verify_signature(&program)?;
+            }
+            Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?)
+        }
         None => None,
     };
     register(paths, entry, watcher, |task| {
@@ -1296,16 +1332,13 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         ServiceCmd::Install {
             experimental_windows,
             existing_user,
-            watcher_record,
+            ..
         } => {
             demand_build()?;
             ensure!(
                 cfg!(debug_assertions) || *experimental_windows,
                 "experimental enrollment requires service install --experimental-windows"
             );
-            if *experimental_windows {
-                ensure!(watcher_record.is_none(), "trial enrollment is daemon-only");
-            }
             experimental_windows.then_some(*existing_user)
         }
         ServiceCmd::Preview {
@@ -1314,11 +1347,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             demand_build()?;
             Some(true)
         }
-        ServiceCmd::Enable | ServiceCmd::Start { .. } => {
+        ServiceCmd::Enable | ServiceCmd::Start { .. } | ServiceCmd::WatcherStart => {
             demand_build()?;
             None
         }
-        ServiceCmd::Settle | ServiceCmd::RepairManifest { .. } | ServiceCmd::WatcherStart => {
+        ServiceCmd::Settle | ServiceCmd::RepairManifest { .. } => {
             preview_only()?;
             None
         }
@@ -1514,6 +1547,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 ServiceCmd::WatcherStart | ServiceCmd::WatcherStop => {
                     let desired = matches!(cmd, ServiceCmd::WatcherStart);
                     if desired {
+                        verify_demand_scope(&entry, &state)?;
                         state
                             .watcher
                             .as_ref()
@@ -1575,6 +1609,52 @@ mod tests {
         for other in ["", "dev", "rc", "rc.", "rc.1.dev", "nightly.1"] {
             assert!(!release_candidate(other));
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "sqlite", not(debug_assertions)))]
+    #[tokio::test]
+    async fn release_trial_admits_the_original_selection_with_an_optional_watcher() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-demand")?);
+        let base = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&base.join("install"))?;
+        let home = fs::ensure_owner_private_dir(&base.join("home"))?;
+        let layout = crate::install::layout_for_root(&root);
+        let inert = base.join("inert");
+        std::fs::write(&inert, b"never executed")?;
+        crate::install::install_binary(
+            &layout,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            &inert,
+            "fixture",
+            true,
+            None,
+        )?;
+        let paths = DaemonPaths::for_key(
+            crate::daemon::SingletonKey::from_parts(
+                platform::current_user_identity()?,
+                &home,
+                crate::daemon_ipc::PROTOCOL_MAJOR,
+            ),
+            base.join("run"),
+        );
+        let mut entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+        entry.config = base.join("config.toml");
+        let role = serde_json::from_value(json!({
+            "path": home.join("missing.json"), "registry":home.join("watch.sqlite"),
+            "fingerprint":"missing", "desired":true, "starts":0,
+            "child":null, "permit":null, "ready":false
+        }))?;
+        register(&paths, entry, Some(role), |_| Ok(State::Disabled))?;
+        let entry = Entry::load(&root)?;
+        let mut state = super::super::read_record(&paths)?;
+        assert_eq!(
+            verify_demand_scope(&entry, &state).is_ok(),
+            release_candidate(env!("CARGO_PKG_VERSION_PRE"))
+        );
+        state.selection.tag = "different".into();
+        assert!(verify_demand_scope(&entry, &state).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
     }
 
     #[test]

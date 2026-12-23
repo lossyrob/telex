@@ -49,6 +49,19 @@ copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 ```
 
+**Windows RC2:** in the `0.4.0-rc.2` plugin, PowerShell hook commands
+return `{}` without running Telex by default. This pauses prompt-start,
+session-start/end, turn guard and turn-stop drain, not the skill, push
+extension, independent `watch-bridge` or manual commands. A host can
+still start PowerShell. Bash and pinned stable plugins are unchanged.
+Updating the binary alone does not change a loaded plugin. Load the
+matching plugin and restart Copilot. Check each original `copilot push-status`,
+resume only missing authorized bindings, explicitly detach when leaving
+and re-arm pull waits yourself. Deferred delivery can be slower. For
+temporary opt-in, set `$env:TELEX_RC2_ENABLE_HOOKS = '1'` before launching
+Copilot. Remove it and restart to return to the default. Hook behavior
+described below assumes enabled hooks.
+
 The plugin contributes session lifecycle hooks and provisions the push bridge. It
 maps `$COPILOT_AGENT_SESSION_ID` to the generic telex session id. In bridge mode,
 the extension heartbeat, not `$COPILOT_LOADER_PID`, is the push liveness signal.

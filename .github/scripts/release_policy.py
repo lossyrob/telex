@@ -1,26 +1,26 @@
-"""The sole partial public release. No dispatch input selects public assets."""
+"""Exact partial public releases. No dispatch input selects public assets."""
 import json
 import os
 from pathlib import Path
 
 
-WINDOWS_RC = "v0.4.0-rc.1"
+WINDOWS_RCS = ("v0.4.0-rc.1", "v0.4.0-rc.2")
 WINDOWS_X64 = "x86_64-pc-windows-msvc"
 LINUX_X64 = "x86_64-unknown-linux-gnu"
 
 
 def public_targets(tag, targets):
-    return (WINDOWS_X64,) if tag == WINDOWS_RC else targets
+    return (WINDOWS_X64,) if tag in WINDOWS_RCS else targets
 
 
 def proof_targets(tag, targets):
-    return (WINDOWS_X64, LINUX_X64) if tag == WINDOWS_RC else targets
+    return (WINDOWS_X64, LINUX_X64) if tag in WINDOWS_RCS else targets
 
 
 def select(event, ref, request):
     if event == "push" and ref.startswith("refs/tags/v"):
         tag = ref.removeprefix("refs/tags/")
-        mode = "windows-x64" if tag == WINDOWS_RC else "both"
+        mode = "windows-x64" if tag in WINDOWS_RCS else "both"
     elif event == "workflow_dispatch" and (request == "none" or ref == "refs/heads/main"):
         tag, mode = None, request
         if mode == "windows-x64":
@@ -42,7 +42,7 @@ def select(event, ref, request):
         "windows": mode in ("windows", "windows-x64", "both"),
         "macos": mode in ("macos", "both"),
         "x64_only": mode == "windows-x64",
-        "limited_rc": tag == WINDOWS_RC,
+        "limited_rc": tag in WINDOWS_RCS,
         "targets": targets,
     }
 

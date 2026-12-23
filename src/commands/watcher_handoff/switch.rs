@@ -43,6 +43,11 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     #[cfg(windows)]
+    pub(crate) fn require_idle(&mut self) {
+        self.expected_owner = Some(None);
+    }
+
+    #[cfg(windows)]
     pub(crate) fn bind_enrolled(
         &mut self,
         fingerprint: &str,
@@ -96,7 +101,7 @@ impl Reservation {
         if let Some(owner) = &self.expected_owner {
             ensure!(
                 &plan.state.runtime_id == owner,
-                "Watcher is not the admitted owner"
+                "Watcher is not the admitted owner; offline switches require a stopped Watcher"
             );
         }
         ensure!(
@@ -190,7 +195,7 @@ fn client(installation: &Installation) -> Command {
 }
 
 impl Switch {
-    pub(in crate::commands) fn check_pending(
+    pub(crate) fn check_pending(
         layout: &install::InstallLayout,
         explicit: Option<&Path>,
     ) -> Result<()> {

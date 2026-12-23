@@ -64,10 +64,10 @@ fn hook_manifest_wires_session_end_and_agent_stop_adapters() {
         .expect("hooks.json parses");
     assert_eq!(hooks["version"], 1);
     for shell in ["powershell", "bash"] {
-        assert_eq!(
-            hooks["hooks"]["sessionStart"][0][shell],
-            "telex --json copilot session-start"
-        );
+        assert!(hooks["hooks"]["sessionStart"][0][shell]
+            .as_str()
+            .unwrap()
+            .contains("telex --json copilot session-start"));
     }
     let session_end = &hooks["hooks"]["sessionEnd"][0];
     assert_eq!(session_end["type"], "command");
@@ -112,6 +112,35 @@ fn hook_manifest_wires_session_end_and_agent_stop_adapters() {
         hooks["hooks"].get("notification").is_none(),
         "notification hook is intentionally not installed by default; content enrichment is spike-gated"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn rc2_powershell_hooks_are_neutral_without_invoking_telex_by_default() {
+    let hooks: Value = serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).unwrap();
+    let root = launcher_test_root();
+    write_fake_telex(&root);
+    let capture = root.join("capture.txt");
+    let shell = pwsh_path();
+    for entries in hooks["hooks"].as_object().unwrap().values() {
+        for hook in entries.as_array().unwrap() {
+            let mut cmd = Command::new(&shell);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                hook["powershell"].as_str().unwrap(),
+            ])
+            .env_remove("TELEX_RC2_ENABLE_HOOKS")
+            .env("PATH", &root)
+            .env("TELEX_FAKE_CAPTURE", &capture)
+            .env("TELEX_FAKE_EXIT", "1");
+            let output = run_with_stdin(cmd, r#"{"sessionId":"fixture"}"#);
+            assert_neutral_decision(&output);
+            assert!(!capture.exists(), "disabled adapter invoked Telex");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -984,6 +1013,7 @@ fn run_drain_hook(
         .expect("PowerShell hook command");
     let mut command = Command::new(powershell);
     command
+        .env("TELEX_RC2_ENABLE_HOOKS", "1")
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -1020,6 +1050,7 @@ fn run_drain_hook_with_execution_policy(
         .expect("PowerShell hook command");
     let mut command = Command::new(pwsh_path());
     command
+        .env("TELEX_RC2_ENABLE_HOOKS", "1")
         .args([
             "-NoLogo",
             "-NoProfile",

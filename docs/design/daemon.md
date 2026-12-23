@@ -149,8 +149,11 @@ account layout additionally requires `--existing-user`. For migration,
 `rollback --offline-from TAG --version TARGET` holds exclusive selector
 admission and the endpoint through publication without draining or launching
 a peer. Enrollment reacquires the endpoint; a late owner blocks registration.
-Watcher enrollment and managed handoff still require
-validation builds. Upgrading Telex does not enroll a user, register a
+Starting with RC2 the same Windows x64 RC gate also permits explicit Watcher
+enrollment. Managed handoff and repair stay gated. After
+removal, offline selection with `--watcher-record` uses the existing
+portable handoff journal with an absent owner required on both sides.
+Upgrading Telex does not enroll a user, register a
 task or adopt a running daemon. Either the private scope directory or its
 matching install-root index prevents portable startup. The selected daemon
 image determines which index to check, even for a separate application client.
@@ -357,8 +360,9 @@ and removed with independent ownership evidence after loss of the home.
 There is no force-delete path. Application readiness, delivery and restored
 attendance require their own evidence.
 
-**Optional Watcher role (validation builds only).** `service install
---watcher-record <absolute-path>` additionally binds one stopped v2 registry
+**Optional Watcher role.** RC2 `service install --experimental-windows
+--watcher-record <absolute-path>` verifies both Windows signatures before
+probing the bundled Watcher and additionally binds one stopped v2 registry
 that follows the selected bundle. A pre-existing managed Watcher record alone
 does not opt in. The native supervisor uses the verified `ensure` path only
 after the daemon authenticates. A single-use launch ticket is checked before
@@ -369,12 +373,26 @@ withdraws its restart permission. Service stop suspends both roles and leaves
 the per-role choice intact. A Watcher receipt proves durable acceptance, not
 an attended bridge, a delivered turn or a recipient ACK.
 
+For local testing only, an unsigned source build can use package metadata
+`+local.<full Git revision>` matching both the checkout and compiled build ID.
+Verify both executable hashes independently. The local version occupies a
+different directory and is not a public artifact. Public RC binaries cannot
+select this exception via flags or environment. Use the same offline removal
+and cutover before installing the signed release.
+
 After enrollment, an unavailable optional Watcher is a role fault, not
 a daemon refusal. `service status` reports `managed.watcher.verified` and
 `managed.watcher.reason` separately. An unverified role cannot claim
 startup or spend a Watcher launch charge. The daemon still requires the
 approved manifest, exact selected image, generation and native authority.
 Do not relax full-bundle verification at enrollment or for a switch.
+
+**Disabled-task readback.** From a non-elevated interactive Windows
+account, `cargo test --lib native_disabled_task_round_trip -- --ignored
+--nocapture` creates one unique disabled, triggerless task pointing to
+a nonexistent program. It reads the actual owner, permissions and definition
+through COM and removes the task without activation. The normal in-memory
+definition test alone cannot observe Task Scheduler's persisted ACL.
 
 **Pull recovery qualification.** In a Windows development checkout, build
 the matching debug CLI and enrollment fixture, then run:
