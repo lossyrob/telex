@@ -69,6 +69,8 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
 
 pub async fn upgrade(ctx: &Ctx, args: UpgradeArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root.clone())?;
+    #[cfg(windows)]
+    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     if !args.no_switch {
         Switch::check_pending(&layout, args.watcher_record.as_deref())?;
     }
@@ -270,6 +272,8 @@ async fn perform_upgrade(
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before install/switch: {error}")
             })?;
+    #[cfg(windows)]
+    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     let mut source_metadata = source_metadata(&plan.source, &layout.root)?;
     if plan.bundle_required {
         let directory = plan
@@ -585,6 +589,8 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before rollback resolution: {error}")
             })?;
+    #[cfg(windows)]
+    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     let selected_predecessor = if args.skip_drain {
         None
     } else {
@@ -689,6 +695,8 @@ pub async fn gc(ctx: &Ctx, args: GcArgs) -> Result<i32> {
         crate::daemon_bootstrap::SelectorAdmission::exclusive_async(layout.root.clone())
             .await
             .map_err(|error| anyhow!("acquire exclusive selector admission before gc: {error}"))?;
+    #[cfg(windows)]
+    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
     let report = install::gc_with_bundle_removal(
         &layout,
         args.dry_run,

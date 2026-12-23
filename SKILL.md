@@ -107,7 +107,7 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    | 0 | delivered | Read `delivery.json` (or `message.json`/stdout JSON), `ack --session <session-id>` + dedupe by id, then re-arm a fresh `wait --session <session-id>` before longer processing. |
    | 2 | idle-timeout | Nothing arrived before `--timeout-ms`; re-arm if still attending. |
    | 3 | daemon gone / not running | Run `telex attach` and re-arm. |
-   | 4 | daemon hung / no response after a finite wait's `--timeout-ms + --hang-ms` watchdog | Re-arm or restart the daemon if repeated. |
+   | 4 | daemon hung / no response after a finite wait's `--timeout-ms + --hang-ms` watchdog | Check daemon status and coordinate with the operator if repeated. |
    | 5 | presence ended | Non-destructive reap; live sessions should `attach`/`wait` again. |
    | 6 | delivery quarantined | Read and preserve `status.json.quarantine`; this is not a delivered message, so do not ack it. Re-arm immediately because later deliveries can progress. |
    | 7 | backend unavailable | Backend reconnect grace expired. Check `telex daemon status` and backend connectivity, then re-arm after recovery; the station remains registered. |
@@ -224,7 +224,14 @@ For turn-end guards or resume reconciliation, use
 current session's attended addresses, waiter counts, station health, and pending
 unconsumed counts.
 
-For a local binary upgrade on Windows, use this order:
+Station cleanup ends at `station stop`. Never follow it with a daemon-wide
+stop as routine cleanup. On Windows, inspect `telex --json daemon status`.
+For `mode: managed`, the service owns startup. Do not replace the binary,
+retry a refused drain as `service stop`, or undo a deliberate stop. Report
+the reason to the operator. If mode is unknown, verify ownership first.
+
+For an operator-authorized **portable** local binary upgrade on Windows,
+coordinate with every user of that daemon, then use this order:
 
 ```sh
 telex station stop --address <addr>

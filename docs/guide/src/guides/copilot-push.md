@@ -259,7 +259,13 @@ and credentials, even if SQLite is attended. A deferred lease may belong
 to another owner; do not force takeover. Confirm actual delivery with a
 new pushed turn and acknowledge on that same backend.
 
-`daemon stop --drain` ends that instance; it does not withdraw bindings
+Check `telex --json daemon status` on Windows. In `managed` mode, the service
+owns startup. `daemon stop --drain` is refused, including while offline.
+Do not substitute `service stop` in session cleanup: that operator command
+withdraws restart permission for every station sharing the scope. A hook
+cannot override that stop or wake an unloaded conversation.
+
+In `portable` mode, `daemon stop --drain` ends that instance; it does not withdraw bindings
 or set a persistent stop flag. As before, a matching Windows `sessionStart`
 or enabled `agentStop` hook can start a replacement for a verified armed
 binding. The hook cannot tell a completed stop from a crash. Detach a binding

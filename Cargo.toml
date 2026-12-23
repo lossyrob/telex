@@ -74,6 +74,7 @@ openssl = { version = "0.10", features = ["vendored"], optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_TaskScheduler", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole"] }
 # Floor for the Mio reached through Tokio's Windows named-pipe client and server. Mio < 1.2.4 can
 # report an error after a named-pipe read/write was already submitted, which leaves the completion
 # without its reserved reference (upstream tokio-rs/mio#2014; issue #166). Features stay Tokio's.

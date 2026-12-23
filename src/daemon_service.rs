@@ -1,0 +1,979 @@
+//! Windows enrollment and operator commands. The install-root index lets the
+//! scheduler recover the exact client scope without inheriting a shell profile.
+use super::scheduler::{Operation, State, Task};
+use super::{active, directory, enrolled, fs, lock, read, save, supervise, transition, Enrollment};
+use crate::cli::{Ctx, ServiceCmd};
+use crate::daemon::{canonical_current_exe, platform, random_token, DaemonPaths};
+use crate::daemon_bootstrap::{self as bootstrap, SelectionToken, SelectorAdmission};
+use crate::output::emit;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const INDEX: &str = "managed-entry.json";
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Preparing,
+    Registered,
+    Removing,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    id: String,
+    home: PathBuf,
+    config: PathBuf,
+    run_dir: PathBuf,
+    sid: String,
+    entry: SelectionToken,
+    first_tick: String,
+    phase: Phase,
+}
+
+fn action_path(path: &Path) -> Result<String> {
+    let text = path.to_str().context("invalid task path")?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    ensure!(
+        Path::new(text).is_absolute()
+            && !text.starts_with(r"\\")
+            && !text.contains(['%', '"', '\0'])
+            && !text.contains("$(")
+            && text.encode_utf16().count() < 260,
+        "scheduled action requires an absolute local path without substitutions"
+    );
+    Ok(text.to_owned())
+}
+
+impl Entry {
+    fn save(&self) -> Result<()> {
+        fs::replace_owner_only_file_atomic(
+            &self.entry.trusted_root.join(INDEX),
+            &serde_json::to_vec(self)?,
+        )?;
+        Ok(())
+    }
+
+    fn task(&self) -> Result<Task> {
+        ensure!(
+            self.id.len() == 64 && self.id.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid enrollment ID"
+        );
+        Ok(Task {
+            name: format!("Telex-{}", self.id),
+            sid: self.sid.clone(),
+            executable: action_path(&self.entry.target_exe)?,
+            directory: action_path(&self.entry.trusted_root)?,
+            arguments: format!("daemon activate {}", self.id),
+            first_tick: self.first_tick.clone(),
+        })
+    }
+
+    fn load(root: &Path) -> Result<Self> {
+        let policy = bootstrap::BootstrapPolicy::installed_current(root.to_owned())?;
+        let bootstrap::BootstrapPolicy::InstalledCurrent {
+            trusted_root: root,
+            root_identity,
+        } = policy.as_ref()
+        else {
+            unreachable!()
+        };
+        let entry: Self =
+            serde_json::from_slice(&fs::read_owner_only_file(&root.join(INDEX), 64 * 1024)?)?;
+        let tag = Path::new(&entry.entry.tag);
+        ensure!(
+            entry.entry.trusted_root == *root
+                && entry.entry.root_identity == *root_identity
+                && tag.file_name() == Some(tag.as_os_str())
+                && entry.entry.target_exe
+                    == root
+                        .join("versions")
+                        .join(tag)
+                        .join(crate::install::exe_name())
+                && entry.sid == platform::current_user_identity()?
+                && entry.config.is_absolute()
+                && entry.home.is_absolute()
+                && entry.run_dir.is_absolute(),
+            "conflicting managed installation"
+        );
+        Ok(entry)
+    }
+
+    // A lost image must prevent activation, not withdrawal. Offline cleanup
+    // still verifies the root, private scope and exact native task definition.
+    fn verify_image(&self) -> Result<()> {
+        bootstrap::validate_exact_executable_authority(&self.entry.target_exe)?;
+        ensure!(
+            bootstrap::file_identity(&self.entry.target_exe)? == self.entry.file_identity,
+            "registered image changed"
+        );
+        Ok(())
+    }
+
+    fn verify_paths(&self, paths: &DaemonPaths) -> Result<()> {
+        ensure!(
+            self.home == paths.singleton.config_root
+                && self.config == crate::profiles::config_path()?
+                && self.run_dir == paths.run_dir,
+            "registration belongs to a different scope"
+        );
+        Ok(())
+    }
+
+    fn verify_scope(&self, paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
+        self.verify_paths(paths)?;
+        ensure!(
+            state.registration.as_ref() == Some(&self.id)
+                && self.entry.trusted_root == state.selection.trusted_root,
+            "registration does not own this scope"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn verify_index(paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    ensure!(
+        state.registration.as_ref() == Some(&entry.id)
+            && paths.singleton.config_root == entry.home
+            && entry.entry.protocol_major == paths.singleton.protocol_major
+            && state.config == entry.config
+            && state.run_dir == entry.run_dir,
+        "conflicting registration index"
+    );
+    Ok(())
+}
+
+pub(crate) fn prepare_entry() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() != 3 || args[0] != "daemon" || args[1] != "activate" {
+        return Ok(());
+    }
+    let exe = canonical_current_exe()?;
+    let root =
+        crate::install::infer_install_root_from_exe(&exe).context("not an installed entry")?;
+    let entry = Entry::load(&root)?;
+    entry.verify_image()?;
+    ensure!(
+        args[2].to_str() == Some(entry.id.as_str()) && exe == entry.entry.target_exe,
+        "wrong scheduled entry"
+    );
+    platform::require_interactive_user()?;
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("TELEX_") || key.starts_with("COPILOT_") {
+            std::env::remove_var(name);
+        }
+    }
+    std::env::set_var("TELEX_HOME", entry.home);
+    std::env::set_var("TELEX_CONFIG", entry.config);
+    std::env::set_var("TELEX_RUN_DIR", entry.run_dir);
+    std::env::set_var(crate::install::INSTALL_ROOT_ENV, root);
+    Ok(())
+}
+
+pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
+    let state = read(paths)?;
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    entry.verify_scope(paths, &state)?;
+    entry.verify_image()?;
+    ensure!(
+        entry.phase == Phase::Registered
+            && entry.id == id
+            && canonical_current_exe()? == entry.entry.target_exe,
+        "entry no longer matches registration"
+    );
+    ensure!(
+        entry.task()?.apply(Operation::Inspect)? == State::Enabled,
+        "task is missing or disabled"
+    );
+    Ok(())
+}
+
+pub(crate) async fn activate(id: &str) -> Result<()> {
+    preview_only()?;
+    ensure!(
+        std::env::args_os().skip(1).eq(["daemon", "activate", id]),
+        "activation requires the exact scheduled arguments"
+    );
+    platform::require_interactive_user()?;
+    let paths = DaemonPaths::current()?;
+    let state = read(&paths)?;
+    ensure!(
+        state.registration.as_deref() == Some(id),
+        "unknown activation"
+    );
+    if !state.running || !state.enabled || state.exhausted {
+        return Ok(());
+    }
+    supervise(state.generation, "managed", Some(id)).await?;
+    Ok(())
+}
+
+fn indexed(root: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(root.join(INDEX)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(true),
+    }
+}
+
+pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
+    // InstalledCurrent callers can be a different executable (e.g. Station).
+    // Use the daemon image, not the application or a caller-supplied override.
+    let root = match crate::install::infer_install_root_from_exe(executable) {
+        Some(root) => root,
+        None => crate::install::default_install_root()?,
+    };
+    if !indexed(&root)? {
+        return Ok(false);
+    }
+    let entry = Entry::load(&root)?;
+    // The singleton is scoped by canonical home, not by its mutable run dir.
+    // Preparing and Removing also fence launch until explicit cleanup finishes.
+    Ok(entry.entry.protocol_major == paths.singleton.protocol_major
+        && bootstrap::same_path(&entry.home, &paths.singleton.config_root))
+}
+
+pub(crate) fn reject_managed_switch(root: &Path) -> Result<()> {
+    ensure!(
+        !indexed(root)?,
+        "managed runtime: selector changes and cleanup require coordinated handoff"
+    );
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn register_disabled_fixture(root: &Path) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    let pin = bootstrap::resolve_installed_current(root)?;
+    let _selector = SelectorAdmission::exclusive(&pin.trusted_root)?;
+    reject_managed_switch(&pin.trusted_root)?;
+    register(&paths, new_entry(&paths, pin)?, |_| Ok(State::Disabled))
+}
+
+fn proposed(paths: &DaemonPaths, root: &Path) -> Result<Entry> {
+    let pin = bootstrap::resolve_installed_current(root)?;
+    ensure!(
+        canonical_current_exe()? == pin.target_exe,
+        "run the installed selected CLI"
+    );
+    bootstrap::validate_exact_executable_authority(&pin.target_exe)?;
+    new_entry(paths, pin)
+}
+
+fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
+    let config = crate::profiles::config_path()?;
+    ensure!(
+        config.is_absolute(),
+        "managed configuration must be absolute"
+    );
+    Ok(Entry {
+        id: random_token("task")?[5..].to_owned(),
+        home: paths.singleton.config_root.clone(),
+        run_dir: paths.run_dir.clone(),
+        config,
+        entry: pin,
+        sid: paths.singleton.user_identity.clone(),
+        first_tick: (chrono::Utc::now() + chrono::Duration::minutes(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        phase: Phase::Preparing,
+    })
+}
+
+fn preview_only() -> Result<()> {
+    ensure!(
+        cfg!(debug_assertions),
+        "managed activation is unavailable until coordinated upgrades are supported"
+    );
+    Ok(())
+}
+
+// Neither the bridge's fixed launcher nor a shell hook may fall through to
+// a legacy binary. Inspect paths and bytes without running a PATH candidate.
+fn verify_launchers(
+    selection: &SelectionToken,
+    bridge_root: &Path,
+    search_path: &std::ffi::OsStr,
+) -> Result<()> {
+    let layout = crate::install::layout_for_root(&selection.trusted_root);
+    let launcher = layout.bin_dir.join(crate::install::exe_name());
+    ensure!(
+        selection.build_id == crate::install::BUILD_ID,
+        "selected build does not match this CLI"
+    );
+    ensure!(
+        bootstrap::validate_install_root_for_switch(bridge_root)? == layout.root,
+        "bridge launcher belongs to a different installation"
+    );
+    bootstrap::validate_exact_executable_authority(&launcher)?;
+    ensure!(
+        crate::bundle::file_sha256(&launcher)? == crate::bundle::file_sha256(&selection.target_exe)?,
+        "refresh the versioned launcher before enrollment; legacy launchers cannot honor withdrawal"
+    );
+    for dir in std::env::split_paths(search_path) {
+        ensure!(
+            dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\"),
+            "unverifiable PATH entry before the managed launcher"
+        );
+        for name in [
+            "telex",
+            "telex.ps1",
+            "telex.com",
+            "telex.cmd",
+            "telex.bat",
+            "telex.exe",
+        ] {
+            let candidate = dir.join(name);
+            if candidate.try_exists()? {
+                ensure!(
+                    bootstrap::same_path(&candidate.canonicalize()?, &launcher),
+                    "put this installation's bin directory ahead of other Telex commands on PATH"
+                );
+                return Ok(());
+            }
+        }
+    }
+    Err(anyhow::anyhow!("managed launcher missing from PATH"))
+}
+
+fn verify_consumers(selection: &SelectionToken) -> Result<()> {
+    let bridge_root = crate::install::default_install_root()?;
+    verify_launchers(
+        selection,
+        &bridge_root,
+        &std::env::var_os("PATH").context("missing PATH")?,
+    )?;
+    let record = crate::watcher_installation::Installation::path(None)?;
+    if !std::fs::symlink_metadata(&record).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        let installation = crate::watcher_installation::Installation::read(Some(&record))?;
+        ensure!(
+            bootstrap::same_path(&installation.record.install_root, &selection.trusted_root)
+                && installation.record.managed.is_some()
+                && installation.record.follows_bundle(&selection.tag)?,
+            "use the selected bundled v2 Watcher or isolate the legacy registry before enrollment"
+        );
+    }
+    Ok(())
+}
+
+async fn install(paths: &DaemonPaths, root: &Path) -> Result<()> {
+    platform::require_interactive_user()?;
+    let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
+    reject_managed_switch(root)?;
+    let entry = proposed(paths, root)?;
+    verify_consumers(&entry.entry)?;
+    register(paths, entry, |task| task.apply(Operation::CreateDisabled))
+}
+
+fn register(
+    paths: &DaemonPaths,
+    mut entry: Entry,
+    create: impl FnOnce(&Task) -> Result<State>,
+) -> Result<()> {
+    let task = entry.task()?;
+    // Hold the existing endpoint exclusion across the portable-to-managed
+    // boundary. A live owner is never implicitly adopted or drained.
+    let _endpoint = platform::Listener::bind(&paths.endpoint)?;
+    ensure!(
+        !enrolled(paths)?,
+        "enrollment already exists; inspect service status"
+    );
+    // Publish the recovery index before creating the scope. No trigger can
+    // activate a partially registered entry, even if the caller disappears.
+    entry.save()?;
+    let dir = super::create_directory(paths)?;
+    let _lock = transition(paths)?;
+    let state = Enrollment {
+        version: 1,
+        generation: 1,
+        host: fs::host_id()?,
+        scope: paths.singleton.material(),
+        run_dir: paths.run_dir.clone(),
+        config: entry.config.clone(),
+        selection: entry.entry.clone(),
+        running: false,
+        enabled: false,
+        exhausted: false,
+        last_failure: None,
+        starts: 0,
+        child: None,
+        supervisor: None,
+        permit: None,
+        registration: Some(entry.id.clone()),
+    };
+    fs::replace_owner_only_file_atomic(&dir.join(super::RECORD), &serde_json::to_vec(&state)?)?;
+    drop(_lock);
+    confirm_registration(create(&task))?;
+    entry.phase = Phase::Registered;
+    entry.save()
+}
+
+fn confirm_registration(observed: Result<State>) -> Result<()> {
+    let observed = observed.context(
+        "registration unconfirmed; inspect service status and remove the incomplete enrollment",
+    )?;
+    ensure!(
+        observed == State::Disabled,
+        "registration not confirmed disabled"
+    );
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub fn set_fixture_intent(generation: u64, enabled: bool) -> Result<u64> {
+    change_intent(&DaemonPaths::current()?, None, generation, enabled)
+}
+
+fn change_intent(
+    paths: &DaemonPaths,
+    entry: Option<&Entry>,
+    expected: u64,
+    enabled: bool,
+) -> Result<u64> {
+    // A publishing child holds the transition lock through its capability
+    // write. Disable is a withdrawal, not a short peer-connect attempt.
+    let _lock = if enabled {
+        transition(paths)?
+    } else {
+        super::transition_until(paths, Instant::now() + Duration::from_secs(10))?
+    };
+    let mut state = read(paths)?;
+    if let Some(entry) = entry {
+        entry.verify_scope(paths, &state)?;
+    } else {
+        ensure!(state.registration.is_none(), "not a test fixture");
+    }
+    ensure!(
+        state.generation == expected,
+        "newer service intent superseded this request"
+    );
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .context("generation overflow")?;
+    state.enabled = enabled;
+    state.running = enabled;
+    state.permit = None;
+    state.supervisor = None;
+    state.starts = 0;
+    state.exhausted = false;
+    state.last_failure = None;
+    save(paths, &state)?;
+    Ok(state.generation)
+}
+
+fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
+    state.supervisor.filter(|&(pid, start)| {
+        crate::session_watch::capture_process_start_time(pid) == Some(start)
+    })
+}
+
+async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
+    use crate::daemon::{DaemonError, CONNECT_ATTEMPT_TIMEOUT};
+    let selection = &state.selection;
+    tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, async {
+        let _admission = SelectorAdmission::shared_async(selection.trusted_root.clone())
+            .await
+            .map_err(DaemonError::Bootstrap)?;
+        if &bootstrap::resolve_installed_current(&selection.trusted_root)
+            .map_err(DaemonError::Bootstrap)?
+            != selection
+        {
+            return Err(super::refuse("installed selection changed"));
+        }
+        crate::daemon::connect_existing_with_selection("managed", selection).await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| DaemonError::Timeout("service handshake timed out".into()))?
+}
+
+async fn report(
+    state: &Enrollment,
+    phase: &Phase,
+    native: Result<State>,
+    verified_image: bool,
+) -> (serde_json::Value, i32) {
+    use crate::daemon::DaemonError;
+    let (readiness, failure) = match probe(state).await {
+        Ok(()) => ("authenticated", None),
+        Err(DaemonError::NotRunning(_)) => ("not_running", None),
+        Err(DaemonError::Timeout(_)) => ("timeout", Some("handshake_timeout")),
+        Err(DaemonError::Managed { reason, .. }) => ("unverified", Some(reason)),
+        Err(DaemonError::Unauthorized(_) | DaemonError::Bootstrap(_)) => {
+            ("unverified", Some("peer_mismatch"))
+        }
+        Err(_) => ("unverified", Some("unverified_peer")),
+    };
+    let task = match &native {
+        Ok(state) => format!("{state:?}"),
+        Err(_) => "Unverified".into(),
+    };
+    let failure = if native.is_err()
+        || !verified_image
+        || *phase != Phase::Registered
+        || matches!(native, Ok(State::Missing))
+        || matches!(native, Ok(State::Enabled)) != state.enabled
+    {
+        Some("conflicting_enrollment")
+    } else {
+        failure
+    };
+    let exit = i32::from(failure.is_some());
+    (
+        json!({
+            "mode":"managed", "reason":failure.or_else(|| super::launch_blocker(state)),
+            "task":task, "registration":phase, "entry_verified":verified_image,
+            "managed":super::describe(state), "readiness":readiness,
+            "authenticated":readiness == "authenticated",
+        }),
+        exit,
+    )
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub async fn fixture_service_status() -> Result<(serde_json::Value, i32)> {
+    let state = read(&DaemonPaths::current()?)?;
+    ensure!(state.registration.is_none(), "not a test fixture");
+    Ok(report(&state, &Phase::Registered, Ok(State::Enabled), true).await)
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub async fn wait_fixture_ready(generation: u64, demand: impl FnMut() -> Result<()>) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    ensure!(read(&paths)?.registration.is_none(), "not a test fixture");
+    wait_ready(&paths, generation, demand).await
+}
+
+async fn wait_ready(
+    paths: &DaemonPaths,
+    generation: u64,
+    mut demand: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    use crate::daemon::DaemonError;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut next_run = Instant::now();
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "startup unconfirmed; inspect service status"
+        );
+        let state = read(paths)?;
+        active(&state, generation)?;
+        if let Some(owner) = live_supervisor(&state) {
+            match probe(&state).await {
+                Ok(()) => {
+                    let current = read(paths)?;
+                    active(&current, generation)?;
+                    if live_supervisor(&current) == Some(owner)
+                        && current
+                            .child
+                            .as_ref()
+                            .zip(state.child.as_ref())
+                            .is_some_and(|(after, before)| after.instance == before.instance)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(
+                    DaemonError::NotRunning(_)
+                    | DaemonError::Timeout(_)
+                    | DaemonError::PeerCapabilityPending(_),
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else if Instant::now() >= next_run {
+            demand()?;
+            next_run = Instant::now() + Duration::from_secs(1);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -> Result<u64> {
+    entry.verify_image()?;
+    ensure!(
+        entry.phase == Phase::Registered,
+        "remove the incomplete enrollment before trying again"
+    );
+    platform::require_interactive_user()?;
+    ensure!(
+        bootstrap::resolve_installed_current(&state.selection.trusted_root)? == state.selection,
+        "installed selection changed"
+    );
+    verify_consumers(&state.selection)?;
+    let task = entry.task()?;
+    let observed = task.apply(Operation::Inspect)?;
+    if enable && observed == State::Disabled {
+        task.apply(Operation::Enable)?;
+    } else {
+        ensure!(
+            observed == State::Enabled && (enable || state.enabled),
+            "use service enable for a disabled registration"
+        );
+    }
+    let generation = if state.running && !state.exhausted {
+        state.generation
+    } else {
+        change_intent(paths, Some(entry), state.generation, true)?
+    };
+    Ok(generation)
+}
+
+fn remove(
+    paths: &DaemonPaths,
+    mut entry: Entry,
+    delete: impl FnOnce(&Task) -> Result<State>,
+) -> Result<()> {
+    entry.verify_paths(paths)?;
+    let _endpoint = platform::Listener::bind(&paths.endpoint)?;
+    let dir = directory(paths);
+    let present = enrolled(paths)?;
+    let guards = if present {
+        Some((lock(paths, "owner.lock")?, transition(paths)?))
+    } else {
+        None
+    };
+    let record = dir.join(super::RECORD);
+    let has_record = present && fs::path_present(&record)?;
+    if has_record {
+        let state = read(paths)?;
+        entry.verify_scope(paths, &state)?;
+        ensure!(
+            !state.enabled && !state.running,
+            "disable the service before removal"
+        );
+        ensure!(
+            state.child.as_ref().is_none_or(|c| {
+                crate::session_watch::process_exited_with_start_time(c.pid, c.started)
+            }),
+            "daemon exit unconfirmed"
+        );
+    } else {
+        ensure!(
+            entry.phase != Phase::Registered,
+            "missing enrollment record"
+        );
+    }
+    ensure!(
+        delete(&entry.task()?)? == State::Missing,
+        "task removal not confirmed"
+    );
+    entry.phase = Phase::Removing;
+    entry.save()?;
+    if has_record {
+        std::fs::remove_file(record)?;
+    }
+    drop(guards);
+    if present {
+        for name in ["owner.lock", "transition.lock"] {
+            std::fs::remove_file(dir.join(name))?;
+        }
+        std::fs::remove_dir(&dir)?;
+    }
+    std::fs::remove_file(entry.entry.trusted_root.join(INDEX))?;
+    Ok(())
+}
+
+// An intact scope can revoke permission without the installation index.
+// It does not independently establish which task or peer is safe to stop.
+fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u64>> {
+    let _lock = super::transition_until(paths, Instant::now() + Duration::from_secs(10))?;
+    let mut state = read(paths)?;
+    if state.registration.is_none() || verify_index(paths, &state).is_ok() {
+        return Ok(None);
+    }
+    if disable {
+        state.enabled = false;
+    }
+    super::revoke_launch(paths, &mut state)?;
+    Ok(Some(state.generation))
+}
+
+pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
+    if matches!(
+        cmd,
+        ServiceCmd::Install | ServiceCmd::Enable | ServiceCmd::Start
+    ) {
+        preview_only()?;
+    }
+    let paths = DaemonPaths::current()?;
+    if matches!(cmd, ServiceCmd::Status) {
+        let Some(managed) = super::status(&paths)? else {
+            emit(
+                ctx.fmt,
+                &json!({"mode":"portable", "registration":"absent"}),
+                || println!("Portable scope; no service registration"),
+            );
+            return Ok(0);
+        };
+        if let Some(exit) = super::report_conflict(ctx.fmt, &managed) {
+            return Ok(exit);
+        }
+    }
+    if matches!(cmd, ServiceCmd::Stop | ServiceCmd::Disable)
+        && read(&paths).is_ok_and(|s| s.registration.is_some() && verify_index(&paths, &s).is_err())
+    {
+        if let Some(generation) =
+            withdraw_without_index(&paths, matches!(cmd, ServiceCmd::Disable))?
+        {
+            emit(
+                ctx.fmt,
+                &json!({
+                    "mode":"unknown","reason":"unverified_index","withdrawn":true,
+                    "generation":generation,"task":"Unverified","exited":null
+                }),
+                || {
+                    println!("Restart permission withdrawn; index unavailable. Native task and process exit unverified.")
+                },
+            );
+            return Ok(1);
+        }
+    }
+    let layout = crate::install::current_layout()?;
+    let root = bootstrap::validate_install_root_for_switch(&layout.root)?;
+    // Release before waiting for readiness so service stop can supersede start.
+    let operator = if matches!(cmd, ServiceCmd::Preview | ServiceCmd::Status) {
+        None
+    } else {
+        Some(fs::try_acquire_owner_private_advisory_lock(
+            &root.join("managed-operator.lock"),
+        )?)
+    };
+    match cmd {
+        ServiceCmd::Preview => {
+            let task = proposed(&paths, &root)?.task()?;
+            emit(
+                ctx.fmt,
+                &json!({"executable":task.executable,"interactive":true,"recovery_seconds":60}),
+                || {
+                    println!(
+                        "Current user at logon and once per minute: {}",
+                        task.executable
+                    );
+                },
+            );
+            return Ok(0);
+        }
+        ServiceCmd::Install => install(&paths, &root).await?,
+        ServiceCmd::Remove { restore_portable } => {
+            ensure!(restore_portable, "explicit --restore-portable required");
+            let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
+            remove(&paths, Entry::load(&root)?, |task| {
+                task.apply(Operation::Remove)
+            })?;
+        }
+        _ => {
+            if matches!(cmd, ServiceCmd::Disable) && super::read_record(&paths).is_err() {
+                // The independent private index and native definition can
+                // authorize stopping future triggers, never a guessed PID.
+                let entry = Entry::load(&root)?;
+                entry.verify_paths(&paths)?;
+                entry.task()?.apply(Operation::Disable)?;
+                return Err(super::refusal("conflicting_enrollment",
+                    "verified triggers disabled; damaged enrollment preserved, process exit unconfirmed").into());
+            }
+            let state = read(&paths)?;
+            #[cfg(all(debug_assertions, feature = "sqlite"))]
+            if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
+                return crate::commands::daemon::service_stop(ctx).await;
+            }
+            let entry = Entry::load(&root)?;
+            entry.verify_scope(&paths, &state)?;
+            match cmd {
+                ServiceCmd::Enable | ServiceCmd::Start => {
+                    let generation =
+                        start(&paths, &entry, &state, matches!(cmd, ServiceCmd::Enable))?;
+                    drop(operator);
+                    let task = entry.task()?;
+                    wait_ready(&paths, generation, || {
+                        entry.verify_image()?;
+                        task.apply(Operation::Run).map(|_| ())
+                    })
+                    .await?;
+                }
+                ServiceCmd::Stop => return crate::commands::daemon::service_stop(ctx).await,
+                ServiceCmd::Disable => {
+                    change_intent(&paths, Some(&entry), state.generation, false)?;
+                    entry.task()?.apply(Operation::Disable).context(
+                        "restart permission withdrawn but task disable unconfirmed; use service stop to confirm shutdown",
+                    )?;
+                    return crate::commands::daemon::service_stop(ctx).await;
+                }
+                ServiceCmd::Status => {
+                    let native = entry.task()?.apply(Operation::Inspect);
+                    let (out, exit) =
+                        report(&state, &entry.phase, native, entry.verify_image().is_ok()).await;
+                    emit(ctx.fmt, &out, || {
+                        println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
+                            out["task"], entry.phase, out["entry_verified"], state.running, out["readiness"], state.exhausted);
+                    });
+                    return Ok(exit);
+                }
+                ServiceCmd::Install | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
+                    unreachable!()
+                }
+            }
+        }
+    }
+    emit(ctx.fmt, &json!({"success":true}), || {
+        println!("Service operation confirmed")
+    });
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::bail;
+
+    #[test]
+    fn service_rejects_task_expansion_and_remote_paths() {
+        for path in [
+            r"\\host\share\telex.exe",
+            r"C:\%TEMP%\telex.exe",
+            r"C:\$(Arg0)\telex.exe",
+            "telex.exe",
+        ] {
+            assert!(action_path(Path::new(path)).is_err(), "{path}");
+        }
+        assert_eq!(
+            action_path(Path::new(r"\\?\C:\Private Lab\telex.exe")).unwrap(),
+            r"C:\Private Lab\telex.exe"
+        );
+    }
+
+    #[test]
+    fn service_denial_or_partial_creation_is_not_enrollment() {
+        for value in [
+            Err(anyhow::anyhow!("access denied")),
+            Ok(State::Missing),
+            Ok(State::Enabled),
+        ] {
+            assert!(confirm_registration(value).is_err());
+        }
+        confirm_registration(Ok(State::Disabled)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_refuses_legacy_launchers_without_probing_them() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-launcher")?);
+        let root = fs::ensure_owner_private_dir(&temp)?;
+        let layout = crate::install::layout_for_root(&root);
+        let inert = root.join("inert");
+        std::fs::write(&inert, b"same build")?;
+        crate::install::install_binary(&layout, "v1", &inert, "fixture", true, None)?;
+        let selection = bootstrap::resolve_installed_current(&root)?;
+        let bin = temp.join("bin");
+        verify_launchers(&selection, &temp, bin.as_os_str())?;
+        assert!(verify_launchers(&selection, &bin, bin.as_os_str()).is_err());
+        std::fs::write(root.join("telex.cmd"), b"not a launcher")?;
+        let shadowed = std::env::join_paths([&temp, &bin])?;
+        assert!(verify_launchers(&selection, &temp, &shadowed).is_err());
+        std::fs::write(layout.bin_dir.join("telex.exe"), b"legacy")?;
+        assert!(verify_launchers(&selection, &temp, bin.as_os_str()).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_registration_survives_denial_withdrawal_and_interrupted_removal() -> Result<()>
+    {
+        use crate::daemon::SingletonKey;
+        use crate::install;
+
+        let temp = std::env::temp_dir().join(random_token("telex-service")?);
+        let home = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&home.join("install"))?;
+        let layout = install::layout_for_root(&root);
+        let source = home.join("inert");
+        std::fs::write(&source, b"not executable")?;
+        install::install_binary(&layout, "v1", &source, "test", true, None)?;
+        let paths = DaemonPaths::for_key(
+            SingletonKey::from_parts(platform::current_user_identity()?, &home, 1),
+            home.join("run"),
+        );
+        let proposal = || new_entry(&paths, bootstrap::resolve_installed_current(&root)?);
+        let load = || Entry::load(&root);
+
+        let preparing = proposal()?;
+        preparing.save()?;
+        let mut other_key = paths.singleton.clone();
+        other_key.protocol_major += 1;
+        let other = DaemonPaths::for_key(other_key, &paths.run_dir);
+        assert!(!enrolled(&paths)?);
+        assert!(super::super::require_portable(&paths, &preparing.entry.target_exe).is_err());
+        super::super::require_portable(&other, &preparing.entry.target_exe)?;
+        remove(&paths, load()?, |_| Ok(State::Missing))?;
+
+        let error = register(&paths, proposal()?, |_| bail!("access denied")).unwrap_err();
+        assert!(error.to_string().contains("unconfirmed"));
+        assert_eq!(load()?.phase, Phase::Preparing);
+        assert!(super::super::require_portable(&paths, &load()?.entry.target_exe).is_err());
+        assert!(reject_managed_switch(&root).is_err());
+        remove(&paths, load()?, |_| Ok(State::Missing))?;
+        let installed = install::current_binary(&layout)?.unwrap();
+        super::super::require_portable(&paths, &installed)?;
+
+        register(&paths, proposal()?, |_| {
+            let state = read(&paths)?;
+            assert!(!state.enabled && !state.running);
+            assert_eq!(load()?.phase, Phase::Preparing);
+            Ok(State::Disabled)
+        })?;
+        let entry = load()?;
+        assert_eq!(entry.phase, Phase::Registered);
+        super::super::require_portable(&other, &entry.entry.target_exe)?;
+        let original = read(&paths)?.generation;
+        super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
+        assert!(change_intent(&paths, Some(&entry), original, true).is_err());
+        let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
+        assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
+        std::fs::remove_file(root.join(INDEX))?;
+        assert_eq!(withdraw_without_index(&paths, false)?, Some(enabled + 1));
+        let withdrawn = read(&paths)?;
+        assert!(!withdrawn.running && withdrawn.enabled && withdrawn.permit.is_none());
+        assert!(!root.join(INDEX).exists());
+        entry.save()?;
+        let enabled = change_intent(&paths, Some(&entry), withdrawn.generation, true)?;
+        let image = &entry.entry.target_exe;
+        let original_image = image.with_extension("retained");
+        std::fs::rename(image, &original_image)?;
+        assert!(load()?.verify_image().is_err());
+        change_intent(&paths, Some(&load()?), enabled, false)?;
+        assert!(!read(&paths)?.enabled);
+        std::fs::copy(&original_image, image)?;
+        assert!(load()?.verify_image().is_err());
+        assert!(remove(&paths, load()?, |_| bail!("foreign task")).is_err());
+        let mut foreign = load()?;
+        foreign.id = "a".repeat(64);
+        assert!(remove(&paths, foreign, |_| panic!(
+            "must not delete a foreign task"
+        ))
+        .is_err());
+        assert!(remove(&paths, load()?, |_| Ok(State::Enabled)).is_err());
+        assert_eq!(load()?.phase, Phase::Registered);
+        let extra = directory(&paths).join("unrelated");
+        std::fs::write(&extra, b"keep")?;
+        assert!(remove(&paths, load()?, |_| Ok(State::Missing)).is_err());
+        assert_eq!(std::fs::read(&extra)?, b"keep");
+        assert_eq!(load()?.phase, Phase::Removing);
+        assert!(super::super::require_portable(&paths, &installed).is_err());
+        std::fs::remove_file(extra)?;
+        std::fs::remove_dir(directory(&paths))?;
+        assert!(super::super::require_portable(&paths, &installed).is_err());
+        remove(&paths, load()?, |_| Ok(State::Missing))?;
+        super::super::require_portable(&paths, &installed)?;
+        reject_managed_switch(&root)?;
+        assert!(layout.current_path.is_file());
+        assert!(image.is_file() && original_image.is_file());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+}

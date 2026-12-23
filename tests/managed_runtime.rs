@@ -58,6 +58,14 @@ fn refused(iso: &Isolation, args: &[&str]) {
     );
 }
 
+fn managed_refusal(iso: &Isolation, args: &[&str], reason: &str) {
+    let result = iso.run_cli(std::iter::once("--json").chain(args.iter().copied()), LIMIT);
+    assert!(!result.timed_out && result.code == Some(1), "{result:?}");
+    let reply: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(reply["mode"], "managed");
+    assert_eq!(reply["reason"], reason);
+}
+
 fn enroll(iso: &Isolation) {
     telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
 }
@@ -68,6 +76,29 @@ fn wait_at_barrier(process: &mut Owner, marker: &std::path::Path) {
         assert!(Instant::now() < deadline && process.0.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+#[tokio::test]
+async fn managed_preview_and_unknown_activation_leave_the_install_portable() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-preview");
+    let _env = iso.apply_env();
+    let result = iso.run_cli(["--json", "service", "preview"], LIMIT);
+    result.assert_success("inspect the intended action");
+    let preview: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(preview["executable"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(iso.current_binary()).unwrap()
+    );
+    refused(&iso, &["daemon", "activate", "unknown"]);
+    refused(&iso, &["--json", "daemon", "activate", "unknown"]);
+    refused(&iso, &["service", "remove"]);
+    assert!(!iso.trusted_root().join("managed-entry.json").exists());
+    assert!(!iso.home.join("managed-runtime").exists());
+    assert!(iso.cap_json().is_none());
+    iso.run_cli(["--address", "addr:portable-preview", "attach"], LIMIT)
+        .assert_success("preview does not inhibit portable launch");
+    iso.stop_daemon();
 }
 
 fn delayed_publication(iso: &Isolation) -> Owner {
@@ -103,6 +134,213 @@ async fn managed_busy_publication_keeps_the_supervisor_for_the_next_crash() {
 }
 
 #[tokio::test]
+async fn managed_station_cleanup_cannot_withdraw_a_shared_daemon() {
+    use telex::daemon_ipc::{Request, Response, ERROR_MANAGED_STOP_REQUIRED, ERROR_UNAUTHORIZED};
+
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-sessions");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    managed_refusal(
+        &iso,
+        &["daemon", "stop", "--drain"],
+        "managed_stop_required",
+    );
+    assert_eq!(status(&iso)["managed"]["generation"], 1);
+    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+    let pid = ready(&iso, &mut owner, None);
+    let original = status(&iso);
+    assert_eq!(original["mode"], "managed");
+    let cap_path = iso.cap_path().unwrap();
+    let cap = telex::daemon::read_cap_file(&cap_path).unwrap();
+    let mut changed = cap.clone();
+    changed.instance_id.push_str("-other");
+    telex::daemon::write_cap_file(&cap_path, &changed).unwrap();
+    let mismatch = iso.run_cli(["--json", "daemon", "status"], LIMIT);
+    telex::daemon::write_cap_file(&cap_path, &cap).unwrap();
+    assert_eq!(mismatch.code, Some(1));
+    let mismatch: Value = serde_json::from_str(&mismatch.stdout).unwrap();
+    assert_eq!(mismatch["reason"], "peer_mismatch");
+    for (address, session) in [("addr:one", "one"), ("addr:two", "two")] {
+        iso.run_cli(
+            ["--address", address, "attach", "--session", session],
+            LIMIT,
+        )
+        .assert_success("attach independent station");
+    }
+    iso.run_cli(
+        [
+            "--address",
+            "addr:one",
+            "station",
+            "stop",
+            "--session",
+            "one",
+        ],
+        LIMIT,
+    )
+    .assert_success("stop only the first station");
+    managed_refusal(
+        &iso,
+        &["daemon", "stop", "--drain"],
+        "managed_stop_required",
+    );
+    refused(&iso, &["rollback", "--version", &iso.tag]);
+
+    let mut old = telex::daemon::test_support::connect_fixture(&iso.trusted_root())
+        .await
+        .unwrap();
+    let legacy = Request::Drain {
+        proof: iso.admin_cap(),
+    };
+    let response = old.request(&legacy).await.unwrap();
+    assert!(
+        matches!(response, Response::Error { code, .. } if code == ERROR_MANAGED_STOP_REQUIRED)
+    );
+    drop(old);
+    let response = telex::daemon::test_support::connect_fixture(&iso.trusted_root())
+        .await
+        .unwrap()
+        .request(&Request::ManagedDrain {
+            proof: iso.admin_cap().unwrap(),
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(response, Response::Error { code, .. } if code == ERROR_UNAUTHORIZED));
+    let after = status(&iso);
+    assert_eq!(original["instance_id"], after["instance_id"]);
+    for field in ["generation", "desired", "supervisor_pid", "enabled"] {
+        assert_eq!(original["managed"][field], after["managed"][field]);
+    }
+    iso.run_cli(
+        [
+            "--address",
+            "addr:two",
+            "send",
+            "--session",
+            "two",
+            "--from",
+            "addr:two",
+            "--to",
+            "addr:one",
+            "--subject",
+            "still running",
+            "--body",
+            "after cleanup",
+        ],
+        LIMIT,
+    )
+    .assert_success("second station still sends");
+    let inbox = iso.run_cli(["--json", "--address", "addr:one", "inbox", "--all"], LIMIT);
+    inbox.assert_success("durable delivery to the stopped station");
+    let inbox: Value = serde_json::from_str(&inbox.stdout).unwrap();
+    assert_eq!(inbox["items"][0]["body"], "after cleanup");
+
+    let other = Isolation::new("portable-drain");
+    assert_eq!(status(&other)["mode"], "portable");
+    other
+        .run_cli(["--address", "addr:private", "attach"], LIMIT)
+        .assert_success("start isolated portable daemon");
+    other
+        .run_cli(["daemon", "stop", "--drain"], LIMIT)
+        .assert_success("legacy portable shutdown");
+    assert_eq!(iso.daemon_pid(), Some(pid));
+    iso.run_cli(["service", "stop"], LIMIT)
+        .assert_success("explicit shared stop");
+    let stopped = status(&iso);
+    assert_eq!(stopped["managed"]["desired"], "stopped");
+    assert_eq!(stopped["managed"]["generation"], 2);
+    managed_refusal(
+        &iso,
+        &["daemon", "stop", "--drain"],
+        "managed_stop_required",
+    );
+    managed_refusal(
+        &iso,
+        &["--address", "addr:stopped", "attach"],
+        "desired_stopped",
+    );
+    assert_eq!(status(&iso)["managed"]["generation"], 2);
+}
+
+#[tokio::test]
+async fn managed_disable_commits_during_pending_publication_before_native_disable() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-disable");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = delayed_publication(&iso);
+    let disabled = telex::daemon::test_support::set_fixture_intent(1, false).unwrap();
+    assert_eq!(disabled, 2);
+    let out = iso.run_cli(["--json", "service", "stop"], LIMIT);
+    out.assert_success("drain after durable disable");
+    let stopped: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(stopped["exited"], true);
+    assert!(stopped["server_pid"].is_number());
+    let deadline = Instant::now() + LIMIT;
+    while owner.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let view = status(&iso);
+    assert_eq!(view["managed"]["enabled"], false);
+    assert_eq!(view["managed"]["desired"], "stopped");
+    let current = view["managed"]["generation"].as_u64().unwrap().to_string();
+    refused(&iso, &["daemon", "supervise", "--generation", &current]);
+    assert_eq!(status(&iso)["running"], false);
+}
+
+#[tokio::test]
+async fn managed_immediate_restart_retries_ignored_demand_until_new_owner_is_ready() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-rearm");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let marker = iso.root.join("old-supervisor");
+    let mut old = Owner(
+        owner_command(&iso)
+            .env("TELEX_TEST_BEFORE_EXIT_OBSERVATION", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    wait_at_barrier(&mut old, &marker);
+    let first = ready(&iso, &mut old, None);
+    iso.stop_daemon();
+    assert!(old.0.try_wait().unwrap().is_none());
+    let generation = telex::daemon::test_support::set_fixture_intent(2, true).unwrap();
+    assert!(status(&iso)["managed"]["supervisor_pid"].is_null());
+    let mut replacement = None;
+    let mut requests = 0;
+    telex::daemon::test_support::wait_fixture_ready(generation, || {
+        requests += 1;
+        if requests == 1 {
+            // Model IgnoreNew accepting the request while the old task exits.
+            std::fs::remove_file(&marker)?;
+        } else if replacement.is_none() && old.0.try_wait()?.is_some() {
+            replacement = Some(Owner(
+                iso.command()
+                    .args([
+                        "daemon",
+                        "supervise",
+                        "--generation",
+                        &generation.to_string(),
+                    ])
+                    .spawn()?,
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(requests >= 2);
+    let mut replacement = replacement.unwrap();
+    assert_ne!(ready(&iso, &mut replacement, Some(first)), first);
+    assert_eq!(status(&iso)["managed"]["generation"], generation);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_stop_waits_for_publication_within_drain_budget() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-bound");
@@ -110,7 +348,7 @@ async fn managed_stop_waits_for_publication_within_drain_budget() {
     enroll(&iso);
     let mut owner = delayed_publication(&iso);
     let out = iso.run_cli(
-        ["--json", "daemon", "stop", "--drain"],
+        ["--json", "service", "stop"],
         LIMIT + Duration::from_secs(3),
     );
     out.assert_success("withdraw during publication");
@@ -129,14 +367,10 @@ async fn managed_stop_waits_for_publication_within_drain_budget() {
     refused(&iso, &["daemon", "supervise", "--generation", "1"]);
 }
 
-#[tokio::test]
-async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_sticky() {
-    let _guard = ENV_LOCK.lock().await;
-    let iso = Isolation::new("managed-survivor");
-    let _env = iso.apply_env();
-    enroll(&iso);
-    refused(&iso, &["daemon", "serve"]);
-    refused(&iso, &["--address", "addr:no-fallback", "attach"]);
+async fn application_cannot_launch(iso: &Isolation, expected: &str) {
+    use telex::application_client::{
+        AddressLifecycleResult, ApplicationClientError, RejectionRetryability,
+    };
     let client = telex::application_client::ApplicationClient::connect_with_daemon(
         telex::application_client::ApplicationClientConfig {
             responsibility: telex::application_client::ApplicationResponsibility(
@@ -161,7 +395,82 @@ async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_
         }])
         .await;
     assert!(!outcome.ready);
+    let AddressLifecycleResult::Failed(ApplicationClientError::RejectedBeforeAcceptance {
+        code,
+        retryability,
+        ..
+    }) = &outcome.results["addr:no-private-owner"]
+    else {
+        panic!("unexpected managed outcome: {outcome:?}");
+    };
+    assert_eq!(code, expected);
+    assert_eq!(
+        *retryability == RejectionRetryability::Transient,
+        expected == "managed_restarting"
+    );
     assert!(iso.cap_json().is_none());
+}
+
+#[tokio::test]
+async fn managed_index_fences_missing_scope_before_spawn_and_after_bind() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-index");
+    let other = Isolation::new("unrelated-scope");
+    let mut env = iso.apply_env();
+    let marker = iso.root.join("portable-admitted");
+    let mut pending = Owner(
+        iso.command()
+            .args(["daemon", "serve"])
+            .env("TELEX_TEST_PORTABLE_BEFORE_BIND", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    wait_at_barrier(&mut pending, &marker);
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    iso.run_cli(["service", "stop"], LIMIT)
+        .assert_success("confirm empty stopped registration");
+    let dir = iso.home.join("managed-runtime");
+    std::fs::rename(&dir, iso.root.join("retained-state")).unwrap();
+    assert!(iso.trusted_root().join("managed-entry.json").is_file());
+    std::fs::remove_file(marker).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while pending.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "pre-admitted server escaped the index fence"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!pending.0.wait().unwrap().success());
+    refused(&iso, &["daemon", "serve"]);
+    managed_refusal(
+        &iso,
+        &["--address", "addr:missing-scope", "attach"],
+        "conflicting_enrollment",
+    );
+    refused(&iso, &["daemon", "stop", "--drain"]);
+    env.set(telex::install::INSTALL_ROOT_ENV, other.trusted_root());
+    application_cannot_launch(&iso, "conflicting_enrollment").await;
+    assert!(!dir.exists(), "a client must not repair the enrollment");
+    assert!(iso.cap_path().is_none());
+
+    let binary = iso.current_binary();
+    let mut unrelated = other.command_for(&binary);
+    unrelated.args(["--address", "addr:other-home", "attach"]);
+    isolation::run_with_timeout(unrelated, LIMIT)
+        .assert_success("same installed CLI remains portable for a different home");
+    other.stop_daemon_with_executable(&binary);
+}
+
+#[tokio::test]
+async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_sticky() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-survivor");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    refused(&iso, &["daemon", "serve"]);
+    refused(&iso, &["--address", "addr:no-fallback", "attach"]);
+    application_cannot_launch(&iso, "managed_owner_required").await;
     let mut owner = Owner(owner_command(&iso).spawn().unwrap());
     let first = ready(&iso, &mut owner, None);
     let original = status(&iso);
@@ -212,6 +521,33 @@ fn pending_child(iso: &Isolation, delay: &str) -> (Owner, telex::session_watch::
 }
 
 #[tokio::test]
+async fn managed_attach_waits_for_the_native_launch_but_wait_never_spawns() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-starting");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let wait = iso.run_cli(
+        [
+            "--json",
+            "--address",
+            "addr:starting",
+            "wait",
+            "--timeout-ms",
+            "3000",
+        ],
+        LIMIT,
+    );
+    assert_eq!(wait.code, Some(3), "{wait:?}");
+    assert!(iso.cap_json().is_none());
+    let (mut owner, child) = pending_child(&iso, "1500");
+    iso.run_cli(["--address", "addr:starting", "attach"], LIMIT)
+        .assert_success("attach waits for rather than competing with the owner");
+    assert_eq!(ready(&iso, &mut owner, None), child.pid());
+    assert_eq!(status(&iso)["managed"]["charged_starts"], 1);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_withdrawal_revokes_an_unpublished_child() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-withdraw");
@@ -219,7 +555,7 @@ async fn managed_withdrawal_revokes_an_unpublished_child() {
     enroll(&iso);
     let (mut pending, child) = pending_child(&iso, "1500");
     let deadline = Instant::now() + LIMIT;
-    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+    iso.run_cli(["service", "stop"], LIMIT)
         .assert_success("withdraw pending launch");
     while pending.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline);
@@ -249,6 +585,9 @@ async fn managed_timeout_fences_late_child_but_allows_new_activation() {
     assert!(!pending.0.wait().unwrap().success());
     assert!(child.wait_until(deadline).unwrap());
     assert!(iso.cap_json().is_none(), "expired child published");
+    let slow = status(&iso);
+    assert_eq!(slow["managed"]["last_failure"], "startup_timeout");
+    assert_eq!(slow["managed"]["charged_starts"], 1);
     let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
     ready(&iso, &mut replacement, None);
     iso.stop_daemon();
@@ -269,6 +608,19 @@ async fn managed_timeout_does_not_revoke_published_survivor() {
     let survivor = iso
         .daemon_pid()
         .expect("published before the slow HelloAck");
+    let (report, exit) = tokio::time::timeout(
+        Duration::from_millis(1800),
+        telex::daemon::test_support::fixture_service_status(),
+    )
+    .await
+    .expect("service diagnostics must not wait for the delayed HelloAck")
+    .unwrap();
+    assert_ne!(exit, 0);
+    assert_eq!(report["readiness"], "timeout");
+    assert_eq!(report["authenticated"], false);
+    assert_eq!(report["task"], "Enabled");
+    assert_eq!(report["registration"], "registered");
+    assert_eq!(report["managed"]["desired"], "running");
     let mut replacement = Owner(owner_command(&iso).spawn().unwrap());
     assert_eq!(ready(&iso, &mut replacement, None), survivor);
     iso.stop_daemon();
@@ -289,7 +641,7 @@ async fn managed_enrollment_and_stop_fence_a_portable_child_already_past_admissi
     );
     wait_at_barrier(&mut portable, &marker);
     enroll(&iso);
-    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+    iso.run_cli(["service", "stop"], LIMIT)
         .assert_success("withdraw before portable bind");
     std::fs::remove_file(marker).unwrap();
     let deadline = Instant::now() + LIMIT;
@@ -312,7 +664,7 @@ async fn managed_enrollment_and_stop_fence_a_portable_child_already_past_admissi
     );
     assert!(iso.cap_path().is_none());
     assert_eq!(status(&iso)["managed"]["desired"], "stopped");
-    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+    iso.run_cli(["service", "stop"], LIMIT)
         .assert_success("endpoint remains free");
 }
 
@@ -338,10 +690,10 @@ async fn managed_stop_requires_endpoint_exclusion_even_without_a_child_record() 
     enroll(&iso);
     let paths = telex::daemon::DaemonPaths::current().unwrap();
     let unrelated = telex::daemon::test_support::bind_listener(&paths).unwrap();
-    refused(&iso, &["--json", "daemon", "stop", "--drain"]);
+    refused(&iso, &["--json", "service", "stop"]);
     drop(unrelated);
     assert_eq!(status(&iso)["managed"]["desired"], "stopped");
-    iso.run_cli(["daemon", "stop", "--drain"], LIMIT)
+    iso.run_cli(["service", "stop"], LIMIT)
         .assert_success("unbound scope now confirmed");
 }
 
@@ -374,6 +726,12 @@ fn assert_exhausted(iso: &Isolation, mut owner: Owner) {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(status(iso)["managed"]["restart_exhausted"], true);
+    assert_eq!(status(iso)["managed"]["last_failure"], "observed_exit");
+    managed_refusal(
+        iso,
+        &["--address", "addr:exhausted", "attach"],
+        "restart_exhausted",
+    );
     refused(iso, &["daemon", "supervise", "--generation", "1"]);
     assert_eq!(status(iso)["running"], false);
 }
@@ -386,6 +744,23 @@ async fn managed_crash_budget_survives_supervisor_replacement() {
     let (owner, pid) = last_charged_child(&iso);
     isolation::terminate_process(pid);
     assert_exhausted(&iso, owner);
+    let generation = telex::daemon::test_support::set_fixture_intent(1, true).unwrap();
+    let mut resumed = Owner(
+        iso.command()
+            .args([
+                "daemon",
+                "supervise",
+                "--generation",
+                &generation.to_string(),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    ready(&iso, &mut resumed, None);
+    let view = status(&iso);
+    assert_eq!(view["managed"]["restart_exhausted"], false);
+    assert_eq!(view["managed"]["charged_starts"], 1);
+    iso.stop_daemon();
 }
 
 #[tokio::test]
@@ -416,6 +791,50 @@ async fn managed_delayed_exit_observer_cannot_credit_a_dead_adopted_child() {
 }
 
 #[tokio::test]
+async fn managed_interrupted_stop_after_stability_releases_owner_for_adoption() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-stable-rearm");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut old = Owner(owner_command(&iso).spawn().unwrap());
+    let pid = ready(&iso, &mut old, None);
+    let original = status(&iso)["instance_id"].clone();
+    let deadline = Instant::now() + telex::daemon::CRASHLOOP_WINDOW + LIMIT;
+    std::thread::sleep(telex::daemon::CRASHLOOP_WINDOW);
+    while status(&iso)["managed"]["charged_starts"] != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Interrupt after revocation: no client ever asks the daemon to exit.
+    let disabled = telex::daemon::test_support::set_fixture_intent(1, false).unwrap();
+    let generation = telex::daemon::test_support::set_fixture_intent(disabled, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while old.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "old supervisor retained the election"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut next = Owner(
+        iso.command()
+            .args([
+                "daemon",
+                "supervise",
+                "--generation",
+                &generation.to_string(),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(ready(&iso, &mut next, None), pid);
+    let view = status(&iso);
+    assert_eq!(view["instance_id"], original);
+    assert_eq!(view["managed"]["charged_starts"], 0);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_stable_child_replenishes_the_budget_before_supervisor_turnover() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-stable");
@@ -437,6 +856,81 @@ async fn managed_stable_child_replenishes_the_budget_before_supervisor_turnover(
 }
 
 #[tokio::test]
+async fn managed_status_reports_scope_drift_and_damage_without_trusting_a_peer() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-diagnosis");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+    let daemon = ready(&iso, &mut owner, None);
+    let check = |mut command: Command, detail: &str, known: bool| {
+        command.args(["--json", "daemon", "status"]);
+        let output = isolation::run_with_timeout(command, LIMIT);
+        assert_eq!(output.code, Some(i32::from(!known)));
+        let report: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(report["mode"], if known { "managed" } else { "unknown" });
+        assert_eq!(report["reason"], "conflicting_enrollment");
+        assert_eq!(report["managed"]["detail"], detail);
+        assert_eq!(report["authenticated"], false);
+        assert!(report.get("instance_id").is_none());
+    };
+    for (name, reason) in [
+        ("TELEX_CONFIG", "config_mismatch"),
+        ("TELEX_RUN_DIR", "run_dir_mismatch"),
+    ] {
+        let mut command = iso.command();
+        command.env(name, iso.root.join(name));
+        check(command, reason, true);
+    }
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    let record = iso
+        .home
+        .join("managed-runtime")
+        .join(&paths.singleton_hash)
+        .join("enrollment.json");
+    let valid = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"{}").unwrap();
+    check(iso.command(), "unverified_record", false);
+    refused(&iso, &["service", "stop"]);
+    assert_eq!(std::fs::read(&record).unwrap(), b"{}");
+    std::fs::write(&record, valid).unwrap();
+    assert_eq!(iso.daemon_pid(), Some(daemon));
+    assert_eq!(status(&iso)["managed"]["generation"], 1);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn managed_status_never_confirms_ownership_from_a_damaged_index() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-bad-index");
+    let _env = iso.apply_env();
+    telex::daemon::test_support::register_disabled_fixture(&iso.trusted_root()).unwrap();
+    let path = iso.trusted_root().join("managed-entry.json");
+    std::fs::write(&path, b"{}").unwrap();
+    for verb in ["daemon", "service"] {
+        let result = iso.run_cli(["--json", verb, "status"], LIMIT);
+        assert_eq!(result.code, Some(1));
+        let report: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(report["mode"], "unknown");
+        assert_eq!(report["managed"]["detail"], "unverified_index");
+        assert_eq!(report["authenticated"], false);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    std::fs::remove_file(&path).unwrap();
+    for (generation, command) in [(2, "stop"), (3, "disable")] {
+        let result = iso.run_cli(["--json", "service", command], LIMIT);
+        assert_eq!(result.code, Some(1));
+        let report: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(report["generation"], generation);
+        assert_eq!(report["withdrawn"], true);
+        assert_eq!(report["task"], "Unverified");
+        assert_eq!(report["exited"], Value::Null);
+        assert!(!path.exists());
+    }
+    assert!(iso.cap_path().is_none());
+}
+
+#[tokio::test]
 async fn managed_rejects_changed_selector_and_missing_enrollment_record() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-changed");
@@ -444,7 +938,16 @@ async fn managed_rejects_changed_selector_and_missing_enrollment_record() {
     enroll(&iso);
     iso.install_tag("replacement", true);
     refused(&iso, &["daemon", "supervise", "--generation", "1"]);
-    std::fs::remove_file(iso.home.join("managed-runtime").join("enrollment.json")).unwrap();
+    let hash = telex::daemon::DaemonPaths::current()
+        .unwrap()
+        .singleton_hash;
+    std::fs::remove_file(
+        iso.home
+            .join("managed-runtime")
+            .join(hash)
+            .join("enrollment.json"),
+    )
+    .unwrap();
     refused(&iso, &["--address", "addr:broken", "attach"]);
     refused(&iso, &["daemon", "serve"]);
     assert!(iso.cap_json().is_none());

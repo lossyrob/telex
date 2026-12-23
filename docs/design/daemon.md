@@ -91,11 +91,22 @@ compatibility and is intentionally not "aligned" with the Windows local-app-data
 
 ### 2.2 Auto-spawn (connect-or-spawn) and the spawn-lock
 
-`attach` performs **connect-or-spawn**. Other one-shot verbs (`wait`, `send`, `reply`, `ack`,
-`detach`, `station stop`) connect to an existing daemon and fail clearly if it is not running; the
-agent then re-runs `attach`, which is the only normal respawn/recovery verb. This prevents a
-detached waiter launched with the wrong environment/profile from silently creating a parallel
-singleton. The attach path is:
+Launch authority depends on the operation, not on whether it uses IPC.
+This matrix describes the **portable** client. In a managed scope **none**
+of these client paths may launch the daemon. They can reuse an authenticated
+peer, wait within an existing reconnect budget, or report refusal.
+
+| Operation | Portable behavior |
+|---|---|
+| `attach`, `station takeover`, `daemon reconcile` | Connect or start. Takeover still needs transfer evidence; reconcile does not create an intent. |
+| Copilot attach/resume, push handler fencing, fallback registration | Can start through attach, fencing or registration. Status, detach and a deferred-push drain alone do not start. |
+| Windows session recovery at an enabled hook boundary | Can start only after a previously armed binding passes the recovery checks. A hook that also drains can therefore indirectly start a portable daemon. |
+| Application Client attach and authorized reconciliation | Application registration can start the selected daemon. Ordinary status, detach, send, reply and receive requests do not. `reconcile_and_send` can reach registration through reconciliation. |
+| `wait` and `ack` | Connect to an existing peer. After a disruption they can reconnect within grace and try a recovery registration against a replacement. The production connector does **not** spawn. |
+| `send`, `reply` | Existing peer only. An eligible `NeedsAttach` can cause a recovery registration and a retry, not a private launch. |
+| `detach`, `station stop`, daemon and station status, offline intent inventory | Do not start a daemon. A station stop only releases the addressed session's membership. |
+
+The portable attach path is:
 
 0. **Authenticate the server first.** On the connected endpoint handle, verify the server's
    process identity (client-side server-auth, [§7.2](#72-os-level-trust-boundary-mr5):
@@ -104,8 +115,8 @@ singleton. The attach path is:
    server that fails this check is rejected without disclosing `store_key`/`session_id`.
 1. Try to connect to the singleton endpoint and complete the [Hello handshake](#6-ipc-protocol).
 2. On success → use it.
-3. On failure (no endpoint, or stale endpoint that fails Hello) → acquire the
-   **spawn-lock**, then spawn the daemon and **retry connect-and-Hello** until `HelloAck`
+3. On an eligible failure (not a rejected identity or incompatible peer), try
+   to start the daemon and **retry connect-and-Hello** until `HelloAck`
    completes within the readiness window ([§2.3](#23-readiness-ack)) — this `HelloAck`
    **is** the readiness ACK; no out-of-band readiness signal exists. (The client-side
    server-auth of step 0 re-runs on each connect attempt, including against the
@@ -121,19 +132,46 @@ succeeds because the prior daemon died) is the normal respawn path.
 
 ### 2.3 Readiness ACK
 
-The spawning client must not race the daemon's startup. The daemon signals **readiness**
-only after: endpoint bound, backend(s) reachable for the requested store, durable
-recovery pass complete (see [§14.3](#143-crash-recovery-and-re-attach)), and the
-accept loop running. A connecting client treats "endpoint exists but Hello does not
+The spawning client must not race the daemon's startup. A successful authenticated
+`HelloAck` proves exchange connectivity, **not** backend reachability, completed
+reconciliation, attendance or delivery (see [§14.3](#143-crash-recovery-and-re-attach)).
+A connecting client treats "endpoint exists but Hello does not
 complete within the readiness window" as not-ready and retries within backoff.
 
 ### 2.4 Managed ownership
 
-The auto-spawn path above is the **portable** default. The Windows core in
-ADR 0058 has no production enrollment command yet. Only the isolated debug
-test fixture provisions it. The internal supervisor entry is not an installer.
-No task is created, no login behavior is enabled and no installed files are
-adopted by upgrading Telex.
+The auto-spawn path above is the **portable** default. The Windows implementation
+of ADR 0058 gates enrollment and activation to debug builds until coordinated
+upgrades are available. Upgrading Telex does not enroll a user, register a
+task or adopt a running daemon. Either the private scope directory or its
+matching install-root index prevents portable startup. The selected daemon
+image determines which index to check, even for a separate application client.
+Moving the directory aside is not an uninstall. A different home may still
+use the installation portably. The private record lives under
+`managed-runtime/<singleton hash>`; the hash includes SID, canonical home
+and protocol major. The install index is also compared against the major.
+The same installation root permits only one native enrollment.
+
+`daemon status` reports `mode` (`portable`, `managed` or `unknown`) on Windows. Managed
+refusals in JSON mode include `ok: false`, `mode: managed` and a stable `reason`:
+`managed_owner_required`, `managed_restarting`, `desired_stopped`, `restart_exhausted`,
+`conflicting_enrollment`, `peer_mismatch` or `managed_stop_required`.
+An unreadable enrollment is not permission to switch to portable mode.
+Attach-capable clients retry an existing peer within the readiness budget.
+Only `managed_restarting` is retryable. Application Client registration
+reports a `RejectedBeforeAcceptance` with the same code and retryability.
+An initial pull wait with no daemon still exits 3 and never starts one.
+
+**Scope-wide stop requires explicit intent.** Legacy `daemon stop --drain`
+and the generic admin-authenticated `Drain` cannot change managed intent, even
+if no daemon is running. The latter returns `ManagedStopRequired`. The service
+operator first persists withdrawal, revokes launch permission and advances
+the generation. For a live child, `ManagedDrain` requires the admin capability,
+that withdrawn generation and the admitted child instance. A new verb, not
+an optional `Drain` field, avoids an old peer silently treating this as a
+portable stop. There is no downgrade retry. This separates session cleanup
+from deliberate downtime, not mutually untrusted agents under the same SID.
+A selector handoff must preserve desired state and cannot borrow this stop.
 
 The portable contract for future native adapters is:
 
@@ -161,15 +199,65 @@ The portable contract for future native adapters is:
   latches exhaustion. After ten seconds from authenticated readiness, the
   supervisor must observe the same process handle still unsignaled before it
   clears the durable charge count (`charged_starts`). A delayed exit observation
-  or time spent offline never restores credit. An activation has a five-second readiness
+  or time spent offline never restores credit. The last failure distinguishes
+  `observed_exit`, `startup_timeout` and `startup_unconfirmed`. A timeout
+  does not prove a crash or authorize replacing a live process. After fixing
+  the cause, an explicit `service start` clears the exhausted budget of an
+  enabled registration. An activation has a five-second readiness
   deadline. Supervisor exit requires an independent native activation, never a
   station hook. These limits do not extend client reconnect or Watcher budgets.
 
-`tests/managed_runtime.rs` exercises these behaviors with real processes, a
-private versioned installation and no Task Scheduler registration. Future
-adapters must also prove independent login activation, deliberate disable,
-owner-loss reactivation and cleanup. Application readiness, delivery and
-restored attendance require their own evidence.
+**Windows validation only.** In a disposable non-elevated user account, use
+the selected versioned CLI and the same home, configuration and runtime paths
+for every command. `service preview` shows the action without registering it.
+Stop any portable owner before `service install`. Installation reserves the
+scope, then creates a disabled `Telex-<random ID>` task. `service enable`
+enables both triggers and requests immediate startup. `service start` only
+starts an enabled registration. Both wait for authenticated readiness and a
+live supervisor of the requested generation. While the old task exits,
+`IgnoreNew` can discard a demand start. The CLI retries at one-second
+intervals within its 15-second startup window; a request is not proof of launch.
+
+The action executes the fixed versioned CLI directly with an enrollment ID,
+not a shell command. It restores the private scope rather than a terminal's
+environment. Task Scheduler uses the user's interactive token without stored
+credentials, at least privilege, at logon and independently every minute.
+The task ignores overlapping activations, requests priority 5 (normal),
+runs on battery, has no execution
+time limit and does not wake the computer. A minute tick is a fallback for
+supervisor loss, **not** a three-second reconnect guarantee. There is no
+pre-login, post-logout or sleep guarantee.
+
+The owner rechecks the generation at least once per 500 ms wait interval, even
+after stability. If withdrawal is interrupted before drain, the old owner
+relinquishes its election and a new generation can adopt the surviving child.
+
+`service status` distinguishes the native task, registration phase, entry
+identity, desired state, exhaustion and peer authentication. A 500 ms peer
+probe timeout returns nonzero with the registration details and `timeout`,
+not a claim of absence. `service stop` withdraws restart
+permission across later triggers. `service disable` also disables the task.
+`service remove --restore-portable` requires a disabled, quiescent registration
+and preserves the installation and user data. A failed registration stays
+inert; inspect it and explicitly remove it before retrying. A missing or
+changed task is not automatically repaired. If ownership cannot be verified,
+inspect the discrepancy rather than deleting a same-named task. If the entry
+image is missing or changed, do not run the suspect launcher. From a trusted
+standalone CLI outside a versioned layout, set `TELEX_INSTALL_ROOT` to the
+original root and use the original private scope. Disable and removal still
+check the root identity, scope, task owner, permissions and definition; they
+do not require the lost image to run. While enrolled,
+the preview refuses upgrade, rollback and GC rather than stranding its entry.
+
+`tests/managed_runtime.rs` exercises the ownership contract with real processes
+and a private versioned installation. Native definition tests use in-memory
+Task Scheduler XML; automated tests do not register a task. Standard-user
+registration, login, lock, requester exit and owner-loss reactivation still
+require interactive qualification. Also verify that the foreground action
+does not leave a visible console and that an orphaned task can be diagnosed
+and removed with independent ownership evidence after loss of the home.
+There is no force-delete path. Application readiness, delivery and restored
+attendance require their own evidence.
 
 ## 3. Lifecycle contract
 
@@ -191,7 +279,7 @@ A normative state machine for the daemon process:
 - **RECOVERING** — a transient backend disconnect; the daemon pauses delivery/heartbeat,
   reconnects with backoff, re-validates owned epochs, and returns to SERVING. It does
   **not** exit on a transient blip.
-- **DRAINING** — on `telex daemon stop --drain` or an upgrade handoff: quiesce new work,
+- **DRAINING** — on a portable drain, an explicit managed service stop or an upgrade handoff: quiesce new work,
   flush in-flight EMIT→ACK→MARK, hand off owned epochs in order (**Postgres**: live owner-directed
   transfer; **SQLite**: release + next-call respawn — [§11.4](#114-ordered-handoff--owner-directed-atomic-transfer-sf3)), then exit.
 
@@ -2071,7 +2159,7 @@ below):
 - **Versioned install + launcher shim.** A stable `telex` shim resolves to a versioned
   binary (`telex-<version>`), so an upgrade writes a new versioned binary without
   overwriting the locked one.
-- **`telex daemon stop --drain`.** Quiesce + flush in-flight EMIT→ACK→MARK + hand off **by
+- **Portable `telex daemon stop --drain`.** Quiesce + flush in-flight EMIT→ACK→MARK + hand off **by
   backend**: **Postgres** uses the live owner-directed transfer where a successor exists, else
   non-deleting release; **SQLite** always uses **non-deleting release + next-call respawn** (no
   live two-daemon overlap — the store-lock forbids it), in order

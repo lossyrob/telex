@@ -118,7 +118,7 @@ not a status API.
 
 - `endpoint_published`: the daemon bound its endpoint and published its capability. An authenticated `daemon status` response, not this row, verifies readiness.
 - `authenticated_drain_requested`: the daemon accepted an authenticated drain request for processing, not necessarily successfully.
-- `exit_intent`: the serve loop took the intentional exit path. Only the exact-process observer used by a successful `daemon stop --drain` confirms termination.
+- `exit_intent`: the serve loop took the intentional exit path. Only the exact-process observer used by a successful portable drain or managed service stop confirms termination.
 
 On Windows, `daemon_host_contained: true` means the daemon observed a
 kill-on-close job. A successor's `endpoint_published` row can include
@@ -179,7 +179,8 @@ stolen. Retry after that writer exits.
 
 An automatic reconcile report marked truncated or degraded is not an exact inventory: its count and
 over-cap indication are lower bounds. Do not retry it until it happens to look complete. Stop the
-daemon with `telex daemon stop --drain`, stop other intent writers, then run
+portable daemon with `telex daemon stop --drain` (coordinate managed downtime
+with the operator instead), stop other intent writers, then run
 `telex --json daemon recover-intents` for an exact supported-local inventory. Add `--gc` only when
 you want eligible TTL-expired records reclaimed. The command refuses if it cannot establish the
 daemon-stopped and supported-local-storage floors; fix that condition rather than trusting a partial

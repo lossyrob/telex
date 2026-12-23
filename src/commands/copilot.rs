@@ -589,7 +589,7 @@ fn ensure_reconcile_capability(status: &DaemonStatus) -> Result<()> {
     {
         return Err(anyhow!(
             "the running daemon speaks protocol {}.{} but station-intent reconciliation needs {}.{}; \
-             restart or update the daemon (`telex daemon stop` then re-attach) before provisioning push",
+             coordinate a daemon update with the operator before provisioning push",
             version.major,
             version.minor,
             crate::daemon_ipc::PROTOCOL_MAJOR,
@@ -606,7 +606,7 @@ fn ensure_reconcile_capability(status: &DaemonStatus) -> Result<()> {
     {
         return Err(anyhow!(
             "the running daemon speaks protocol {}.{} but does not advertise the `{}` capability, \
-             so it would never act on a station intent; restart it (`telex daemon stop`) before provisioning push",
+             so it would never act on a station intent; coordinate a daemon update before provisioning push",
             version.major,
             version.minor,
             crate::daemon_ipc::CAP_STATION_INTENT
@@ -3798,7 +3798,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                 }
                 Ok(false) => {
                     eprintln!(
-                        "telex: the daemon accepted the bind but did not arm push delivery for {address} (it may predate on_deliver support). Restart it with `telex daemon stop` and re-bind, or use pull mode; not leaving a half-armed bridge."
+                        "telex: the daemon accepted the bind but did not arm push delivery for {address} (it may predate on_deliver support). Coordinate a daemon update with the operator and re-bind, or use pull mode; not leaving a half-armed bridge."
                     );
                     result = Ok(1);
                 }

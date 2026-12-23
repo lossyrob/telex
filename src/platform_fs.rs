@@ -558,6 +558,11 @@ pub(crate) fn open_or_create_owner_private_dir(path: &Path) -> Result<PathBuf> {
     imp::open_or_create_owner_private_dir(path)
 }
 
+#[cfg(windows)]
+pub(crate) fn open_owner_private_dir(path: &Path) -> Result<PathBuf> {
+    imp::open_owner_private_dir(path)
+}
+
 /// Windows SIDs this process token may stamp as an object's owner.
 ///
 /// Elevated tokens commonly use `Administrators` as their default owner even
@@ -567,6 +572,11 @@ pub(crate) fn open_or_create_owner_private_dir(path: &Path) -> Result<PathBuf> {
 #[cfg(windows)]
 pub(crate) fn windows_self_owner_sid_strings() -> Result<Vec<String>> {
     imp::self_owner_sids().map(<[String]>::to_vec)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_account_sid(name: &str) -> Result<String> {
+    imp::account_sid(name)
 }
 
 /// Ensure an external producer directory exists and return its canonical path.
@@ -1620,6 +1630,48 @@ mod imp {
         }
     }
 
+    pub(super) fn account_sid(name: &str) -> Result<String> {
+        use super::unsupported;
+        use windows_sys::Win32::Security::{LookupAccountNameW, SidTypeUser};
+        if name.is_empty() || name.contains('\0') {
+            return Err(unsupported("account identity", "invalid account name"));
+        }
+        let name = wide_null(OsStr::new(name));
+        let mut sid = [0u32; 17]; // SECURITY_MAX_SID_SIZE is 68 bytes.
+        let mut domain = [0u16; 256];
+        let mut sid_len = std::mem::size_of_val(&sid) as u32;
+        let mut domain_len = domain.len() as u32;
+        let mut kind = 0;
+        // SAFETY: both output buffers are aligned and sized in the units
+        // required by LookupAccountNameW. Only a resolved user SID is valid.
+        let ok = unsafe {
+            LookupAccountNameW(
+                std::ptr::null(),
+                name.as_ptr(),
+                sid.as_mut_ptr().cast(),
+                &mut sid_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        };
+        if ok == 0 {
+            return Err(io_err(
+                "resolving scheduled task user",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if kind != SidTypeUser {
+            return Err(unsupported("account identity", "expected a user account"));
+        }
+        sid_to_string(sid.as_mut_ptr().cast()).ok_or_else(|| {
+            io_err(
+                "formatting scheduled task SID",
+                std::io::Error::last_os_error(),
+            )
+        })
+    }
+
     fn sid_to_string(sid: PSID) -> Option<String> {
         let mut raw: *mut u16 = std::ptr::null_mut();
         let ok = unsafe { ConvertSidToStringSidW(sid, &mut raw) };
@@ -1839,6 +1891,11 @@ mod imp {
         if !super::path_present(path)? {
             create_owner_only_dir(path)?;
         }
+        open_owner_private_dir(path)
+    }
+
+    pub(super) fn open_owner_private_dir(path: &Path) -> Result<PathBuf> {
+        validate_local_advisory_path(path)?;
         validate_owner_private_dir_shape(path)?;
         let canonical = std::fs::canonicalize(path)
             .map_err(|e| io_err("canonicalizing owner-private directory", e))?;

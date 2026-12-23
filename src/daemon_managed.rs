@@ -5,6 +5,11 @@ use crate::daemon_bootstrap::{self, SelectionToken};
 use crate::platform_fs::{self as fs, OwnerPrivateAdvisoryLock};
 use crate::session_watch::{self, ProcessExitWatch};
 
+#[path = "daemon_scheduler.rs"]
+mod scheduler;
+#[path = "daemon_service.rs"]
+pub(crate) mod service;
+
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 
@@ -29,16 +34,22 @@ impl Permit {
         Ok(())
     }
 
-    fn revoke(&self, paths: &DaemonPaths) -> Result<()> {
+    fn revoke(&self, paths: &DaemonPaths, generation: u64, failure: Failure) -> Result<()> {
         let _lock = transition(paths)?;
         let mut state = read(paths)?;
+        if state.generation != generation || !state.running || state.exhausted {
+            return Ok(());
+        }
         // An admitted child already consumed this permit. It must remain
         // available for adoption even if its first HelloAck was too slow.
         if state.permit.as_ref() == Some(self) {
             state.permit = None;
-            save(paths, &state)?;
+            state.exhausted = state.starts >= CRASHLOOP_MAX;
+        } else if state.child.is_none() {
+            return Ok(());
         }
-        Ok(())
+        state.last_failure = Some(failure);
+        save(paths, &state)
     }
 }
 
@@ -48,6 +59,14 @@ struct Child {
     pid: u32,
     started: u64,
     instance: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Failure {
+    StartupTimeout,
+    StartupUnconfirmed,
+    ObservedExit,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,13 +84,23 @@ struct Enrollment {
     // replacement supervisor must not reset the failure budget.
     starts: usize,
     exhausted: bool,
+    last_failure: Option<Failure>,
     permit: Option<Permit>,
     child: Option<Child>,
     supervisor: Option<(u32, u64)>,
+    registration: Option<String>,
+    enabled: bool,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> DaemonError {
     DaemonError::Incompatible(format!("managed daemon: {reason}"))
+}
+
+fn refusal(reason: &'static str, message: impl std::fmt::Display) -> DaemonError {
+    DaemonError::Managed {
+        reason,
+        message: message.to_string(),
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -95,11 +124,26 @@ pub(super) fn test_barrier(variable: &str) -> Result<()> {
 
 fn directory(paths: &DaemonPaths) -> PathBuf {
     // An alternate run directory must not hide enrollment for the same pipe.
-    paths.singleton.config_root.join("managed-runtime")
+    paths
+        .singleton
+        .config_root
+        .join("managed-runtime")
+        .join(&paths.singleton_hash)
+}
+
+fn create_directory(paths: &DaemonPaths) -> Result<PathBuf> {
+    fs::open_or_create_owner_private_dir(&paths.singleton.config_root.join("managed-runtime"))?;
+    fs::open_or_create_owner_private_dir(&directory(paths)).map_err(Into::into)
 }
 
 fn enrolled(paths: &DaemonPaths) -> Result<bool> {
     // A dangling junction is not evidence that a client is portable.
+    let parent = paths.singleton.config_root.join("managed-runtime");
+    match std::fs::symlink_metadata(&parent) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_err("checking managed scopes", error)),
+        Ok(_) => fs::open_owner_private_dir(&parent)?,
+    };
     match std::fs::symlink_metadata(directory(paths)) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -108,19 +152,37 @@ fn enrolled(paths: &DaemonPaths) -> Result<bool> {
 }
 
 fn read(paths: &DaemonPaths) -> Result<Enrollment> {
+    let state = read_record(paths).map_err(|error| refusal("conflicting_enrollment", error))?;
+    if let Some(reason) = scope_mismatch(paths, &state)? {
+        return Err(refusal("conflicting_enrollment", reason));
+    }
+    Ok(state)
+}
+
+fn scope_mismatch(paths: &DaemonPaths, state: &Enrollment) -> Result<Option<&'static str>> {
+    Ok(if state.run_dir != paths.run_dir {
+        Some("run_dir_mismatch")
+    } else if state.config != crate::profiles::config_path().map_err(refuse)? {
+        Some("config_mismatch")
+    } else {
+        None
+    })
+}
+
+fn read_record(paths: &DaemonPaths) -> Result<Enrollment> {
     if !enrolled(paths)? {
         return Err(refuse("not enrolled"));
     }
-    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    let dir = fs::open_owner_private_dir(&directory(paths))?;
     let bytes = fs::read_owner_only_file(&dir.join(RECORD), 64 * 1024)?;
     let state: Enrollment = serde_json::from_slice(&bytes)?;
     if state.version != 1
         || state.generation == 0
         || state.host != fs::host_id()?
         || state.scope != paths.singleton.material()
-        || state.run_dir != paths.run_dir
-        || state.config != crate::profiles::config_path().map_err(refuse)?
+        || state.selection.protocol_major != paths.singleton.protocol_major
         || state.starts > CRASHLOOP_MAX
+        || (state.running && !state.enabled)
         || (state.child.is_some() && state.permit.is_some())
     {
         return Err(refuse("unknown or conflicting enrollment"));
@@ -140,7 +202,7 @@ fn lock(paths: &DaemonPaths, name: &str) -> Result<OwnerPrivateAdvisoryLock> {
     if !enrolled(paths)? {
         return Err(refuse("not enrolled"));
     }
-    let dir = fs::open_or_create_owner_private_dir(&directory(paths))?;
+    let dir = fs::open_owner_private_dir(&directory(paths))?;
     fs::try_acquire_owner_private_advisory_lock(&dir.join(name)).map_err(Into::into)
 }
 
@@ -161,83 +223,204 @@ fn transition_until(paths: &DaemonPaths, deadline: Instant) -> Result<OwnerPriva
     }
 }
 
-pub(super) fn require_portable(paths: &DaemonPaths) -> Result<()> {
-    if enrolled(paths)? {
-        return Err(refuse("client launch is disabled; inspect daemon status"));
+fn requires_owner(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
+    Ok(enrolled(paths)?
+        || service::reserved(paths, executable)
+            .map_err(|error| refusal("unverified_index", error))?)
+}
+
+/// Extend only the existing-peer probe. Never create a second launch budget
+/// or turn a managed readiness timeout into portable spawn permission.
+pub(super) fn awaiting_owner(deadline: Instant) -> Result<bool> {
+    let paths = DaemonPaths::current()?;
+    if !enrolled(&paths)? {
+        return Ok(false);
+    }
+    let state = read(&paths)?;
+    active(&state, state.generation)?;
+    if Instant::now() >= deadline {
+        let starting = state.permit.as_ref().is_some_and(|p| p.check().is_ok())
+            || state.supervisor.is_some_and(|(pid, started)| {
+                session_watch::capture_process_start_time(pid) == Some(started)
+            });
+        if !starting {
+            return Err(refusal(
+                "managed_owner_required",
+                "no verified activation in progress; inspect service status",
+            ));
+        }
+        return Err(refusal(
+            "managed_restarting",
+            "managed owner not yet ready; retry later",
+        ));
+    }
+    Ok(true)
+}
+
+pub(super) fn require_portable(paths: &DaemonPaths, executable: &Path) -> Result<()> {
+    if requires_owner(paths, executable)? {
+        let state = read(paths)?;
+        return Err(refusal(
+            launch_blocker(&state).unwrap_or("managed_owner_required"),
+            "client launch is disabled; inspect service status",
+        ));
     }
     Ok(())
 }
 
-pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
-    if !enrolled(paths)? {
-        return Ok(None);
+fn launch_blocker(state: &Enrollment) -> Option<&'static str> {
+    if !state.running {
+        Some("desired_stopped")
+    } else if state.exhausted {
+        Some("restart_exhausted")
+    } else {
+        None
     }
-    let state = read(paths)?;
+}
+
+pub(crate) fn status(paths: &DaemonPaths) -> Result<Option<serde_json::Value>> {
+    let conflict = |detail: &str| {
+        serde_json::json!({
+            "reason": "conflicting_enrollment", "detail": detail,
+            "action": "verify the original scope and registration; do not launch or drain",
+        })
+    };
+    match requires_owner(paths, &canonical_current_exe()?) {
+        Ok(false) => return Ok(None),
+        Err(_) => return Ok(Some(conflict("unverified_index"))),
+        Ok(true) => {}
+    }
+    let state = match read_record(paths) {
+        Ok(state) => state,
+        Err(_) => return Ok(Some(conflict("unverified_record"))),
+    };
+    if state.registration.is_some() && service::verify_index(paths, &state).is_err() {
+        return Ok(Some(conflict("unverified_index")));
+    }
+    if let Some(reason) = scope_mismatch(paths, &state)? {
+        return Ok(Some(conflict(reason)));
+    }
+    Ok(Some(describe(&state)))
+}
+
+pub(crate) fn report_conflict(
+    fmt: crate::output::Format,
+    managed: &serde_json::Value,
+) -> Option<i32> {
+    if managed["reason"] != "conflicting_enrollment" {
+        return None;
+    }
+    let known = matches!(
+        managed["detail"].as_str(),
+        Some("run_dir_mismatch" | "config_mismatch")
+    );
+    let mode = if known { "managed" } else { "unknown" };
+    let out = serde_json::json!({
+        "mode":mode, "authenticated":false, "readiness":"unverified",
+        "reason":managed["reason"], "managed":managed,
+    });
+    crate::output::emit(fmt, &out, || {
+        println!(
+            "Daemon mode {mode}, readiness unverified ({}): {}",
+            managed["detail"], managed["action"]
+        );
+    });
+    Some(i32::from(!known))
+}
+
+fn describe(state: &Enrollment) -> serde_json::Value {
     let supervisor = state.supervisor.and_then(|(pid, start)| {
         (session_watch::capture_process_start_time(pid) == Some(start)).then_some(pid)
     });
-    Ok(Some(serde_json::json!({
+    serde_json::json!({
+        "reason": launch_blocker(state),
         "generation": state.generation,
         "desired": if state.running { "running" } else { "stopped" },
         "restart_exhausted": state.exhausted,
+        "last_failure": state.last_failure,
+        "action": state.exhausted.then_some("inspect the failure, then explicitly run service start"),
         "charged_starts": state.starts,
+        "enabled": state.enabled,
         "enrolled_version": state.selection.tag,
         "supervisor_pid": supervisor,
-    })))
+    })
 }
 
-pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile) -> Result<()> {
-    if enrolled(paths)? {
+pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile, executable: &Path) -> Result<()> {
+    if requires_owner(paths, executable)? {
         let state = read(paths)?;
-        let child = state.child.ok_or_else(|| refuse("no admitted daemon"))?;
+        let child = state
+            .child
+            .ok_or_else(|| refusal("peer_mismatch", "no admitted daemon"))?;
         if cap.server_pid != Some(child.pid)
             || cap.server_start_time != Some(child.started)
             || cap.instance_id != child.instance
         {
-            return Err(refuse("peer differs from enrolled instance"));
+            return Err(refusal(
+                "peer_mismatch",
+                "peer differs from enrolled instance",
+            ));
         }
     }
     Ok(())
 }
 
-/// True only when withdrawal is durable and no admitted daemon remains to drain.
-pub(crate) fn withdraw(
-    paths: &DaemonPaths,
-    instance: Option<&str>,
-    deadline: Instant,
-) -> Result<bool> {
-    if !enrolled(paths)? {
-        return Ok(false);
+pub(crate) fn require_legacy_drain(paths: &DaemonPaths) -> Result<()> {
+    if requires_owner(paths, &canonical_current_exe()?)? {
+        return Err(refusal(
+            "managed_stop_required",
+            "legacy drain cannot stop a managed daemon; use station stop for session cleanup",
+        ));
     }
+    Ok(())
+}
+
+pub(super) fn verify_withdrawal(
+    paths: &DaemonPaths,
+    instance: &str,
+    generation: u64,
+) -> Result<()> {
+    let _lock = transition(paths)?;
+    let state = read(paths)?;
+    if state.running
+        || state.generation != generation
+        || state.child.as_ref().map(|child| child.instance.as_str()) != Some(instance)
+    {
+        return Err(refuse("no matching service withdrawal for this daemon"));
+    }
+    Ok(())
+}
+
+fn revoke_launch(paths: &DaemonPaths, state: &mut Enrollment) -> Result<()> {
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| refuse("generation overflow"))?;
+    state.running = false;
+    state.permit = None;
+    state.supervisor = None;
+    save(paths, state)
+}
+
+/// Only service lifecycle commands call this. None means withdrawal is
+/// durable and endpoint exclusion proves there is no child left to drain.
+pub(crate) fn withdraw(paths: &DaemonPaths, deadline: Instant) -> Result<Option<u64>> {
     // Publication holds this lock through the capability write. Use the
     // caller's remaining drain budget, not the short peer-connect timeout.
     let _lock = transition_until(paths, deadline)?;
     let mut state = read(paths)?;
-    if let Some(instance) = instance {
-        if state.child.as_ref().map(|child| child.instance.as_str()) != Some(instance) {
-            return Err(refuse("drain addressed a different generation"));
-        }
-    }
-    if state.running {
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| refuse("generation overflow"))?;
-        state.running = false;
-        state.permit = None;
-        save(paths, &state)?;
-    }
+    revoke_launch(paths, &mut state)?;
     if state
         .child
         .as_ref()
         .is_some_and(|c| !session_watch::process_exited_with_start_time(c.pid, c.started))
     {
-        return Ok(false);
+        return Ok(Some(state.generation));
     }
     // Missing metadata does not establish absence. Require the same OS
     // exclusion a new daemon would need, without sending a drain to a stranger.
     let _endpoint = platform::Listener::bind(&paths.endpoint)?;
-    Ok(true)
+    Ok(None)
 }
 
 pub(super) struct Publication {
@@ -252,7 +435,8 @@ impl Publication {
     ) -> Result<Option<Self>> {
         let permit = std::env::var_os(PERMIT);
         std::env::remove_var(PERMIT);
-        if !enrolled(paths)? && permit.is_none() {
+        if permit.is_none() {
+            require_portable(paths, &canonical_current_exe()?)?;
             return Ok(None);
         }
         let permit = permit
@@ -304,11 +488,14 @@ impl Publication {
 }
 
 fn active(state: &Enrollment, generation: u64) -> Result<()> {
-    if state.generation != generation || !state.running {
-        return Err(refuse("activation withdrawn"));
+    if !state.running {
+        return Err(refusal("desired_stopped", "activation withdrawn"));
+    }
+    if state.generation != generation {
+        return Err(refusal("superseded", "activation generation superseded"));
     }
     if state.exhausted {
-        return Err(refuse("restart budget exhausted"));
+        return Err(refusal("restart_exhausted", "restart budget exhausted"));
     }
     Ok(())
 }
@@ -335,7 +522,7 @@ fn launch(
         state.exhausted = true;
         state.permit = None;
         save(paths, &state)?;
-        return Err(refuse("restart budget exhausted"));
+        return Err(refusal("restart_exhausted", "restart budget exhausted"));
     }
     permit.check()?;
     state.starts += 1;
@@ -388,7 +575,7 @@ async fn ensure(
                 let _lock = transition(paths)?;
                 let mut current = read(paths)?;
                 active(&current, generation)?;
-                check_peer(paths, &cap)?;
+                check_peer(paths, &cap, &resolved.expected_exe)?;
                 current.supervisor = Some((
                     std::process::id(),
                     current_process_start_time_for_cap()?
@@ -424,12 +611,22 @@ fn monitor_child(
 ) -> Result<()> {
     #[cfg(debug_assertions)]
     test_barrier("TELEX_TEST_BEFORE_EXIT_OBSERVATION")?;
-    while Instant::now() < stable_at {
-        if watch.wait_until(stable_at).map_err(refuse)? {
+    let mut credited = false;
+    loop {
+        let poll = Instant::now() + Duration::from_millis(500);
+        let deadline = if credited { poll } else { poll.min(stable_at) };
+        if watch.wait_until(deadline).map_err(refuse)? {
             return Ok(());
         }
-    }
-    {
+        // A stop can be interrupted after revocation but before drain. The
+        // surviving child must not keep the old election alive indefinitely.
+        let current = read(paths)?;
+        if !current.running || current.generation != generation {
+            return Ok(());
+        }
+        if credited || Instant::now() < stable_at {
+            continue;
+        }
         let _lock = transition(paths)?;
         let mut state = read(paths)?;
         if !state.running || state.generation != generation {
@@ -443,21 +640,27 @@ fn monitor_child(
         }
         if state.starts != 0 {
             state.starts = 0;
+            state.last_failure = None;
             save(paths, &state)?;
         }
+        credited = true;
     }
-    while !watch
-        .wait_until(Instant::now() + Duration::from_secs(60))
-        .map_err(refuse)?
-    {}
-    Ok(())
 }
 
-pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
+pub(crate) async fn supervise(
+    generation: u64,
+    store: &str,
+    registration: Option<&str>,
+) -> Result<()> {
     let paths = DaemonPaths::current()?;
-    read(&paths)?;
+    if read(&paths)?.registration.as_deref() != registration {
+        return Err(refuse("activation must come through the registered entry"));
+    }
     let _owner = lock(&paths, "owner.lock")?;
     loop {
+        if let Some(id) = registration {
+            service::verify_activation(&paths, id).map_err(refuse)?;
+        }
         let permit = Permit {
             nonce: random_token("launch")?,
             expires: Permit::ticks().saturating_add(READINESS_TIMEOUT.as_millis() as u64),
@@ -466,13 +669,16 @@ pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
             READINESS_TIMEOUT,
             ensure(&paths, generation, store, &permit),
         )
-        .await
-        .unwrap_or_else(|_| Err(refuse("authenticated readiness deadline expired")));
+        .await;
         let watch = match outcome {
-            Ok(watch) => watch,
-            Err(error) => {
-                permit.revoke(&paths)?;
+            Ok(Ok(watch)) => watch,
+            Ok(Err(error)) => {
+                permit.revoke(&paths, generation, Failure::StartupUnconfirmed)?;
                 return Err(error);
+            }
+            Err(_) => {
+                permit.revoke(&paths, generation, Failure::StartupTimeout)?;
+                return Err(refuse("authenticated readiness deadline expired"));
             }
         };
         // Do not retain selector admission while waiting for a drain or exit.
@@ -483,10 +689,12 @@ pub(crate) async fn supervise(generation: u64, store: &str) -> Result<()> {
             .map_err(refuse)??;
         {
             let _lock = transition(&paths)?;
-            let state = read(&paths)?;
+            let mut state = read(&paths)?;
             if !state.running || state.generation != generation {
                 return Ok(());
             }
+            state.last_failure = Some(Failure::ObservedExit);
+            save(&paths, &state)?;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -498,7 +706,7 @@ pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
     let _endpoint = platform::Listener::bind(&paths.endpoint)?;
     let selection =
         daemon_bootstrap::resolve_installed_current(root).map_err(DaemonError::Bootstrap)?;
-    let dir = fs::open_or_create_owner_private_dir(&directory(&paths))?;
+    let dir = create_directory(&paths)?;
     let state = Enrollment {
         version: 1,
         host: fs::host_id()?,
@@ -510,9 +718,12 @@ pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
         running: true,
         starts: 0,
         exhausted: false,
+        last_failure: None,
         permit: None,
         child: None,
         supervisor: None,
+        registration: None,
+        enabled: true,
     };
     fs::write_owner_only_file_exact(&dir.join(RECORD), &serde_json::to_vec(&state)?)?;
     Ok(())
