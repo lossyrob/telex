@@ -93,8 +93,20 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    Do not hide `wait` inside an infinite shell loop.
    `wait` does **not** spawn the daemon. If the daemon is gone, `wait` exits 3 so
    the agent can run `telex attach` (the spawning/recovery verb) and then re-arm.
-   If a replacement daemon already exists, `wait` can reconnect/re-register during
-   its bounded reconnect grace.
+   A replacement daemon can resume the wait during reconnect grace only
+   when a verified handoff or lease admission permits re-registration.
+   After abrupt loss, exit 1 **with `already owned at epoch`** means the
+   wait ended on a lease conflict. Other exit 1 errors need their own diagnosis.
+   On the original backend, use `telex --json --address <addr> status`
+   for each intended address. Compare `lease.owner_instance_id` and
+   `lease.lease_epoch` with the known predecessor. If `daemon_status_available`
+   is true, `daemon_member_present` is false and `durable_lease_live` is true,
+   attendance is suspended. Recheck read-only within a bounded deadline;
+   stop and report a foreign or uncertain owner, changed epoch or timeout.
+   Do not sleep blindly, change session ID or force takeover. Only after
+   verified expiry or handoff, and only if still authorized, reattach the
+   original station, inspect its inbox, re-arm pull and ACK the matching
+   delivery on that backend. Never revive a withdrawn or transferred station.
 
    CC traffic is pull-only by default: it remains visible in `inbox --all` /
    `read`, but a bare `wait` does not wake for it. If this seat is deliberately
@@ -234,7 +246,8 @@ Inspect `telex --json service status`. If the verified task is enabled and
 `managed.generation` from that status. On `restart_exhausted`, fix the
 reported cause first and request one guarded start only if
 `managed.agent_reset_used` is false. The allowance is shared by all sessions.
-If spent, report it to the operator. Never loop or bypass the guard.
+If spent or `agent_recovery_exhausted`, report it to the operator. Never
+loop or bypass the guard.
 Report `activation_host_ineligible`, `activation_profile_unavailable`,
 `task_inspection_failed` or `task_disabled` without changing the task.
 On `activation_unconfirmed`, inspect status again; do not loop on start.
@@ -242,6 +255,9 @@ If superseded or stopped, inspect again; never retry without the guard.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
 guarded start once. Do not repeat the upgrade or loop on attach.
+For a stopped or disabled scope with a pending switch, leave it offline.
+An authorized maintainer can use `telex service settle` after both roles
+exit. This verifies the selected side without starting or enabling anything.
 Verify `authenticated: true` and `managed.supervisor_pid`, then reattach
 the original address on its backend, check the inbox and re-arm the wait.
 Respect stop, disable and separate Watcher withdrawal. Never substitute

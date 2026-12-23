@@ -26,12 +26,17 @@ an identity.
 
 ## Daemon recovered but the original wait exited
 
-A replacement daemon can be ready while the previous owner's lease is
-still fresh. Check `telex --json daemon status` and, on each original
-backend, `telex --json --address <addr> status`. A live lease without a
-matching `daemon_member_present` is not proof that the station is attended.
-Treat a lease conflict as suspended attendance. Do not change session IDs,
-force takeover or assume a fixed sleep proves expiry.
+Exit `1` with `already owned at epoch` identifies a lease refusal, not
+every exit `1`. A replacement daemon can be ready while the previous
+owner's lease is still fresh. Check `telex --json daemon status` and
+`telex --backend <backend> --json --address <addr> status` on each original
+address (omit `--backend` for implicit SQLite and retain the original
+database). Match `lease.owner_instance_id` and `lease.lease_epoch` against
+the known predecessor. If `daemon_status_available` is true,
+`daemon_member_present` is false and `durable_lease_live` is true, attendance
+is suspended. Bound read-only status retries by your recovery deadline.
+Stop and report a foreign or uncertain owner, changed epoch or timeout.
+Do not change session IDs, force takeover or assume a fixed sleep proves expiry.
 
 Once the backend confirms expiry or a verified handoff, reattach only
 the intended addresses. Leave stopped, transferred and detached bindings

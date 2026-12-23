@@ -616,16 +616,30 @@ pub(super) fn demand(
     paths: &DaemonPaths,
     state: &Enrollment,
     run: impl FnOnce(&Task) -> Result<()>,
-) -> crate::daemon::Result<()> {
+) -> crate::daemon::Result<bool> {
     active(state, state.generation)?;
-    let task =
-        demand_task(paths, state).map_err(|e| super::refusal("conflicting_enrollment", e))?;
+    let task = {
+        // Offline settlement, repair and rollback hold the same election
+        // as supervision. Do not queue a task against their temporary gap.
+        let _owner = match lock(paths, "owner.lock") {
+            Err(crate::daemon::DaemonError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Ok(false)
+            }
+            other => other?,
+        };
+        let now = read(paths)?;
+        active(&now, state.generation)?;
+        demand_task(paths, &now).map_err(|e| super::refusal("conflicting_enrollment", e))?
+    };
     // The scheduled entry rechecks withdrawal under the election and
     // transition locks. Never call Enable or reset a budget from a client.
     run(&task).map_err(|e| match e.downcast::<crate::daemon::DaemonError>() {
         Ok(error) => error,
         Err(error) => super::refusal("conflicting_enrollment", error),
-    })
+    })?;
+    Ok(true)
 }
 
 fn demand_task(paths: &DaemonPaths, state: &Enrollment) -> Result<Task> {
@@ -1333,6 +1347,12 @@ mod tests {
         )?;
         let mut state = read(&paths)?;
         let mut requests = 0;
+        let offline = lock(&paths, "owner.lock")?;
+        assert!(!demand(&paths, &state, |_| panic!(
+            "must not request a competing owner"
+        ))?);
+        assert_eq!(read(&paths)?.starts, state.starts);
+        drop(offline);
         demand(&paths, &state, |task| {
             assert_eq!(task.name, entry.task()?.name);
             assert_eq!(task.arguments, format!("daemon activate {}", entry.id));
@@ -1340,6 +1360,16 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(requests, 1);
+        let elect = || super::super::elect(&paths, enabled, Some(&entry.id));
+        assert!(demand(&paths, &state, |_| {
+            let _maintenance = lock(&paths, "owner.lock")?;
+            assert!(
+                matches!(elect(), Err(crate::daemon::DaemonError::Io {source, ..})
+                if source.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            Ok(())
+        })?);
+        assert_eq!(read(&paths)?.starts, state.starts);
         let error = demand(&paths, &state, |_| {
             Err(super::super::refusal("activation_unconfirmed", "Run failed").into())
         })
@@ -1357,6 +1387,33 @@ mod tests {
         state.exhausted = false;
         state.running = false;
         assert!(demand(&paths, &state, |_| panic!("withdrawn task")).is_err());
+        assert!(demand(&paths, &read(&paths)?, |_| {
+            super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
+            assert!(matches!(
+                elect(),
+                Err(crate::daemon::DaemonError::Managed {
+                    reason: "desired_stopped",
+                    ..
+                })
+            ));
+            Ok(())
+        })?);
+        let stopped = read(&paths)?;
+        assert!(!stopped.running && stopped.child.is_none() && stopped.permit.is_none());
+        assert_eq!(stopped.starts, state.starts);
+        let enabled = change_intent(
+            &paths,
+            Some(&entry),
+            stopped.generation,
+            &ServiceCmd::Enable,
+        )?;
+        assert!(matches!(
+            elect(),
+            Err(crate::daemon::DaemonError::Managed {
+                reason: "superseded",
+                ..
+            })
+        ));
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
         std::fs::remove_file(root.join(INDEX))?;
         assert!(demand(&paths, &read(&paths)?, |_| panic!("missing index")).is_err());

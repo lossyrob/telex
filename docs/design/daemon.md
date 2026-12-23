@@ -687,17 +687,21 @@ primary deliveries.
 
 ### 3.3 `wait` reconnect-on-EOF grace
 
-A daemon **restart or handoff is not a turn failure when a replacement daemon already exists**.
+A reachable replacement is necessary but not sufficient for transparent handoff.
 When `wait` is blocked and the connection drops (EOF / broken pipe), `wait` MUST, within a short
 **reconnect grace window**, (a) connect to an **existing** daemon (it does not spawn), (b) re-issue
 its `Wait`; if the exchange has no in-memory membership for the session/address (a restart cleared
-it), the `Wait` returns **`NeedsAttach`** and `wait` **explicitly re-attaches** (`Register`) the
+it), the `Wait` returns **`NeedsAttach`** and `wait` **requests re-attachment** (`Register`) for the
 address it was waiting on from inherited env (see [§14.4](#144-wait-and-re-attach-on-needsattach)),
-then (c) resumes blocking. If no daemon is running, `wait` returns exit `3`; the agent runs
+then (c) resumes blocking only if registration succeeds. If no daemon is running, `wait` returns exit `3`; the agent runs
 `attach` (the spawning verb) and then re-arms `wait`. Any message that arrived while the daemon was
 down was durably buffered and is delivered at-least-once once the session re-attaches and waits.
-This keeps detached waiters from creating a daemon in the wrong environment/profile while preserving
-transparent handoff when another action has already spawned the replacement daemon.
+Graceful release or verified handoff can allow this to complete within grace.
+After abrupt loss, the predecessor's lease may still be fresh. Exit `1`
+with `already owned at epoch` is a lease refusal, not automatic recovery.
+The original wait has exited. See [pull recovery qualification](#24-managed-ownership)
+for explicit re-arm after backend-confirmed expiry. Other exit `1` errors
+do not establish a lease conflict.
 
 ### 3.4 Per-store isolation and schema-version (sf5)
 

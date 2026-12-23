@@ -287,8 +287,8 @@ pub(super) fn awaiting_owner(
         && matches!(last_error, Some(DaemonError::NotRunning(_)))
         && service::live_supervisor(&state).is_none()
         && Instant::now() >= *next_demand
+        && service::demand(&paths, &state, service::run_task)?
     {
-        service::demand(&paths, &state, service::run_task)?;
         *next_demand = Instant::now() + Duration::from_secs(1);
     }
     Ok(true)
@@ -730,19 +730,32 @@ fn monitor_child(
     }
 }
 
+fn elect(
+    paths: &DaemonPaths,
+    generation: u64,
+    registration: Option<&str>,
+) -> Result<(OwnerPrivateAdvisoryLock, bool)> {
+    let owner = lock(paths, "owner.lock")?;
+    let state = read(paths)?;
+    if state.registration.as_deref() != registration
+        || (registration.is_none() && !cfg!(all(debug_assertions, feature = "sqlite")))
+    {
+        return Err(refuse("activation must come through the registered entry"));
+    }
+    // A pending handoff is settled by the elected owner, not by demand.
+    if !state.running || state.generation != generation || state.exhausted {
+        active(&state, generation)?;
+    }
+    Ok((owner, state.watcher.is_some()))
+}
+
 pub(crate) async fn supervise(
     generation: u64,
     store: &str,
     registration: Option<&str>,
 ) -> Result<()> {
     let paths = DaemonPaths::current()?;
-    let initial = read(&paths)?;
-    if initial.registration.as_deref() != registration
-        || (registration.is_none() && !cfg!(all(debug_assertions, feature = "sqlite")))
-    {
-        return Err(refuse("activation must come through the registered entry"));
-    }
-    let _owner = lock(&paths, "owner.lock")?;
+    let (_owner, enrolled_watcher) = elect(&paths, generation, registration)?;
     loop {
         if let Some(id) = registration {
             service::verify_activation(&paths, id).map_err(refuse)?;
@@ -776,7 +789,7 @@ pub(crate) async fn supervise(
         let monitor = tokio::task::spawn_blocking(move || {
             monitor_child(&scope, generation, watch, stable_at)
         });
-        if initial.watcher.is_some() {
+        if enrolled_watcher {
             tokio::select! {
                 result = monitor => result.map_err(refuse)??,
                 never = watcher::maintain(&paths, generation, registration) => match never {},
