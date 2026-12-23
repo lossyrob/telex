@@ -32,13 +32,46 @@ can explicitly use `telex service stop` to withdraw restart permission for
 **all sessions and stores in the scope** until `service start`. This guards
 against accidental cleanup, not other code running as the same user.
 
+For a legacy portable installation, confirm it is the private home and
+installation you provisioned, with no enrollment history, no `managed-runtime`
+under that home and no `managed-entry.json` in the install root. Missing
+files alone are not proof if a service previously existed. A newer portable
+`service status` reports `registration: records_absent`, not confirmation that
+the scheduler has no orphaned tasks.
+
 If the mode or ownership is uncertain, stop and inspect the registration.
 `conflicting_enrollment` and `peer_mismatch` require investigation, not a
-second daemon. Respect `desired_stopped`. Only `managed_restarting` invites
-a retry. For `restart_exhausted`, check `managed.last_failure`: a startup
-timeout differs from an observed process exit. Resolve the cause, then have
-the operator run `telex service start` once for an enabled registration.
-Client retries and scheduled triggers do not replenish the budget. A successful
+second daemon. Respect `desired_stopped`. Clients may retry within their
+existing deadlines on `managed_restarting`, `activation_unconfirmed`
+or `switch_pending`. For `activation_host_ineligible`, use a non-elevated
+interactive account. For `activation_profile_unavailable`, check profiles
+for shell-only credentials. Neither authorizes a private launch.
+
+**Agent recovery (gated Windows preview).** The task runs on demand only.
+After reboot, logging in does not start Telex. Normal `attach` can request
+the task when the service is enabled, desired running and the peer is absent.
+Windows, not the requesting agent, owns the supervisor. To restore service:
+
+1. Run `telex --json service status` in the original scope. Inspection never
+   starts a process. Check `task`, `entry_verified`, `managed.desired` and
+   `reason`. Leave stopped or disabled installations alone.
+2. For `activation_due`, run `telex service start --expect-generation N`
+   with `N` from `managed.generation` in that observation. It can adopt
+   a surviving daemon. For `restart_exhausted`, inspect `managed.last_failure`
+   and fix the cause first, then request one guarded start. Never loop on
+   start or drop the guard: unguarded `service start` can undo a deliberate stop.
+   Neither signing in nor polling replenishes the three attempts.
+3. Verify `authenticated: true` and `managed.supervisor_pid` in service
+   status. Reattach the original address and backend, check the inbox and
+   re-arm pull or verify the live bridge as appropriate. Daemon readiness
+   alone does not prove attendance.
+
+`managed_owner_required` means no current activation was proven. Inspect the
+task before retrying. For an interrupted `switch_pending` with no owner,
+use the guarded start on an enabled, desired-running scope to finish recovery,
+not another upgrade. `superseded` means a later request won. The Watcher
+budget is separate: only `service watcher-start` resets an exhausted Watcher
+in this preview. Respect deliberate Watcher withdrawal. A successful
 offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
 and no `server_pid`. It has not drained a live process.
 
@@ -54,7 +87,7 @@ installation and coordinate shutdown with that owner. Do not force a takeover.
 On `config_mismatch` or `run_dir_mismatch`, restore the original environment
 and inspect again. On `unverified_record`, do not delete the directory to
 force a launch. If the independent index and native task still verify, the
-operator can use `service disable` to disable the triggers. This reports an
+operator can use `service disable` to disable the task. This reports an
 error because the damaged record cannot prove withdrawal or process exit.
 Preserve the evidence, end the affected login sessions under operator control
 and recover only from a known stopped, matching private backup before removal.
@@ -64,12 +97,79 @@ For `unverified_index`, run the trusted standalone CLI with the original
 home, configuration and runtime directories. If the scope record still
 verifies, `service stop` or `service disable` can persist `withdrawn: true`
 even when the install root is missing. The command returns nonzero:
-`task: Unverified` and `exited: null` mean no native task or process was
-changed. Restore the matching private index and installation from a trusted
+`task: Unverified` means the CLI did not touch a native task. It can still
+drain a live child if the stored generation, exact image, process identity
+and authenticated capability all match. Only `exited: true` confirms exit.
+For `exited: null`, the daemon may still be serving. Restore the matching private index and installation from a trusted
 backup, then verify status and disable before removal. If the home itself was
 lost, do not delete a task based on its name. Independent owner, definition
 and registration evidence is required; automatic orphan removal is not
 available in this preview.
+
+### Managed upgrade and recovery (gated Windows preview)
+
+Before replacing a validation build that registered automatic triggers,
+use its original trusted CLI and scope to run `service disable` and then
+`service remove --restore-portable`. Confirm removal before replacing it.
+The demand-only preview refuses older task definitions and records. If the
+old CLI or ownership evidence is missing, do not force-delete a named task.
+
+After reboot, restore and verify supervision before a normal upgrade or
+rollback. Without an admitted daemon and a live supervisor, the handoff
+will refuse to drain. The explicit offline paths below are narrower.
+They do not cover a damaged selection discovered after a switch settled,
+or ordinary rollback while deliberately stopped. Keep the scope offline.
+Do not start a known-bad build merely to roll it back. If ownership and
+quiescence can be verified, an operator can disable the service, remove it
+with `--restore-portable`, repair the portable installation and explicitly
+enroll again. Never delete a journal, manufacture a receipt or overwrite
+an unreceipted version left by interrupted staging.
+
+Only the official release source is supported. Managed upgrades require an
+authenticated system GitHub CLI in `%ProgramFiles%\GitHub CLI`, access to
+GitHub attestations and Windows signature verification, and immutable
+version directories. `--from`, `--force`, `--skip-drain`, custom mirrors and
+local installer replacement are refused. The verifier does not inherit token,
+proxy or custom CA environment overrides. If that prevents verification, no
+candidate is executed. Enrollment also refuses `password_env` in any profile,
+including unused profiles, because a desktop task cannot rely on a shell's
+environment. Keep those profiles in a separate portable home.
+
+`telex upgrade --no-switch` stages a verified bundle without changing the
+launcher or runtime. `telex upgrade` requests a handoff to a new release.
+Use `telex rollback --version TAG` for a compatible previously staged target.
+Only the original entry bundle or an authenticated managed release with a
+matching private receipt qualifies. A previous portable tag alone is not proof.
+GC remains disabled while enrolled; reserve disk space for retained versions.
+
+For an exhausted target, use the pinned enrollment CLI directly and name a
+known compatible version with `rollback --version TAG`. Do not use the `bin`
+launcher to reach a broken selection. The service must still be enabled
+and desired running. If necessary, withdraw only the Watcher with `service
+watcher-stop`. Recovery requires a vacant owner lock, proven child exits
+and an exclusive endpoint. A foreign listener, missing receipt or unverified
+bundle is a refusal, not permission to terminate or re-enable anything.
+An offline rollback reports `authenticated: false` and `activation_required:
+true`. It changes the selection, not the exhausted budget. Inspect the cause
+before a guarded start using the current generation. There is no automatic downgrade.
+
+If `telex --json service status` reports `repair_required`, the pending
+switch could not verify the selected bundle. Use the original pinned
+enrollment CLI with the original scope, not the damaged target. Check
+`managed.enrolled_version` for the exact approved predecessor, then run
+`rollback --version TAG` with that tag. Both roles must have exited. The
+command rechecks the original approval and Watcher evidence. It reports
+`repaired: true`, `authenticated: false` on success. A stopped or disabled
+service stays that way. If still enabled and desired running, its next
+authorized activation can recover it. If verification fails, preserve the
+journal and keep the scope offline for manual repair.
+
+The managed result uses `upgrade`, `rollback` and `managed_handoff` with
+`operation`, `selected`, `authenticated` and `watcher`, not the portable
+drain and reconcile report. Check `pending_switch` and `last_switch` under
+`managed` after an interruption. A selector commit is not a readiness receipt.
+Never run an old installer, force a selector, or drain a different owner to
+clear a pending transition.
 
 Runtime state (the IPC socket and lease state) lives in a per-user runtime
 directory: on Windows under `%LOCALAPPDATA%\telex\run`, on Unix a per-user socket

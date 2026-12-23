@@ -274,6 +274,20 @@ $pollSeconds = $installation.pollIntervalSeconds
 
 ## Reuse or start a managed owner
 
+The Windows service preview is a separate opt-in, not a consequence of
+installing a managed registry. After reboot, Watcher delivery stays offline
+until the first eligible daemon demand. `ensure` alone does not issue it.
+Use [guarded service recovery](operating.md#the-daemon-lifecycle) and verify
+Watcher readiness before relying on wakes. For a registry explicitly selected with
+`service install --watcher-record PATH`, `ensure` and `register` can reuse
+a ready owner but cannot start one. `watcher_owner_required`, `watcher_stopped`
+and `watcher_exhausted` are not instructions to spawn another runtime.
+Inspect `service status` and the
+`managed.watcher` fields. Only the operator's `service watcher-start` resets
+an exhausted Watcher role. Daemon start and signing in do not do so.
+`service watcher-stop` withdraws the role without retiring any route. A
+verified handoff restores only roles still requested on the original registry.
+
 For a verified v2 installation, each session runs the same command. Use the
 record's launch environment and the exact verified binary from discovery:
 
@@ -408,6 +422,12 @@ proof that an upgrade has happened. In particular, a staged version can be
 compatible even when operator policy pins the current Watcher.
 
 ## Upgrade or roll back a managed bundle
+
+If the Windows **service** also owns this registry, use the
+[managed upgrade procedure](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
+Its result is `managed_handoff`, not `watcher_handoff`. Do not run a separate
+`watcher recover` or launch a replacement. The procedure below covers the
+ordinary on-demand Watcher installation.
 
 Use the installed launcher and the approved launch environment. Run
 `telex upgrade` normally, or `telex rollback --version TAG` to select an

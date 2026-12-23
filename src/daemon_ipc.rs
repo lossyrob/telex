@@ -438,6 +438,11 @@ pub enum Request {
         proof: String,
         generation: u64,
     },
+    #[cfg(windows)]
+    ManagedHandoff {
+        proof: String,
+        operation: String,
+    },
     /// Idle-drain trigger (issue #65): clear the deferred-push skip for the session's on-deliver
     /// members and re-sweep their backlog, so messages deferred while the bridge was busy are
     /// re-attempted now that a root turn has stopped. Harness-neutral: the daemon only knows it

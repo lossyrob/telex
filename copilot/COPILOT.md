@@ -315,7 +315,21 @@ recovery; reinstalling is not a drop-in replacement for reload.
    A sibling's success is not proof for this binding. Report any false or
    unknown attendance and its backend-specific reason. Respect stops, drains,
    withdrawal and handoff. On Windows, `telex --json daemon status` reports
-   the ownership mode. In managed mode the service owns restart. Never
+   the ownership mode. In managed mode Windows owns the process outside
+   Copilot. Signing in does not start it. Inspect `telex --json service status`.
+   If the task is verified, enabled and `managed.desired` is `running`,
+   use `telex service start --expect-generation N` on `activation_due`,
+   with `N` from `managed.generation`. For `restart_exhausted`, fix the cause
+   first and request one guarded start. Never loop or drop the guard if
+   stopped or superseded.
+   On `switch_pending` with no supervisor, use the same guarded start once
+   for an interrupted handoff only if still enabled and desired running.
+   Do not loop on attach or repeat the upgrade.
+   Verify `authenticated: true` and `managed.supervisor_pid`, then run
+   `copilot resume` for the original backend and address and verify
+   `copilot push-status`. Do not undo stop, disable or Watcher withdrawal.
+   For authorized managed upgrades use `telex upgrade`, inspect
+   `managed_handoff`, then repeat the readiness and attendance checks. Never
    escalate a refused `daemon stop --drain` to `service stop` during session
    cleanup. Stop only your station, or use `copilot detach` for deliberate
    push withdrawal. In portable mode a matching enabled turn-stop hook can recover
@@ -597,7 +611,10 @@ Start with `telex --json watcher inspect`, not a new runtime. For an explicit
 installation put `--record PATH` after `watcher` on every command. Check
 `result.value.installation.management` and `result.value.state`. On a managed
 installation, `telex watcher register FILE` handles authorized startup and
-reuse. An externally managed installation needs its existing operator-run
+reuse. After reboot an enrolled Watcher cannot wake agents until daemon
+demand and Watcher readiness. Use the guarded service recovery above for
+an eligible scope. Report a stopped or exhausted role; do not replace it.
+An externally managed installation needs its existing operator-run
 owner. If verification fails, report it rather than starting another copy.
 
 Use one stable watch ID per subscription and your own Telex address as

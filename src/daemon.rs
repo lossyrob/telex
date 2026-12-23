@@ -81,6 +81,10 @@ mod lifecycle;
 #[path = "daemon_managed.rs"]
 pub(crate) mod managed;
 
+#[doc(hidden)]
+#[cfg(windows)]
+pub use managed::watcher::{WatcherGrant, WATCHER_PERMIT};
+
 /// Restore only the registered scope, before any runtime threads are created.
 #[doc(hidden)]
 #[cfg(windows)]
@@ -2060,6 +2064,17 @@ pub async fn connect_existing(store_key: &str) -> Result<DaemonClient> {
     connect_existing_with_hello(&proto::client_hello(store_key)).await
 }
 
+/// Wait and ACK retry existing peers only. Preserve permanent management
+/// refusals rather than reporting a generic reconnect timeout.
+pub(crate) async fn connect_for_attendance(store_key: &str) -> Result<DaemonClient> {
+    let result = connect_existing(store_key).await;
+    #[cfg(windows)]
+    if matches!(result, Err(DaemonError::NotRunning(_))) {
+        managed::check_attendance(&DaemonPaths::current()?)?;
+    }
+    result
+}
+
 async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClient> {
     let paths = DaemonPaths::current()?;
     let cap = read_cap_file(&paths.cap_path)?;
@@ -2280,6 +2295,8 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
     let mut backoff = BACKOFF_INITIAL;
     let mut last_err: Option<DaemonError>;
     let existing_probe_deadline = Instant::now() + Duration::from_millis(250);
+    #[cfg(windows)]
+    let mut next_demand = existing_probe_deadline;
     let mut authenticated_peer_pending = false;
 
     loop {
@@ -2323,7 +2340,7 @@ pub(crate) async fn connect_or_spawn_with_bootstrap(
         }
         if Instant::now() >= existing_probe_deadline {
             #[cfg(windows)]
-            if managed::awaiting_owner(deadline)? {
+            if managed::awaiting_owner(deadline, &mut next_demand, last_err.as_ref())? {
                 tokio::time::sleep(backoff).await;
                 backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
                 continue;
@@ -2453,6 +2470,7 @@ impl ResolvedBootstrap {
 #[cfg(windows)]
 async fn resolve_managed_selection(
     enrolled: crate::daemon_bootstrap::SelectionToken,
+    anchor: &Path,
 ) -> Result<ResolvedBootstrap> {
     use crate::daemon_bootstrap as bootstrap;
     let admission = bootstrap::SelectorAdmission::shared_async(enrolled.trusted_root.clone())
@@ -2460,9 +2478,9 @@ async fn resolve_managed_selection(
         .map_err(DaemonError::Bootstrap)?;
     let token = bootstrap::resolve_installed_current(&enrolled.trusted_root)
         .map_err(DaemonError::Bootstrap)?;
-    if token != enrolled || !same_canonical_path(&canonical_current_exe()?, &token.target_exe) {
+    if token != enrolled || !same_canonical_path(&canonical_current_exe()?, anchor) {
         return Err(DaemonError::Incompatible(
-            "managed daemon: supervisor is not the enrolled selection".into(),
+            "managed daemon: activation entry or enrolled selection changed".into(),
         ));
     }
     let exe_witness =
@@ -2701,6 +2719,8 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
     let mut backoff = BACKOFF_INITIAL;
     let mut last_err: Option<DaemonError>;
     let existing_probe_deadline = Instant::now() + Duration::from_millis(250);
+    #[cfg(windows)]
+    let mut next_demand = existing_probe_deadline;
 
     loop {
         match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, connect_existing(store_key)).await {
@@ -2715,7 +2735,7 @@ pub async fn connect_or_spawn(store_key: &str) -> Result<DaemonClient> {
         }
         if Instant::now() >= existing_probe_deadline {
             #[cfg(windows)]
-            if managed::awaiting_owner(deadline)? {
+            if managed::awaiting_owner(deadline, &mut next_demand, last_err.as_ref())? {
                 tokio::time::sleep(backoff).await;
                 backoff = std::cmp::min(backoff.saturating_mul(2), BACKOFF_MAX);
                 continue;
@@ -5177,6 +5197,21 @@ async fn handle_request_with_capabilities(
             if let Err(error) = managed::require_legacy_drain(&state.paths) {
                 return (
                     proto::error_response(proto::ERROR_MANAGED_STOP_REQUIRED, error.to_string()),
+                    ClientAction::Continue,
+                );
+            }
+            return drain_authenticated(state).await;
+        }
+        #[cfg(windows)]
+        Request::ManagedHandoff { proof, operation } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            if let Err(error) =
+                managed::handoff::verify_drain(&state.paths, &state.instance_id, &operation)
+            {
+                return (
+                    proto::unauthorized(error.to_string()),
                     ClientAction::Continue,
                 );
             }
@@ -15788,7 +15823,33 @@ pub mod test_support {
 
     #[cfg(all(windows, debug_assertions))]
     pub fn enroll_managed_fixture(root: &Path) -> Result<()> {
-        managed::enroll_fixture(root)
+        managed::enroll_fixture(root, None)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn enroll_managed_watcher_fixture(root: &Path, path: PathBuf) -> anyhow::Result<()> {
+        let selected = crate::daemon_bootstrap::resolve_installed_current(root)?;
+        let watcher = managed::watcher::Role::enroll(path, root, &selected.tag).await?;
+        Ok(managed::enroll_fixture(root, Some(watcher))?)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn switch_managed_fixture(
+        root: &Path,
+        tag: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let root = crate::daemon_bootstrap::validate_install_root_for_switch(root)?;
+        let selector =
+            crate::daemon_bootstrap::SelectorAdmission::exclusive_async(root.clone()).await?;
+        managed::handoff::execute(
+            &crate::install::layout_for_root(root),
+            selector,
+            tag,
+            None,
+            10000,
+            managed::handoff::Intent::ExplicitRollback,
+        )
+        .await
     }
 
     #[cfg(all(windows, debug_assertions))]

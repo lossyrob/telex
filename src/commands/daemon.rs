@@ -437,16 +437,18 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64, intent: StopIntent) -> Result<i3
             crate::daemon::managed::require_legacy_drain(&paths)?;
             None
         }
-        StopIntent::Service => match crate::daemon::managed::withdraw(&paths, deadline)? {
-            Some(generation) => Some(generation),
-            None => {
+        StopIntent::Service => {
+            let generation = crate::daemon::managed::withdraw(&paths, deadline)?;
+            crate::daemon::managed::watcher::wait(&paths, false, deadline).await?;
+            if generation.is_none() {
                 let out = serde_json::json!({"draining": false, "withdrawn": true, "exited": true});
                 emit(ctx.fmt, &out, || {
                     println!("managed daemon stopped; no active child")
                 });
                 return Ok(0);
             }
-        },
+            generation
+        }
     };
     #[cfg(not(windows))]
     let StopIntent::Portable = intent;

@@ -2973,8 +2973,8 @@ updates the shipping documentation. The docs PR closes #252, not #172.
 
 ## 0058 - Separate managed daemon ownership from station attendance
 
-**Status:** Core implemented for Windows (#335). The Windows registration
-preview (#337) is gated to validation builds. See #334 for qualification.
+**Status:** Core implemented for Windows (#335). Windows registration (#337)
+and managed handoff (#336) are gated to validation builds. See #334 for qualification.
 
 **Context.** The owner of a client process can disappear with the client.
 In isolated headless Windows trials a scheduled action survived its requester's
@@ -2992,14 +2992,28 @@ withdrawal authorizes a generation-bound managed drain. This prevents accidental
 scope-wide shutdown by station cleanup; it is not an isolation boundary between
 same-user agents. See [the lifecycle contract](daemon.md#24-managed-ownership).
 
-Scheduling the daemon directly would remove the extra process but could leave
-every client without an exchange for a minute after each crash, well beyond
-the default three-second reconnect grace. A foreground supervisor can observe
-the exact child exit and retry promptly without a client. The independent
-minute trigger is still needed if the supervisor itself disappears. Neither
-mechanism promises continuous attendance. A readiness timeout is not proof
-of death. Both failed launches and short-lived children consume a bounded
-budget; a fresh trigger, login or client retry does not reset it.
+Agents manage the exchange; Windows owns its lifetime outside the requesting
+job. Use a demand-only task, not logon or timer triggers. A reboot may leave
+Telex offline until the next agent needs it. An eligible attach can request
+the verified task without enabling it or changing intent. An explicit
+`service start` can restore supervision of a surviving child.
+
+Scheduling the daemon directly would remove a process but require another
+agent request after every crash. A foreground supervisor can observe the
+exact child exit and retry promptly. This does not promise continuous
+attendance or a three-second reconnect. A timeout is not proof of death.
+Failed launches and short-lived children consume a bounded budget. After
+exhaustion an agent must address the cause and explicitly request recovery.
+Polling, attaching, signing in and replacing the supervisor never reset it.
+
+The fixed enrollment entry also recovers a managed upgrade. The requester
+records both approved bundles and the Watcher pins before drain. Until
+`current` changes, loss of the requester leaves the original version
+selected. After that commit the owner completes the new selection, never a
+second switch. This avoids another scheduled worker or loading code from an
+unverified target to recover a failed upgrade. Retain the entry and require
+contract compatibility with it. If the selected bundle cannot be verified,
+only an operator can request restoration of the recorded, verified predecessor.
 
 The owner is infrastructure, not a particular session or necessarily a login
 manager. A future container could use a foreground entrypoint or sidecar.
@@ -3008,6 +3022,11 @@ can use separate private roots. Durable delivery without a connected client
 does not imply a turn, ACK or restored attendance. Cross-host recovery still
 requires proven handoff or a backend-clock stale lease and a fresh fenced
 epoch, never a matching session ID alone.
+
+For platform handoff, prove that the native owner survives closure of the
+requesting job, that a second demand does not duplicate it and that an
+agent can restart it without reviving withdrawn roles or stations.
+Registration alone must not schedule automatic starts.
 
 **Consequences.** This changes neither lease epochs nor producer proof (0052).
 An authenticated successor may still have no restored stations. Native adapters

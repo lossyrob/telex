@@ -18,6 +18,10 @@ struct Config {
     #[serde(default)]
     sleep_ms: u64,
     #[serde(default)]
+    wait_for_file: Option<String>,
+    #[serde(default)]
+    idle_when_state: Option<serde_json::Value>,
+    #[serde(default)]
     spawn_child_dir: Option<String>,
     /// Spawns a child that holds an exclusive lock until termination. Windows boundary tests use
     /// this to prove the child ran before timeout and that Job teardown reaped it.
@@ -136,6 +140,17 @@ fn main() {
     if config.read_stdin {
         let mut buffer = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut buffer);
+        if let Some(state) = &config.idle_when_state {
+            let request = telex_watcher::protocol_v2::parse_request(&buffer)
+                .expect("stateful detector needs a v2 request");
+            if request.state == *state {
+                println!(
+                    "{}",
+                    serde_json::json!({"schemaVersion":2,"outcome":"idle","nextState":state})
+                );
+                return;
+            }
+        }
         if let Some(path) = &config.capture_v2_request {
             telex_watcher::protocol_v2::parse_request(&buffer)
                 .expect("fake_detector stdin must be a valid v2 request");
@@ -143,6 +158,16 @@ fn main() {
         }
     }
 
+    if let Some(path) = &config.wait_for_file {
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while !Path::new(path).is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detector gate timed out"
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
     if config.sleep_ms > 0 {
         sleep(Duration::from_millis(config.sleep_ms));
     }

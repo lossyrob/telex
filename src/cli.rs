@@ -450,17 +450,29 @@ pub struct ExportArgs {
 #[derive(Subcommand)]
 #[cfg(windows)]
 pub enum ServiceCmd {
-    /// Inspect the intended login action without registering a task.
+    /// Inspect the demand-only action without registering a task.
     Preview,
     /// Register a disabled task for this selected installation.
-    Install,
+    Install {
+        /// Also supervise this stopped, bundled v2 Watcher installation.
+        #[arg(long)]
+        watcher_record: Option<PathBuf>,
+    },
+    /// Request startup of the enrolled Watcher without changing daemon intent.
+    WatcherStart,
+    /// Withdraw only the enrolled Watcher; preserve its registry and watches.
+    WatcherStop,
     /// Enable the verified task and start the runtime.
     Enable,
     /// Request startup of an enabled task and verify daemon readiness.
-    Start,
+    Start {
+        /// Agent recovery: require this observed generation and still-running intent.
+        #[arg(long)]
+        expect_generation: Option<u64>,
+    },
     /// Withdraw permission to restart and drain the daemon.
     Stop,
-    /// Stop and disable the verified login and recovery triggers.
+    /// Stop and disable the verified demand-only task.
     Disable,
     /// Remove the disabled registration and return this scope to portable use.
     Remove {
@@ -1138,7 +1150,7 @@ pub async fn run() -> i32 {
                 if fmt == Format::Json {
                     crate::output::print_json(&serde_json::json!({
                         "ok":false, "mode": if *reason == "unverified_index" { "unknown" } else { "managed" }, "reason":reason,
-                        "retryable": *reason == "managed_restarting",
+                        "retryable": crate::daemon::managed::retryable(reason),
                     }));
                 }
             }
