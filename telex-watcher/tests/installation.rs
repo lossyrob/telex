@@ -2473,3 +2473,117 @@ fn record_launch_registration_shutdown_and_retained_registry() {
     assert!(fixture.registry.exists());
     assert!(fixture.record_path().exists());
 }
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[tokio::test]
+#[ignore = "creates and removes a private development LaunchAgent and bundled Watcher"]
+async fn macos_launchd_watcher_after_creator_exit() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, _) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let mut env = f.enrolled_env();
+    env.set(
+        "PATH",
+        std::env::join_paths(
+            std::iter::once(iso.layout().bin_dir)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap(),
+    );
+    let service = |args: &[&str]| {
+        let mut cmd = f.process(&iso.current_binary());
+        cmd.args(["--json", "service"]).args(args);
+        run_with_timeout(cmd, Duration::from_secs(90))
+    };
+    struct Cleanup<F: Fn()>(F);
+    impl<F: Fn()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        if iso.trusted_root().join("managed-entry.json").exists() {
+            service(&["disable"]);
+            service(&["remove", "--restore-portable"]);
+        }
+    });
+    eprintln!("Isolated development root {}", iso.root.display());
+    service(&[
+        "install",
+        "--watcher-record",
+        f.record_path().to_str().unwrap(),
+    ])
+    .assert_success("enroll exact bundled role");
+    service(&["enable"]).assert_success("start via launchd");
+    let deadline = Instant::now() + Duration::from_secs(75);
+    loop {
+        let out = service(&["status"]);
+        out.assert_success("messaging ready");
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        if report["managed"]["watcher"]["startup_confirmed"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "role offline");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let gate = iso.root.join("release");
+    for id in ["east", "west"] {
+        let input = iso.root.join(format!("{id}-input.json"));
+        let event = json!({"schemaVersion":2,"outcome":"event","nextState":{"sent":id},
+            "event":{"kind":"fixture.changed","subject":"Changed","body":id}});
+        std::fs::write(
+            &input,
+            json!({"waitForFile":gate,"idleWhenState":{"sent":id},"stdout":event.to_string()})
+                .to_string(),
+        )
+        .unwrap();
+        let request = iso.root.join(format!("{id}-watch.json"));
+        std::fs::write(&request,json!({"schemaVersion":2,"id":id,"target":format!("agent:{id}"),
+            "command":[env!("CARGO_BIN_EXE_fake_detector"),input],"intervalSeconds":86400,"timeoutSeconds":60}).to_string()).unwrap();
+        let mut command = f.process(&iso.current_binary());
+        command
+            .env("TELEX_SESSION_ID", id)
+            .args(["--json", "watcher", "register"])
+            .arg(request);
+        run_with_timeout(command, Duration::from_secs(60)).assert_success("register route");
+    }
+    std::fs::write(&gate, b"both exited").unwrap();
+    for id in ["east", "west"] {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let events = f.management(&["events", id, "--limit", "10"]);
+            if events["result"]["value"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1 && rows[0]["status"] == "accepted")
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "no receipt for {id}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let mut command = f.process(&iso.current_binary());
+        command.args([
+            "--json",
+            "--backend",
+            "fixture",
+            "--address",
+            &format!("agent:{id}"),
+            "inbox",
+            "--all",
+        ]);
+        let out = run_with_timeout(command, Duration::from_secs(10));
+        out.assert_success("read durable delivery");
+        let inbox: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["items"][0]["body"], id);
+    }
+    service(&["watcher-stop"]).assert_success("withdraw only the role");
+    let out = service(&["status"]);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["authenticated"], true);
+    assert_eq!(report["managed"]["watcher"]["desired"], false);
+    service(&["disable"]).assert_success("disable registration");
+    service(&["remove", "--restore-portable"]).assert_success("return to portable");
+    assert!(f.registry.is_file() && f.record_path().is_file());
+}

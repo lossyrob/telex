@@ -27,6 +27,9 @@ enum Phase {
 #[serde(deny_unknown_fields)]
 struct Entry {
     id: String,
+    // Watcher management uses HOME, independently of TELEX_HOME.
+    #[cfg(target_os = "macos")]
+    user_home: PathBuf,
     home: PathBuf,
     config: PathBuf,
     run_dir: PathBuf,
@@ -176,11 +179,48 @@ pub(crate) fn prepare_entry() -> Result<()> {
         "wrong scheduled entry"
     );
     platform::require_interactive_user()?;
+    #[cfg(target_os = "macos")]
+    {
+        entry.task()?.verify_self()?;
+        let identity = fs::process_main_image_file_identity(std::process::id())?;
+        ensure!(
+            identity
+                == (
+                    entry.entry.file_identity.high,
+                    entry.entry.file_identity.low
+                ),
+            "entry mapped image changed"
+        );
+        for (key, _) in std::env::vars_os() {
+            if !matches!(
+                key.to_str(),
+                Some("HOME" | "USER" | "LOGNAME" | "TMPDIR" | "LANG" | "PATH")
+            ) {
+                std::env::remove_var(key);
+            }
+        }
+    }
+    #[cfg(windows)]
     for (name, _) in std::env::vars_os() {
         let key = name.to_string_lossy().to_ascii_uppercase();
         if key.starts_with("TELEX_") || key.starts_with("COPILOT_") {
             std::env::remove_var(name);
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&entry.user_home)?;
+        ensure!(
+            entry.user_home.is_absolute()
+                && meta.is_dir()
+                && entry.user_home.canonicalize()? == entry.user_home
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o022 == 0,
+            "unverified user home"
+        );
+        std::env::set_var("HOME", entry.user_home);
+        std::env::set_var("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     }
     std::env::set_var("TELEX_HOME", entry.home);
     std::env::set_var("TELEX_CONFIG", entry.config);
@@ -363,6 +403,10 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
     );
     Ok(Entry {
         id: random_token("task")?[5..].to_owned(),
+        #[cfg(target_os = "macos")]
+        user_home: dirs::home_dir()
+            .context("missing user home")?
+            .canonicalize()?,
         home: paths.singleton.config_root.clone(),
         run_dir: paths.run_dir.clone(),
         config,
@@ -409,14 +453,18 @@ fn verify_launchers(
             dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\"),
             "unverifiable PATH entry before the managed launcher"
         );
-        for name in [
+        #[cfg(target_os = "macos")]
+        let names = ["telex"];
+        #[cfg(windows)]
+        let names = [
             "telex",
             "telex.ps1",
             "telex.com",
             "telex.cmd",
             "telex.bat",
             "telex.exe",
-        ] {
+        ];
+        for name in names {
             let candidate = dir.join(name);
             if candidate.try_exists()? {
                 ensure!(
@@ -1300,7 +1348,8 @@ mod tests {
         let bin = temp.join("bin");
         verify_launchers(&selection, &temp, bin.as_os_str())?;
         assert!(verify_launchers(&selection, &bin, bin.as_os_str()).is_err());
-        std::fs::write(root.join("telex.cmd"), b"not a launcher")?;
+        let shadow = if cfg!(windows) { "telex.cmd" } else { "telex" };
+        std::fs::write(root.join(shadow), b"not a launcher")?;
         let shadowed = std::env::join_paths([&temp, &bin])?;
         assert!(verify_launchers(&selection, &temp, &shadowed).is_err());
         std::fs::write(layout.bin_dir.join(crate::install::exe_name()), b"legacy")?;

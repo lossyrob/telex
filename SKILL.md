@@ -237,9 +237,11 @@ current session's attended addresses, waiter counts, station health, and pending
 unconsumed counts.
 
 Station cleanup ends at `station stop`. Never follow it with a daemon-wide
-stop as routine cleanup. On Windows, inspect `telex --json daemon status`.
-For `mode: managed` (Windows preview), the agent requests startup and
-Windows owns the process outside the agent's job. There is no login start.
+stop as routine cleanup. On Windows and macOS, inspect `telex --json daemon status`.
+In the gated managed preview the agent requests startup and the OS owns
+the supervisor. Signing in does not start it. On macOS the `task` field
+describes a per-user LaunchAgent. Never bootstrap, kickstart or unload
+it by hand. Keep the enrolled HOME and Telex paths when changing clients.
 Inspect `telex --json service status`. If the verified task is enabled and
 `managed.desired` is `running`, `attach` can request startup. On
 `activation_due`, run `telex service start --expect-generation N` using
@@ -274,6 +276,9 @@ Verify `authenticated: true` and `managed.supervisor_pid`, then reattach
 the original address on its backend, check the inbox and re-arm the wait.
 Respect stop, disable and separate Watcher withdrawal. Never substitute
 `service stop` for a refused drain. If mode is unknown, verify ownership first.
+
+Managed release staging on macOS is closed in this increment. Leave
+enrollment and removal to the operator. Keep portable installs portable.
 
 For authorized managed maintenance, verify supervision first, then use
 `telex upgrade` or `telex rollback

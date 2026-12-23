@@ -466,8 +466,8 @@ cannot replace a switch between two independently authenticated releases.
 
 **macOS shared core (#344).** The Rust owner, launch permits, admission,
 operator withdrawal, crash accounting and switch journal also build on macOS.
-Only isolated debug process fixtures can establish a managed owner in this
-increment. Registration and release staging refuse before native action.
+Native enrollment and startup require debug assertions. Managed release
+staging remains closed in this increment.
 The Darwin implementation uses UID and canonical home, PID with process
 start time, mapped image identity and exclusive Unix socket binding.
 A connection refusal permits retry after confirmed death of the owner in
@@ -475,17 +475,33 @@ the capability file. An inconclusive probe earns no stability credit.
 Offline Watcher repair takes the same open-file-description byte lock as
 the registry owner. The detector contract in ADRs 0054 and 0057 still applies.
 
-**Native activation plan.** Use a per-user LaunchAgent in the
-signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no
-`RunAtLoad` or unconditional `KeepAlive`, and demand without killing an
-existing instance. Check launchd's effective job identity, throttling,
-environment and log paths; do not depend on a terminal's PATH or secrets.
-Use native process handles and endpoint exclusion to prove identity. A
-launchd job state is no more proof of readiness or attendance than a Windows
-task state. Repeat the matrix with native caller termination, concurrent
-sessions, login/logout and APFS path aliases. Do not install a system daemon
-or route ordinary clients around the elected owner. This describes the
-handoff, not an implemented adapter.
+**macOS demand activation.** A private `managed-launchd.plist` in the
+versioned install root is outside login scan paths. Its fixed action
+starts the enrolled entry with the enrollment ID. It contains no secrets,
+shell, login trigger or keep-alive policy. A disabled definition stays
+unloaded. Verified demand bootstraps the job if absent in `gui/<uid>`
+and requests a non-destructive kickstart. No launchd overrides are written.
+The adapter checks the exact private definition, effective GUI job, launch
+arguments, working directory, priority, throttle and job PID. Unexpected
+launchctl output fails closed. Requalify this diagnostic format before
+supporting new OS versions. Standard streams have no terminal or log files.
+
+The foreground owner handles permits, crash accounting and handoff.
+`AbandonProcessGroup` lets a daemon outlive owner loss for authenticated
+adoption. The one-second launch throttle applies to the owner. It does not
+renew the child's startup budget. Withdrawal precedes unloading the job.
+A missing GUI domain cannot authorize portable launch.
+
+**Opt-in development proofs.** Use a disposable GUI user and the private
+short paths from the native Watcher tests. With PowerShell 7 available,
+run `cargo test --locked -p telex -p telex-watcher --test managed_runtime
+--test installation macos_ -- --ignored --nocapture`. Both cases create
+fresh private installations and unique labels and attempt cleanup on
+failure. Inspect the printed root if interrupted. Never target a live
+installation. The tests exercise requester exit, owner adoption,
+concurrent demand, post-exit messaging and ACK, role-only stop and two
+gated detector receipts. The table above still requires separate evidence
+for a real login cycle, Desktop closure, signed releases and attendance.
 
 ## 3. Lifecycle contract
 

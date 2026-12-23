@@ -515,8 +515,8 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
     switch.finish().await
 }
 
-/// The old program cannot even be probed during offline rescue. Exclude any
-/// other opener of the bound registry and derive new pins from the approved
+/// The old program cannot even be probed during offline rescue. Exclude
+/// other Watcher owners of the registry and derive new pins from the approved
 /// bundle without executing either side.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct OfflinePins {

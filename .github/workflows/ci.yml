@@ -823,6 +823,11 @@ jobs:
             daemon_bootstrap:: -- --nocapture \
             2>&1 | tee "$TELEX_V021_PROOF_EVIDENCE/admission.log"
 
+      - name: Test managed ownership in private process fixtures without launchd
+        run: |
+          cargo test --locked --no-default-features --features sqlite --lib daemon::managed::
+          cargo test --locked --no-default-features --features sqlite --test managed_runtime -- --test-threads=1
+
       - name: Test identity-verified bootstrap selection, spawn and reconnect
         # Both bootstrap selection modes against real daemons spawned from an
         # isolated installed layout: matching reuse, spawn, crash/restart,

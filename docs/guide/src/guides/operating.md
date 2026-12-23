@@ -19,7 +19,7 @@ telex daemon version           # running daemon version
 telex daemon stop --drain      # portable only; wait for the exact daemon to exit
 ```
 
-**Check ownership before maintenance.** On Windows `telex --json daemon status`
+**Check ownership before maintenance.** On Windows and macOS `telex --json daemon status`
 reports `mode: portable` or `mode: managed` for a verified scope. An unreadable
 index or damaged record returns nonzero with `mode: unknown`. A known scope
 with different caller settings returns an informational diagnostic (exit 0),
@@ -51,10 +51,10 @@ inspection failed, not that the enrollment record is corrupt. `task_disabled`
 can mean the task was disabled outside Telex. Leave it disabled and ask
 the operator to reconcile it. None authorizes a private launch.
 
-**Agent recovery (gated Windows preview).** The task runs on demand only.
+**Agent recovery (gated Windows and macOS preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
 the task when the service is enabled, desired running and the peer is absent.
-Windows, not the requesting agent, owns the supervisor. To restore service:
+The OS owns the supervisor. Follow these steps to restore service.
 
 1. Run `telex --json service status` in the original scope. Inspection never
    starts a process. Check `task`, `entry_verified`, `managed.desired` and
@@ -112,6 +112,35 @@ backup, then verify status and disable before removal. If the home itself was
 lost, do not delete a task based on its name. Independent owner, definition
 and registration evidence is required; automatic orphan removal is not
 available in this preview.
+
+### macOS LaunchAgent preview
+
+Use a validation build in a disposable, signed-in GUI account. Shipping
+builds refuse activation. Installing the CLI alone keeps portable behavior.
+Use an owner-private local installation, an absolute configuration path,
+a short private runtime directory and the same HOME for all management
+clients. Put the installed bin directory first on PATH. Use absolute
+program paths for detectors and credential helpers. The supervisor has
+the system PATH and does not inherit the requesting shell's secrets.
+Profiles that require password environment variables block activation.
+
+The operator runs `telex service preview` from the selected installation,
+then `telex service install` to create a disabled registration. Only add
+`--watcher-record /absolute/path/to/installation.json` for a stopped,
+bundled v2 Watcher that should run under this owner. Use `service enable`
+to request the first start. Check `telex --json service status`. The
+`task` field reports enrollment availability even if no job has been
+loaded since login. Check authentication, the supervisor PID and Watcher
+health separately. Verify each station on its backend.
+
+Use `service watcher-stop` for monitoring alone and `service stop` for
+intentional downtime. Only the operator should use an unguarded
+`service start` to reverse a stop. To leave managed mode, settle any
+pending switch, run `telex service disable`, verify shutdown and run
+`telex service remove --restore-portable`. This leaves the registry and
+inboxes intact. Keep the original entry and its private launch definition.
+Do not delete either to work around a refusal. Managed macOS release
+staging remains closed at this step.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
