@@ -47,8 +47,9 @@ They check the architecture and exact file set without running the programs.
    `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`
    and `AZURE_SIGNING_PROFILE_EKU`.
 
-The x64 signer timestamps all four executables with SHA-256. SignTool warnings,
-a missing timestamp, invalid trust chain or unexpected EKU fail the job. A
+The x64 signer timestamps the CLI and Watcher for each selected Windows
+architecture with SHA-256. SignTool warnings, a missing timestamp, an invalid
+trust chain or an unexpected EKU fail the job. A
 fresh launcher must match the signed CLI. On an existing installation check
 the actual launcher separately because an old launcher can remain in place.
 
@@ -85,7 +86,9 @@ access because Apple [cannot staple tickets to standalone executables](https://d
 
 Run **Release** manually with `signing=none` to test packaging from a branch.
 On reviewed `main`, select `windows` or `macos` to test one provider, then
-`both` to rehearse the release. A signed rehearsal uses live identities.
+`both` to rehearse the release. These modes run the full matrix.
+For early Windows testing only, use the [Windows x64 rehearsal](#windows-x64-rehearsal).
+A signed rehearsal uses live identities.
 Workflow artifacts in a public repository are downloadable even without a
 GitHub Release. Only approve code suitable for public distribution.
 
@@ -112,6 +115,41 @@ installer and self-updater still check SHA-256 and do not enforce publisher
 identity locally. Review trust settings before rotating the certificate profile
 or changing publishers. Renew Azure identity validation and Apple membership
 before expiry.
+
+### Windows x64 rehearsal
+
+For an early test bundle without waiting for Mac runners, run:
+
+```sh
+gh workflow run release.yml --repo lossyrob/telex --ref main -f signing=windows-x64
+```
+
+Before approving `windows-signing`, check the run ID, repository, workflow
+(`.github/workflows/release.yml`), `workflow_dispatch` event, `main` branch
+and exact reviewed commit. Stop if `main` moved to an unreviewed commit.
+Require a successful x64 compile, signing and native package job, including
+installation, upgrade, bridge and Watcher proofs. The other targets, Mac
+signing, PostgreSQL proof, attestation and publication must not run.
+
+Download only the final bundle and receipts from that successful run into
+an empty directory. Replace `RUN_ID` with its numeric ID:
+
+```sh
+gh run download RUN_ID --repo lossyrob/telex -n telex-main-x86_64-pc-windows-msvc -n release-evidence-x86_64-pc-windows-msvc
+```
+
+Before running either executable:
+
+1. Match `build.json` to the reviewed SHA, run ID, attempt and x64 target.
+   Match the ZIP name and SHA-256 to the `.sha256` sidecar and the archive
+   digest in `release-proof.json`. The ZIP name uses `main`, not a version tag.
+2. Check `telex.exe` and `telex-watcher.exe` against the hashes and build IDs
+   in `bundle.json` and `bundled-install-proof.json`. Verify both timestamped
+   Authenticode signatures and the [approved profile EKU](#windows).
+
+Reject missing, expired or mismatched artifacts. Never use the intermediate
+signer inputs or outputs as a bundle. This run does not publish an RC, change
+Latest or replace the full `signing=both` rehearsal before tagging.
 
 ## Operator Station
 

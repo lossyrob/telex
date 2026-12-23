@@ -76,6 +76,39 @@ class SigningTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "architecture"):
             signing.inspect_inputs(self.inputs, "windows")
 
+    def test_windows_signing_scope_is_explicit_and_receipts_cover_the_companion(self):
+        fixture(self.inputs, "windows")
+        target = "x86_64-pc-windows-msvc"
+        output = self.root / "out"
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME="workflow_dispatch",
+                   GITHUB_REF="refs/heads/main", X64_ONLY="false")
+
+        def run(operation, success=True):
+            output.unlink(missing_ok=True)
+            result = subprocess.run([sys.executable, signing.__file__, operation, "windows"],
+                                    cwd=self.root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if not success:
+                self.assertFalse(output.exists())
+                return
+            return output.read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(len(run("check")[1:-1]), 4)
+        env["X64_ONLY"] = "true"
+        run("check", success=False)  # ARM input is unexpected, not silently ignored.
+        shutil.rmtree(self.inputs / "unsigned-aarch64-pc-windows-msvc")
+        files = [str(self.inputs / f"unsigned-{target}" / name) for name in signing.members(target)]
+        self.assertEqual(run("check"), ["files<<EOF", *files, "EOF"])
+        hashes = run("record")[0].removeprefix("hashes=")
+        self.assertEqual(json.loads(hashes), {target: signing.payload(Path(files[0]).parent, target)})
+        Path(files[1]).write_bytes(Path(files[1]).read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            signing.stage(self.inputs, target, self.dest, "true", hashes, "workflow_dispatch")
+        env["GITHUB_EVENT_NAME"] = "push"
+        run("check", success=False)
+        env["X64_ONLY"] = "false"
+        run("check", success=False)  # A full build still requires ARM.
+
     def test_tampering_after_signing_does_not_stage_any_files(self):
         fixture(self.inputs, "macos")
         receipt = signing.inspect_inputs(self.inputs, "macos")
@@ -157,15 +190,20 @@ class SigningTest(unittest.TestCase):
             bash = Path(git).resolve().parents[1] / "bin" / "bash.exe"
             self.assertTrue(bash.is_file(), bash)
         policy = script("Require reviewed source for production identities")
+        matrix = script("Select compile and native proof targets")
         output = self.root / "out"
         for event, ref, mode, ancestor, expected in (
             ("push", "tags/v1", "none", "0", ("true", "true")),
+            ("push", "tags/v1", "windows-x64", "0", ("true", "true")),
             ("push", "tags/v1", "both", "1", None),
             ("workflow_dispatch", "heads/feature", "none", "0", ("false", "false")),
             ("workflow_dispatch", "heads/feature", "both", "0", None),
             ("workflow_dispatch", "tags/v1", "windows", "0", None),
             ("workflow_dispatch", "heads/main", "both", "0", ("true", "true")),
             ("workflow_dispatch", "heads/main", "windows", "0", ("true", "false")),
+            ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false")),
+            ("workflow_dispatch", "heads/feature", "windows-x64", "0", None),
+            ("workflow_dispatch", "tags/v1", "windows-x64", "0", None),
             ("workflow_dispatch", "heads/main", "macos", "0", ("false", "true")),
             ("workflow_dispatch", "heads/main", "other", "0", None),
         ):
@@ -182,8 +220,22 @@ class SigningTest(unittest.TestCase):
                     self.assertFalse(output.exists())
                 else:
                     self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-                    self.assertEqual(output.read_text().splitlines(),
-                                     ["windows=" + expected[0], "macos=" + expected[1]])
+                    only = event == "workflow_dispatch" and mode == "windows-x64"
+                    flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(flags, dict(windows=expected[0], macos=expected[1],
+                                                 x64_only=str(only).lower()))
+                    env.update(X64_ONLY=flags["x64_only"], GITHUB_OUTPUT=str(output))
+                    subprocess.run([sys.executable, "-c", matrix], cwd=WORKFLOW.parents[2],
+                                   env=env, check=True)
+                    targets = json.loads(output.read_text().splitlines()[-1].removeprefix("targets="))
+                    if only:
+                        self.assertEqual(targets, [dict(target="x86_64-pc-windows-msvc",
+                                                        os="windows-latest", archive="zip")])
+                    else:
+                        self.assertCountEqual([t["target"] for t in targets], [
+                            "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+                            "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin",
+                        ])
 
 
 if __name__ == "__main__":

@@ -22,22 +22,14 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Extract every `- target: <triple>` value from the release workflow build matrix.
+/// Read the full target inventory shared by compile and native proof jobs.
 fn release_matrix_targets() -> Vec<String> {
-    let yml = read(".github/workflows/release.yml");
-    let mut targets = Vec::new();
-    for line in yml.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("- target:") {
-            targets.push(rest.trim().to_string());
-        }
-    }
-    assert!(
-        !targets.is_empty(),
-        "release.yml build matrix should declare at least one `- target:` entry; \
-         parser drift (e.g. a switch to YAML flow style) would zero this out"
-    );
-    targets
+    let matrix: Vec<Value> =
+        serde_json::from_str(&read(".github/scripts/release-targets.json")).unwrap();
+    matrix
+        .iter()
+        .map(|entry| entry["target"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 /// Extract `[package].version` from a Cargo.toml string, scoped to the `[package]`

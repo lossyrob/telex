@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       signing:
-        description: "Signing rehearsal on main only (never publishes)"
+        description: "Signing on main only; windows-x64 rehearses just that target (never publishes)"
         type: choice
-        options: [none, windows, macos, both]
+        options: [none, windows, macos, both, windows-x64]
         default: none
 
 permissions:
@@ -23,6 +23,8 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
       windows: ${{ steps.policy.outputs.windows }}
       macos: ${{ steps.policy.outputs.macos }}
+      x64_only: ${{ steps.policy.outputs.x64_only }}
+      targets: ${{ steps.matrix.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,15 +46,34 @@ jobs:
               exit 1
             fi
           fi
+          x64_only=false
           case "$mode" in
             both)    windows=true;  macos=true ;;
             windows) windows=true;  macos=false ;;
+            windows-x64) windows=true; macos=false; x64_only=true ;;
             macos)   windows=false; macos=true ;;
             none)    windows=false; macos=false ;;
             *) exit 1 ;;
           esac
           echo "windows=$windows" >> "$GITHUB_OUTPUT"
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "x64_only=$x64_only" >> "$GITHUB_OUTPUT"
+
+      - name: Select compile and native proof targets
+        id: matrix
+        shell: python
+        env:
+          X64_ONLY: ${{ steps.policy.outputs.x64_only }}
+        run: |
+          import json, os
+          from pathlib import Path
+          targets = json.loads(Path(".github/scripts/release-targets.json").read_text())
+          if os.environ["X64_ONLY"] == "true":
+              targets = [t for t in targets if t["target"] == "x86_64-pc-windows-msvc"]
+              if len(targets) != 1:
+                  raise ValueError("expected exactly one Windows x64 target")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("targets=" + json.dumps(targets), file=output)
 
       - name: Compare tag to Cargo.toml version
         id: version
@@ -85,22 +106,7 @@ jobs:
     strategy: &release-matrix
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-          - target: aarch64-pc-windows-msvc
-            os: windows-11-arm
-            archive: zip
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-26
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            archive: tar.gz
+        include: ${{ fromJSON(needs.verify-version.outputs.targets) }}
 
     steps:
       - name: Checkout
@@ -163,6 +169,7 @@ jobs:
     environment: windows-signing
     env:
       PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+      X64_ONLY: ${{ needs.verify-version.outputs.x64_only }}
     permissions:
       contents: read
       id-token: write
@@ -175,10 +182,18 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.X64_ONLY != 'true'
         with:
           pattern: unsigned-*-pc-windows-msvc
           path: inputs
+      # A single match extracts directly into path, without the artifact-name directory.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.X64_ONLY == 'true'
+        with:
+          name: unsigned-x86_64-pc-windows-msvc
+          path: inputs/unsigned-x86_64-pc-windows-msvc
       - name: Constrain signing to the two shipped programs per architecture
+        id: programs
         run: |
           if (-not $env:PROFILE_EKU) { throw "Configure the trusted profile EKU before signing" }
           python .github/scripts/signing.py check windows
@@ -193,11 +208,7 @@ jobs:
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           exclude-environment-credential: true
-          files: |
-            ${{ github.workspace }}\inputs\unsigned-x86_64-pc-windows-msvc\telex.exe
-            ${{ github.workspace }}\inputs\unsigned-x86_64-pc-windows-msvc\telex-watcher.exe
-            ${{ github.workspace }}\inputs\unsigned-aarch64-pc-windows-msvc\telex.exe
-            ${{ github.workspace }}\inputs\unsigned-aarch64-pc-windows-msvc\telex-watcher.exe
+          files: ${{ steps.programs.outputs.files }}
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -503,8 +514,8 @@ jobs:
     name: Genuine release upgrade (PostgreSQL, Linux x64)
     permissions:
       contents: read
-    needs: build
-    if: "!cancelled() && needs.build.result == 'success'"
+    needs: [verify-version, build]
+    if: "!cancelled() && needs.build.result == 'success' && needs.verify-version.outputs.x64_only != 'true'"
     runs-on: ubuntu-latest
     services:
       postgres:

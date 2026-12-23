@@ -63,11 +63,13 @@ closing; a matching hash or newer release is not a resolution.
 
 ### Build-only validation
 
-`workflow_dispatch` runs the same build matrix without publishing, even on a
-tag ref. Only a version tag push triggers the tag comparison, attestation and
-publication. Dispatch defaults to unsigned. Use any pushed branch, including
-`release/vX.Y.Z`, to validate an unsigned build. Signed rehearsals require
-`main`. Dispatch artifact names replace slashes in the ref with hyphens.
+`workflow_dispatch` defaults to an unsigned build of all five targets. Use any
+pushed branch, including `release/vX.Y.Z`, for unsigned validation. Signed
+rehearsals require reviewed `main`. Only the [Windows x64 rehearsal](release-signing.md#windows-x64-rehearsal)
+(`signing=windows-x64`) narrows the matrix. It does not satisfy the pre-cut
+checklist. Dispatch artifact names replace slashes in the ref with hyphens.
+Only a version tag push triggers the tag comparison, attestation and
+publication, never a manual run (even on a tag).
 
 ## Supported platforms
 
@@ -285,7 +287,7 @@ Run through this before pushing a tag:
 - [ ] Confirm the full [CI compatibility matrix](../../CONTRIBUTING.md#native-macos-ci-coverage)
       passed at that same final commit. Reuse an existing full run or dispatch
       **CI** on the candidate ref; a routine green check is not full coverage.
-- [ ] Trigger a `workflow_dispatch` run of **Release** and confirm all matrix legs
+- [ ] Trigger a full-matrix `workflow_dispatch` run of **Release** and confirm all matrix legs
       build/package/checksum/prove/upload artifacts — pay attention to the
       `aarch64-pc-windows-msvc` leg (`--features entra` on ARM Windows).
       `workflow_dispatch` runs against a **pushed ref**, so push the release commit
