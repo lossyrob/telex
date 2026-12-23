@@ -376,6 +376,36 @@ epochs, an unchanged foreign lease, and matching ACKs for buffered and fresh
 messages. Do not call this seamless recovery: the original waiters exited.
 This does not exercise a bridge, a reboot, or an interactive desktop.
 
+### 2.5 Native owner qualification and macOS handoff
+
+Run the following only in a disposable, signed-in standard-user account.
+Use separate private install, home, configuration, runtime and database
+paths. Record the exact build and backend, original station and lease
+identities, owner process start times and outcomes. Never record secrets,
+launch permits or administrative capabilities. A skipped case is not a pass.
+
+| Boundary | Required observation |
+|---|---|
+| Enrollment and authority | Installation alone leaves the scope portable. Explicit enrollment creates a disabled, demand-only user registration. Verify the effective principal, action, ACL, priority and limits. Refuse a changed action, wrong account, unsupported host and partial registration without starting a private replacement. |
+| Caller lifetime | From a kill-on-close job, request startup concurrently with a second agent. Confirm one supervisor and one authenticated instance. Close the job, then the terminal and Desktop; another client must still exchange a fresh message. Check console visibility, battery operation and behavior while locked. |
+| No connected clients | Opt in a stopped bundled Watcher separately. Gate two detectors until both creators exit. Require two accepted receipts and exact inbox rows, not turns or ACKs. Withdraw one route, switch, then verify only the other delivers. Stop the role; daemon demand must not restart it. |
+| Loss and withdrawal | Kill the exact child, then separately lose the owner with the child surviving. Check bounded retries and same-child adoption. Repeat after exhaustion, stop and disable, including stale agent commands. Inspection must not change native last-run evidence. |
+| Returning agent | Reboot without a scheduled startup. Confirm no activation on sign-in. From a newly prompted agent, inspect, demand the verified task, check the supervisor and authenticated daemon, and re-arm only authorized stations. Check buffered work, a fresh exchange and recipient-specific ACKs independently on SQLite and PostgreSQL. |
+| Attendance | Lose the daemon during two waits. Distinguish original-waiter delivery from explicit re-arm. Include a live foreign lease, detach, transfer and expired authorization. For push require an actual unprompted turn on the loaded original bridge and the matching ACK; a probe or inbox row is insufficient. |
+| Maintenance and removal | Use two distinct compatible signed releases. Interrupt the requester before and after selector commit, then repeat with owner loss and later withdrawal. Verify the selected pin, registry and delivery, explicit repair and compatible offline rollback. Remove only the exact disabled registration, verify no residual task or owner, and check that data and portable operation survive. |
+
+For a future **macOS** adapter, evaluate a per-user LaunchAgent in the
+signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no
+`RunAtLoad` or unconditional `KeepAlive`, and demand without killing an
+existing instance. Check launchd's effective job identity, throttling,
+environment and log paths; do not depend on a terminal's PATH or secrets.
+Use native process handles and endpoint exclusion to prove identity. A
+launchd job state is no more proof of readiness or attendance than a Windows
+task state. Repeat the matrix with native caller termination, concurrent
+sessions, login/logout and APFS path aliases. Do not install a system daemon
+or route ordinary clients around the elected owner. This describes the
+handoff, not an implemented adapter.
+
 ## 3. Lifecycle contract
 
 A normative state machine for the daemon process:
