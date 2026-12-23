@@ -212,6 +212,7 @@ impl Authenticated {
             .verify(&directory, &manifest.build_id, true)?;
         let receipt = serde_json::json!({
             "version":1, "managed_runtime":crate::daemon::managed::CONTRACT_VERSION,
+            "journal":crate::daemon::managed::JOURNAL,
             "tag":tag, "archive_sha256":self.archive.digest,
             "manifest_sha256":bundle::file_sha256(&directory.join("manifest.json"))?,
         });

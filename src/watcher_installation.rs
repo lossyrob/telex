@@ -268,9 +268,15 @@ impl Installation {
     /// Still verify the exact program and tool. Selector drift and a missing
     /// registry are observations, not reasons to suppress read-only evidence.
     pub fn for_inspection(path: Option<&Path>) -> Result<Self> {
-        let home = config::telex_home()?;
         let path = Self::path(path)?;
-        let (record, fingerprint) = Self::record_at(&path)?;
+        let (record, fingerprint) = Self::record_and_tool(&path)?;
+        verify_program(&record.watcher_executable, &record.watcher_sha256)?;
+        Self::validate_record(path, record, fingerprint)
+    }
+
+    pub(crate) fn record_and_tool(path: &Path) -> Result<(Record, String)> {
+        let home = config::telex_home()?;
+        let (record, fingerprint) = Self::record_at(path)?;
         ensure!(
             home.is_absolute() && bootstrap::same_path(&home, &record.config_root),
             "wrong config root"
@@ -286,7 +292,10 @@ impl Installation {
             platform_fs::sha256_hex(&script) == record.verification_tool_sha256,
             "installation tool changed"
         );
-        verify_program(&record.watcher_executable, &record.watcher_sha256)?;
+        Ok((record, fingerprint))
+    }
+
+    fn validate_record(path: PathBuf, record: Record, fingerprint: String) -> Result<Self> {
         #[cfg(unix)]
         {
             let guard = record

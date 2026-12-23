@@ -739,6 +739,15 @@ async fn enrolled_pinned_entry_drains_switched_child_and_rescues_damaged_selecti
             }
         );
         assert!(report["managed"]["pending_switch"].is_null());
+        let tool = f.record_path().with_file_name("installation.ps1");
+        let saved_tool = std::fs::read(&tool).unwrap();
+        std::fs::write(&tool, b"changed").unwrap();
+        let denied = switch("before").await;
+        std::fs::write(&tool, saved_tool).unwrap();
+        assert!(
+            denied.is_err(),
+            "damaged verification tool needs manual repair"
+        );
         let busy = std::fs::File::open(&f.registry).unwrap();
         assert!(switch("before").await.is_err(), "registry still open");
         drop(busy);

@@ -65,6 +65,7 @@ impl Pending {
 struct Receipt {
     version: u32,
     managed_runtime: u32,
+    journal: String,
     tag: String,
     archive_sha256: String,
     manifest_sha256: String,
@@ -98,6 +99,7 @@ fn release_digest(paths: &DaemonPaths, state: &Enrollment, pin: &SelectionToken)
     ensure!(
         receipt.version == 1
             && receipt.managed_runtime == super::CONTRACT_VERSION
+            && receipt.journal == super::JOURNAL
             && receipt.tag == pin.tag
             && receipt.archive_sha256.len() == 64
             && receipt

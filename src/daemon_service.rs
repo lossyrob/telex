@@ -485,6 +485,7 @@ fn register(
     let _lock = transition(paths)?;
     let state = Enrollment {
         version: super::CONTRACT_VERSION,
+        journal: super::JOURNAL.to_owned(),
         generation: 1,
         host: fs::host_id()?,
         scope: paths.singleton.material(),

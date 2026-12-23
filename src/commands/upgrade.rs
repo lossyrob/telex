@@ -42,6 +42,7 @@ pub async fn version(ctx: &Ctx, args: VersionArgs) -> Result<i32> {
     let out = {
         let mut report = out;
         report["managedRuntime"] = json!({"version": crate::daemon::managed::CONTRACT_VERSION,
+            "journal":crate::daemon::managed::JOURNAL,
             "explicitDrain":true, "watcherGrant":true});
         report
     };
@@ -936,6 +937,7 @@ fn require_managed_contract(value: &serde_json::Value) -> Result<()> {
     let contract = &value["managedRuntime"];
     anyhow::ensure!(
         contract["version"] == crate::daemon::managed::CONTRACT_VERSION
+            && contract["journal"] == crate::daemon::managed::JOURNAL
             && contract["explicitDrain"] == true
             && contract["watcherGrant"] == true,
         "candidate is incompatible with the pinned entry's enrollment, drain or Watcher grant contract"
@@ -1716,17 +1718,20 @@ mod tests {
     #[test]
     fn managed_switch_requires_the_anchor_contract_before_staging() {
         let version = crate::daemon::managed::CONTRACT_VERSION;
+        let journal = crate::daemon::managed::JOURNAL;
         for contract in [
             json!(null),
             json!({"version":1, "explicitDrain":true,"watcherGrant":true}),
-            json!({"version":version + 1, "explicitDrain":true,"watcherGrant":true}),
-            json!({"version":version, "explicitDrain":false,"watcherGrant":true}),
-            json!({"version":version, "explicitDrain":true}),
+            json!({"version":version, "explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version + 1, "journal":journal,"explicitDrain":true,"watcherGrant":true}),
+            json!({"version":version, "journal":journal,"explicitDrain":false,"watcherGrant":true}),
+            json!({"version":version, "journal":journal,"explicitDrain":true}),
         ] {
             assert!(require_managed_contract(&json!({"managedRuntime":contract})).is_err());
         }
         require_managed_contract(&json!({"managedRuntime":{
             "version":crate::daemon::managed::CONTRACT_VERSION,
+            "journal":journal,
             "explicitDrain":true,"watcherGrant":true
         }}))
         .unwrap();

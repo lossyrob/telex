@@ -18,6 +18,7 @@ const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 // Bump for incompatible enrollment, launcher, Watcher grant or drain changes.
 pub(crate) const CONTRACT_VERSION: u32 = 2;
+pub(crate) const JOURNAL: &str = "offline-rescue-v2";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +80,7 @@ enum Failure {
 #[serde(deny_unknown_fields)]
 struct Enrollment {
     version: u32,
+    journal: String,
     host: String,
     scope: String,
     run_dir: PathBuf,
@@ -204,6 +206,7 @@ fn read_record(paths: &DaemonPaths) -> Result<Enrollment> {
     let bytes = fs::read_owner_only_file(&dir.join(RECORD), 64 * 1024)?;
     let state: Enrollment = serde_json::from_slice(&bytes)?;
     if state.version != CONTRACT_VERSION
+        || state.journal != JOURNAL
         || state.generation == 0
         || state.host != fs::host_id()?
         || state.scope != paths.singleton.material()
@@ -828,6 +831,7 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
     let dir = create_directory(&paths)?;
     let state = Enrollment {
         version: CONTRACT_VERSION,
+        journal: JOURNAL.to_owned(),
         host: fs::host_id()?,
         scope: paths.singleton.material(),
         run_dir: paths.run_dir,
@@ -858,4 +862,44 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
     };
     fs::write_owner_only_file_exact(&dir.join(RECORD), &serde_json::to_vec(&state)?)?;
     Ok(())
+}
+
+#[test]
+fn managed_v2_journal_round_trips_and_rejects_earlier_preview_shapes() {
+    use serde_json::json;
+    let pin = |tag: &str| {
+        json!({
+            "trusted_root":"C:\\fixture","root_identity":{"kind":"windows-volume-file-id","high":1,"low":2},
+            "tag":tag,"package_version":"0.3.2","build_id":tag,"schema_min":2,"schema_max":3,
+            "protocol_major":1,"protocol_minor":6,"required_capabilities":[],
+            "application_bootstrap_admission_version":1,
+            "target_exe":format!("C:\\fixture\\versions\\{tag}\\telex.exe"),
+            "file_identity":{"kind":"windows-volume-file-id","high":1,"low":3}
+        })
+    };
+    let mut fixture = json!({
+        "version":2,"journal":"offline-rescue-v2","host":"test","scope":"fixture",
+        "run_dir":"C:\\run","config":"C:\\config.toml","selection":pin("old"),
+        "selected_digest":"before","generation":7,"running":false,"starts":3,"exhausted":true,
+        "agent_reset_used":true,"last_failure":"observed_exit","permit":null,"child":null,
+        "supervisor":null,"registration":"fixture","enabled":false,
+        "watcher":{"path":"C:\\record","registry":"C:\\registry","fingerprint":"old",
+            "desired":false,"starts":1,"child":null,"permit":null,"ready":false},
+        "anchor":"C:\\fixture\\versions\\old\\telex.exe",
+        "pending":{"id":"op","generation":7,"target":pin("new"),"before_digest":"before",
+            "after_digest":"after","watcher_after":"new","repair_required":true,"offline_rescue":true},
+        "last_switch":{"id":"prior","selected":"old","committed":true}
+    });
+    let record: Enrollment = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(record.version, CONTRACT_VERSION);
+    assert_eq!(record.journal, JOURNAL);
+    assert_eq!(serde_json::to_value(record).unwrap(), fixture);
+    fixture["pending"]
+        .as_object_mut()
+        .unwrap()
+        .remove("offline_rescue");
+    assert!(serde_json::from_value::<Enrollment>(fixture.clone()).is_err());
+    fixture["pending"] = serde_json::Value::Null;
+    fixture.as_object_mut().unwrap().remove("journal");
+    assert!(serde_json::from_value::<Enrollment>(fixture).is_err());
 }

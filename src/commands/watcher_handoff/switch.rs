@@ -545,7 +545,7 @@ impl OfflinePins {
             daemon_bootstrap::same_path(path, &default) || !bound_record(&default, layout)?,
             "another Watcher record shares this installation"
         );
-        let (record, original) = Installation::record_at(path)?;
+        let (record, original) = Installation::record_and_tool(path)?;
         ensure!(
             original == expected || resumed == Some(original.as_str()),
             "Watcher record changed"
@@ -590,7 +590,7 @@ impl OfflinePins {
 
     pub(crate) fn publish(&self) -> Result<()> {
         ensure!(
-            Installation::record_at(&self.path)?.1 == self.original,
+            Installation::record_and_tool(&self.path)?.1 == self.original,
             "Watcher record changed"
         );
         platform_fs::replace_owner_only_file_atomic(&self.path, &self.bytes)?;
