@@ -153,6 +153,55 @@ async fn managed_disable_commits_during_pending_publication_before_native_disabl
 }
 
 #[tokio::test]
+async fn managed_immediate_restart_retries_ignored_demand_until_new_owner_is_ready() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-rearm");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let marker = iso.root.join("old-supervisor");
+    let mut old = Owner(
+        owner_command(&iso)
+            .env("TELEX_TEST_BEFORE_EXIT_OBSERVATION", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    wait_at_barrier(&mut old, &marker);
+    let first = ready(&iso, &mut old, None);
+    iso.stop_daemon();
+    assert!(old.0.try_wait().unwrap().is_none());
+    let generation = telex::daemon::test_support::set_fixture_intent(2, true).unwrap();
+    assert!(status(&iso)["managed"]["supervisor_pid"].is_null());
+    let mut replacement = None;
+    let mut requests = 0;
+    telex::daemon::test_support::wait_fixture_ready(generation, || {
+        requests += 1;
+        if requests == 1 {
+            // Model IgnoreNew accepting the request while the old task exits.
+            std::fs::remove_file(&marker)?;
+        } else if replacement.is_none() && old.0.try_wait()?.is_some() {
+            replacement = Some(Owner(
+                iso.command()
+                    .args([
+                        "daemon",
+                        "supervise",
+                        "--generation",
+                        &generation.to_string(),
+                    ])
+                    .spawn()?,
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(requests >= 2);
+    let mut replacement = replacement.unwrap();
+    assert_ne!(ready(&iso, &mut replacement, Some(first)), first);
+    assert_eq!(status(&iso)["managed"]["generation"], generation);
+    iso.stop_daemon();
+}
+
+#[tokio::test]
 async fn managed_stop_waits_for_publication_within_drain_budget() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-bound");

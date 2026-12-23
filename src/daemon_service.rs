@@ -319,36 +319,70 @@ fn change_intent(
     state.enabled = enabled;
     state.running = enabled;
     state.permit = None;
+    state.supervisor = None;
     state.starts = 0;
     state.exhausted = false;
     save(paths, &state)?;
     Ok(state.generation)
 }
 
-async fn wait_ready(paths: &DaemonPaths, generation: u64) -> Result<()> {
+fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
+    state.supervisor.filter(|&(pid, start)| {
+        crate::session_watch::capture_process_start_time(pid) == Some(start)
+    })
+}
+
+#[cfg(all(debug_assertions, feature = "sqlite"))]
+pub async fn wait_fixture_ready(generation: u64, demand: impl FnMut() -> Result<()>) -> Result<()> {
+    let paths = DaemonPaths::current()?;
+    ensure!(read(&paths)?.registration.is_none(), "not a test fixture");
+    wait_ready(&paths, generation, demand).await
+}
+
+async fn wait_ready(
+    paths: &DaemonPaths,
+    generation: u64,
+    mut demand: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    use crate::daemon::DaemonError;
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut next_run = Instant::now();
     loop {
-        let state = read(paths)?;
-        active(&state, generation)?;
-        if let Some((pid, start)) = state.supervisor {
-            if crate::session_watch::capture_process_start_time(pid) == Some(start) {
-                let policy = bootstrap::BootstrapPolicy::installed_current(
-                    state.selection.trusted_root.clone(),
-                )?;
-                match crate::daemon::connect_existing_with_bootstrap("managed", &policy).await {
-                    Ok(_) => {
-                        active(&read(paths)?, generation)?;
-                        return Ok(());
-                    }
-                    Err(crate::daemon::DaemonError::NotRunning(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
         ensure!(
             Instant::now() < deadline,
             "startup unconfirmed; inspect service status"
         );
+        let state = read(paths)?;
+        active(&state, generation)?;
+        if let Some(owner) = live_supervisor(&state) {
+            let policy = bootstrap::BootstrapPolicy::installed_current(
+                state.selection.trusted_root.clone(),
+            )?;
+            match crate::daemon::connect_existing_with_bootstrap("managed", &policy).await {
+                Ok(_) => {
+                    let current = read(paths)?;
+                    active(&current, generation)?;
+                    if live_supervisor(&current) == Some(owner)
+                        && current
+                            .child
+                            .as_ref()
+                            .zip(state.child.as_ref())
+                            .is_some_and(|(after, before)| after.instance == before.instance)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(
+                    DaemonError::NotRunning(_)
+                    | DaemonError::Timeout(_)
+                    | DaemonError::PeerCapabilityPending(_),
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else if Instant::now() >= next_run {
+            demand()?;
+            next_run = Instant::now() + Duration::from_secs(1);
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -378,11 +412,6 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -
     } else {
         change_intent(paths, Some(entry), state.generation, true)?
     };
-    if !state.supervisor.is_some_and(|(pid, start)| {
-        crate::session_watch::capture_process_start_time(pid) == Some(start)
-    }) {
-        task.apply(Operation::Run)?;
-    }
     Ok(generation)
 }
 
@@ -492,7 +521,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     let generation =
                         start(&paths, &entry, &state, matches!(cmd, ServiceCmd::Enable))?;
                     drop(operator);
-                    wait_ready(&paths, generation).await?;
+                    let task = entry.task()?;
+                    wait_ready(&paths, generation, || {
+                        task.apply(Operation::Run).map(|_| ())
+                    })
+                    .await?;
                 }
                 ServiceCmd::Stop => return crate::commands::daemon::stop_drain(ctx, 10_000).await,
                 ServiceCmd::Disable => {

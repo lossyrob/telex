@@ -276,7 +276,13 @@ impl Task {
                 }
                 Operation::Run => {
                     ensure!(enabled, "task disabled; explicitly enable it first");
-                    task.Run(&empty)?;
+                    // IgnoreNew may report either success or an already-running
+                    // instance. Neither proves supervision of this generation.
+                    if let Err(error) = task.Run(&empty) {
+                        if error.code() != windows::Win32::Foundation::SCHED_E_ALREADY_RUNNING {
+                            return Err(error.into());
+                        }
+                    }
                 }
                 Operation::Remove => {
                     ensure!(

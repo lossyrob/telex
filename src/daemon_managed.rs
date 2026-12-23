@@ -234,6 +234,7 @@ pub(crate) fn withdraw(
             .ok_or_else(|| refuse("generation overflow"))?;
         state.running = false;
         state.permit = None;
+        state.supervisor = None;
         save(paths, &state)?;
     }
     if state
