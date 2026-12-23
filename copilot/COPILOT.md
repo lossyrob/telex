@@ -318,8 +318,13 @@ recovery; reinstalling is not a drop-in replacement for reload.
    the ownership mode. In managed mode Windows owns the process outside
    Copilot. Signing in does not start it. Inspect `telex --json service status`.
    If the task is verified, enabled and `managed.desired` is `running`,
-   use `telex service start` on `activation_due`. For `restart_exhausted`,
-   fix the cause first and request one explicit start, never a retry loop.
+   use `telex service start --expect-generation N` on `activation_due`,
+   with `N` from `managed.generation`. For `restart_exhausted`, fix the cause
+   first and request one guarded start. Never loop or drop the guard if
+   stopped or superseded.
+   On `switch_pending` with no supervisor, use the same guarded start once
+   for an interrupted handoff only if still enabled and desired running.
+   Do not loop on attach or repeat the upgrade.
    Verify `authenticated: true` and `managed.supervisor_pid`, then run
    `copilot resume` for the original backend and address and verify
    `copilot push-status`. Do not undo stop, disable or Watcher withdrawal.
@@ -606,8 +611,9 @@ Start with `telex --json watcher inspect`, not a new runtime. For an explicit
 installation put `--record PATH` after `watcher` on every command. Check
 `result.value.installation.management` and `result.value.state`. On a managed
 installation, `telex watcher register FILE` handles authorized startup and
-reuse. For a Watcher enrolled in the Windows service, reuse the ready owner
-only. Report a stopped or exhausted role instead of starting a replacement.
+reuse. After reboot an enrolled Watcher cannot wake agents until daemon
+demand and Watcher readiness. Use the guarded service recovery above for
+an eligible scope. Report a stopped or exhausted role; do not replace it.
 An externally managed installation needs its existing operator-run
 owner. If verification fails, report it rather than starting another copy.
 

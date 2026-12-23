@@ -275,7 +275,10 @@ $pollSeconds = $installation.pollIntervalSeconds
 ## Reuse or start a managed owner
 
 The Windows service preview is a separate opt-in, not a consequence of
-installing a managed registry. For a registry explicitly selected with
+installing a managed registry. After reboot, Watcher delivery stays offline
+until the first eligible daemon demand. `ensure` alone does not issue it.
+Use [guarded service recovery](operating.md#the-daemon-lifecycle) and verify
+Watcher readiness before relying on wakes. For a registry explicitly selected with
 `service install --watcher-record PATH`, `ensure` and `register` can reuse
 a ready owner but cannot start one. `watcher_owner_required`, `watcher_stopped`
 and `watcher_exhausted` are not instructions to spawn another runtime.

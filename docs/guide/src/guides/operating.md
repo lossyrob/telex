@@ -42,7 +42,10 @@ the scheduler has no orphaned tasks.
 If the mode or ownership is uncertain, stop and inspect the registration.
 `conflicting_enrollment` and `peer_mismatch` require investigation, not a
 second daemon. Respect `desired_stopped`. Clients may retry within their
-existing deadlines on `managed_restarting` or `switch_pending`.
+existing deadlines on `managed_restarting`, `activation_unconfirmed`
+or `switch_pending`. For `activation_host_ineligible`, use a non-elevated
+interactive account. For `activation_profile_unavailable`, check profiles
+for shell-only credentials. Neither authorizes a private launch.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
@@ -52,9 +55,11 @@ Windows, not the requesting agent, owns the supervisor. To restore service:
 1. Run `telex --json service status` in the original scope. Inspection never
    starts a process. Check `task`, `entry_verified`, `managed.desired` and
    `reason`. Leave stopped or disabled installations alone.
-2. For `activation_due`, run `telex service start`. It can adopt a surviving
-   daemon. For `restart_exhausted`, inspect `managed.last_failure` and fix
-   the cause first, then request one explicit start. Never loop on start.
+2. For `activation_due`, run `telex service start --expect-generation N`
+   with `N` from `managed.generation` in that observation. It can adopt
+   a surviving daemon. For `restart_exhausted`, inspect `managed.last_failure`
+   and fix the cause first, then request one guarded start. Never loop on
+   start or drop the guard: unguarded `service start` can undo a deliberate stop.
    Neither signing in nor polling replenishes the three attempts.
 3. Verify `authenticated: true` and `managed.supervisor_pid` in service
    status. Reattach the original address and backend, check the inbox and
@@ -63,7 +68,7 @@ Windows, not the requesting agent, owns the supervisor. To restore service:
 
 `managed_owner_required` means no current activation was proven. Inspect the
 task before retrying. For an interrupted `switch_pending` with no owner,
-use `service start` on an enabled, desired-running scope to finish recovery,
+use the guarded start on an enabled, desired-running scope to finish recovery,
 not another upgrade. `superseded` means a later request won. The Watcher
 budget is separate: only `service watcher-start` resets an exhausted Watcher
 in this preview. Respect deliberate Watcher withdrawal. A successful
@@ -103,6 +108,23 @@ available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
+Before replacing a validation build that registered automatic triggers,
+use its original trusted CLI and scope to run `service disable` and then
+`service remove --restore-portable`. Confirm removal before replacing it.
+The demand-only preview refuses older task definitions and records. If the
+old CLI or ownership evidence is missing, do not force-delete a named task.
+
+After reboot, restore and verify supervision before a normal upgrade or
+rollback. Without an admitted daemon and a live supervisor, the handoff
+will refuse to drain. The explicit offline paths below are narrower.
+They do not cover a damaged selection discovered after a switch settled,
+or ordinary rollback while deliberately stopped. Keep the scope offline.
+Do not start a known-bad build merely to roll it back. If ownership and
+quiescence can be verified, an operator can disable the service, remove it
+with `--restore-portable`, repair the portable installation and explicitly
+enroll again. Never delete a journal, manufacture a receipt or overwrite
+an unreceipted version left by interrupted staging.
+
 Only the official release source is supported. Managed upgrades require an
 authenticated system GitHub CLI in `%ProgramFiles%\GitHub CLI`, access to
 GitHub attestations and Windows signature verification, and immutable
@@ -129,7 +151,7 @@ and an exclusive endpoint. A foreign listener, missing receipt or unverified
 bundle is a refusal, not permission to terminate or re-enable anything.
 An offline rollback reports `authenticated: false` and `activation_required:
 true`. It changes the selection, not the exhausted budget. Inspect the cause
-before an explicit `service start`. There is no automatic downgrade.
+before a guarded start using the current generation. There is no automatic downgrade.
 
 If `telex --json service status` reports `repair_required`, the pending
 switch could not verify the selected bundle. Use the original pinned

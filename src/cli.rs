@@ -465,7 +465,11 @@ pub enum ServiceCmd {
     /// Enable the verified task and start the runtime.
     Enable,
     /// Request startup of an enabled task and verify daemon readiness.
-    Start,
+    Start {
+        /// Agent recovery: require this observed generation and still-running intent.
+        #[arg(long)]
+        expect_generation: Option<u64>,
+    },
     /// Withdraw permission to restart and drain the daemon.
     Stop,
     /// Stop and disable the verified demand-only task.
@@ -1146,7 +1150,7 @@ pub async fn run() -> i32 {
                 if fmt == Format::Json {
                     crate::output::print_json(&serde_json::json!({
                         "ok":false, "mode": if *reason == "unverified_index" { "unknown" } else { "managed" }, "reason":reason,
-                        "retryable": matches!(*reason, "managed_restarting" | "switch_pending"),
+                        "retryable": crate::daemon::managed::retryable(reason),
                     }));
                 }
             }

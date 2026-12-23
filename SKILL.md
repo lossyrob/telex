@@ -230,14 +230,20 @@ For `mode: managed` (Windows preview), the agent requests startup and
 Windows owns the process outside the agent's job. There is no login start.
 Inspect `telex --json service status`. If the verified task is enabled and
 `managed.desired` is `running`, `attach` can request startup. On
-`activation_due`, run `telex service start`; on `restart_exhausted`, fix
-the reported cause first and request one explicit start, never a retry loop.
+`activation_due`, run `telex service start --expect-generation N` using
+`managed.generation` from that status. On `restart_exhausted`, fix the
+reported cause first and request one guarded start, never a retry loop.
+If superseded or stopped, inspect again; never retry without the guard.
+On `switch_pending`, inspect the existing handoff. If interrupted with no
+supervisor and the task is still enabled and desired running, use the same
+guarded start once. Do not repeat the upgrade or loop on attach.
 Verify `authenticated: true` and `managed.supervisor_pid`, then reattach
 the original address on its backend, check the inbox and re-arm the wait.
 Respect stop, disable and separate Watcher withdrawal. Never substitute
 `service stop` for a refused drain. If mode is unknown, verify ownership first.
 
-For authorized managed maintenance, use `telex upgrade` or `telex rollback
+For authorized managed maintenance, verify supervision first, then use
+`telex upgrade` or `telex rollback
 --version TAG` with a verified compatible release. Inspect `managed_handoff`
 and service status before resuming work. Never manually replace the binary.
 
@@ -399,7 +405,8 @@ or stop a shared runtime for a single watch.
 
 On a managed installation, `telex watcher register FILE` starts the owner
 if authorized. If the Watcher is enrolled in the Windows service, only the
-service may start it. Report a stopped or exhausted role to the operator;
+service may start it. After reboot there are no Watcher wakes until the
+daemon is requested and the role is ready. Report a stopped or exhausted role;
 do not restart it as session cleanup. Supply a trusted local detector in a v2 JSON registration:
 `schemaVersion: 2`, a stable `id`, `command` as an argv array, `timeoutSeconds`
 and your `target` address. The record supplies backend, sender and default

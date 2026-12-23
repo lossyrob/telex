@@ -136,6 +136,65 @@ async fn managed_busy_publication_keeps_the_supervisor_for_the_next_crash() {
 }
 
 #[tokio::test]
+async fn managed_stale_agent_start_cannot_reverse_stop_or_disable() {
+    let _guard = ENV_LOCK.lock().await;
+    for disable in [false, true] {
+        let iso = Isolation::new("managed-stale-demand");
+        let _env = iso.apply_env();
+        enroll(&iso);
+        if !disable {
+            let mut supervisor = Owner(owner_command(&iso).spawn().unwrap());
+            ready(&iso, &mut supervisor, None);
+            drop(supervisor);
+        }
+        let (observed, _) = telex::daemon::test_support::fixture_service_status()
+            .await
+            .unwrap();
+        assert_eq!(observed["reason"], "activation_due");
+        let generation = observed["managed"]["generation"].as_u64().unwrap();
+        if disable {
+            telex::daemon::test_support::set_fixture_intent(generation, false).unwrap();
+        } else {
+            iso.run_cli(["service", "stop"], LIMIT)
+                .assert_success("withdraw before demand");
+        }
+        let stopped = status(&iso);
+        let paths = telex::daemon::DaemonPaths::current().unwrap();
+        assert_eq!(stopped["managed"]["desired"], "stopped");
+        assert_eq!(stopped["managed"]["enabled"], !disable);
+        if !disable {
+            assert_eq!(stopped["managed"]["charged_starts"], 1);
+        }
+        for expected in [generation, generation + 1] {
+            managed_refusal(
+                &iso,
+                &[
+                    "service",
+                    "start",
+                    "--expect-generation",
+                    &expected.to_string(),
+                ],
+                "desired_stopped",
+            );
+        }
+        assert_eq!(status(&iso)["managed"], stopped["managed"]);
+        drop(telex::daemon::test_support::bind_listener(&paths).unwrap());
+        telex::daemon::test_support::set_fixture_intent(generation + 1, true).unwrap();
+        managed_refusal(
+            &iso,
+            &[
+                "service",
+                "start",
+                "--expect-generation",
+                &generation.to_string(),
+            ],
+            "superseded",
+        );
+        drop(telex::daemon::test_support::bind_listener(&paths).unwrap());
+    }
+}
+
+#[tokio::test]
 async fn managed_station_cleanup_cannot_withdraw_a_shared_daemon() {
     use telex::daemon_ipc::{Request, Response, ERROR_MANAGED_STOP_REQUIRED, ERROR_UNAUTHORIZED};
 

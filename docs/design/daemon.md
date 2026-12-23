@@ -166,8 +166,12 @@ supervisor. This calls for agent action, not a scheduled retry. A portable
 orphaned native task.
 An unreadable enrollment is not permission to switch to portable mode.
 Attach-capable clients retry an existing peer within the readiness budget.
-Only `managed_restarting` and `switch_pending` invite bounded client retries.
-Neither is permission to repeat an upgrade. Application Client registration
+`managed_restarting` follows bounded peer retries. `switch_pending` returns
+immediately; the caller may retry within its own deadline. A scheduler Run
+failure reports retryable `activation_unconfirmed`. An ineligible host
+(`activation_host_ineligible`) or unavailable background profile
+(`activation_profile_unavailable`) requires intervention. None of these
+reasons authorizes repeating an upgrade. Application Client registration
 reports a `RejectedBeforeAcceptance` with the same code and retryability.
 An eligible registration can request the verified task, never a private
 launch. For a permanent refusal, inspect the service before requesting
@@ -233,6 +237,10 @@ starts an enabled registration. Both wait for authenticated readiness and a
 live supervisor of the requested generation. While the old task exits,
 `IgnoreNew` can discard a demand start. The CLI retries at one-second
 intervals within its 15-second startup window; a request is not proof of launch.
+Agents use `service start --expect-generation N` with the generation from
+`service status`. This rejects stopped, disabled or superseded intent before
+recovery and checks again after pending handoff reconciliation. An explicit
+unguarded start remains the intentional way to reverse a service stop.
 
 The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's

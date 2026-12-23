@@ -3956,7 +3956,7 @@ fn transport_uncertain(error: impl fmt::Display) -> ApplicationClientError {
 fn map_bootstrap_or_transport(error: crate::daemon::DaemonError) -> ApplicationClientError {
     #[cfg(windows)]
     if let crate::daemon::DaemonError::Managed { reason, .. } = &error {
-        let retryability = if matches!(*reason, "managed_restarting" | "switch_pending") {
+        let retryability = if crate::daemon::managed::retryable(reason) {
             RejectionRetryability::Transient
         } else {
             RejectionRetryability::Permanent

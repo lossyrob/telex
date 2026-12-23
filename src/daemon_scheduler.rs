@@ -240,7 +240,7 @@ impl Task {
                     // instance. Neither proves supervision of this generation.
                     if let Err(error) = task.Run(&empty) {
                         if error.code() != windows::Win32::Foundation::SCHED_E_ALREADY_RUNNING {
-                            return Err(error.into());
+                            return Err(super::refusal("activation_unconfirmed", error).into());
                         }
                     }
                 }

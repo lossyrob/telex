@@ -121,6 +121,13 @@ fn refusal(reason: &'static str, message: impl std::fmt::Display) -> DaemonError
     }
 }
 
+pub(crate) fn retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "managed_restarting" | "switch_pending" | "activation_unconfirmed"
+    )
+}
+
 #[cfg(debug_assertions)]
 pub(super) fn test_barrier(variable: &str) -> Result<()> {
     let Some(marker) = std::env::var_os(variable).map(PathBuf::from) else {
@@ -279,8 +286,7 @@ pub(super) fn awaiting_owner(
         && service::live_supervisor(&state).is_none()
         && Instant::now() >= *next_demand
     {
-        service::demand(&paths, &state, service::run_task)
-            .map_err(|error| refusal("conflicting_enrollment", error))?;
+        service::demand(&paths, &state, service::run_task)?;
         *next_demand = Instant::now() + Duration::from_secs(1);
     }
     Ok(true)
@@ -373,15 +379,15 @@ pub(crate) fn report_conflict(
 }
 
 fn describe(state: &Enrollment) -> serde_json::Value {
-    let supervisor = state.supervisor.and_then(|(pid, start)| {
-        (session_watch::capture_process_start_time(pid) == Some(start)).then_some(pid)
-    });
+    let supervisor = service::live_supervisor(state).map(|(pid, _)| pid);
     let action = if state.pending.as_ref().is_some_and(|p| p.repair_required) {
         Some("use the pinned entry to roll back explicitly to enrolled_version; do not delete the journal")
+    } else if !state.running {
+        None
+    } else if state.pending.is_some() && supervisor.is_none() {
+        Some("inspect the handoff; if interrupted, use service start --expect-generation N with this generation")
     } else {
-        state
-            .exhausted
-            .then_some("inspect the failure, then explicitly run service start once")
+        state.exhausted.then_some("inspect the failure, then run service start --expect-generation N with this generation once")
     };
     serde_json::json!({
         "reason": launch_blocker(state),
@@ -557,7 +563,7 @@ fn active(state: &Enrollment, generation: u64) -> Result<()> {
             if pending.repair_required {
                 "cannot verify the selected bundle; inspect service status for repair"
             } else {
-                "managed selector handoff in progress"
+                "inspect service status; if the owner was lost, use service start --expect-generation N with the observed generation"
             },
         ));
     }

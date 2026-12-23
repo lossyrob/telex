@@ -575,10 +575,18 @@ pub(super) fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
     })
 }
 
-pub(super) fn run_task(task: &Task) -> Result<()> {
+fn require_activation_environment() -> Result<()> {
     preview_only()?;
-    platform::require_interactive_user()?;
-    require_background_profiles(&crate::profiles::load()?)?;
+    platform::require_interactive_user()
+        .map_err(|e| super::refusal("activation_host_ineligible", e))?;
+    crate::profiles::load()
+        .and_then(|config| require_background_profiles(&config))
+        .map_err(|e| super::refusal("activation_profile_unavailable", e))?;
+    Ok(())
+}
+
+pub(super) fn run_task(task: &Task) -> Result<()> {
+    require_activation_environment()?;
     task.apply(Operation::Run)?;
     Ok(())
 }
@@ -587,8 +595,19 @@ pub(super) fn demand(
     paths: &DaemonPaths,
     state: &Enrollment,
     run: impl FnOnce(&Task) -> Result<()>,
-) -> Result<()> {
+) -> crate::daemon::Result<()> {
     active(state, state.generation)?;
+    let task =
+        demand_task(paths, state).map_err(|e| super::refusal("conflicting_enrollment", e))?;
+    // The scheduled entry rechecks withdrawal under the election and
+    // transition locks. Never call Enable or reset a budget from a client.
+    run(&task).map_err(|e| match e.downcast::<crate::daemon::DaemonError>() {
+        Ok(error) => error,
+        Err(error) => super::refusal("conflicting_enrollment", error),
+    })
+}
+
+fn demand_task(paths: &DaemonPaths, state: &Enrollment) -> Result<Task> {
     let entry = Entry::load(&state.selection.trusted_root)?;
     entry.verify_scope(paths, state)?;
     entry.verify_image()?;
@@ -599,9 +618,7 @@ pub(super) fn demand(
                 == state.selection,
         "verify the enabled registration and selected version before activation"
     );
-    // The scheduled entry rechecks withdrawal under the election and
-    // transition locks. Never call Enable or reset a budget from a client.
-    run(&entry.task()?)
+    entry.task()
 }
 
 pub(super) async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
@@ -735,13 +752,32 @@ async fn wait_ready(
     }
 }
 
+fn check_agent_start(state: &Enrollment, cmd: &ServiceCmd) -> Result<()> {
+    if let ServiceCmd::Start {
+        expect_generation: Some(expected),
+    } = cmd
+    {
+        if !state.enabled || !state.running {
+            return Err(super::refusal(
+                "desired_stopped",
+                "agent recovery cannot reverse withdrawal",
+            )
+            .into());
+        }
+        if state.generation != *expected {
+            return Err(super::refusal("superseded", "inspect service status again").into());
+        }
+    }
+    Ok(())
+}
+
 fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -> Result<u64> {
     entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered,
         "remove the incomplete enrollment before trying again"
     );
-    platform::require_interactive_user()?;
+    require_activation_environment()?;
     ensure!(
         bootstrap::resolve_installed_current(&state.selection.trusted_root)? == state.selection,
         "installed selection changed"
@@ -845,7 +881,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         cmd,
         ServiceCmd::Install { .. }
             | ServiceCmd::Enable
-            | ServiceCmd::Start
+            | ServiceCmd::Start { .. }
             | ServiceCmd::WatcherStart
     ) {
         preview_only()?;
@@ -941,6 +977,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     "verified task disabled; damaged enrollment preserved, process exit unconfirmed").into());
             }
             let mut state = read(&paths)?;
+            check_agent_start(&state, &cmd)?;
             #[cfg(all(debug_assertions, feature = "sqlite"))]
             if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
                 return crate::commands::daemon::service_stop(ctx).await;
@@ -948,10 +985,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             let entry = Entry::load(&root)?;
             entry.verify_scope(&paths, &state)?;
             match cmd {
-                ServiceCmd::Enable | ServiceCmd::Start => {
+                ServiceCmd::Enable | ServiceCmd::Start { .. } => {
                     if state.pending.is_some() {
                         super::handoff::recover(&paths).await?;
                         state = read(&paths)?;
+                        check_agent_start(&state, &cmd)?;
                         entry.verify_scope(&paths, &state)?;
                     }
                     let generation =
@@ -1138,6 +1176,17 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(requests, 1);
+        let error = demand(&paths, &state, |_| {
+            Err(super::super::refusal("activation_unconfirmed", "Run failed").into())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::daemon::DaemonError::Managed {
+                reason: "activation_unconfirmed",
+                ..
+            }
+        ));
         assert_eq!(read(&paths)?.generation, enabled);
         state.exhausted = true;
         assert!(demand(&paths, &state, |_| panic!("exhausted task")).is_err());
