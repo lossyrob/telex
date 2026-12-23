@@ -5,6 +5,8 @@ use crate::daemon_bootstrap::{self, SelectionToken};
 use crate::platform_fs::{self as fs, OwnerPrivateAdvisoryLock};
 use crate::session_watch::{self, ProcessExitWatch};
 
+#[path = "daemon_handoff.rs"]
+pub(crate) mod handoff;
 #[path = "daemon_scheduler.rs"]
 mod scheduler;
 #[path = "daemon_service.rs"]
@@ -93,6 +95,9 @@ struct Enrollment {
     registration: Option<String>,
     enabled: bool,
     watcher: Option<watcher::Role>,
+    anchor: PathBuf,
+    pending: Option<handoff::Pending>,
+    last_switch: Option<handoff::Outcome>,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> DaemonError {
@@ -345,6 +350,8 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         "charged_starts": state.starts,
         "enabled": state.enabled,
         "watcher": state.watcher.as_ref().map(watcher::Role::status),
+        "pending_switch": state.pending.as_ref().map(handoff::Pending::status),
+        "last_switch": state.last_switch,
         "enrolled_version": state.selection.tag,
         "supervisor_pid": supervisor,
     })
@@ -504,6 +511,12 @@ fn active(state: &Enrollment, generation: u64) -> Result<()> {
     if state.exhausted {
         return Err(refusal("restart_exhausted", "restart budget exhausted"));
     }
+    if state.pending.is_some() {
+        return Err(refusal(
+            "switch_pending",
+            "managed selector handoff in progress",
+        ));
+    }
     Ok(())
 }
 
@@ -554,7 +567,7 @@ async fn ensure(
 ) -> Result<ProcessExitWatch> {
     let state = read(paths)?;
     active(&state, generation)?;
-    let resolved = resolve_managed_selection(state.selection).await?;
+    let resolved = resolve_managed_selection(state.selection, &state.anchor).await?;
     let result = paths
         .run_dir
         .join(format!("{}.json", random_token("managed-start")?));
@@ -628,7 +641,7 @@ fn monitor_child(
         // A stop can be interrupted after revocation but before drain. The
         // surviving child must not keep the old election alive indefinitely.
         let current = read(paths)?;
-        if !current.running || current.generation != generation {
+        if !current.running || current.generation != generation || current.pending.is_some() {
             return Ok(());
         }
         if credited || Instant::now() < stable_at {
@@ -671,6 +684,9 @@ pub(crate) async fn supervise(
         if let Some(id) = registration {
             service::verify_activation(&paths, id).map_err(refuse)?;
         }
+        if read(&paths)?.pending.is_some() {
+            handoff::recover(&paths).await.map_err(refuse)?;
+        }
         let permit = Permit {
             nonce: random_token("launch")?,
             expires: Permit::ticks().saturating_add(READINESS_TIMEOUT.as_millis() as u64),
@@ -711,6 +727,9 @@ pub(crate) async fn supervise(
             if !state.running || state.generation != generation {
                 return Ok(());
             }
+            if state.pending.is_some() {
+                continue;
+            }
             state.last_failure = Some(Failure::ObservedExit);
             save(&paths, &state)?;
         }
@@ -731,7 +750,10 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         scope: paths.singleton.material(),
         run_dir: paths.run_dir,
         config: crate::profiles::config_path().map_err(refuse)?,
+        anchor: selection.target_exe.clone(),
         selection,
+        pending: None,
+        last_switch: None,
         generation: 1,
         running: true,
         starts: 0,

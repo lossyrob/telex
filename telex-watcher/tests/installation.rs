@@ -337,12 +337,91 @@ impl Drop for ManagedFixture {
 
 #[cfg(all(windows, debug_assertions))]
 #[tokio::test]
+#[ignore = "child process for the isolated interruption proof"]
+async fn enrolled_switch_controller() {
+    let Some(root) = std::env::var_os("TELEX_TEST_SWITCH_FIXTURE_ROOT") else {
+        return;
+    };
+    telex::daemon::test_support::switch_managed_fixture(Path::new(&root), "after")
+        .await
+        .unwrap();
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn interrupt_switch(f: &Fixture, committed: bool) {
+    let iso = &f.isolation;
+    let cut = if committed {
+        "TELEX_TEST_HANDOFF_AFTER_COMMIT"
+    } else {
+        "TELEX_TEST_HANDOFF_BEFORE_COMMIT"
+    };
+    let marker = iso.root.join(cut);
+    let mut controller = Host(
+        f.process(&std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "enrolled_switch_controller",
+                "--nocapture",
+            ])
+            .env("TELEX_TEST_SWITCH_FIXTURE_ROOT", iso.trusted_root())
+            .env(cut, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while !marker.is_file() {
+        assert!(
+            Instant::now() < deadline && controller.0.try_wait().unwrap().is_none(),
+            "switch did not reach {cut}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(controller);
+    // No recovery command, Watcher ensure, CLI, login or new client.
+    let hash = telex::daemon::DaemonPaths::current()
+        .unwrap()
+        .singleton_hash;
+    let record = iso
+        .home
+        .join("managed-runtime")
+        .join(hash)
+        .join("enrollment.json");
+    let deadline = Instant::now() + Duration::from_secs(100);
+    loop {
+        let state: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        if state["pending"].is_null()
+            && state["supervisor"].is_array()
+            && state["watcher"]["ready"] == true
+        {
+            assert_eq!(state["last_switch"]["committed"], committed);
+            assert_eq!(
+                state["selection"]["tag"],
+                if committed { "after" } else { "before" }
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "owner failed to recover {cut}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[tokio::test]
 async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal() {
     let _guard = isolation::ENV_LOCK.lock().await;
-    let (fixture, _) = ManagedFixture::bundled(false);
+    let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
     let _env = iso.apply_env();
+    let mut stage = f.process(&iso.current_binary());
+    stage
+        .args(["--json", "--backend", "fixture", "upgrade", "--from"])
+        .arg(&bundle)
+        .args(["--version", "after", "--no-switch"]);
+    run_with_timeout(stage, Duration::from_secs(120)).assert_success("stage same-build fixture");
     telex::daemon::test_support::enroll_managed_watcher_fixture(
         &iso.trusted_root(),
         f.record_path(),
@@ -447,6 +526,22 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
         f.management(&["inspect"])["result"]["value"]["owner"]["runtimeId"],
         original["runtimeId"]
     );
+    let before = iso.daemon_pid().unwrap();
+    interrupt_switch(f, false);
+    interrupt_switch(f, true);
+    assert_ne!(iso.daemon_pid(), Some(before));
+    let switched = f.management(&["inspect"]);
+    let next = &switched["result"]["value"]["owner"];
+    assert_eq!(next["registryId"], original["registryId"]);
+    assert_ne!(next["runtimeId"], original["runtimeId"]);
+    let remaining = f.telex_watcher(&["list", "--active"]);
+    assert_eq!(remaining["result"]["value"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["result"]["value"][0]["id"], "two");
+    let rollback =
+        telex::daemon::test_support::switch_managed_fixture(&iso.trusted_root(), "before")
+            .await
+            .unwrap();
+    assert_eq!(rollback["selected"], "before");
     fixture.stop();
     assert_eq!(f.telex_watcher(&["ensure"])["ok"], false);
     let status = iso.run_cli(["--json", "daemon", "status"], Duration::from_secs(10));

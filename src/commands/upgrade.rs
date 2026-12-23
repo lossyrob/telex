@@ -81,8 +81,8 @@ pub async fn upgrade(ctx: &Ctx, args: UpgradeArgs) -> Result<i32> {
     #[cfg(windows)]
     if crate::daemon::managed::service::managed_root(&layout.root)? {
         anyhow::ensure!(args.from.is_none() && !args.force && !args.skip_drain
-            && args.repo == "lossyrob/telex" && args.no_switch,
-            "managed staging requires an official release and --no-switch; local, forced and skip-drain operations are not allowed");
+            && args.repo == "lossyrob/telex",
+            "managed staging requires an official release; local, forced and skip-drain operations are not allowed");
     }
     if !args.no_switch {
         Switch::check_pending(&layout, args.watcher_record.as_deref())?;
@@ -419,6 +419,18 @@ async fn perform_upgrade(
     #[cfg(all(windows, feature = "self-update"))]
     if let Some(proof) = &plan.authenticated {
         proof.record(layout, &plan.tag)?;
+        if !args.no_switch {
+            return managed_switch(
+                ctx,
+                layout,
+                selector_admission,
+                &plan.tag,
+                args.watcher_record.as_deref(),
+                args.drain_timeout_ms,
+                false,
+            )
+            .await;
+        }
         let output = json!({"upgrade":true,"installed":installed,"release":plan.release,"runtime_changed":false,
             "switch":null,"drain":{"skipped":true},"provenance_verified":true});
         emit(ctx.fmt, &output, || {
@@ -641,6 +653,27 @@ fn sweep_stale_staging(base: &Path) {
     }
 }
 
+#[cfg(windows)]
+async fn managed_switch(
+    ctx: &Ctx,
+    layout: &install::InstallLayout,
+    selector: crate::daemon_bootstrap::SelectorAdmission,
+    tag: &str,
+    watcher: Option<&Path>,
+    timeout_ms: u64,
+    rollback: bool,
+) -> Result<i32> {
+    let evidence =
+        crate::daemon::managed::handoff::execute(layout, selector, tag, watcher, timeout_ms)
+            .await
+            .context("managed switch not confirmed; inspect service status before retrying")?;
+    let out = json!({"upgrade": !rollback, "rollback":rollback,"managed_handoff":evidence});
+    emit(ctx.fmt, &out, || {
+        println!("Managed runtime authenticated on {tag}")
+    });
+    Ok(0)
+}
+
 pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     let layout = install::layout_from_optional_root(args.root)?;
     if args.version.is_none() && !layout.root.exists() {
@@ -655,19 +688,31 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
             .map_err(|error| {
                 anyhow!("acquire exclusive selector admission before rollback resolution: {error}")
             })?;
-    #[cfg(windows)]
-    crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
-    let selected_predecessor = if args.skip_drain {
-        None
-    } else {
-        preflight_selected_predecessor_for_drain(&layout)?
-    };
     let target = match args.version {
         Some(tag) => tag,
         None => install::version_info(Some(layout.root.clone()))?
             .install
             .previous_tag
             .ok_or_else(|| anyhow!("no previous installed version recorded; pass --version"))?,
+    };
+    #[cfg(windows)]
+    if crate::daemon::managed::service::managed_root(&layout.root)? {
+        anyhow::ensure!(!args.skip_drain, "cannot bypass a managed handoff");
+        return managed_switch(
+            ctx,
+            &layout,
+            selector_admission,
+            &target,
+            args.watcher_record.as_deref(),
+            args.drain_timeout_ms,
+            true,
+        )
+        .await;
+    }
+    let selected_predecessor = if args.skip_drain {
+        None
+    } else {
+        preflight_selected_predecessor_for_drain(&layout)?
     };
     let manifest = install::read_manifest(&layout, &target)?;
     install::validate_manifest_for_current(&manifest)?;

@@ -590,6 +590,26 @@ pub(crate) fn validate_install_root_for_switch(
     }
 }
 
+/// Managed recovery never probes a candidate to fill in missing metadata.
+#[cfg(windows)]
+pub(crate) fn managed_target(
+    layout: &InstallLayout,
+    tag: &str,
+) -> Result<SelectionToken, DaemonBootstrapFailure> {
+    let root = validate_install_root_for_switch(&layout.root)?;
+    if Path::new(tag).file_name() != Some(std::ffi::OsStr::new(tag)) || tag.contains(':') {
+        return Err(DaemonBootstrapFailure::InvalidManifest);
+    }
+    validate_installed_target(
+        &install::layout_for_root(&root),
+        &root,
+        tag,
+        false,
+        AdmissionValidation::Strict,
+    )
+    .map(|candidate| candidate.token)
+}
+
 fn validate_installed_target(
     layout: &InstallLayout,
     canonical_root: &Path,

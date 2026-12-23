@@ -32,6 +32,7 @@ struct Entry {
     run_dir: PathBuf,
     sid: String,
     entry: SelectionToken,
+    manifest_digest: String,
     first_tick: String,
     phase: Phase,
 }
@@ -129,6 +130,7 @@ impl Entry {
         self.verify_paths(paths)?;
         ensure!(
             state.registration.as_ref() == Some(&self.id)
+                && state.anchor == self.entry.target_exe
                 && self.entry.trusted_root == state.selection.trusted_root,
             "registration does not own this scope"
         );
@@ -140,6 +142,7 @@ pub(super) fn verify_index(paths: &DaemonPaths, state: &Enrollment) -> Result<()
     let entry = Entry::load(&state.selection.trusted_root)?;
     ensure!(
         state.registration.as_ref() == Some(&entry.id)
+            && state.anchor == entry.entry.target_exe
             && paths.singleton.config_root == entry.home
             && entry.entry.protocol_major == paths.singleton.protocol_major
             && state.config == entry.config
@@ -209,6 +212,10 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
         "unknown activation"
     );
     if !state.running || !state.enabled || state.exhausted {
+        if state.pending.is_some() && state.enabled {
+            verify_activation(&paths, id)?;
+            super::handoff::recover(&paths).await?;
+        }
         return Ok(());
     }
     supervise(state.generation, "managed", Some(id)).await?;
@@ -238,6 +245,22 @@ pub(crate) fn managed_root(root: &Path) -> Result<bool> {
         "incomplete service registration"
     );
     Ok(true)
+}
+
+pub(super) fn check_handoff_entry(
+    paths: &DaemonPaths,
+    state: &Enrollment,
+    target: &SelectionToken,
+) -> Result<Option<String>> {
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    entry.verify_scope(paths, state)?;
+    entry.verify_image()?;
+    ensure!(
+        entry.phase == Phase::Registered
+            && entry.task()?.apply(Operation::Inspect)? == State::Enabled,
+        "the independent recovery task is not ready"
+    );
+    Ok((entry.entry == *target).then_some(entry.manifest_digest))
 }
 
 pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
@@ -304,6 +327,12 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
         home: paths.singleton.config_root.clone(),
         run_dir: paths.run_dir.clone(),
         config,
+        manifest_digest: crate::bundle::file_sha256(
+            &pin.trusted_root
+                .join("versions")
+                .join(&pin.tag)
+                .join("manifest.json"),
+        )?,
         entry: pin,
         sid: paths.singleton.user_identity.clone(),
         first_tick: (chrono::Utc::now() + chrono::Duration::minutes(1))
@@ -329,10 +358,6 @@ fn verify_launchers(
 ) -> Result<()> {
     let layout = crate::install::layout_for_root(&selection.trusted_root);
     let launcher = layout.bin_dir.join(crate::install::exe_name());
-    ensure!(
-        selection.build_id == crate::install::BUILD_ID,
-        "selected build does not match this CLI"
-    );
     ensure!(
         bootstrap::validate_install_root_for_switch(bridge_root)? == layout.root,
         "bridge launcher belongs to a different installation"
@@ -368,10 +393,14 @@ fn verify_launchers(
     Err(anyhow::anyhow!("managed launcher missing from PATH"))
 }
 
-fn verify_consumers(selection: &SelectionToken) -> Result<()> {
+fn verify_consumers(selection: &SelectionToken, anchor: &SelectionToken) -> Result<()> {
+    ensure!(
+        selection.build_id == crate::install::BUILD_ID,
+        "selected build does not match this CLI"
+    );
     let bridge_root = crate::install::default_install_root()?;
     verify_launchers(
-        selection,
+        anchor,
         &bridge_root,
         &std::env::var_os("PATH").context("missing PATH")?,
     )?;
@@ -394,7 +423,7 @@ async fn install(paths: &DaemonPaths, root: &Path, record: Option<PathBuf>) -> R
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
-    verify_consumers(&entry.entry)?;
+    verify_consumers(&entry.entry, &entry.entry)?;
     let watcher = match record {
         Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
         None => None,
@@ -431,6 +460,9 @@ fn register(
         run_dir: paths.run_dir.clone(),
         config: entry.config.clone(),
         selection: entry.entry.clone(),
+        anchor: entry.entry.target_exe.clone(),
+        pending: None,
+        last_switch: None,
         running: false,
         enabled: false,
         exhausted: false,
@@ -512,7 +544,7 @@ fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
     })
 }
 
-async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
+pub(super) async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
     use crate::daemon::{DaemonError, CONNECT_ATTEMPT_TIMEOUT};
     let selection = &state.selection;
     tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, async {
@@ -645,7 +677,7 @@ fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, enable: bool) -
         bootstrap::resolve_installed_current(&state.selection.trusted_root)? == state.selection,
         "installed selection changed"
     );
-    verify_consumers(&state.selection)?;
+    verify_consumers(&state.selection, &entry.entry)?;
     let task = entry.task()?;
     let observed = task.apply(Operation::Inspect)?;
     if enable && observed == State::Disabled {
@@ -687,6 +719,7 @@ fn remove(
             !state.enabled && !state.running,
             "disable the service before removal"
         );
+        ensure!(state.pending.is_none(), "managed handoff is unresolved");
         ensure!(
             state.watcher.as_ref().is_none_or(watcher::Role::stopped),
             "Watcher exit unconfirmed"
@@ -824,7 +857,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 return Err(super::refusal("conflicting_enrollment",
                     "verified triggers disabled; damaged enrollment preserved, process exit unconfirmed").into());
             }
-            let state = read(&paths)?;
+            let mut state = read(&paths)?;
             #[cfg(all(debug_assertions, feature = "sqlite"))]
             if state.registration.is_none() && matches!(cmd, ServiceCmd::Stop) {
                 return crate::commands::daemon::service_stop(ctx).await;
@@ -833,6 +866,11 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             entry.verify_scope(&paths, &state)?;
             match cmd {
                 ServiceCmd::Enable | ServiceCmd::Start => {
+                    if state.pending.is_some() {
+                        super::handoff::recover(&paths).await?;
+                        state = read(&paths)?;
+                        entry.verify_scope(&paths, &state)?;
+                    }
                     let generation =
                         start(&paths, &entry, &state, matches!(cmd, ServiceCmd::Enable))?;
                     drop(operator);

@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-mod switch;
+pub(crate) mod switch;
 pub(super) use switch::{recover, Switch};
 
 #[derive(Serialize)]

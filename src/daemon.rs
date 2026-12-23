@@ -2457,6 +2457,7 @@ impl ResolvedBootstrap {
 #[cfg(windows)]
 async fn resolve_managed_selection(
     enrolled: crate::daemon_bootstrap::SelectionToken,
+    anchor: &Path,
 ) -> Result<ResolvedBootstrap> {
     use crate::daemon_bootstrap as bootstrap;
     let admission = bootstrap::SelectorAdmission::shared_async(enrolled.trusted_root.clone())
@@ -2464,9 +2465,9 @@ async fn resolve_managed_selection(
         .map_err(DaemonError::Bootstrap)?;
     let token = bootstrap::resolve_installed_current(&enrolled.trusted_root)
         .map_err(DaemonError::Bootstrap)?;
-    if token != enrolled || !same_canonical_path(&canonical_current_exe()?, &token.target_exe) {
+    if token != enrolled || !same_canonical_path(&canonical_current_exe()?, anchor) {
         return Err(DaemonError::Incompatible(
-            "managed daemon: supervisor is not the enrolled selection".into(),
+            "managed daemon: activation entry or enrolled selection changed".into(),
         ));
     }
     let exe_witness =
@@ -5181,6 +5182,21 @@ async fn handle_request_with_capabilities(
             if let Err(error) = managed::require_legacy_drain(&state.paths) {
                 return (
                     proto::error_response(proto::ERROR_MANAGED_STOP_REQUIRED, error.to_string()),
+                    ClientAction::Continue,
+                );
+            }
+            return drain_authenticated(state).await;
+        }
+        #[cfg(windows)]
+        Request::ManagedHandoff { proof, operation } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            if let Err(error) =
+                managed::handoff::verify_drain(&state.paths, &state.instance_id, &operation)
+            {
+                return (
+                    proto::unauthorized(error.to_string()),
                     ClientAction::Continue,
                 );
             }
@@ -15800,6 +15816,24 @@ pub mod test_support {
         let selected = crate::daemon_bootstrap::resolve_installed_current(root)?;
         let watcher = managed::watcher::Role::enroll(path, root, &selected.tag).await?;
         Ok(managed::enroll_fixture(root, Some(watcher))?)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn switch_managed_fixture(
+        root: &Path,
+        tag: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let root = crate::daemon_bootstrap::validate_install_root_for_switch(root)?;
+        let selector =
+            crate::daemon_bootstrap::SelectorAdmission::exclusive_async(root.clone()).await?;
+        managed::handoff::execute(
+            &crate::install::layout_for_root(root),
+            selector,
+            tag,
+            None,
+            10000,
+        )
+        .await
     }
 
     #[cfg(all(windows, debug_assertions))]

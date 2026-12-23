@@ -17,14 +17,14 @@ pub const WATCHER_PERMIT: &str = "TELEX_MANAGED_WATCHER_LAUNCH";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::daemon) struct Role {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     registry: PathBuf,
-    fingerprint: String,
-    desired: bool,
+    pub(super) fingerprint: String,
+    pub(super) desired: bool,
     starts: usize,
-    child: Option<Child>,
+    pub(super) child: Option<Child>,
     pub(super) permit: Option<Permit>,
-    ready: bool,
+    pub(super) ready: bool,
 }
 
 impl Role {
@@ -62,7 +62,7 @@ impl Role {
             .is_some_and(|child| !process_exited_with_start_time(child.pid, child.started))
     }
 
-    fn confirmed(&self) -> bool {
+    pub(super) fn confirmed(&self) -> bool {
         self.ready
             && self.child.as_ref().is_some_and(|child| {
                 crate::session_watch::capture_process_start_time(child.pid) == Some(child.started)
