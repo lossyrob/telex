@@ -26,6 +26,26 @@ fn domain() -> Result<String> {
 // Never include launchctl output in diagnostics. Even an unrelated inherited
 // variable can contain credentials. Bound both time and captured output.
 fn ctl(args: &[&str]) -> Result<Option<String>> {
+    run_ctl(args).map_err(|error| {
+        if error.is::<crate::daemon::DaemonError>() {
+            error
+        } else {
+            super::refusal("task_inspection_failed", error).into()
+        }
+    })
+}
+
+fn command_failure(verb: &str, code: Option<i32>) -> crate::daemon::DaemonError {
+    let reason = match (verb, code) {
+        // launchctl's domain-not-found response, distinct from service-not-found (113).
+        (_, Some(112)) => "activation_host_ineligible",
+        (_, None) | ("bootstrap" | "kickstart", _) => "activation_unconfirmed",
+        _ => "task_inspection_failed",
+    };
+    super::refusal(reason, format!("launchctl {verb} failed ({code:?})"))
+}
+
+fn run_ctl(args: &[&str]) -> Result<Option<String>> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     let mut child = Command::new("/bin/launchctl")
@@ -45,7 +65,9 @@ fn ctl(args: &[&str]) -> Result<Option<String>> {
         let mut bytes = Vec::new();
         let mut buf = [0; 8192];
         loop {
-            ensure!(Instant::now() < deadline, "launchctl deadline expired");
+            if Instant::now() >= deadline {
+                return Err(command_failure(args[0], None).into());
+            }
             match pipe.read(&mut buf) {
                 Ok(0) => {
                     if let Some(status) = child.try_wait()? {
@@ -53,7 +75,9 @@ fn ctl(args: &[&str]) -> Result<Option<String>> {
                         if args[0] == "print" && status.code() == Some(113) {
                             return Ok(None);
                         }
-                        ensure!(status.success(), "launchctl {} failed ({status})", args[0]);
+                        if !status.success() {
+                            return Err(command_failure(args[0], status.code()).into());
+                        }
                         return Ok(Some(
                             String::from_utf8(bytes).context("invalid job description")?,
                         ));
@@ -90,6 +114,8 @@ impl Task {
         Path::new(&self.directory).join("managed-launchd.plist")
     }
 
+    // Frozen bytes for launchd-gui-v1. An incompatible template must use a
+    // different activation ID and explicit withdrawal and re-enrollment.
     fn definition(&self, enabled: bool) -> String {
         let label = self.label();
         let program = xml(&self.executable);
@@ -120,7 +146,7 @@ impl Task {
 
     // The diagnostic format is not an API. Reject unrecognized shapes and
     // ambiguous fields, including a different job occupying the same label.
-    fn verify_job(&self, job: &str, gui: &str) -> Result<Option<u32>> {
+    fn verify_job(&self, job: &str, gui: &str, op: Operation) -> Result<Option<u32>> {
         let field = |key: &str| -> Result<Option<&str>> {
             let prefix = format!("\t{key} = ");
             let mut lines = job.lines().filter_map(|l| l.strip_prefix(&prefix));
@@ -140,8 +166,16 @@ impl Task {
                 && field("working directory")? == Some(&self.directory)
                 && field("arguments")? == Some("{")
                 && job.contains(&format!("\targuments = {{\n{args}\t}}\n"))
-                && field("domain")?.is_some_and(|s| s.starts_with(&format!("{gui} [")))
-                && field("minimum runtime")? == Some("1")
+                && field("domain")?.is_some_and(|s| s.starts_with(&format!("{gui} ["))),
+            "loaded LaunchAgent identity differs from enrollment"
+        );
+        // After durable withdrawal, policy/reporting changes must not strand
+        // a verified job. A label alone never authorizes bootout.
+        if op == Operation::Disable {
+            return Ok(None);
+        }
+        ensure!(
+            field("minimum runtime")? == Some("1")
                 && field("spawn type")? == Some("interactive (4)")
                 && field("properties")? == Some("abandon process group | inferred program")
                 && field("stdout path")?.is_none()
@@ -153,6 +187,27 @@ impl Task {
             "effective LaunchAgent differs from enrollment"
         );
         Ok(field("pid")?.map(str::parse).transpose()?)
+    }
+
+    fn denied(&self, overrides: &str) -> Result<bool> {
+        let label = format!("\"{}\"", self.label());
+        let mut found = None;
+        for line in overrides.lines().map(str::trim) {
+            if let Some(value) = line.strip_prefix(&label) {
+                found = match (found, value.trim()) {
+                    (None, "=> disabled") => Some(true),
+                    (None, "=> enabled") => Some(false),
+                    _ => {
+                        return Err(super::refusal(
+                            "task_inspection_failed",
+                            "ambiguous launchd override",
+                        )
+                        .into())
+                    }
+                };
+            }
+        }
+        Ok(found.unwrap_or(false))
     }
 
     fn disk(&self) -> Result<State> {
@@ -171,9 +226,12 @@ impl Task {
         }
     }
 
-    fn loaded(&self, gui: &str, target: &str) -> Result<Option<Option<u32>>> {
+    fn loaded(&self, gui: &str, target: &str, op: Operation) -> Result<Option<Option<u32>>> {
         ctl(&["print", target])?
-            .map(|job| self.verify_job(&job, gui))
+            .map(|job| {
+                self.verify_job(&job, gui, op)
+                    .map_err(|e| anyhow::Error::from(super::refusal("task_inspection_failed", e)))
+            })
             .transpose()
     }
 
@@ -181,7 +239,7 @@ impl Task {
         let gui = domain()?;
         let target = format!("{gui}/{}", self.label());
         ensure!(
-            self.loaded(&gui, &target)? == Some(Some(std::process::id())),
+            self.loaded(&gui, &target, Operation::Inspect)? == Some(Some(std::process::id())),
             "activation must originate from the enrolled LaunchAgent"
         );
         Ok(())
@@ -217,10 +275,8 @@ impl Task {
         };
         let state = self.disk()?;
         let overrides = ctl(&["print-disabled", &gui])?.context("missing GUI domain")?;
-        let denied = overrides
-            .lines()
-            .any(|l| l.contains(&self.label()) && l.contains("disabled"));
-        let loaded = self.loaded(&gui, &target)?;
+        let denied = self.denied(&overrides)?;
+        let loaded = self.loaded(&gui, &target, op)?;
         if state == State::Missing {
             ensure!(loaded.is_none(), "orphan LaunchAgent");
         }
@@ -259,21 +315,20 @@ impl Task {
                         "bootstrap",
                         &gui,
                         path.to_str().context("invalid plist path")?,
-                    ])
-                    .map_err(|e| super::refusal("activation_unconfirmed", e))?;
-                    self.loaded(&gui, &target)?
-                        .context("bootstrap unconfirmed")?;
+                    ])?;
+                    self.loaded(&gui, &target, op)?.ok_or_else(|| {
+                        super::refusal("activation_unconfirmed", "bootstrap unconfirmed")
+                    })?;
                 }
                 // Never kickstart -k. launchd coalesces demand on a running job.
-                ctl(&["kickstart", &target])
-                    .map_err(|e| super::refusal("activation_unconfirmed", e))?;
+                ctl(&["kickstart", &target])?;
             }
             Operation::Disable => {
                 ensure!(state != State::Missing, "missing LaunchAgent");
                 if loaded.is_some() {
                     ctl(&["bootout", &target])?;
                     ensure!(
-                        self.loaded(&gui, &target)?.is_none(),
+                        self.loaded(&gui, &target, op)?.is_none(),
                         "LaunchAgent unload unconfirmed"
                     );
                 }
@@ -298,6 +353,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_launchctl_errors_preserve_the_authority_boundary() {
+        for (verb, code, want) in [
+            ("print-disabled", Some(112), "activation_host_ineligible"),
+            ("print", Some(1), "task_inspection_failed"),
+            ("print", None, "activation_unconfirmed"),
+            ("kickstart", Some(5), "activation_unconfirmed"),
+        ] {
+            assert!(matches!(command_failure(verb,code),
+                crate::daemon::DaemonError::Managed { reason, .. } if reason == want));
+        }
+    }
+
+    #[test]
     fn inspect_checks_the_loaded_action_independently_of_the_plist() {
         let task = Task {
             name: "Telex-test".into(),
@@ -306,6 +374,14 @@ mod tests {
             directory: "/private/A & B".into(),
             arguments: "daemon activate abc".into(),
         };
+        assert!(task
+            .denied(r#""org.telex.Telex-test" => disabled"#)
+            .unwrap());
+        assert!(!task.denied(r#""org.telex.Telex-test" => enabled"#).unwrap());
+        assert!(!task
+            .denied(r#""org.telex.Telex-test-extra" => disabled"#)
+            .unwrap());
+        assert!(task.denied(r#""org.telex.Telex-test" => unknown"#).is_err());
         let plist = task.definition(true);
         assert!(plist.contains("<string>/private/A &amp; B/telex</string>"));
         for key in [
@@ -328,7 +404,23 @@ mod tests {
             \tpid = 42\n\
             \tspawn type = interactive (4)\n\
             \tproperties = abandon process group | inferred program\n}\n";
-        assert_eq!(task.verify_job(job, "gui/501").unwrap(), Some(42));
+        assert_eq!(
+            task.verify_job(job, "gui/501", Operation::Inspect).unwrap(),
+            Some(42)
+        );
+        task.verify_job(
+            &job.replace("runtime = 1", "runtime = 10"),
+            "gui/501",
+            Operation::Disable,
+        )
+        .unwrap();
+        assert!(task
+            .verify_job(
+                &job.replace("activate", "serve"),
+                "gui/501",
+                Operation::Disable
+            )
+            .is_err());
         for changed in [
             job.replace("gui/501", "gui/502"),
             job.replace("activate", "serve"),
@@ -338,7 +430,9 @@ mod tests {
             job.replace("runtime = 1", "runtime = 10"),
             job.replace("/usr/bin:/bin", "/tmp:/bin"),
         ] {
-            assert!(task.verify_job(&changed, "gui/501").is_err());
+            assert!(task
+                .verify_job(&changed, "gui/501", Operation::Inspect)
+                .is_err());
         }
     }
 }

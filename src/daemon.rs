@@ -16992,7 +16992,10 @@ mod platform {
 
     #[cfg(target_os = "macos")]
     pub(super) fn require_interactive_user() -> Result<()> {
-        super::managed::require_gui().map_err(|e| DaemonError::Unauthorized(e.to_string()))
+        super::managed::require_gui().map_err(|e| {
+            e.downcast::<DaemonError>()
+                .unwrap_or_else(|error| DaemonError::Unauthorized(error.to_string()))
+        })
     }
 
     pub fn current_user_identity() -> Result<String> {

@@ -1407,8 +1407,12 @@ async fn macos_home_aliases_preserve_withdrawal_and_insecure_directories_fail_cl
 #[ignore = "creates and removes an isolated demand-only LaunchAgent in the current GUI domain"]
 async fn macos_native_demand() {
     let _guard = ENV_LOCK.lock().await;
+    use std::os::unix::fs::PermissionsExt;
     let iso = Isolation::new("gui");
     let mut env = iso.apply_env();
+    let user_home = iso.root.join("user");
+    std::fs::create_dir(&user_home).unwrap();
+    env.set("HOME", &user_home);
     env.set(
         "PATH",
         std::env::join_paths([iso.layout().bin_dir, "/usr/bin".into(), "/bin".into()]).unwrap(),
@@ -1439,6 +1443,12 @@ async fn macos_native_demand() {
         serde_json::from_str::<Value>(&out.stdout).unwrap_or(Value::Null)
     };
     assert_eq!(status(&iso)["mode"], "portable");
+    std::fs::set_permissions(&user_home, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let denied = iso.run_cli(["service", "install"], timeout);
+    assert_eq!(denied.code, Some(1));
+    assert!(denied.stderr.contains("HOME must be"), "{denied:?}");
+    assert!(!iso.trusted_root().join("managed-entry.json").exists());
+    std::fs::set_permissions(&user_home, std::fs::Permissions::from_mode(0o700)).unwrap();
     run(&["service", "install"]);
     let initial = run(&["service", "status"]);
     assert_eq!(initial["task"], "Disabled");
@@ -1485,9 +1495,27 @@ async fn macos_native_demand() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
+    let before_crash = status(&iso);
+    // Crash only the exact loaded fixture owner, leaving the job registered.
+    assert!(Command::new("/bin/launchctl")
+        .args(["kill", "SIGKILL", &target])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + LIMIT;
+    while run(&["service", "status"])["activation_due"] != true {
+        assert!(Instant::now() < deadline, "crashed owner did not exit");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let generation = before_crash["managed"]["generation"].to_string();
+    run(&["service", "start", "--expect-generation", &generation]);
     let previous = status(&iso);
+    assert_eq!(previous["instance_id"], before_crash["instance_id"]);
+    assert_ne!(
+        previous["managed"]["supervisor_pid"],
+        before_crash["managed"]["supervisor_pid"]
+    );
     unload();
-    let generation = previous["managed"]["generation"].to_string();
     run(&["service", "start", "--expect-generation", &generation]);
     let adopted = status(&iso);
     assert_eq!(adopted["instance_id"], previous["instance_id"]);

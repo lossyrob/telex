@@ -164,6 +164,21 @@ pub(super) fn verify_index(paths: &DaemonPaths, state: &Enrollment) -> Result<()
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn verify_user_home(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        path.is_absolute()
+            && meta.is_dir()
+            && path.canonicalize()? == path
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o022 == 0,
+        "HOME must be a canonical user-owned directory without group or world write access"
+    );
+    Ok(())
+}
+
 pub(crate) fn prepare_entry() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 3 || args[0] != "daemon" || args[1] != "activate" {
@@ -209,16 +224,7 @@ pub(crate) fn prepare_entry() -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(&entry.user_home)?;
-        ensure!(
-            entry.user_home.is_absolute()
-                && meta.is_dir()
-                && entry.user_home.canonicalize()? == entry.user_home
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & 0o022 == 0,
-            "unverified user home"
-        );
+        verify_user_home(&entry.user_home)?;
         std::env::set_var("HOME", entry.user_home);
         std::env::set_var("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     }
@@ -524,6 +530,8 @@ async fn install(paths: &DaemonPaths, root: &Path, record: Option<PathBuf>) -> R
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
+    #[cfg(target_os = "macos")]
+    verify_user_home(&entry.user_home)?;
     verify_consumers(&entry.entry, &entry.entry, None)?;
     let watcher = match record {
         Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
@@ -669,8 +677,11 @@ pub(super) fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
 
 fn require_activation_environment() -> Result<()> {
     preview_only()?;
-    platform::require_interactive_user()
-        .map_err(|e| super::refusal("activation_host_ineligible", e))?;
+    platform::require_interactive_user().map_err(|e| match e {
+        #[cfg(target_os = "macos")]
+        crate::daemon::DaemonError::Managed { .. } => e,
+        _ => super::refusal("activation_host_ineligible", e),
+    })?;
     crate::profiles::load()
         .and_then(|config| require_background_profiles(&config))
         .map_err(|e| super::refusal("activation_profile_unavailable", e))?;
@@ -952,6 +963,8 @@ pub async fn guarded_fixture_start(
 
 fn start(paths: &DaemonPaths, entry: &Entry, state: &Enrollment, cmd: &ServiceCmd) -> Result<u64> {
     let enable = matches!(cmd, ServiceCmd::Enable);
+    #[cfg(target_os = "macos")]
+    verify_user_home(&entry.user_home)?;
     entry.verify_image()?;
     ensure!(
         entry.phase == Phase::Registered,

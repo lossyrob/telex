@@ -2516,17 +2516,20 @@ async fn macos_launchd_watcher_after_creator_exit() {
     ])
     .assert_success("enroll exact bundled role");
     service(&["enable"]).assert_success("start via launchd");
-    let deadline = Instant::now() + Duration::from_secs(75);
-    loop {
-        let out = service(&["status"]);
-        out.assert_success("messaging ready");
-        let report: Value = serde_json::from_str(&out.stdout).unwrap();
-        if report["managed"]["watcher"]["startup_confirmed"] == true {
-            break;
+    let wait_for_role = || {
+        let deadline = Instant::now() + Duration::from_secs(75);
+        loop {
+            let out = service(&["status"]);
+            out.assert_success("messaging ready");
+            let report: Value = serde_json::from_str(&out.stdout).unwrap();
+            if report["managed"]["watcher"]["startup_confirmed"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "role offline");
+            std::thread::sleep(Duration::from_millis(250));
         }
-        assert!(Instant::now() < deadline, "role offline");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    };
+    wait_for_role();
     let gate = iso.root.join("release");
     for id in ["east", "west"] {
         let input = iso.root.join(format!("{id}-input.json"));
@@ -2583,7 +2586,9 @@ async fn macos_launchd_watcher_after_creator_exit() {
     let report: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(report["authenticated"], true);
     assert_eq!(report["managed"]["watcher"]["desired"], false);
-    service(&["disable"]).assert_success("disable registration");
+    service(&["watcher-start"]).assert_success("re-authorize the role");
+    wait_for_role();
+    service(&["disable"]).assert_success("disable with active Watcher");
     service(&["remove", "--restore-portable"]).assert_success("return to portable");
     assert!(f.registry.is_file() && f.record_path().is_file());
 }

@@ -505,6 +505,13 @@ The adapter checks the exact private definition, effective GUI job, launch
 arguments, working directory, priority, throttle and job PID. Unexpected
 launchctl output fails closed. Requalify this diagnostic format before
 supporting new OS versions. Standard streams have no terminal or log files.
+The exact plist bytes are part of `launchd-gui-v1`. To change templates,
+introduce a new activation ID, withdraw and remove the original entry
+with its trusted CLI, then enroll the replacement. Never edit the plist
+in place. After withdrawal, disable can ignore changed policy fields only
+when the private definition and loaded job identity still match. Always
+confirm absence before removal. A missing GUI domain, a launchctl timeout
+and a conflicting definition are separate outcomes.
 
 The foreground owner handles permits, crash accounting and handoff.
 `AbandonProcessGroup` lets a daemon outlive owner loss for authenticated
