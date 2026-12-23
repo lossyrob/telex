@@ -81,6 +81,10 @@ mod lifecycle;
 #[path = "daemon_managed.rs"]
 pub(crate) mod managed;
 
+#[doc(hidden)]
+#[cfg(windows)]
+pub use managed::watcher::{WatcherGrant, WATCHER_PERMIT};
+
 /// Restore only the registered scope, before any runtime threads are created.
 #[doc(hidden)]
 #[cfg(windows)]
@@ -15788,7 +15792,14 @@ pub mod test_support {
 
     #[cfg(all(windows, debug_assertions))]
     pub fn enroll_managed_fixture(root: &Path) -> Result<()> {
-        managed::enroll_fixture(root)
+        managed::enroll_fixture(root, None)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn enroll_managed_watcher_fixture(root: &Path, path: PathBuf) -> anyhow::Result<()> {
+        let selected = crate::daemon_bootstrap::resolve_installed_current(root)?;
+        let watcher = managed::watcher::Role::enroll(path, root, &selected.tag).await?;
+        Ok(managed::enroll_fixture(root, Some(watcher))?)
     }
 
     #[cfg(all(windows, debug_assertions))]

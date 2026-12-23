@@ -453,7 +453,15 @@ pub enum ServiceCmd {
     /// Inspect the intended login action without registering a task.
     Preview,
     /// Register a disabled task for this selected installation.
-    Install,
+    Install {
+        /// Also supervise this stopped, bundled v2 Watcher installation.
+        #[arg(long)]
+        watcher_record: Option<PathBuf>,
+    },
+    /// Request startup of the enrolled Watcher without changing daemon intent.
+    WatcherStart,
+    /// Withdraw only the enrolled Watcher; preserve its registry and watches.
+    WatcherStop,
     /// Enable the verified task and start the runtime.
     Enable,
     /// Request startup of an enabled task and verify daemon readiness.

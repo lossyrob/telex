@@ -259,6 +259,18 @@ and removed with independent ownership evidence after loss of the home.
 There is no force-delete path. Application readiness, delivery and restored
 attendance require their own evidence.
 
+**Optional Watcher role (same validation gate).** `service install
+--watcher-record <absolute-path>` additionally binds one stopped v2 registry
+that follows the selected bundle. A pre-existing managed Watcher record alone
+does not opt in. The native supervisor uses the verified `ensure` path only
+after the daemon authenticates. A single-use launch ticket is checked before
+spawn and consumed at runtime admission. A client may reuse an existing healthy
+owner, but may not launch an enrolled Watcher. `service watcher-stop` and
+`service watcher-start` change only that role. Direct Watcher shutdown also
+withdraws its restart permission. Service stop suspends both roles and leaves
+the per-role choice intact. A Watcher receipt proves durable acceptance, not
+an attended bridge, a delivered turn or a recipient ACK.
+
 ## 3. Lifecycle contract
 
 A normative state machine for the daemon process:

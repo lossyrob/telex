@@ -246,7 +246,15 @@ fn launch(installation: &Installation, concurrency: u8) -> Result<ManagedChild> 
         }
     }
     #[cfg(windows)]
-    return crate::process::spawn_managed(&command);
+    {
+        telex::daemon::WatcherGrant::check_launch(installation)?;
+        if let Some(ticket) = std::env::var_os(telex::daemon::WATCHER_PERMIT) {
+            command
+                .env(telex::daemon::WATCHER_PERMIT, ticket)
+                .env("TELEX_CONFIG", telex::profiles::config_path()?);
+        }
+        crate::process::spawn_managed(&command)
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

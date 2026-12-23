@@ -9,6 +9,8 @@ use crate::session_watch::{self, ProcessExitWatch};
 mod scheduler;
 #[path = "daemon_service.rs"]
 pub(crate) mod service;
+#[path = "daemon_watcher.rs"]
+pub(crate) mod watcher;
 
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
@@ -90,6 +92,7 @@ struct Enrollment {
     supervisor: Option<(u32, u64)>,
     registration: Option<String>,
     enabled: bool,
+    watcher: Option<watcher::Role>,
 }
 
 fn refuse(reason: impl std::fmt::Display) -> DaemonError {
@@ -341,6 +344,7 @@ fn describe(state: &Enrollment) -> serde_json::Value {
         "action": state.exhausted.then_some("inspect the failure, then explicitly run service start"),
         "charged_starts": state.starts,
         "enabled": state.enabled,
+        "watcher": state.watcher.as_ref().map(watcher::Role::status),
         "enrolled_version": state.selection.tag,
         "supervisor_pid": supervisor,
     })
@@ -399,6 +403,9 @@ fn revoke_launch(paths: &DaemonPaths, state: &mut Enrollment) -> Result<()> {
     state.running = false;
     state.permit = None;
     state.supervisor = None;
+    if let Some(role) = &mut state.watcher {
+        role.permit = None;
+    }
     save(paths, state)
 }
 
@@ -653,7 +660,10 @@ pub(crate) async fn supervise(
     registration: Option<&str>,
 ) -> Result<()> {
     let paths = DaemonPaths::current()?;
-    if read(&paths)?.registration.as_deref() != registration {
+    let initial = read(&paths)?;
+    if initial.registration.as_deref() != registration
+        || (registration.is_none() && !cfg!(all(debug_assertions, feature = "sqlite")))
+    {
         return Err(refuse("activation must come through the registered entry"));
     }
     let _owner = lock(&paths, "owner.lock")?;
@@ -684,9 +694,17 @@ pub(crate) async fn supervise(
         // Do not retain selector admission while waiting for a drain or exit.
         let stable_at = Instant::now() + CRASHLOOP_WINDOW;
         let scope = paths.clone();
-        tokio::task::spawn_blocking(move || monitor_child(&scope, generation, watch, stable_at))
-            .await
-            .map_err(refuse)??;
+        let monitor = tokio::task::spawn_blocking(move || {
+            monitor_child(&scope, generation, watch, stable_at)
+        });
+        if initial.watcher.is_some() {
+            tokio::select! {
+                result = monitor => result.map_err(refuse)??,
+                never = watcher::maintain(&paths, generation, registration) => match never {},
+            }
+        } else {
+            monitor.await.map_err(refuse)??;
+        }
         {
             let _lock = transition(&paths)?;
             let mut state = read(&paths)?;
@@ -701,7 +719,7 @@ pub(crate) async fn supervise(
 }
 
 #[cfg(all(debug_assertions, feature = "sqlite"))]
-pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
+pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Result<()> {
     let paths = DaemonPaths::current()?;
     let _endpoint = platform::Listener::bind(&paths.endpoint)?;
     let selection =
@@ -724,6 +742,7 @@ pub(super) fn enroll_fixture(root: &Path) -> Result<()> {
         supervisor: None,
         registration: None,
         enabled: true,
+        watcher,
     };
     fs::write_owner_only_file_exact(&dir.join(RECORD), &serde_json::to_vec(&state)?)?;
     Ok(())

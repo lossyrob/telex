@@ -1,6 +1,7 @@
 //! Windows enrollment and operator commands. The install-root index lets the
 //! scheduler recover the exact client scope without inheriting a shell profile.
 use super::scheduler::{Operation, State, Task};
+use super::watcher;
 use super::{active, directory, enrolled, fs, lock, read, save, supervise, transition, Enrollment};
 use crate::cli::{Ctx, ServiceCmd};
 use crate::daemon::{canonical_current_exe, platform, random_token, DaemonPaths};
@@ -229,14 +230,21 @@ pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
         Some(root) => root,
         None => crate::install::default_install_root()?,
     };
-    if !indexed(&root)? {
+    reserved_home(
+        &root,
+        &paths.singleton.config_root,
+        paths.singleton.protocol_major,
+    )
+}
+
+pub(super) fn reserved_home(root: &Path, home: &Path, major: u16) -> Result<bool> {
+    if !indexed(root)? {
         return Ok(false);
     }
-    let entry = Entry::load(&root)?;
+    let entry = Entry::load(root)?;
     // The singleton is scoped by canonical home, not by its mutable run dir.
     // Preparing and Removing also fence launch until explicit cleanup finishes.
-    Ok(entry.entry.protocol_major == paths.singleton.protocol_major
-        && bootstrap::same_path(&entry.home, &paths.singleton.config_root))
+    Ok(entry.entry.protocol_major == major && bootstrap::same_path(&entry.home, home))
 }
 
 pub(crate) fn reject_managed_switch(root: &Path) -> Result<()> {
@@ -253,7 +261,9 @@ pub fn register_disabled_fixture(root: &Path) -> Result<()> {
     let pin = bootstrap::resolve_installed_current(root)?;
     let _selector = SelectorAdmission::exclusive(&pin.trusted_root)?;
     reject_managed_switch(&pin.trusted_root)?;
-    register(&paths, new_entry(&paths, pin)?, |_| Ok(State::Disabled))
+    register(&paths, new_entry(&paths, pin)?, None, |_| {
+        Ok(State::Disabled)
+    })
 }
 
 fn proposed(paths: &DaemonPaths, root: &Path) -> Result<Entry> {
@@ -362,18 +372,25 @@ fn verify_consumers(selection: &SelectionToken) -> Result<()> {
     Ok(())
 }
 
-async fn install(paths: &DaemonPaths, root: &Path) -> Result<()> {
+async fn install(paths: &DaemonPaths, root: &Path, record: Option<PathBuf>) -> Result<()> {
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
     reject_managed_switch(root)?;
     let entry = proposed(paths, root)?;
     verify_consumers(&entry.entry)?;
-    register(paths, entry, |task| task.apply(Operation::CreateDisabled))
+    let watcher = match record {
+        Some(path) => Some(watcher::Role::enroll(path, root, &entry.entry.tag).await?),
+        None => None,
+    };
+    register(paths, entry, watcher, |task| {
+        task.apply(Operation::CreateDisabled)
+    })
 }
 
 fn register(
     paths: &DaemonPaths,
     mut entry: Entry,
+    watcher: Option<watcher::Role>,
     create: impl FnOnce(&Task) -> Result<State>,
 ) -> Result<()> {
     let task = entry.task()?;
@@ -406,6 +423,7 @@ fn register(
         supervisor: None,
         permit: None,
         registration: Some(entry.id.clone()),
+        watcher,
     };
     fs::replace_owner_only_file_atomic(&dir.join(super::RECORD), &serde_json::to_vec(&state)?)?;
     drop(_lock);
@@ -461,6 +479,9 @@ fn change_intent(
     state.running = enabled;
     state.permit = None;
     state.supervisor = None;
+    if let Some(role) = &mut state.watcher {
+        role.permit = None;
+    }
     state.starts = 0;
     state.exhausted = false;
     state.last_failure = None;
@@ -650,6 +671,10 @@ fn remove(
             "disable the service before removal"
         );
         ensure!(
+            state.watcher.as_ref().is_none_or(watcher::Role::stopped),
+            "Watcher exit unconfirmed"
+        );
+        ensure!(
             state.child.as_ref().is_none_or(|c| {
                 crate::session_watch::process_exited_with_start_time(c.pid, c.started)
             }),
@@ -699,7 +724,10 @@ fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
     if matches!(
         cmd,
-        ServiceCmd::Install | ServiceCmd::Enable | ServiceCmd::Start
+        ServiceCmd::Install { .. }
+            | ServiceCmd::Enable
+            | ServiceCmd::Start
+            | ServiceCmd::WatcherStart
     ) {
         preview_only()?;
     }
@@ -761,7 +789,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             );
             return Ok(0);
         }
-        ServiceCmd::Install => install(&paths, &root).await?,
+        ServiceCmd::Install { watcher_record } => install(&paths, &root, watcher_record).await?,
         ServiceCmd::Remove { restore_portable } => {
             ensure!(restore_portable, "explicit --restore-portable required");
             let _selector = SelectorAdmission::exclusive_async(root.clone()).await?;
@@ -806,6 +834,19 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     )?;
                     return crate::commands::daemon::service_stop(ctx).await;
                 }
+                ServiceCmd::WatcherStart | ServiceCmd::WatcherStop => {
+                    let desired = matches!(cmd, ServiceCmd::WatcherStart);
+                    if desired {
+                        ensure!(
+                            entry.task()?.apply(Operation::Inspect)? == State::Enabled,
+                            "task disabled"
+                        );
+                    }
+                    watcher::request(&paths, state.generation, desired)?;
+                    drop(operator);
+                    watcher::wait(&paths, desired, Instant::now() + Duration::from_secs(65))
+                        .await?;
+                }
                 ServiceCmd::Status => {
                     let native = entry.task()?.apply(Operation::Inspect);
                     let (out, exit) =
@@ -816,7 +857,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     });
                     return Ok(exit);
                 }
-                ServiceCmd::Install | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
+                ServiceCmd::Install { .. } | ServiceCmd::Preview | ServiceCmd::Remove { .. } => {
                     unreachable!()
                 }
             }
@@ -912,7 +953,7 @@ mod tests {
         super::super::require_portable(&other, &preparing.entry.target_exe)?;
         remove(&paths, load()?, |_| Ok(State::Missing))?;
 
-        let error = register(&paths, proposal()?, |_| bail!("access denied")).unwrap_err();
+        let error = register(&paths, proposal()?, None, |_| bail!("access denied")).unwrap_err();
         assert!(error.to_string().contains("unconfirmed"));
         assert_eq!(load()?.phase, Phase::Preparing);
         assert!(super::super::require_portable(&paths, &load()?.entry.target_exe).is_err());
@@ -921,7 +962,7 @@ mod tests {
         let installed = install::current_binary(&layout)?.unwrap();
         super::super::require_portable(&paths, &installed)?;
 
-        register(&paths, proposal()?, |_| {
+        register(&paths, proposal()?, None, |_| {
             let state = read(&paths)?;
             assert!(!state.enabled && !state.running);
             assert_eq!(load()?.phase, Phase::Preparing);

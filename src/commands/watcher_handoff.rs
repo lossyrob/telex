@@ -138,7 +138,7 @@ async fn capabilities(program: &Path) -> Result<HandoffCapabilities> {
     .await
 }
 
-pub(super) async fn state(installation: &Installation) -> Result<HandoffState> {
+pub(crate) async fn state(installation: &Installation) -> Result<HandoffState> {
     let record = &installation.record;
     let binding = record.managed.as_ref().context("managed record required")?;
     let state: HandoffState = watcher(
@@ -162,6 +162,27 @@ pub(super) async fn state(installation: &Installation) -> Result<HandoffState> {
         "handoff state no longer matches this installation"
     );
     Ok(state)
+}
+
+#[cfg(windows)]
+pub(crate) async fn ensure_enrolled(installation: &Installation, permit: &str) -> Result<String> {
+    let record = &installation.record;
+    let mut command = Command::new(&record.watcher_executable);
+    command
+        .arg("--json")
+        .arg("--registry")
+        .arg(&record.watcher_registry)
+        .arg("--install-root")
+        .arg(&record.install_root)
+        .arg("ensure")
+        .arg("--record")
+        .arg(&installation.path)
+        .env(crate::daemon::WATCHER_PERMIT, permit);
+    let value: serde_json::Value = watcher(&mut command, "ensure", "ensure").await?;
+    Ok(value["owner"]["runtimeId"]
+        .as_str()
+        .context("Watcher did not return a ready runtime")?
+        .to_owned())
 }
 
 fn compatible(current: &HandoffCapabilities, candidate: &HandoffCapabilities) -> bool {

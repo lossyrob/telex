@@ -335,6 +335,127 @@ impl Drop for ManagedFixture {
     }
 }
 
+#[cfg(all(windows, debug_assertions))]
+#[tokio::test]
+async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, _) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let _env = iso.apply_env();
+    telex::daemon::test_support::enroll_managed_watcher_fixture(
+        &iso.trusted_root(),
+        f.record_path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.telex_watcher(&["ensure"])["ok"], false);
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["state"],
+        "unowned"
+    );
+    let mut host = Host(
+        f.process(&iso.current_binary())
+            .args([
+                "--backend",
+                "fixture",
+                "daemon",
+                "supervise",
+                "--generation",
+                "1",
+            ])
+            .stderr(Stdio::inherit())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let original = loop {
+        let observed = f.management(&["inspect"]);
+        let owner = &observed["result"]["value"]["owner"];
+        if owner["productionReady"] == true {
+            break owner.clone();
+        }
+        assert!(
+            host.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{observed}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let gate = iso.root.join("creators-exited");
+    for id in ["one", "two"] {
+        let detector = iso.root.join(format!("{id}-detector.json"));
+        let event = json!({"schemaVersion":2,"outcome":"event","nextState":{"sent":id},
+                "event":{"kind":"fixture.changed","subject":"Changed","body":id}});
+        std::fs::write(
+            &detector,
+            json!({"waitForFile":gate,"stdout":event.to_string()}).to_string(),
+        )
+        .unwrap();
+        let registration = iso.root.join(format!("{id}.json"));
+        std::fs::write(
+            &registration,
+            json!({
+                "schemaVersion":2,"id":id,"target":format!("agent:{id}"),
+                "command":[env!("CARGO_BIN_EXE_fake_detector"),detector],
+                "intervalSeconds":86400,"timeoutSeconds":60
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut command = f.process(&iso.current_binary());
+        command
+            .env("TELEX_SESSION_ID", id)
+            .args(["--json", "watcher", "register"])
+            .arg(registration);
+        run_with_timeout(command, Duration::from_secs(75))
+            .assert_success("register independent route");
+    }
+    // Neither detector can return an event until both registration clients
+    // have exited. Observe receipts before opening a recipient CLI.
+    std::fs::write(&gate, b"release").unwrap();
+    for id in ["one", "two"] {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let events = f.management(&["events", id, "--limit", "1"]);
+            if events["result"]["value"][0]["status"] == "accepted" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{events}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    for id in ["one", "two"] {
+        let mut command = f.process(&iso.current_binary());
+        command.env("TELEX_SESSION_ID", id).args([
+            "--json",
+            "--backend",
+            "fixture",
+            "--address",
+            &format!("agent:{id}"),
+            "inbox",
+            "--all",
+        ]);
+        let output = run_with_timeout(command, Duration::from_secs(30));
+        output.assert_success("recipient reads accepted message");
+        let inbox: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["items"][0]["body"], id);
+    }
+    assert_eq!(f.telex_watcher(&["remove", "one"])["ok"], true);
+    assert_eq!(
+        f.management(&["inspect"])["result"]["value"]["owner"]["runtimeId"],
+        original["runtimeId"]
+    );
+    fixture.stop();
+    assert_eq!(f.telex_watcher(&["ensure"])["ok"], false);
+    let status = iso.run_cli(["--json", "daemon", "status"], Duration::from_secs(10));
+    status.assert_success("daemon still ready after Watcher stop");
+    let report: Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(report["managed"]["watcher"]["desired"], false);
+    assert!(report["instance_id"].is_string(), "{report}");
+}
+
 #[test]
 fn managed_first_use_converges_and_restart_preserves_the_registry() {
     let fixture = ManagedFixture::new();

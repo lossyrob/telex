@@ -18,6 +18,8 @@ struct Config {
     #[serde(default)]
     sleep_ms: u64,
     #[serde(default)]
+    wait_for_file: Option<String>,
+    #[serde(default)]
     spawn_child_dir: Option<String>,
     /// Spawns a child that holds an exclusive lock until termination. Windows boundary tests use
     /// this to prove the child ran before timeout and that Job teardown reaped it.
@@ -143,6 +145,16 @@ fn main() {
         }
     }
 
+    if let Some(path) = &config.wait_for_file {
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while !Path::new(path).is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detector gate timed out"
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
     if config.sleep_ms > 0 {
         sleep(Duration::from_millis(config.sleep_ms));
     }
