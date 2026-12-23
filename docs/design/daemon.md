@@ -326,6 +326,17 @@ receipt, an exact private backup and unchanged image and bundle evidence.
 It restores that one file atomically without executing the damaged selection.
 This is separate from reversing a damaged pending handoff.
 
+If the settled bundle itself cannot be verified, explicit offline rollback
+can leave it without a manifest backup. Require a stopped scope, the original
+entry and independently approved target, and an exclusive handle to the
+same physical registry. Do not execute the damaged Watcher to inspect it.
+Record the exact target and replacement record digest before changing
+`current`. Interrupted rescue requires the same named rollback even when
+the selector has moved. Never substitute another target or restore startup.
+Stop and disable from the pinned entry authenticate the **selected** child,
+not a same-image peer of the entry. They still require the admitted instance,
+generation, OS process identity, mapped image and administrator capability.
+
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory
 Task Scheduler XML; automated tests do not register a task. Standard-user
@@ -392,7 +403,49 @@ launch permits or administrative capabilities. A skipped case is not a pass.
 | Loss and withdrawal | Kill the exact child, then separately lose the owner with the child surviving. Check bounded retries and same-child adoption. Repeat after exhaustion, stop and disable, including stale agent commands. Inspection must not change native last-run evidence. |
 | Returning agent | Reboot without a scheduled startup. Confirm no activation on sign-in. From a newly prompted agent, inspect, demand the verified task, check the supervisor and authenticated daemon, and re-arm only authorized stations. Check buffered work, a fresh exchange and recipient-specific ACKs independently on SQLite and PostgreSQL. |
 | Attendance | Lose the daemon during two waits. Distinguish original-waiter delivery from explicit re-arm. Include a live foreign lease, detach, transfer and expired authorization. For push require an actual unprompted turn on the loaded original bridge and the matching ACK; a probe or inbox row is insufficient. |
-| Maintenance and removal | Use two distinct compatible signed releases. Interrupt the requester before and after selector commit, then repeat with owner loss and later withdrawal. Verify the selected pin, registry and delivery, explicit repair and compatible offline rollback. Remove only the exact disabled registration, verify no residual task or owner, and check that data and portable operation survive. |
+| Maintenance and removal | Use two distinct compatible signed releases. Interrupt the requester on both sides of selector commit, then repeat with owner loss and withdrawal. Stop and disable from the original entry after switching. Refuse a foreign peer. Damage the settled manifest and separately the Watcher executable, then verify offline recovery, including a crash before pin publication. Remove only the exact disabled registration and check that data and portable operation survive. |
+
+**Supervisor upgrades.** A normal switch retains the enrollment entry.
+Test an older entry against a newer compatible target and reject a different
+`managedRuntime.version` before drain. To replace the entry itself, use the
+original trusted CLI to disable, settle and remove the old registration,
+then install the verified new version and explicitly enroll again. Never
+overwrite the task action, rewrite the contract number or issue a receipt
+manually to make a test pass.
+
+**Opt-in Windows exercise.** `tests\windows_native_demand.ps1` has no
+registration by default. `-JobControl` uses only an isolated requester and
+job object. Use `-Native` only in a disposable Windows VM with a supported
+private desktop route, a signed-in non-elevated test account, Windows
+PowerShell 5.1 or PowerShell 7, the matching runtime and permission to
+create an owner-private directory on the local volume. Do not run it on a
+shared workstation or in Session 0. Stage the trusted standalone test CLI
+and script first. Supply the expected machine name, user SID and SHA-256
+from the approved test plan, not by trusting a file found on PATH.
+
+```powershell
+powershell.exe -NoProfile -File .\tests\windows_native_demand.ps1 -Native `
+  -Computer <test-host> -UserSid <test-user-sid> -Binary <absolute-path-to-telex.exe> -Sha256 <approved-digest>
+```
+
+Observe the desktop during launch and answer the single console question.
+The script takes no screenshots and does not inspect other windows. It
+checks the owner and daemon against the requester's kill-on-close job,
+closes that job, verifies a second client's delivery and ACK on the same
+instance, exercises deliberate stop and explicit restart, and disables and
+removes the task. If teardown cannot verify removal, retain the printed
+private root and task identity for operator inspection. This exercise does
+not establish reboot, lock, bridge or cross-version behavior.
+
+For optimized **pre-release** testing, a separate Cargo target directory
+and `--config 'profile.release.package.telex.debug-assertions=true'`
+with `cargo build --locked --release --features entra --bin telex` retain
+the preview gate. This is not the shipping binary. A normal release build
+must still refuse enrollment. Build two real revisions separately to
+compare build IDs, member hashes and contract metadata, and run the
+single-build exercise against each. The nonpublishing release workflow
+dispatch does not produce the tag-only release attestation. These checks
+cannot replace a switch between two independently authenticated releases.
 
 For a future **macOS** adapter, evaluate a per-user LaunchAgent in the
 signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no
