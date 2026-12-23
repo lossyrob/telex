@@ -62,6 +62,130 @@ use isolation::{Isolation, ENV_LOCK};
 const BOOTSTRAP_TOKEN_ENV: &str = "TELEX_DAEMON_SELECTION_TOKEN";
 static PROCESS_PROFILE_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(all(windows, target_arch = "x86_64", not(debug_assertions)))]
+#[tokio::test]
+async fn release_trial_preview_and_refusals_do_not_register() {
+    let _guard = ENV_LOCK.lock().await;
+    let mut iso = Isolation::new_empty("rc-demand");
+    iso.install_tag(concat!("v", env!("CARGO_PKG_VERSION")), true);
+    let limit = Duration::from_secs(10);
+    let consent = iso.run_cli(["service", "install", "--existing-user"], limit);
+    assert_eq!(consent.code, Some(2), "{consent:?}");
+    assert!(consent.stderr.contains("--experimental-windows"));
+    // The fixture config initially lives in home, not at the private trial root.
+    let shared = iso.run_cli(["service", "install", "--experimental-windows"], limit);
+    assert_eq!(shared.code, Some(1), "{shared:?}");
+    if !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
+        assert!(shared.stderr.contains("release candidate"), "{shared:?}");
+        return;
+    }
+    assert!(shared.stderr.contains("use isolated install"), "{shared:?}");
+    iso.config_path = iso.root.join("config.toml");
+    let mixed = iso.run_cli(["service", "preview", "--existing-user"], limit);
+    assert_eq!(mixed.code, Some(1), "{mixed:?}");
+    assert!(mixed.stderr.contains("exact default"), "{mixed:?}");
+    let missing = iso.run_cli(["service", "install"], limit);
+    assert_eq!(missing.code, Some(1), "{missing:?}");
+    assert!(
+        missing.stderr.contains("--experimental-windows"),
+        "{missing:?}"
+    );
+    let preview = iso.run_cli(["--json", "service", "preview"], limit);
+    preview.assert_success("inspect without native registration");
+    let action: serde_json::Value = serde_json::from_str(&preview.stdout).unwrap();
+    assert_eq!(action["activation"], "on_demand");
+    assert_eq!(
+        std::fs::canonicalize(action["executable"].as_str().unwrap()).unwrap(),
+        iso.current_binary().canonicalize().unwrap()
+    );
+    assert!(!iso.install_root.join("managed-entry.json").exists());
+    assert!(!iso.home.join("managed-runtime").exists());
+    assert!(iso.cap_json().is_none());
+}
+
+#[cfg(all(windows, target_arch = "x86_64", not(debug_assertions)))]
+#[tokio::test]
+async fn release_trial_offline_switch_refuses_late_owner_and_backs_out_without_launch() {
+    if !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
+        return;
+    }
+    let _guard = ENV_LOCK.lock().await;
+    let mut iso = Isolation::new_empty("rc-switch");
+    iso.config_path = iso.root.join("config.toml");
+    let _env = iso.apply_env();
+    let layout = iso.layout();
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    iso.install_tag("prior", true);
+    let original = iso.current_binary();
+    let launcher = layout.bin_dir.join("telex.exe");
+    std::fs::write(&launcher, b"old launcher bytes").unwrap();
+    let backup = std::fs::read(&launcher).unwrap();
+    // Keep an actual sharing violation across staging. The launcher warning is
+    // independent of the successful version installation and unchanged selector.
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(&launcher)
+        .unwrap();
+    let stage = iso.run_cli(
+        [
+            "--json",
+            "upgrade",
+            "--from",
+            original.to_str().unwrap(),
+            "--version",
+            tag,
+            "--no-switch",
+        ],
+        Duration::from_secs(20),
+    );
+    stage.assert_success("stage without selecting");
+    assert!(
+        stage.stderr.contains("could not refresh launcher"),
+        "{stage:?}"
+    );
+    drop(held);
+    assert_eq!(iso.current_binary(), original);
+    assert_eq!(std::fs::read(&launcher).unwrap(), backup);
+    let rc = layout.versions_dir.join(tag).join("telex.exe");
+    let select = |from: &str, to: &str| {
+        let mut cmd = iso.command_for(&rc);
+        cmd.env("PATH", &layout.bin_dir).args([
+            "--json",
+            "rollback",
+            "--offline-from",
+            from,
+            "--version",
+            to,
+        ]);
+        isolation::run_with_timeout(cmd, Duration::from_secs(10))
+    };
+    let stale = select("prior", tag);
+    assert!(
+        stale.stderr.contains("refresh the versioned launcher"),
+        "{stale:?}"
+    );
+    assert_eq!(iso.current_binary(), original);
+    std::fs::copy(&rc, &launcher).unwrap();
+    let late = ForeignBinder::bind(&telex::daemon::DaemonPaths::current().unwrap());
+    let busy = select("prior", tag);
+    assert!(busy.stderr.contains("endpoint busy"), "{busy:?}");
+    assert_eq!(iso.current_binary(), original);
+    drop(late);
+    select("prior", tag).assert_success("select RC offline");
+    assert_eq!(iso.current_binary(), rc);
+    assert_eq!(select("prior", tag).code, Some(1));
+    select(tag, "prior").assert_success("restore previous selection offline");
+    assert_eq!(iso.current_binary(), original);
+    let digest = |path: &Path| Sha256::digest(std::fs::read(path).unwrap());
+    assert_eq!(digest(&launcher), digest(&rc));
+    std::fs::write(&launcher, &backup).unwrap();
+    assert_eq!(std::fs::read(&launcher).unwrap(), backup);
+    assert!(iso.cap_json().is_none());
+    assert!(!iso.home.join("managed-runtime").exists());
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_fixture_socket_budget_retains_private_unique_roots() {

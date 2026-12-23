@@ -451,12 +451,19 @@ pub struct ExportArgs {
 #[cfg(windows)]
 pub enum ServiceCmd {
     /// Inspect the demand-only action without registering a task.
-    Preview,
+    Preview {
+        /// Check the selected RC, launcher and consumers for the normal user scope.
+        #[arg(long)]
+        existing_user: bool,
+    },
     /// Register a disabled task for this selected installation.
     Install {
-        /// Opt into the Windows x64 RC daemon in an isolated installation.
+        /// Opt into the Windows x64 RC daemon (isolated installation by default).
         #[arg(long, conflicts_with = "watcher_record")]
         experimental_windows: bool,
+        /// Include this user's ordinary installation and all its stations in the trial.
+        #[arg(long, requires = "experimental_windows")]
+        existing_user: bool,
         /// Also supervise this stopped, bundled v2 Watcher installation.
         #[arg(long)]
         watcher_record: Option<PathBuf>,
@@ -679,6 +686,10 @@ pub struct UpgradeArgs {
 
 #[derive(Args)]
 pub struct RollbackArgs {
+    /// Windows RC cutover only: require this current tag and an idle endpoint. Never drain or start.
+    #[cfg(windows)]
+    #[arg(long, requires = "version", conflicts_with_all = ["skip_drain", "watcher_record"])]
+    pub offline_from: Option<String>,
     /// Use this absolute Watcher record instead of the default for this installation.
     #[arg(long)]
     pub watcher_record: Option<PathBuf>,

@@ -18,9 +18,9 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-Testing v0.4.0-rc.1 on Windows x64? Use the [isolated trial](../guides/operating.md#windows-x64-rc-trial)
-instead of replacing your normal installation. The command below installs
-the latest stable release, not the RC.
+Testing v0.4.0-rc.1 on Windows x64? Follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
+for isolated tests or a coordinated cutover of existing Desktop stations.
+The command below installs the latest stable release, not the RC.
 
 ```powershell
 irm https://raw.githubusercontent.com/lossyrob/telex/main/install.ps1 | iex

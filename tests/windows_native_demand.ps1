@@ -215,6 +215,52 @@ function Test-Delivery($Member) {
         $ack.lease_epoch -ne $received.lease_epoch) { throw 'No matching ACK' }
 }
 
+function Test-PortableControl($Info) {
+    $privateHome = $env:TELEX_HOME
+    $privateRun = $env:TELEX_RUN_DIR
+    $privateConfig = $env:TELEX_CONFIG
+    $env:TELEX_HOME = Join-Path $root 'control-home'
+    $env:TELEX_RUN_DIR = Join-Path $root 'control-run'
+    $env:TELEX_CONFIG = Join-Path $root 'control.toml'
+    $handle = [IntPtr]::Zero
+    $client = $null
+    try {
+        $client = [Diagnostics.Process]::Start($Info)
+        $handle = [RequestJob]::Create($client.Handle)
+        $line = $client.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(10000) -or $line.Result -ne 'waiting' -or ![RequestJob]::Contains($handle,$client.Handle)) {
+            throw 'Portable requester did not enter the job'
+        }
+        $client.StandardInput.WriteLine('portable')
+        $line = $client.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(30000) -or !$line.Result -or $client.HasExited) { throw 'Portable attach failed' }
+        $caps = @(Get-ChildItem -LiteralPath $env:TELEX_RUN_DIR -Filter 'daemon-*.cap' -File)
+        if ($caps.Count -ne 1) { throw 'Expected one portable capability publication' }
+        $cap = Get-Content -LiteralPath $caps[0].FullName -Raw | ConvertFrom-Json
+        $daemon = Get-Process -Id $cap.server_pid
+        $null = $daemon.Handle
+        if ($daemon.Path -ne $exe -or $daemon.SessionId -ne $session -or
+            $daemon.StartTime.ToFileTimeUtc() -ne $cap.server_start_time -or
+            $cap.instance_id -ne $line.Result -or ![RequestJob]::Contains($handle,$daemon.Handle)) {
+            throw 'Portable containment unproven; do not infer requester-loss behavior'
+        }
+        [RequestJob]::Close($handle)
+        $handle = [IntPtr]::Zero
+        if (!$client.WaitForExit(5000) -or !$daemon.WaitForExit(5000)) { throw 'Portable job closure not confirmed' }
+        Write-Host 'Portable control: verified requester and daemon were in the same job and both exited.'
+    } catch {
+        $script:createdRoot = $false
+        Write-Warning "Portable control inconclusive; retain $root for inspection."
+        throw
+    } finally {
+        if ($handle -ne [IntPtr]::Zero) { [RequestJob]::Close($handle) }
+        if ($client -and !$client.WaitForExit(5000)) { $client.Kill(); $client.WaitForExit() }
+        $env:TELEX_HOME = $privateHome
+        $env:TELEX_RUN_DIR = $privateRun
+        $env:TELEX_CONFIG = $privateConfig
+    }
+}
+
 # Hold the requester at a stdin gate until it is inside the job. Only the
 # observer owns a job handle. No task action inherits a handle or payload.
 $actor = @'
@@ -232,6 +278,16 @@ if ($role -eq 'control') {
 }
 Start-Sleep -Seconds 120
 '@
+function New-RequesterInfo {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = (Get-Process -Id $PID).Path
+    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($actor))
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.CreateNoWindow = $true
+    $info
+}
 $root = $null
 $createdRoot = $false
 $requesters = @()
@@ -278,6 +334,7 @@ try {
         $preview = Invoke-Cli @('service','preview')
         if ($preview.activation -ne 'on_demand' -or $preview.executable -ne $exe) { throw 'Unexpected action' }
         Write-Host "Temporary scope: $root"
+        Test-PortableControl (New-RequesterInfo)
         try {
             $null = Invoke-Cli @('service','install','--experimental-windows')
         } finally {
@@ -308,13 +365,7 @@ try {
         Stop-FixtureProcess $adopted.child
         $null = Assert-DemandDue $adopted $false
     }
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = (Get-Process -Id $PID).Path
-    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($actor))
-    $info.UseShellExecute = $false
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
-    $info.CreateNoWindow = $true
+    $info = New-RequesterInfo
     foreach ($index in 1,2) {
         $requester = [Diagnostics.Process]::Start($info)
         $requesters += $requester

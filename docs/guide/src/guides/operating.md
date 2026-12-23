@@ -25,7 +25,7 @@ index or damaged record returns nonzero with `mode: unknown`. A known scope
 with different caller settings returns an informational diagnostic (exit 0),
 not an authenticated peer. Always inspect `reason` and `authenticated` before
 assuming readiness. An older CLI with no `mode` field does not establish
-portable ownership or authorize a drain. Only the [isolated Windows x64 RC trial](#windows-x64-rc-trial)
+portable ownership or authorize a drain. Only the [opt-in Windows x64 RC trial](#windows-x64-rc-trial)
 opens daemon enrollment outside validation builds. A managed scope rejects `daemon stop --drain` even when
 offline. Do not escalate a refusal into a service stop. A service operator
 can explicitly use `telex service stop` to withdraw restart permission for
@@ -53,13 +53,13 @@ the operator to reconcile it. None authorizes a private launch.
 
 ### Windows x64 RC trial
 
-`v0.4.0-rc.1` is a **daemon-only, on-demand** trial. It does not enroll
-on upgrade, start at login, maintain an unloaded bridge, or supervise a
-Watcher. Do not enroll a live installation, reuse a station address, refresh
-an existing plugin, or stop a portable daemon to make room.
+`v0.4.0-rc.1` is a **daemon-only, on-demand** trial. It does not enroll on
+upgrade, start at login, maintain an unloaded bridge, or supervise a Watcher.
+Numeric `rc.N` builds on Windows x64 require explicit consent. The version
+gate is not proof of origin. Stable releases remain portable by default.
 
-Use a fresh, non-elevated Windows PowerShell process in an authorized test
-account. First verify the Windows x64 ZIP and sidecar against the approved
+Use a non-elevated PowerShell outside an agent. First verify the Windows
+x64 ZIP and sidecar against the approved
 source revision and the [signing procedure](https://github.com/lossyrob/telex/blob/main/docs/developing/release-signing.md).
 Check both executables' signatures, timestamp and expected publisher profile
 before running them. For a published tag also check the release attestation.
@@ -67,10 +67,155 @@ Use the matching x64 Visual C++ v14 runtime. Extract to a private directory
 and set `$bundle` to that directory. The CLI's local installer does **not**
 authenticate your source for you.
 
+#### Existing Desktop conversations
+
+Use this only for an approved maintenance window covering **all** stations
+in the ordinary user scope. No new conversations are necessary. Keep the
+original sessions, backend profiles, addresses, options and station intents.
+Do **not** detach, stop stations, reassign addresses or reset intent files.
+This is a change of daemon owner, not a live takeover of the old process.
+
+1. **Inventory before touching the installation.** Check `Get-Command telex -All`,
+   `telex --json version` and `telex --json daemon status` in the operator
+   shell and the original hosts. Require the standard user paths below,
+   no custom home/config/run/install overrides, the same portable selection,
+   and no prior service index, registration, orphan or handoff. Record the
+   current tag, build, original launcher hash, signature and a verified
+   private backup of the launcher. Retain both version directories. Do not
+   run GC. If `bin\telex.exe` differs from the selection, independently
+   verify its origin before approving restoration. Do not run unknown bytes.
+   Keep a private list of each original session, backend, address, intent
+   generation, options and lease; exclude quarantined, revoked, detached
+   or transferred intents and confirm these remain unchanged throughout.
+2. **Verify clients and credentials.** Hooks must resolve the expected
+   launcher first. A fixed path to an older CLI, an old background waiter
+   or a stale launcher can still start a portable owner outside the new
+   contract. Quiesce those clients and pause agent commands and hooks for
+   the switch. Do not kill other processes to release a launcher lock.
+   A matching 0.3.1 plugin already speaks bridge protocol 2; keep a working
+   loaded bridge. Its module lacks the 0.3.2 Windows startup notification.
+   An on-disk hash or a CLI upgrade is **not** proof of loaded code.
+   Check every profile for `password_env` (unsupported even if unused).
+   For Entra CLI, verify the same user's noninteractive sign-in, applicable
+   access and `az` resolution outside the shell. Verify actual backend
+   access again under the scheduled owner. A successful enable alone
+   cannot establish it. Never copy shell credentials into a task.
+3. **Resolve Watcher first.** Check all explicit records as well as the
+   default. This path requires no remaining default record, pending handoff
+   or legacy client sharing the scope. See [parking a retired external
+   Watcher](#parking-a-retired-external-watcher). Do not just move a live record.
+4. **Stage without selecting.** Run each command separately. Inspect the
+   result and stop on any error, unexpected warning or change of ownership.
+   Use the recorded tag, not the mutable `previous` pointer. Set `$prior`
+   from the verified inventory, for example `v0.3.1`. Invoke the selected
+   executable directly so this call does not hold the launcher open.
+
+   ```powershell
+   $root = Join-Path $env:LOCALAPPDATA 'telex'
+   $tag = 'v0.4.0-rc.1'
+   $old = Join-Path $root "versions\$prior\telex.exe"
+   $entry = Join-Path $root "versions\$tag\telex.exe"
+   $launcher = Join-Path $root 'bin\telex.exe'
+   & $old --json upgrade --from $bundle --version $tag --no-switch
+   ```
+
+   **`--no-switch` can replace the launcher.** Recheck `current`, the
+   complete installed bundle, and both `$entry` and `$launcher` against
+   the signed candidate hash. Verify `& $entry --json version` reports
+   the expected build. If staging fails or the launcher is stale, do not
+   drain. Follow the backout below even if `current` never changed.
+5. **Switch once, offline.** Recheck quiescence, then run the following
+   individually. Require authenticated drain and exit, a matching selector
+   and a successful existing-user preview before explicit enrollment.
+
+   ```powershell
+   & $old --json daemon stop --drain
+   & $entry --json rollback --offline-from $prior --version $tag
+   & $entry --json service preview --existing-user
+   & $entry --json service install --experimental-windows --existing-user
+   & $entry --json service status
+   ```
+
+   `--offline-from` checks the original selection and reserves the endpoint
+   during publication. It **never** drains, starts or reconciles a late
+   owner. Do not substitute ordinary rollback (which may do all three)
+   or `--skip-drain`. Enrollment competes for the endpoint again. If an
+   older hook wins either gap, leave the peer alone, inspect the actual
+   selection and index, and return to the operator for another coordinated
+   drain or backout. Do not loop. An unconfirmed registration requires
+   inspection and cleanup with the pinned CLI before any switch.
+6. **Activate and verify.** Only after status shows the expected disabled
+   registration, run `& $entry service enable`. Require an enabled verified
+   task, authenticated daemon and live supervisor. Resume normal clients.
+   Check each originally attended station with `telex --backend <profile>
+   --address <address> --json status`. Require its original session, a live
+   lease on this daemon, `attended_push` and `push_registered`. A new owner
+   may legitimately have a new epoch. Send a separate nonce to **each**
+   station from another attended sender and verify a pushed turn and its
+   matching ACK as below. Leave healthy sessions alone. For an absent
+   binding, verify ownership and intent before [resuming and, if necessary,
+   reloading the same session](copilot-push.md#refresh-an-existing-session-bridge).
+   Recheck every binding sharing a refreshed module. Do not claim recovery
+   for a dormant or quarantined session.
+
+**Backout and later RCs.** Pause client activity again. If registered, use
+the intact pinned `$entry` for `service disable`, verify exit and a disabled
+task, then `service remove --restore-portable` and verify removal. A partial
+registration or unknown owner is not permission to force removal. If
+`current` is the RC, run `& $entry --json rollback --offline-from $tag
+--version $prior` only after confirming the endpoint is free. If it still
+names `$prior`, skip selection. Stop on any other tag. Verify the prior
+selection separately from launcher restoration: while no launcher is in
+use, restore the independently verified backup to `$launcher` only if the
+current launcher is the known staged image. If locked, missing or unexpected,
+stop for manual repair. Verify hash, publisher where applicable, CLI selection
+and PATH before resuming. Restore any parked pair as described below.
+Run `& $old --json daemon reconcile` in the original context when ready
+for portable operation and repeat the same two-sided delivery and ACK checks.
+Never roll back a database to undo a CLI switch. To try another RC, remove
+the current service first, then repeat the signed portable cutover. The
+trial does not qualify managed upgrade or rollback between releases.
+
+#### Parking a retired external Watcher
+
+Only a verified external schema-1 **installation record** with no remaining
+work is eligible. It may point at a newer registry schema. Freeze registration
+and all independent launchers. Pin the original record, companion, Watcher,
+registry file identity, runtime ID and process creation time. Verify the
+tool and program hashes independently. Use the exact approved Watcher with
+`--registry <original-file> --json status` and `list --all`; do not invoke
+an unverified helper or rely on `list --active` alone. Preserve a verified
+backup and inventory of IDs, states, committed sequences, cursors and receipts.
+Stop on any nonterminal watch (including paused or blocked), active attempt,
+unresolved send, identity change, unsupported state or unaccounted consumer.
+
+With separate shutdown approval, recheck that inventory and use the same
+Watcher and registry with `shutdown`. Verify the exact process exited.
+Require exclusive access to the original registry file. Compare the stopped
+inventory with the snapshot before moving anything, including all receipts
+and outstanding operations. On any change or new work, abort. Preserve the
+original database and all sidecars **in place**. While holding exclusion,
+archive only `installation.json` then its verified `installation.ps1` in a
+new owner-private directory on the same volume, without overwriting files.
+Verify both hashes, confirm no replacement record or owner, and keep all
+legacy launchers stopped. Do not convert the registry or recreate watches.
+
+For backout, require unchanged, unowned registry evidence, intact archive
+hashes and empty destination paths. Restore the companion first, the record
+last. If interrupted, inspect each pin before completing either direction.
+Preserve any pre-existing selector drift: do not start a legacy owner unless
+the original pins and selected build match and the operator authorizes it.
+For active monitoring, use a separately qualified migration instead.
+
+#### Isolated test scope
+
+Use a clean account for the disposable comparison, **not** an existing
+Desktop process. Do not move other conversations into this test environment.
+
 ```powershell
 # Fresh shell only. Use a new private local directory, never the normal root.
 $ErrorActionPreference = 'Stop'
-if (Get-ChildItem Env:TELEX_*) { throw 'Start with a clean Telex environment' }
+if (Get-ChildItem Env: | Where-Object Name -Match '^(TELEX_|COPILOT_)') { throw 'Use a clean non-agent shell' }
 $base = Join-Path $env:LOCALAPPDATA ('telex-rc-' + [guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $base) { throw 'Trial directory already exists' }
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -79,7 +224,13 @@ $acl.SetOwner($sid)
 $acl.SetAccessRuleProtection($true, $false)
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
     $sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-$null = [IO.Directory]::CreateDirectory($base, $acl) # Windows PowerShell 5.1
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $null = [IO.Directory]::CreateDirectory($base, $acl)
+} else {
+    $null = [IO.FileSystemAclExtensions]::CreateDirectory($acl, $base)
+}
+# To re-enter in a clean shell, set $base to the retained absolute private
+# directory and repeat the next five assignments. Never repeat installation.
 $env:TELEX_INSTALL_ROOT = Join-Path $base 'install'
 $env:TELEX_HOME = Join-Path $base 'home'
 $env:TELEX_RUN_DIR = Join-Path $base 'run'
@@ -99,6 +250,11 @@ selected executable and `on_demand`. The parent directory must be owner-private;
 all four paths above must be siblings. Do not use a shared store or redirected
 paths. A profile with `password_env` anywhere in this config blocks enrollment.
 
+Before enrollment, for a PostgreSQL comparison use an authorized empty
+schema and `telex backend add trial --postgres <password-free-URL> --entra
+--schema <schema>`. Have the schema owner run `telex init --backend trial`
+before using the least-privileged runtime role. Never reuse production data.
+
 Run `& $entry service install --experimental-windows` only with operator
 approval. Check `& $entry --json service status` for a **disabled** task
 before running `& $entry service enable` separately. Stop on any failure.
@@ -115,13 +271,28 @@ the launching shell. Use an approved absolute-path credential provider or
 an available Entra identity; do not embed passwords or rely on shell tokens.
 Do not change guest egress for this test.
 
-Launch two fresh Copilot hosts with those same process settings, the
-matching isolated plugin and a supported live bridge in each. The bridge
-resolves `TELEX_INSTALL_ROOT\bin\telex.exe`; hooks use PATH. Do not use
-an already-running host that cannot inherit this scope. In each new session
+Use a clean test account with no other Telex plugin. Check out the reviewed
+source matching the binary's build ID separately; set `$plugin` to its
+absolute `copilot\plugin` directory. Verify `plugin.json` reports `0.4.0-rc.1`.
+`service enable` has **already started** the daemon. To prove on-demand
+startup, sign out and back in on the disposable desktop only. Re-enter the
+trial environment. Require `activation_due`, enabled/running intent, no
+supervisor and no authenticated peer before the first attach. In two
+fresh shells with the same trial settings, check `Get-Command telex -All`
+and `telex --json version`, then launch `copilot --plugin-dir $plugin` in each.
+This loads the plugin for the invocation; it does not replace an installed
+plugin. Enable `/experimental` extensions in Copilot CLI. If that option
+is unavailable or duplicate hooks are active, stop. Check `$env:TELEX_HOME`,
+`Get-Command telex` and `telex --json version` inside each host before attach.
+The bridge resolves `TELEX_INSTALL_ROOT\bin\telex.exe`; hooks use PATH.
+Existing Desktop sessions do not inherit these overrides. Do not replace
+their launcher, refresh their plugins or count them as RC participants.
+In A, then in B,
 use `telex --backend trial --address <unique-test-address> copilot attach --copilot-bridge`
 and [load and verify the bridge](copilot-push.md#bind-and-provision-the-bridge).
-Confirm `attended_push`, `push_registered`, distinct session IDs, and the
+Verify the supervisor starts after A's request and outside its job. If a
+hook already started it, the trigger is inconclusive. Confirm `attended_push`,
+`push_registered`, distinct session IDs, and the
 same authenticated daemon. Close only the first test requester. From an
 independent test sender on that profile, send a fresh nonce to the still-loaded
 second station. Require a new pushed turn with that nonce, then an explicit
@@ -129,12 +300,23 @@ second station. Require a new pushed turn with that nonce, then an explicit
 Confirm the original daemon and supervisor survived. A successful send,
 manual inbox read or pull delivery is not push evidence.
 
+For example, from an attended sender and then in the original receiving
+session, substituting its own profile and address:
+
+```powershell
+telex --backend trial --address <sender> send --session <sender-id> --to <receiver> --body <fresh-nonce>
+telex --backend trial --address <receiver> --json ack --session <receiver-id> --recipient <receiver> --id <message-id>
+```
+
 **Opt out:** detach only the test stations with `copilot detach` in the
-original profile and sessions. From the same isolated shell run
+original profile and sessions. Close both test hosts before removing the
+task so hooks cannot reattach. From the same isolated shell run
 `& $entry service disable`, verify the disabled task and stopped children,
 then `& $entry service remove --restore-portable`. Confirm the exact task
 is gone. If removal fails, preserve the scope and original CLI for recovery.
-Close the test shells; do not change machine or user PATH. No managed
+Close the test shells; do not change machine or user PATH. Retire only
+the approved disposable addresses, test directory and test schema/role
+after verifying no remaining consumers or evidence dependencies. No managed
 upgrade or rollback is available for this trial.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.

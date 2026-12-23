@@ -143,8 +143,13 @@ complete within the readiness window" as not-ready and retries within backoff.
 ### 2.4 Managed ownership
 
 The auto-spawn path above is the **portable** default. The Windows implementation
-of ADR 0058 allows an [isolated Windows x64 daemon trial](../guide/src/guides/operating.md#windows-x64-rc-trial)
-in v0.4.0-rc.1. Watcher enrollment and managed handoff still require
+of ADR 0058 allows an [opt-in Windows x64 daemon trial](../guide/src/guides/operating.md#windows-x64-rc-trial)
+in numeric `rc.N` builds. Isolated paths are the default. The ordinary
+account layout additionally requires `--existing-user`. For migration,
+`rollback --offline-from TAG --version TARGET` holds exclusive selector
+admission and the endpoint through publication without draining or launching
+a peer. Enrollment reacquires the endpoint; a late owner blocks registration.
+Watcher enrollment and managed handoff still require
 validation builds. Upgrading Telex does not enroll a user, register a
 task or adopt a running daemon. Either the private scope directory or its
 matching install-root index prevents portable startup. The selected daemon
@@ -447,6 +452,9 @@ not install a system runtime or qualify the Watcher.
 
 Observe the desktop during launch and answer the single console question.
 The script takes no screenshots and does not inspect other windows.
+Before registration it uses a separate portable home and run directory to
+verify that the portable daemon is inside the requester's kill-on-close job
+and exits with it. A failed control is inconclusive, not proof of a field cause.
 It verifies process images, start times and identities in the private
 scope before inducing owner loss and checking guarded adoption. It then
 removes the fixture owner and child, checks `activation_due` and releases

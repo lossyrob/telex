@@ -377,11 +377,20 @@ fn preview_only() -> Result<()> {
 fn demand_build() -> Result<()> {
     ensure!(
         cfg!(debug_assertions)
-            || (cfg!(all(target_arch = "x86_64", feature = "sqlite"))
-                && env!("CARGO_PKG_VERSION") == "0.4.0-rc.1"),
+            || (cfg!(all(
+                target_os = "windows",
+                target_arch = "x86_64",
+                feature = "sqlite"
+            )) && release_candidate(env!("CARGO_PKG_VERSION_PRE"))),
         "experimental demand activation requires the Windows x64 release candidate"
     );
     Ok(())
+}
+
+fn release_candidate(prerelease: &str) -> bool {
+    prerelease
+        .strip_prefix("rc.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn isolated_scope(root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
@@ -399,6 +408,10 @@ fn isolated_scope(root: &Path, home: &Path, run: &Path, config: &Path) -> Result
         bootstrap::same_path(parent, &canonical),
         "redirected trial directory"
     );
+    check_config_path(config)
+}
+
+fn check_config_path(config: &Path) -> Result<()> {
     if !std::fs::symlink_metadata(config).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         ensure!(
             bootstrap::same_path(config, &config.canonicalize()?),
@@ -406,6 +419,47 @@ fn isolated_scope(root: &Path, home: &Path, run: &Path, config: &Path) -> Result
         );
     }
     Ok(())
+}
+
+fn existing_scope(
+    root: &Path,
+    home: &Path,
+    run: &Path,
+    config: &Path,
+    profile: &Path,
+    local: &Path,
+) -> Result<()> {
+    // Use the OS account folders, not a caller-provided install or home override.
+    let expected = local.join("telex");
+    let expected_home = profile.join(".telex");
+    ensure!(
+        bootstrap::same_path(root, &expected)
+            && bootstrap::same_path(home, &expected_home)
+            && bootstrap::same_path(run, &expected.join("run"))
+            && bootstrap::same_path(config, &expected_home.join("config.toml")),
+        "existing-user enrollment requires the exact default install, home, run and config paths"
+    );
+    for dir in [root, home, run] {
+        ensure!(
+            bootstrap::same_path(dir, &bootstrap::validate_install_root_for_switch(dir)?),
+            "redirected existing-user directory"
+        );
+    }
+    check_config_path(config)
+}
+
+fn trial_scope(existing: bool, root: &Path, home: &Path, run: &Path, config: &Path) -> Result<()> {
+    if !existing {
+        return isolated_scope(root, home, run, config);
+    }
+    existing_scope(
+        root,
+        home,
+        run,
+        config,
+        &dirs::home_dir().context("unknown user profile")?,
+        &dirs::data_local_dir().context("unknown local application data directory")?,
+    )
 }
 
 fn verify_trial_entry(entry: &Entry) -> Result<()> {
@@ -416,7 +470,12 @@ fn verify_trial_entry(entry: &Entry) -> Result<()> {
             && pin.build_id == crate::install::BUILD_ID,
         "use the selected versioned RC executable and its matching launcher"
     );
-    isolated_scope(
+    // The two layouts are disjoint. Infer the recorded choice on reactivation,
+    // never from a mutable flag or from the requesting shell's defaults.
+    trial_scope(
+        !pin.trusted_root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new("install"))),
         &pin.trusted_root,
         &entry.home,
         &entry.run_dir,
@@ -434,6 +493,42 @@ fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The operator has already drained the portable owner. A late caller must
+/// lose this election or prevent selection, never trigger a second drain.
+pub(crate) fn select_offline(
+    layout: &crate::install::InstallLayout,
+    _selector: &SelectorAdmission,
+    expected: &str,
+    target: &str,
+) -> Result<crate::install::SwitchResult> {
+    demand_build()?;
+    reject_managed_switch(&layout.root)?;
+    let paths = DaemonPaths::current()?;
+    ensure!(!enrolled(&paths)?, "remove the disabled registration first");
+    ensure!(
+        !fs::path_present(&crate::watcher_installation::Installation::path(None)?)?,
+        "offline trial switch requires no default Watcher installation"
+    );
+    let from = bootstrap::resolve_installed_current(&layout.root)?;
+    ensure!(
+        from.tag == expected && expected != target,
+        "selection changed or already at target"
+    );
+    let to = bootstrap::managed_target(layout, target)?;
+    let caller = canonical_current_exe()?;
+    let entry = if caller == to.target_exe {
+        verify_consumers(&to, &to, None)?;
+        to
+    } else {
+        ensure!(caller == from.target_exe, "run the pinned trial entry");
+        from
+    };
+    verify_trial_entry(&new_entry(&paths, entry)?)?;
+    let _endpoint = platform::Listener::bind(&paths.endpoint)
+        .context("endpoint busy; selection unchanged, do not drain a late peer")?;
+    crate::install::switch_to(layout, target)
 }
 
 // Neither the bridge's fixed launcher nor a shell hook may fall through to
@@ -678,7 +773,10 @@ pub(super) fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
 }
 
 fn require_activation_environment() -> Result<()> {
+    #[cfg(windows)]
     demand_build()?;
+    #[cfg(not(windows))]
+    preview_only()?;
     platform::require_interactive_user()
         .map_err(|e| super::refusal("activation_host_ineligible", e))?;
     crate::profiles::load()
@@ -689,6 +787,7 @@ fn require_activation_environment() -> Result<()> {
 
 pub(super) fn run_task(task: &Task) -> Result<()> {
     require_activation_environment()?;
+    #[cfg(windows)]
     if !cfg!(debug_assertions) {
         let entry = Entry::load(Path::new(&task.directory))?;
         let paths = DaemonPaths::current()?;
@@ -1103,9 +1202,10 @@ fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u
 }
 
 pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
-    match &cmd {
+    let scope_check = match &cmd {
         ServiceCmd::Install {
             experimental_windows,
+            existing_user,
             watcher_record,
         } => {
             demand_build()?;
@@ -1115,19 +1215,33 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             );
             if *experimental_windows {
                 ensure!(watcher_record.is_none(), "trial enrollment is daemon-only");
-                isolated_scope(
-                    &crate::install::default_install_root()?,
-                    &crate::config::telex_home()?,
-                    &crate::daemon::resolved_runtime_dir()?,
-                    &crate::profiles::config_path()?,
-                )?;
             }
+            experimental_windows.then_some(*existing_user)
         }
-        ServiceCmd::Enable | ServiceCmd::Start { .. } => demand_build()?,
+        ServiceCmd::Preview {
+            existing_user: true,
+        } => {
+            demand_build()?;
+            Some(true)
+        }
+        ServiceCmd::Enable | ServiceCmd::Start { .. } => {
+            demand_build()?;
+            None
+        }
         ServiceCmd::Settle | ServiceCmd::RepairManifest { .. } | ServiceCmd::WatcherStart => {
-            preview_only()?
+            preview_only()?;
+            None
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(existing) = scope_check {
+        trial_scope(
+            existing,
+            &crate::install::default_install_root()?,
+            &crate::config::telex_home()?,
+            &crate::daemon::resolved_runtime_dir()?,
+            &crate::profiles::config_path()?,
+        )?;
     }
     let paths = DaemonPaths::current()?;
     if matches!(cmd, ServiceCmd::Status) {
@@ -1182,7 +1296,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
     let layout = crate::install::current_layout()?;
     let root = bootstrap::validate_install_root_for_switch(&layout.root)?;
     // Release before waiting for readiness so service stop can supersede start.
-    let operator = if matches!(cmd, ServiceCmd::Preview | ServiceCmd::Status) {
+    let operator = if matches!(cmd, ServiceCmd::Preview { .. } | ServiceCmd::Status) {
         None
     } else {
         Some(fs::try_acquire_owner_private_advisory_lock(
@@ -1190,8 +1304,15 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         )?)
     };
     match cmd {
-        ServiceCmd::Preview => {
-            let task = proposed(&paths, &root)?.task()?;
+        ServiceCmd::Preview { existing_user } => {
+            let entry = proposed(&paths, &root)?;
+            if existing_user {
+                platform::require_interactive_user()?;
+                reject_managed_switch(&root)?;
+                verify_trial_entry(&entry)?;
+                verify_consumers(&entry.entry, &entry.entry, None)?;
+            }
+            let task = entry.task()?;
             emit(
                 ctx.fmt,
                 &json!({"executable":task.executable,"interactive":true,"activation":"on_demand"}),
@@ -1204,6 +1325,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         ServiceCmd::Install {
             watcher_record,
             experimental_windows,
+            ..
         } => install(&paths, &root, watcher_record, experimental_windows).await?,
         ServiceCmd::RepairManifest { from } => {
             super::handoff::repair_manifest(&paths, &root, &from).await?;
@@ -1312,7 +1434,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     return Ok(exit);
                 }
                 ServiceCmd::Install { .. }
-                | ServiceCmd::Preview
+                | ServiceCmd::Preview { .. }
                 | ServiceCmd::Settle
                 | ServiceCmd::RepairManifest { .. }
                 | ServiceCmd::Remove { .. } => {
@@ -1331,6 +1453,35 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
 mod tests {
     use super::*;
     use anyhow::bail;
+
+    #[test]
+    fn release_consent_is_not_inherited_by_stable_or_nightly_builds() {
+        assert!(release_candidate("rc.2"));
+        for other in ["", "dev", "rc", "rc.", "rc.1.dev", "nightly.1"] {
+            assert!(!release_candidate(other));
+        }
+    }
+
+    #[test]
+    fn existing_user_admission_requires_one_complete_default_layout() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-existing")?);
+        let profile = fs::ensure_owner_private_dir(&temp)?;
+        let local = fs::ensure_owner_private_dir(&profile.join("local"))?;
+        let home = fs::ensure_owner_private_dir(&profile.join(".telex"))?;
+        let config = home.join("config.toml");
+        let root = fs::ensure_owner_private_dir(&local.join("telex"))?;
+        let run = fs::ensure_owner_private_dir(&root.join("run"))?;
+        let check =
+            |root, home, run, config| existing_scope(root, home, run, config, &profile, &local);
+        check(&root, &home, &run, &config)?;
+        assert!(isolated_scope(&root, &home, &run, &config).is_err());
+        assert!(check(&local, &home, &run, &config).is_err());
+        assert!(check(&root, &profile, &run, &config).is_err());
+        assert!(check(&root, &home, &local, &config).is_err());
+        assert!(check(&root, &home, &run, &profile.join("config.toml")).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
 
     #[test]
     fn trial_scope_rejects_shared_paths_and_allows_an_isolated_profile() -> Result<()> {
@@ -1518,6 +1669,14 @@ mod tests {
         assert!(super::super::require_portable(&paths, &preparing.entry.target_exe).is_err());
         super::super::require_portable(&other, &preparing.entry.target_exe)?;
         remove(&paths, load()?, |_| Ok(State::Missing))?;
+
+        let late_owner = platform::Listener::bind(&paths.endpoint)?;
+        assert!(register(&paths, proposal()?, None, |_| panic!(
+            "must not register over a late owner"
+        ))
+        .is_err());
+        assert!(!indexed(&root)? && !enrolled(&paths)?);
+        drop(late_owner);
 
         let error = register(&paths, proposal()?, None, |_| bail!("access denied")).unwrap_err();
         assert!(error.to_string().contains("unconfirmed"));
