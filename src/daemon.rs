@@ -5109,7 +5109,11 @@ async fn handle_request_with_capabilities(
                 return (response, ClientAction::Continue);
             }
             #[cfg(windows)]
-            if let Err(error) = managed::withdraw(&state.paths, Some(&state.instance_id)) {
+            if let Err(error) = managed::withdraw(
+                &state.paths,
+                Some(&state.instance_id),
+                Instant::now() + READINESS_TIMEOUT,
+            ) {
                 return (
                     proto::unsupported(error.to_string()),
                     ClientAction::Continue,

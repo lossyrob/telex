@@ -92,7 +92,10 @@ fn lock(paths: &DaemonPaths, name: &str) -> Result<OwnerPrivateAdvisoryLock> {
 }
 
 fn transition(paths: &DaemonPaths) -> Result<OwnerPrivateAdvisoryLock> {
-    let deadline = Instant::now() + CONNECT_ATTEMPT_TIMEOUT;
+    transition_until(paths, Instant::now() + CONNECT_ATTEMPT_TIMEOUT)
+}
+
+fn transition_until(paths: &DaemonPaths, deadline: Instant) -> Result<OwnerPrivateAdvisoryLock> {
     loop {
         match lock(paths, "transition.lock") {
             Err(DaemonError::Io { source, .. })
@@ -144,11 +147,17 @@ pub(super) fn check_peer(paths: &DaemonPaths, cap: &CapFile) -> Result<()> {
 }
 
 /// True only when withdrawal is durable and no admitted daemon remains to drain.
-pub(crate) fn withdraw(paths: &DaemonPaths, instance: Option<&str>) -> Result<bool> {
+pub(crate) fn withdraw(
+    paths: &DaemonPaths,
+    instance: Option<&str>,
+    deadline: Instant,
+) -> Result<bool> {
     if !enrolled(paths)? {
         return Ok(false);
     }
-    let _lock = transition(paths)?;
+    // Publication holds this lock through the capability write. Use the
+    // caller's remaining drain budget, not the short peer-connect timeout.
+    let _lock = transition_until(paths, deadline)?;
     let mut state = read(paths)?;
     if let Some(instance) = instance {
         if state.child.as_ref().map(|child| child.instance.as_str()) != Some(instance) {

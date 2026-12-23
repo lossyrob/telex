@@ -414,7 +414,7 @@ async fn stop_drain(ctx: &Ctx, timeout_ms: u64) -> Result<i32> {
         .ok_or_else(|| anyhow!("--drain-timeout-ms {timeout_ms} is too large"))?;
     let paths = crate::daemon::DaemonPaths::current()?;
     #[cfg(windows)]
-    if crate::daemon::managed::withdraw(&paths, None)? {
+    if crate::daemon::managed::withdraw(&paths, None, deadline)? {
         let out = serde_json::json!({"draining": false, "withdrawn": true, "exited": true});
         emit(ctx.fmt, &out, || {
             println!("managed daemon stopped; no active child")

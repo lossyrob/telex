@@ -62,6 +62,51 @@ fn enroll(iso: &Isolation) {
     telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
 }
 
+fn delayed_publication(iso: &Isolation) -> Owner {
+    let marker = iso.root.join("bound");
+    let mut owner = Owner(
+        owner_command(iso)
+            .env("TELEX_TEST_CAP_PUBLICATION_DELAY_MS", "1500")
+            .env("TELEX_TEST_CAP_PUBLICATION_DELAY_MARKER", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + LIMIT;
+    while !marker.is_file() {
+        assert!(Instant::now() < deadline && owner.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(iso.cap_json().is_none());
+    owner
+}
+
+#[tokio::test]
+async fn managed_stop_waits_for_publication_within_drain_budget() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-bound");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = delayed_publication(&iso);
+    let out = iso.run_cli(
+        ["--json", "daemon", "stop", "--drain"],
+        LIMIT + Duration::from_secs(3),
+    );
+    out.assert_success("withdraw during publication");
+    let stop: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(stop["exited"], true);
+    assert!(stop["server_pid"].is_number(), "expected confirmed drain");
+    let deadline = Instant::now() + LIMIT;
+    while owner.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let view = status(&iso);
+    assert_eq!(view["running"], false);
+    assert_eq!(view["managed"]["desired"], "stopped");
+    assert_eq!(view["managed"]["generation"], 2);
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+}
+
 #[tokio::test]
 async fn managed_survivor_is_adopted_then_restarted_without_clients_and_stop_is_sticky() {
     let _guard = ENV_LOCK.lock().await;
