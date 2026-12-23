@@ -520,11 +520,10 @@ and validate one immutable target that includes:
   build identity, package version, supported schema range, protocol
   version, required security and Application Client capabilities, and
   explicit support for child-side bootstrap admission before readiness.
-  The sole compatibility exception is a raw-absent admission key written
-  by the v0.2.1 updater for a 0.3.x target or the exact package version
-  `0.4.0-rc.1` (no additional suffix): an exclusive, exact-image,
+  A raw-absent admission key (as written by the v0.2.1 updater) permits
+  an exclusive, exact-image probe regardless of release number. The
   credential-stripped version probe must prove admission version 1 and
-  exact load-bearing metadata, after which a fresh shared resolution may
+  exact package version and load-bearing metadata, after which a fresh shared resolution may
   apply only an in-memory completion bound to unchanged manifest and file
   identity. No manifest is rewritten;
 - canonical containment of the selected version directory and executable

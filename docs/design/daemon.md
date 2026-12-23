@@ -2459,15 +2459,14 @@ protocol major/minor, supported schema range, and required daemon
 capabilities, plus an explicit bootstrap-admission version proving the
 selected daemon performs child-side validation before readiness.
 
-The sole exception is the raw manifest shape produced when the
-published v0.2.1 updater installs a 0.3.x binary or exactly `0.4.0-rc.1`
-(raw package version, without build metadata): the admission key is
-absent, not explicit zero, null, malformed, duplicated, or
-future-valued. Shared admission MUST be released before taking
+The sole compatibility case is a raw-absent admission key, as produced
+by the published v0.2.1 updater. Eligibility does not depend on a release
+number. Explicit zero, null, malformed, duplicated, or future-valued
+fields MUST NOT trigger a probe. Shared admission MUST be released before taking
 exclusive admission for a bounded non-serving probe of the exact held
 executable with credentials and store/session environment removed. The
-probe MUST report admission version 1 and exact build, protocol, schema,
-and capability metadata. The selector, raw manifest bytes and file
+probe MUST report admission version 1 and exact package version (including
+suffixes), build, protocol, schema and capability metadata. The selector, raw manifest bytes and file
 identity, canonical target, and target file identity MUST be unchanged
 before and after the probe and again under a fresh shared resolution.
 The resulting completion is process-local and in-memory only; it MUST
@@ -2476,9 +2475,10 @@ spawned child still performs independent admission and runtime proof.
 The separate bundle installer may add the `bundle` member on the second
 upgrade. It must preserve all other fields, including absence of the
 admission key. The next client still needs proof for the new manifest.
-Drain-only resolution may identify an eligible predecessor without a probe,
-but reports admission zero and no completion. A child cannot start on this
-evidence. All other missing fields and invalid explicit values fail closed.
+For a missing field, drain-only resolution requires that the caller already
+be the selected executable with matching image identity and compiled metadata.
+It executes no probe and reports admission zero and no completion. A child
+cannot start on this evidence. Other validation requirements are unchanged.
 On macOS this probe MUST start suspended in a new owned process group,
 and matching-child `waitid(WEXITED|WSTOPPED|WNOHANG|WNOWAIT)` MUST show
 `CLD_STOPPED` with status zero or `SIGSTOP` both before authentication and

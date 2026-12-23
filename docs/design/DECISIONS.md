@@ -2507,16 +2507,16 @@ mapping predicate; that remains inside the existing same-user exclusion.
 Unsupported or indeterminate identity never falls back to path, PID alone,
 or a successful handshake.
 
-One compatibility exception applies to the raw manifest shape produced
-when the published v0.2.1 updater installs a 0.3.x binary or the exact
-package version `0.4.0-rc.1`. The same writer omits the field on the
-supported first hop to RC1. The exception does not extend to build
-metadata variants, other 0.4 prereleases or stable 0.4. The admission
-key must be absent, not explicit zero, malformed, duplicated, or set to
-another value. After releasing shared admission, the client takes
+Older installers such as the published v0.2.1 updater omit the admission
+key even when the selected binary supports child admission. The writer's
+manifest format, not the target's release number, explains the omission.
+An otherwise valid manifest with a raw-absent key permits a probe, not
+startup. Explicit zero, malformed, duplicate and unsupported values are
+never eligible. After releasing shared admission, the client takes
 exclusive admission, holds the exact executable, and runs a bounded
-credential-stripped non-serving version probe. Exact admission-version-1
-and load-bearing metadata create only an in-memory completion. The
+credential-stripped non-serving version probe. Admission version 1 and
+exact agreement on the full package version, build, protocol, schema
+range and required capabilities create only an in-memory completion. The
 client writes no manifest, releases exclusive admission, reacquires
 shared admission, and revalidates unchanged selector, manifest bytes and
 identity, target path, and target identity. The child still performs
@@ -2546,10 +2546,11 @@ manifests and cached same-key completions are unaffected. Quarantine is not
 successful cleanup or native evidence. Path replacement is
 detected rather than prevented; this does not become Linux exec-link
 identity. Unavailable suspension, image identity or child ownership fails
-closed without an unsuspended fallback. Present-invalid keys, versions
-outside the exception and failed probes remain ineligible on all platforms.
-Drain-only resolution of an eligible absent field still carries admission
-zero and no completion; it cannot authorize startup.
+closed without an unsuspended fallback. Present-invalid keys and failed
+probes remain ineligible on all platforms. Drain-only resolution of an
+absent field requires the selected running caller's exact image and compiled
+metadata. It does not launch a probe and carries admission zero and no
+completion; it cannot authorize startup.
 
 These fields are compatibility and selection metadata. They do **not**
 provide an executable-content digest or hash, an executable-content

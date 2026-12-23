@@ -209,6 +209,39 @@ pub(crate) struct SelectionToken {
 }
 
 impl SelectionToken {
+    fn verify_own_image(&self) -> Result<FileIdentity, DaemonBootstrapFailure> {
+        let own_exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|_| DaemonBootstrapFailure::ExecutableIdentityMismatch)?;
+        if !same_path(&own_exe, &self.target_exe) {
+            return Err(DaemonBootstrapFailure::ExecutableIdentityMismatch);
+        }
+        let identity = own_image_file_identity(&own_exe)?;
+        if identity != self.file_identity {
+            return Err(DaemonBootstrapFailure::ExecutableIdentityMismatch);
+        }
+        Ok(identity)
+    }
+
+    fn verify_admission_metadata(
+        &self,
+        metadata: &install::SourceMetadata,
+    ) -> Result<(), DaemonBootstrapFailure> {
+        if metadata.package_version != self.package_version
+            || metadata.build_id != self.build_id
+            || metadata.schema_min != self.schema_min
+            || metadata.schema_max != self.schema_max
+            || metadata.protocol_major != self.protocol_major
+            || metadata.protocol_minor != self.protocol_minor
+            || metadata.required_capabilities != self.required_capabilities
+            || metadata.application_bootstrap_admission_version
+                != install::APPLICATION_BOOTSTRAP_ADMISSION_VERSION
+        {
+            return Err(DaemonBootstrapFailure::IncompatibleManifest);
+        }
+        Ok(())
+    }
+
     /// Encode the token for hidden env-var handoff to a spawned daemon child.
     pub(crate) fn to_env_value(&self) -> String {
         serde_json::to_string(self).expect("SelectionToken serializes")
@@ -385,8 +418,8 @@ pub(crate) fn resolve_installed_current(
 /// Resolve the selected predecessor for upgrade/rollback drain while the
 /// caller already holds exclusive selector admission.
 ///
-/// An eligible missing field yields a drain-only token with admission zero
-/// and no completion. It cannot satisfy child admission for startup.
+/// A missing field can identify only the selected running caller, without
+/// executing a probe. Admission stays zero and cannot authorize startup.
 pub(crate) fn resolve_selected_current_for_drain(
     trusted_root: &Path,
 ) -> Result<Option<SelectionToken>, DaemonBootstrapFailure> {
@@ -394,11 +427,15 @@ pub(crate) fn resolve_selected_current_for_drain(
         Ok(candidate) => Ok(Some(candidate.token)),
         Err(DaemonBootstrapFailure::MissingCurrent) => Ok(None),
         Err(DaemonBootstrapFailure::IncompatibleManifest) => {
-            resolve_installed_current_with_admission(
+            let candidate = resolve_installed_current_with_admission(
                 trusted_root,
                 AdmissionValidation::ProbeCandidate,
-            )
-            .map(|candidate| Some(candidate.token))
+            )?;
+            candidate.token.verify_own_image()?;
+            candidate
+                .token
+                .verify_admission_metadata(&install::current_source_metadata())?;
+            Ok(Some(candidate.token))
         }
         Err(error) => Err(error),
     }
@@ -667,18 +704,17 @@ fn validate_installed_target(
         target_exe: canonical_target.clone(),
         target_file_identity: identity,
     };
-    let probe_eligible = !validated_manifest.admission_present
-        && supports_missing_admission(&manifest.package_version);
+    let missing = !validated_manifest.admission_present;
     let (application_bootstrap_admission_version, admission_completion) = match admission {
         AdmissionValidation::Strict if validated_manifest.admission_present => {
             (manifest.application_bootstrap_admission_version, None)
         }
         AdmissionValidation::Strict => return Err(DaemonBootstrapFailure::IncompatibleManifest),
-        AdmissionValidation::ProbeCandidate if probe_eligible => (0, None),
+        AdmissionValidation::ProbeCandidate if missing => (0, None),
         AdmissionValidation::ProbeCandidate => {
             return Err(DaemonBootstrapFailure::IncompatibleManifest)
         }
-        AdmissionValidation::Apply(expected) if probe_eligible && *expected == completion => (
+        AdmissionValidation::Apply(expected) if missing && *expected == completion => (
             install::APPLICATION_BOOTSTRAP_ADMISSION_VERSION,
             Some(completion.clone()),
         ),
@@ -827,22 +863,6 @@ fn read_and_validate_manifest(
     })
 }
 
-fn supports_missing_admission(version: &str) -> bool {
-    // The published v0.2.1 writer also omits this field on the RC1 first hop.
-    // Match the complete package version before parsing the older 0.3 lineage.
-    if version == "0.4.0-rc.1" {
-        return true;
-    }
-    let core = version.split_once('+').map_or(version, |(core, _)| core);
-    let core = core.split_once('-').map_or(core, |(core, _)| core);
-    let mut parts = core.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some("0"), Some("3"), Some(patch), None)
-            if !patch.is_empty() && patch.chars().all(|ch| ch.is_ascii_digit())
-    )
-}
-
 fn probe_legacy_admission_candidate(
     candidate: &LegacyAdmissionProbeCandidate,
     trusted_root: &Path,
@@ -880,18 +900,7 @@ fn probe_legacy_admission_candidate(
             #[cfg(target_os = "macos")]
             &executable_witness,
         )?;
-        if metadata.package_version != candidate.token.package_version
-            || metadata.build_id != candidate.token.build_id
-            || metadata.schema_min != candidate.token.schema_min
-            || metadata.schema_max != candidate.token.schema_max
-            || metadata.protocol_major != candidate.token.protocol_major
-            || metadata.protocol_minor != candidate.token.protocol_minor
-            || metadata.required_capabilities != candidate.token.required_capabilities
-            || metadata.application_bootstrap_admission_version
-                != install::APPLICATION_BOOTSTRAP_ADMISSION_VERSION
-        {
-            return Err(DaemonBootstrapFailure::IncompatibleManifest);
-        }
+        candidate.token.verify_admission_metadata(&metadata)?;
         let layout = install::layout_for_root(trusted_root);
         let revalidated = validate_installed_target(
             &layout,
@@ -3030,16 +3039,7 @@ pub(crate) async fn child_validate_bootstrap_env(
     // Own-image check: canonical current-exe path and platform file identity
     // must match the frozen target. This closes the InstalledCurrent
     // resolve -> spawn -> exec-replace race.
-    let own_exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|_| DaemonBootstrapFailure::ExecutableIdentityMismatch)?;
-    if !same_path(&own_exe, &token.target_exe) {
-        return Err(DaemonBootstrapFailure::ExecutableIdentityMismatch);
-    }
-    let own_identity = own_image_file_identity(&own_exe)?;
-    if own_identity != token.file_identity {
-        return Err(DaemonBootstrapFailure::ExecutableIdentityMismatch);
-    }
+    let _own_identity = token.verify_own_image()?;
     std::env::remove_var(BOOTSTRAP_RESULT_ENV);
     Ok(Some(ChildBootstrapAdmission {
         _guard: Some(guard),
@@ -3052,7 +3052,7 @@ pub(crate) async fn child_validate_bootstrap_env(
                 }
                 #[cfg(not(windows))]
                 {
-                    own_identity
+                    _own_identity
                 }
             },
         },
@@ -3436,7 +3436,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_manifest_presence_and_lineage_are_fail_closed() {
+    fn explicit_invalid_admission_never_falls_back_to_a_probe() {
         for (label, value, expected) in [
             (
                 "explicit-zero",
@@ -3461,8 +3461,7 @@ mod tests {
         ] {
             let root = temp_dir(label);
             let layout = install::layout_for_root(&root);
-            let mut manifest = compat_manifest("v1");
-            manifest.package_version = "0.4.0-rc.1".to_owned();
+            let manifest = compat_manifest("v1");
             write_manifest(&layout, "v1", &manifest);
             write_current(&layout, "v1");
             let path = layout.versions_dir.join("v1").join("manifest.json");
@@ -3482,48 +3481,12 @@ mod tests {
             );
             fs::remove_dir_all(root).ok();
         }
-
-        for version in [
-            "0.2.1",
-            "0.4.0",
-            "0.4.0-rc.2",
-            "0.4.0-rc.10",
-            "0.4.0-rc.1+metadata",
-            "0.4.1-rc.1",
-        ] {
-            let root = temp_dir(&format!("missing-{}", version.replace('.', "-")));
-            let layout = install::layout_for_root(&root);
-            let mut manifest = compat_manifest("v1");
-            manifest.package_version = version.to_string();
-            write_manifest(&layout, "v1", &manifest);
-            write_current(&layout, "v1");
-            let path = layout.versions_dir.join("v1").join("manifest.json");
-            let mut json: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            json.as_object_mut()
-                .unwrap()
-                .remove("application_bootstrap_admission_version");
-            fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
-            assert_eq!(
-                resolve_installed_current_with_admission(
-                    &root,
-                    AdmissionValidation::ProbeCandidate,
-                )
-                .expect_err("unapproved missing field must fail"),
-                DaemonBootstrapFailure::IncompatibleManifest
-            );
-            assert_eq!(
-                resolve_selected_current_for_drain(&root).unwrap_err(),
-                DaemonBootstrapFailure::IncompatibleManifest
-            );
-            fs::remove_dir_all(root).ok();
-        }
     }
 
     #[test]
-    fn legacy_drain_does_not_grant_startup_admission() {
-        for version in ["0.3.2", "0.3.0-rc.3", "0.4.0-rc.1"] {
-            let root = temp_dir("missing-drain");
+    fn missing_admission_requires_matching_evidence_not_a_release_number() {
+        for version in ["0.3.2", "0.4.0", "0.4.0-rc.10+build", "1.2.3"] {
+            let root = temp_dir("missing-admission");
             let layout = install::layout_for_root(&root);
             let mut manifest = compat_manifest("v1");
             manifest.package_version = version.to_owned();
@@ -3536,11 +3499,52 @@ mod tests {
                 .unwrap()
                 .remove("application_bootstrap_admission_version");
             fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-            let drain = resolve_selected_current_for_drain(&root).unwrap().unwrap();
-            assert_eq!(drain.application_bootstrap_admission_version, 0);
-            assert!(drain.admission_completion.is_none());
+            let candidate = resolve_installed_current_with_admission(
+                &root,
+                AdmissionValidation::ProbeCandidate,
+            )
+            .unwrap();
+            assert_eq!(candidate.token.application_bootstrap_admission_version, 0);
+            assert!(candidate.token.admission_completion.is_none());
             assert_eq!(
                 resolve_installed_current(&root).unwrap_err(),
+                DaemonBootstrapFailure::IncompatibleManifest
+            );
+            assert_eq!(
+                resolve_selected_current_for_drain(&root).unwrap_err(),
+                DaemonBootstrapFailure::ExecutableIdentityMismatch
+            );
+            let mut metadata = install::current_source_metadata();
+            metadata.package_version = version.to_owned();
+            metadata.build_id = manifest.build_id.clone();
+            candidate
+                .token
+                .verify_admission_metadata(&metadata)
+                .unwrap();
+            let applied = resolve_installed_current_with_admission(
+                &root,
+                AdmissionValidation::Apply(&candidate.completion),
+            )
+            .unwrap();
+            assert_eq!(
+                applied.token.admission_completion,
+                Some(candidate.completion)
+            );
+            metadata.package_version.push_str(".different");
+            assert_eq!(
+                candidate
+                    .token
+                    .verify_admission_metadata(&metadata)
+                    .unwrap_err(),
+                DaemonBootstrapFailure::IncompatibleManifest
+            );
+            metadata.package_version = version.to_owned();
+            metadata.application_bootstrap_admission_version = 0;
+            assert_eq!(
+                candidate
+                    .token
+                    .verify_admission_metadata(&metadata)
+                    .unwrap_err(),
                 DaemonBootstrapFailure::IncompatibleManifest
             );
             fs::remove_dir_all(root).unwrap();

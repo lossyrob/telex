@@ -2454,6 +2454,63 @@ async fn installed_current_missing_admission_probe_is_cross_process_serialized()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_admission_drain_requires_the_selected_callers_own_metadata() {
+    let _env = ENV_LOCK.lock().await;
+    let iso = Isolation::new("ic-drain-evidence");
+    let _restore = iso.apply_env();
+    iso.install_tag("prior", false);
+    let path = remove_manifest_admission_field(&iso, &iso.tag);
+    let original = std::fs::read(&path).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["build_id"] = serde_json::json!("different-build");
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let rollback = || {
+        iso.run_cli(
+            ["--json", "rollback", "--version", "prior"],
+            Duration::from_secs(15),
+        )
+    };
+    let selected = iso.current_binary();
+    let result = rollback();
+    assert_eq!(result.code, Some(1), "{result:?}");
+    assert!(
+        result
+            .stderr
+            .contains("validate selected predecessor before drain"),
+        "{result:?}"
+    );
+    assert_eq!(iso.current_binary(), selected);
+
+    std::fs::write(&path, &original).unwrap();
+    rollback().assert_success("the exact selected caller can switch away from a legacy manifest");
+    assert_ne!(iso.current_binary(), selected);
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert!(iso.cap_path().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installed_current_refuses_missing_admission_when_probe_version_disagrees() {
+    let _env = ENV_LOCK.lock().await;
+    let iso = Isolation::new("ic-probe-mismatch");
+    let _restore = iso.apply_env();
+    write_manifest(&iso, &iso.tag, |manifest| {
+        manifest.package_version.push_str("+mismatch");
+    });
+    let path = remove_manifest_admission_field(&iso, &iso.tag);
+    let before = std::fs::read(&path).unwrap();
+    let client = connect(&iso, "proof", &iso.root.join("mismatch.db")).await;
+    let outcome = client
+        .attach(&[spec("ic:probe:mismatch", ApplicationCapability::SendOnly)])
+        .await;
+    assert_eq!(
+        attach_failure(&outcome),
+        DaemonBootstrapFailure::IncompatibleManifest
+    );
+    assert!(iso.cap_path().is_none());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installed_current_rejects_legacy_daemon_without_admission_support() {
     let _env = ENV_LOCK.lock().await;
     let iso = Isolation::new("ic-legacy-admission");

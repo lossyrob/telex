@@ -839,7 +839,7 @@ fn current_manifest(
     }
 }
 
-fn current_source_metadata() -> SourceMetadata {
+pub(crate) fn current_source_metadata() -> SourceMetadata {
     SourceMetadata {
         package_version: env!("CARGO_PKG_VERSION").to_string(),
         build_id: BUILD_ID.to_string(),

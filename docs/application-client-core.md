@@ -235,14 +235,14 @@ Every connect-or-spawn cycle:
    version and capability negotiation, and a successful `HelloAck`; and
 5. releases only after the connection is established.
 
-The admission field is normally explicit. One compatibility case is
-recognized for a published v0.2.1 updater that installed a 0.3.x binary
-or exactly `0.4.0-rc.1` but wrote the older manifest shape: the raw key must be absent,
-not zero, malformed, duplicated, or set to another value. The client
+The admission field is normally explicit. Older writers such as the
+published v0.2.1 updater omit it even for newer binaries. Only an absent
+key permits a probe, independent of release number. An explicit zero,
+malformed, duplicate or unsupported value is refused. The client
 drops shared admission, takes exclusive selector admission, holds the
 exact selected executable, and runs a bounded credential-stripped
-`--json version` probe. Only an exact admission-version-1 and
-build/protocol/schema/capability match creates an in-memory completion.
+`--json version` probe. Only admission version 1 and an exact package
+version, build, protocol, schema and capability match create an in-memory completion.
 Nothing is written to the immutable manifest. The client then
 reacquires shared admission and revalidates the full selector,
 manifest, target path, and file identities. An exact-key process cache
@@ -294,8 +294,8 @@ authority paths. The client does not fall back automatically from
 typed failure surfaces to the caller so it can act on the specific
 condition.
 
-For an ineligible missing-admission selection, a present-invalid admission
-key, a target outside that exception or a failed compatibility probe, keep refusing the
+For an invalid selection, a present-invalid admission key or a failed
+compatibility probe, keep refusing the
 selection. An admission-aware updater may install/reselect a NEW immutable
 manifest as remediation; never edit the old manifest or fall back to another
 bootstrap policy. This does not replace the required compatibility proof for
