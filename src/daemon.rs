@@ -2064,6 +2064,17 @@ pub async fn connect_existing(store_key: &str) -> Result<DaemonClient> {
     connect_existing_with_hello(&proto::client_hello(store_key)).await
 }
 
+/// Wait and ACK retry existing peers only. Preserve permanent management
+/// refusals rather than reporting a generic reconnect timeout.
+pub(crate) async fn connect_for_attendance(store_key: &str) -> Result<DaemonClient> {
+    let result = connect_existing(store_key).await;
+    #[cfg(windows)]
+    if matches!(result, Err(DaemonError::NotRunning(_))) {
+        managed::check_attendance(&DaemonPaths::current()?)?;
+    }
+    result
+}
+
 async fn connect_existing_with_hello(hello: &proto::Hello) -> Result<DaemonClient> {
     let paths = DaemonPaths::current()?;
     let cap = read_cap_file(&paths.cap_path)?;

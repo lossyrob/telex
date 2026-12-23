@@ -301,6 +301,19 @@ pub(super) fn awaiting_owner(deadline: Instant) -> Result<bool> {
     Ok(true)
 }
 
+pub(super) fn check_attendance(paths: &DaemonPaths) -> Result<()> {
+    if requires_owner(paths, &canonical_current_exe()?)? {
+        let state = read(paths)?;
+        if let Some(reason) = launch_blocker(&state) {
+            return Err(refusal(
+                reason,
+                "managed daemon unavailable; inspect service status",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn require_portable(paths: &DaemonPaths, executable: &Path) -> Result<()> {
     if requires_owner(paths, executable)? {
         let state = read(paths)?;

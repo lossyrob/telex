@@ -130,29 +130,44 @@ pub(in crate::daemon) fn verify_drain(
     Ok(())
 }
 
-async fn drain(
+pub(super) enum Drain<'a> {
+    Switch(&'a str),
+    Withdrawn(u64),
+}
+
+pub(super) async fn drain(
     paths: &DaemonPaths,
     pin: &SelectionToken,
-    id: &str,
+    intent: Drain<'_>,
     timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     tokio::time::timeout(timeout, async {
         let cap = daemon::read_cap_file(&paths.cap_path)?;
-        verify_drain(paths, &cap.instance_id, id)?;
+        let request = match intent {
+            Drain::Switch(id) => {
+                verify_drain(paths, &cap.instance_id, id)?;
+                Request::ManagedHandoff {
+                    proof: cap.admin_cap.clone(),
+                    operation: id.to_owned(),
+                }
+            }
+            Drain::Withdrawn(generation) => {
+                super::verify_withdrawal(paths, &cap.instance_id, generation)?;
+                Request::ManagedDrain {
+                    proof: cap.admin_cap.clone(),
+                    generation,
+                }
+            }
+        };
         let (pid, started) = daemon::cap_required_peer_identity(&cap)?;
         let watch =
             session_watch::ProcessExitWatch::open(pid, started).map_err(anyhow::Error::msg)?;
         let mut client = daemon::connect_existing_with_selection("managed", pin).await?;
-        let response = client
-            .request(&Request::ManagedHandoff {
-                proof: cap.admin_cap,
-                operation: id.to_owned(),
-            })
-            .await?;
+        let response = client.request(&request).await?;
         ensure!(
             matches!(response, Response::Ack { .. }),
-            "managed handoff drain refused"
+            "managed drain refused"
         );
         let exited = tokio::task::spawn_blocking(move || watch.wait_until(deadline))
             .await?
@@ -342,7 +357,7 @@ pub(crate) async fn execute(
     drain(
         &paths,
         from,
-        &id,
+        Drain::Switch(&id),
         Duration::from_millis(timeout_ms.clamp(1, 60_000)),
     )
     .await?;

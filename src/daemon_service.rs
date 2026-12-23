@@ -246,6 +246,7 @@ fn indexed(root: &Path) -> Result<bool> {
 
 pub(crate) fn managed_root(root: &Path) -> Result<bool> {
     if !indexed(root)? {
+        reject_orphan(root)?;
         return Ok(false);
     }
     preview_only()?;
@@ -301,12 +302,27 @@ pub(super) fn reserved_home(root: &Path, home: &Path, major: u16) -> Result<bool
     Ok(entry.entry.protocol_major == major && bootstrap::same_path(&entry.home, home))
 }
 
+fn reject_orphan(root: &Path) -> Result<()> {
+    let parent = crate::config::telex_home()?.join("managed-runtime");
+    if std::fs::symlink_metadata(parent).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let paths = DaemonPaths::current()?;
+    if enrolled(&paths)? {
+        let state = super::read_record(&paths)?;
+        ensure!(!bootstrap::same_path(root, &state.selection.trusted_root)
+            && root.canonicalize()? != state.selection.trusted_root,
+            "installation is still enrolled but its index is unavailable; do not switch or collect versions");
+    }
+    Ok(())
+}
+
 pub(crate) fn reject_managed_switch(root: &Path) -> Result<()> {
     ensure!(
         !indexed(root)?,
         "managed runtime: selector changes and cleanup require coordinated handoff"
     );
-    Ok(())
+    reject_orphan(root)
 }
 
 #[cfg(all(debug_assertions, feature = "sqlite"))]
@@ -408,6 +424,7 @@ fn verify_launchers(
 }
 
 fn verify_consumers(selection: &SelectionToken, anchor: &SelectionToken) -> Result<()> {
+    require_background_profiles(&crate::profiles::load()?)?;
     ensure!(
         selection.build_id == crate::install::BUILD_ID,
         "selected build does not match this CLI"
@@ -429,6 +446,12 @@ fn verify_consumers(selection: &SelectionToken, anchor: &SelectionToken) -> Resu
             "use the selected bundled v2 Watcher or isolate the legacy registry before enrollment"
         );
     }
+    Ok(())
+}
+
+fn require_background_profiles(config: &crate::profiles::ConfigFile) -> Result<()> {
+    ensure!(!config.backends.values().any(|p| p.password_env.is_some()),
+        "scheduled activation cannot guarantee password_env availability; isolate these profiles in a private portable scope");
     Ok(())
 }
 
@@ -613,9 +636,16 @@ async fn report(
         failure
     };
     let exit = i32::from(failure.is_some());
+    let due = failure.is_none()
+        && state.enabled
+        && state.running
+        && !state.exhausted
+        && state.pending.is_none()
+        && live_supervisor(state).is_none();
     (
         json!({
-            "mode":"managed", "reason":failure.or_else(|| super::launch_blocker(state)),
+            "mode":"managed", "reason":failure.or_else(|| super::launch_blocker(state)).or(due.then_some("activation_due")),
+            "activation_due":due,
             "task":task, "registration":phase, "entry_verified":verified_image,
             "managed":super::describe(state), "readiness":readiness,
             "authenticated":readiness == "authenticated",
@@ -774,7 +804,7 @@ fn remove(
 }
 
 // An intact scope can revoke permission without the installation index.
-// It does not independently establish which task or peer is safe to stop.
+// A live child still requires independent capability, image and process proofs.
 fn withdraw_without_index(paths: &DaemonPaths, disable: bool) -> Result<Option<u64>> {
     let _lock = super::transition_until(paths, Instant::now() + Duration::from_secs(10))?;
     let mut state = read(paths)?;
@@ -803,8 +833,8 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         let Some(managed) = super::status(&paths)? else {
             emit(
                 ctx.fmt,
-                &json!({"mode":"portable", "registration":"absent"}),
-                || println!("Portable scope; no service registration"),
+                &json!({"mode":"portable", "registration":"records_absent", "task":"Unverified"}),
+                || println!("Portable scope; no enrollment records. Native tasks not inspected."),
             );
             return Ok(0);
         };
@@ -818,14 +848,31 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         if let Some(generation) =
             withdraw_without_index(&paths, matches!(cmd, ServiceCmd::Disable))?
         {
+            let state = read(&paths)?;
+            let mut exited = None;
+            if state.child.is_some() {
+                let drain = super::handoff::drain(
+                    &paths,
+                    &state.selection,
+                    super::handoff::Drain::Withdrawn(generation),
+                    Duration::from_secs(10),
+                )
+                .await;
+                match drain {
+                    Ok(()) => exited = Some(true),
+                    Err(error) => {
+                        eprintln!("Managed withdrawal recorded; child exit unconfirmed: {error}")
+                    }
+                }
+            }
             emit(
                 ctx.fmt,
                 &json!({
                     "mode":"unknown","reason":"unverified_index","withdrawn":true,
-                    "generation":generation,"task":"Unverified","exited":null
+                    "generation":generation,"task":"Unverified","exited":exited
                 }),
                 || {
-                    println!("Restart permission withdrawn; index unavailable. Native task and process exit unverified.")
+                    println!("Restart permission withdrawn; native task unverified. Child exit confirmed: {}", exited.is_some())
                 },
             );
             return Ok(1);

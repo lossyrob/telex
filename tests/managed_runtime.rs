@@ -261,6 +261,16 @@ async fn managed_station_cleanup_cannot_withdraw_a_shared_daemon() {
         &["--address", "addr:stopped", "attach"],
         "desired_stopped",
     );
+    managed_refusal(
+        &iso,
+        &["--address", "addr:two", "wait", "--timeout-ms", "1000"],
+        "desired_stopped",
+    );
+    managed_refusal(
+        &iso,
+        &["--address", "addr:two", "ack", "--id", "1"],
+        "desired_stopped",
+    );
     assert_eq!(status(&iso)["managed"]["generation"], 2);
 }
 
@@ -936,6 +946,51 @@ async fn managed_status_reports_scope_drift_and_damage_without_trusting_a_peer()
     assert_eq!(iso.daemon_pid(), Some(daemon));
     assert_eq!(status(&iso)["managed"]["generation"], 1);
     iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn managed_missing_index_fences_maintenance_and_stops_only_a_proven_child() {
+    let _guard = ENV_LOCK.lock().await;
+    let iso = Isolation::new("managed-orphan");
+    let _env = iso.apply_env();
+    enroll(&iso);
+    let mut owner = Owner(owner_command(&iso).spawn().unwrap());
+    let pid = ready(&iso, &mut owner, None);
+    let started = telex::session_watch::capture_process_start_time(pid).unwrap();
+    let watch = telex::session_watch::ProcessExitWatch::open(pid, started).unwrap();
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    let record = iso
+        .home
+        .join("managed-runtime")
+        .join(&paths.singleton_hash)
+        .join("enrollment.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    state["registration"] = "f".repeat(64).into();
+    std::fs::write(&record, serde_json::to_vec(&state).unwrap()).unwrap();
+    for args in [
+        vec!["upgrade", "--from", "missing.exe", "--no-switch"],
+        vec!["rollback", "--version", &iso.tag, "--skip-drain"],
+        vec!["gc", "--force"],
+    ] {
+        let output = iso.run_cli(&args, LIMIT);
+        assert_eq!(output.code, Some(1));
+        assert!(output.stderr.contains("still enrolled"), "{output:?}");
+    }
+    let out = iso.run_cli(
+        ["--json", "service", "stop"],
+        LIMIT + Duration::from_secs(3),
+    );
+    assert_eq!(out.code, Some(1));
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["withdrawn"], true);
+    assert_eq!(report["task"], "Unverified");
+    assert_eq!(report["exited"], true);
+    assert!(watch.wait_until(Instant::now()).unwrap());
+    managed_refusal(
+        &iso,
+        &["--address", "addr:orphan", "attach"],
+        "desired_stopped",
+    );
 }
 
 #[tokio::test]
