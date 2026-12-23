@@ -12,7 +12,8 @@ $tool = Get-ChildItem "$kits\*\x64\signtool.exe" -File |
     Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
 if (-not $tool) { throw 'No x64 Windows SDK SignTool found' }
 
-foreach ($arch in 'aarch64','x86_64') {
+$architectures = if ($env:X64_ONLY -ceq 'true') { 'x86_64' } else { 'aarch64','x86_64' }
+foreach ($arch in $architectures) {
     foreach ($name in 'telex.exe','telex-watcher.exe') {
         $file = (Resolve-Path -LiteralPath "inputs\unsigned-$arch-pc-windows-msvc\$name").Path
         & $tool.FullName verify /pa /all /tw $file
