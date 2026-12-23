@@ -90,8 +90,6 @@ struct Enrollment {
     // replacement supervisor must not reset the failure budget.
     starts: usize,
     exhausted: bool,
-    exhausted_since_ms: Option<i64>,
-    last_renewal_ms: Option<i64>,
     last_failure: Option<Failure>,
     permit: Option<Permit>,
     child: Option<Child>,
@@ -106,36 +104,9 @@ struct Enrollment {
 
 impl Enrollment {
     fn latch_if_spent(&mut self) {
-        if self.starts >= CRASHLOOP_MAX && !self.exhausted {
+        if self.starts >= CRASHLOOP_MAX {
             self.exhausted = true;
-            self.exhausted_since_ms
-                .get_or_insert_with(crate::model::now_ms);
         }
-    }
-
-    fn renew_after_login(&mut self, login_ms: i64) -> Result<bool> {
-        if !self.enabled
-            || !self.running
-            || !self.exhausted
-            || self.pending.is_some()
-            || self
-                .exhausted_since_ms
-                .is_none_or(|when| when <= 0 || login_ms <= when)
-            || self.last_renewal_ms.is_some_and(|last| login_ms <= last)
-        {
-            return Ok(false);
-        }
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| refuse("generation overflow"))?;
-        self.starts = 0;
-        self.exhausted = false;
-        self.exhausted_since_ms = None;
-        self.last_renewal_ms = Some(login_ms);
-        self.permit = None;
-        self.supervisor = None;
-        Ok(true)
     }
 }
 
@@ -276,9 +247,13 @@ fn requires_owner(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
             .map_err(|error| refusal("unverified_index", error))?)
 }
 
-/// Extend only the existing-peer probe. Never create a second launch budget
-/// or turn a managed readiness timeout into portable spawn permission.
-pub(super) fn awaiting_owner(deadline: Instant) -> Result<bool> {
+/// Only launch-capable connectors reach here. A missing peer permits a
+/// demand request, never a private launch or a change of service intent.
+pub(super) fn awaiting_owner(
+    deadline: Instant,
+    next_demand: &mut Instant,
+    last_error: Option<&DaemonError>,
+) -> Result<bool> {
     let paths = DaemonPaths::current()?;
     if !enrolled(&paths)? {
         return Ok(false);
@@ -287,9 +262,7 @@ pub(super) fn awaiting_owner(deadline: Instant) -> Result<bool> {
     active(&state, state.generation)?;
     if Instant::now() >= deadline {
         let starting = state.permit.as_ref().is_some_and(|p| p.check().is_ok())
-            || state.supervisor.is_some_and(|(pid, started)| {
-                session_watch::capture_process_start_time(pid) == Some(started)
-            });
+            || service::live_supervisor(&state).is_some();
         if !starting {
             return Err(refusal(
                 "managed_owner_required",
@@ -300,6 +273,15 @@ pub(super) fn awaiting_owner(deadline: Instant) -> Result<bool> {
             "managed_restarting",
             "managed owner not yet ready; retry later",
         ));
+    }
+    if state.registration.is_some()
+        && matches!(last_error, Some(DaemonError::NotRunning(_)))
+        && service::live_supervisor(&state).is_none()
+        && Instant::now() >= *next_demand
+    {
+        service::demand(&paths, &state, service::run_task)
+            .map_err(|error| refusal("conflicting_enrollment", error))?;
+        *next_demand = Instant::now() + Duration::from_secs(1);
     }
     Ok(true)
 }
@@ -397,9 +379,9 @@ fn describe(state: &Enrollment) -> serde_json::Value {
     let action = if state.pending.as_ref().is_some_and(|p| p.repair_required) {
         Some("use the pinned entry to roll back explicitly to enrolled_version; do not delete the journal")
     } else {
-        state.exhausted.then_some(
-            "inspect the failure; explicitly run service start or wait for a verified new login",
-        )
+        state
+            .exhausted
+            .then_some("inspect the failure, then explicitly run service start once")
     };
     serde_json::json!({
         "reason": launch_blocker(state),
@@ -611,11 +593,6 @@ fn launch(
     }
     permit.check()?;
     state.starts += 1;
-    // Record the last charge before spawn. The owner can disappear before
-    // observing failure, and the next activation may already be a new login.
-    if state.starts == CRASHLOOP_MAX {
-        state.exhausted_since_ms = Some(crate::model::now_ms());
-    }
     state.child = None;
     state.supervisor = None;
     state.permit = Some(permit.clone());
@@ -734,7 +711,6 @@ fn monitor_child(
         }
         if state.starts != 0 {
             state.starts = 0;
-            state.exhausted_since_ms = None;
             state.last_failure = None;
             save(paths, &state)?;
         }
@@ -834,8 +810,6 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         running: true,
         starts: 0,
         exhausted: false,
-        exhausted_since_ms: None,
-        last_renewal_ms: None,
         last_failure: None,
         permit: None,
         child: None,

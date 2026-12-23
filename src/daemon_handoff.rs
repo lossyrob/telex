@@ -590,7 +590,6 @@ pub(crate) async fn execute(
             "cannot confirm the exact maintenance exit"
         );
         now.starts = now.starts.saturating_sub(1);
-        now.exhausted_since_ms = None;
         if let Some((role, previous)) = now.watcher.as_mut().zip(state.watcher.as_ref()) {
             if previous.desired && previous.ready && role.stopped() && previous.child == role.child
             {

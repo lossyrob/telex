@@ -43,20 +43,30 @@ If the mode or ownership is uncertain, stop and inspect the registration.
 `conflicting_enrollment` and `peer_mismatch` require investigation, not a
 second daemon. Respect `desired_stopped`. Clients may retry within their
 existing deadlines on `managed_restarting` or `switch_pending`.
-For `restart_exhausted`, check `managed.last_failure`: a startup
-timeout differs from an observed process exit. Resolve the cause, then have
-the operator run `telex service start` once for an enabled registration.
-Alternatively, an enabled service that still requests running gets three
-fresh attempts once at the next verified new Windows login. Unlock, resume,
-reconnecting to the same desktop, scheduled ticks and client retries do not
-count. `managed_owner_required` means no current activation was proven.
-Inspect `service status`: `activation_due` means the next timer can recover
-an enabled owner. Wait for that evidence rather than relaunching it yourself.
-On `switch_pending`, inspect the existing handoff rather than repeating it.
-`superseded` means a later request won. A deliberate stop or disable survives
-login. If Windows cannot prove the new login, the budget stays exhausted.
-The Watcher budget is separate: only `service watcher-start` resets an
-exhausted Watcher in this preview. A successful
+
+**Agent recovery (gated Windows preview).** The task runs on demand only.
+After reboot, logging in does not start Telex. Normal `attach` can request
+the task when the service is enabled, desired running and the peer is absent.
+Windows, not the requesting agent, owns the supervisor. To restore service:
+
+1. Run `telex --json service status` in the original scope. Inspection never
+   starts a process. Check `task`, `entry_verified`, `managed.desired` and
+   `reason`. Leave stopped or disabled installations alone.
+2. For `activation_due`, run `telex service start`. It can adopt a surviving
+   daemon. For `restart_exhausted`, inspect `managed.last_failure` and fix
+   the cause first, then request one explicit start. Never loop on start.
+   Neither signing in nor polling replenishes the three attempts.
+3. Verify `authenticated: true` and `managed.supervisor_pid` in service
+   status. Reattach the original address and backend, check the inbox and
+   re-arm pull or verify the live bridge as appropriate. Daemon readiness
+   alone does not prove attendance.
+
+`managed_owner_required` means no current activation was proven. Inspect the
+task before retrying. For an interrupted `switch_pending` with no owner,
+use `service start` on an enabled, desired-running scope to finish recovery,
+not another upgrade. `superseded` means a later request won. The Watcher
+budget is separate: only `service watcher-start` resets an exhausted Watcher
+in this preview. Respect deliberate Watcher withdrawal. A successful
 offline service stop reports `withdrawn: true`, `exited: true`, `draining: false`
 and no `server_pid`. It has not drained a live process.
 
@@ -72,7 +82,7 @@ installation and coordinate shutdown with that owner. Do not force a takeover.
 On `config_mismatch` or `run_dir_mismatch`, restore the original environment
 and inspect again. On `unverified_record`, do not delete the directory to
 force a launch. If the independent index and native task still verify, the
-operator can use `service disable` to disable the triggers. This reports an
+operator can use `service disable` to disable the task. This reports an
 error because the damaged record cannot prove withdrawal or process exit.
 Preserve the evidence, end the affected login sessions under operator control
 and recover only from a known stopped, matching private backup before removal.

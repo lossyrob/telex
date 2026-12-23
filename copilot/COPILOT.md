@@ -315,7 +315,16 @@ recovery; reinstalling is not a drop-in replacement for reload.
    A sibling's success is not proof for this binding. Report any false or
    unknown attendance and its backend-specific reason. Respect stops, drains,
    withdrawal and handoff. On Windows, `telex --json daemon status` reports
-   the ownership mode. In managed mode the service owns restart. Never
+   the ownership mode. In managed mode Windows owns the process outside
+   Copilot. Signing in does not start it. Inspect `telex --json service status`.
+   If the task is verified, enabled and `managed.desired` is `running`,
+   use `telex service start` on `activation_due`. For `restart_exhausted`,
+   fix the cause first and request one explicit start, never a retry loop.
+   Verify `authenticated: true` and `managed.supervisor_pid`, then run
+   `copilot resume` for the original backend and address and verify
+   `copilot push-status`. Do not undo stop, disable or Watcher withdrawal.
+   For authorized managed upgrades use `telex upgrade`, inspect
+   `managed_handoff`, then repeat the readiness and attendance checks. Never
    escalate a refused `daemon stop --drain` to `service stop` during session
    cleanup. Stop only your station, or use `copilot detach` for deliberate
    push withdrawal. In portable mode a matching enabled turn-stop hook can recover

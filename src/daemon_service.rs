@@ -33,7 +33,6 @@ struct Entry {
     sid: String,
     entry: SelectionToken,
     manifest_digest: String,
-    first_tick: String,
     phase: Phase,
 }
 
@@ -71,7 +70,6 @@ impl Entry {
             executable: action_path(&self.entry.target_exe)?,
             directory: action_path(&self.entry.trusted_root)?,
             arguments: format!("daemon activate {}", self.id),
-            first_tick: self.first_tick.clone(),
         })
     }
 
@@ -198,89 +196,23 @@ pub(super) fn verify_activation(paths: &DaemonPaths, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn reconcile_budget(
-    paths: &DaemonPaths,
-    registration: Option<&str>,
-    generation: u64,
-    login: impl FnOnce() -> crate::daemon::Result<i64>,
-) -> Result<Option<u64>> {
-    let _election = lock(paths, "owner.lock")?;
-    let login = login();
-    let _lock = transition(paths)?;
-    let mut state = read(paths)?;
-    if state.registration.as_deref() != registration
-        || state.generation != generation
-        || !state.running
-        || !state.enabled
-        || state.pending.is_some()
-    {
-        return Ok(None);
-    }
-    if state.starts < crate::daemon::CRASHLOOP_MAX
-        || state.child.as_ref().is_some_and(|c| {
-            !crate::session_watch::process_exited_with_start_time(c.pid, c.started)
-        })
-    {
-        // A surviving final child must be adopted, never charged or reset.
-        return Ok((!state.exhausted).then_some(generation));
-    }
-    if !state.exhausted {
-        state.latch_if_spent();
-        state.permit = None;
-        state.supervisor = None;
-        state.last_failure = Some(super::Failure::StartupUnconfirmed);
-        save(paths, &state)?;
-    }
-    if !state.renew_after_login(login?)? {
-        return Ok(None);
-    }
-    save(paths, &state)?;
-    Ok(Some(state.generation))
-}
-
-#[cfg(all(debug_assertions, feature = "sqlite"))]
-pub fn fixture_login(generation: u64, login_ms: i64) -> Result<Option<u64>> {
-    reconcile_budget(&DaemonPaths::current()?, None, generation, || Ok(login_ms))
-}
-
 pub(crate) async fn activate(id: &str) -> Result<()> {
     preview_only()?;
     ensure!(
         std::env::args_os().skip(1).eq(["daemon", "activate", id]),
         "activation requires the exact scheduled arguments"
     );
-    let session = platform::require_interactive_user()?;
+    platform::require_interactive_user()?;
     let paths = DaemonPaths::current()?;
-    let mut state = read(&paths)?;
+    let state = read(&paths)?;
     ensure!(
         state.registration.as_deref() == Some(id),
         "unknown activation"
     );
-    if !state.running || !state.enabled {
-        if state.pending.is_some() && state.enabled {
-            verify_activation(&paths, id)?;
-            super::handoff::recover(&paths).await?;
-        }
+    if !state.running || !state.enabled || state.exhausted {
         return Ok(());
     }
-    if state.pending.is_some() {
-        verify_activation(&paths, id)?;
-        super::handoff::recover(&paths).await?;
-        state = read(&paths)?;
-    }
-    let generation = if state.exhausted || state.starts == crate::daemon::CRASHLOOP_MAX {
-        verify_activation(&paths, id)?;
-        let Some(generation) = reconcile_budget(&paths, Some(id), state.generation, || {
-            platform::login_time_ms(session)
-        })?
-        else {
-            return Ok(());
-        };
-        generation
-    } else {
-        state.generation
-    };
-    supervise(generation, "managed", Some(id)).await?;
+    supervise(state.generation, "managed", Some(id)).await?;
     Ok(())
 }
 
@@ -429,8 +361,6 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
         )?,
         entry: pin,
         sid: paths.singleton.user_identity.clone(),
-        first_tick: (chrono::Utc::now() + chrono::Duration::minutes(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         phase: Phase::Preparing,
     })
 }
@@ -438,7 +368,7 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
 fn preview_only() -> Result<()> {
     ensure!(
         cfg!(debug_assertions),
-        "managed activation is unavailable until coordinated upgrades are supported"
+        "managed activation is unavailable until Windows qualification is complete"
     );
     Ok(())
 }
@@ -548,8 +478,8 @@ fn register(
         !enrolled(paths)?,
         "enrollment already exists; inspect service status"
     );
-    // Publish the recovery index before creating the scope. No trigger can
-    // activate a partially registered entry, even if the caller disappears.
+    // Publish the recovery index first. A partial registration must fence
+    // portable launch even if the caller disappears before creating the scope.
     entry.save()?;
     let dir = super::create_directory(paths)?;
     let _lock = transition(paths)?;
@@ -567,8 +497,6 @@ fn register(
         running: false,
         enabled: false,
         exhausted: false,
-        exhausted_since_ms: None,
-        last_renewal_ms: None,
         last_failure: None,
         starts: 0,
         child: None,
@@ -636,16 +564,44 @@ fn change_intent(
     }
     state.starts = 0;
     state.exhausted = false;
-    state.exhausted_since_ms = None;
     state.last_failure = None;
     save(paths, &state)?;
     Ok(state.generation)
 }
 
-fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
+pub(super) fn live_supervisor(state: &Enrollment) -> Option<(u32, u64)> {
     state.supervisor.filter(|&(pid, start)| {
         crate::session_watch::capture_process_start_time(pid) == Some(start)
     })
+}
+
+pub(super) fn run_task(task: &Task) -> Result<()> {
+    preview_only()?;
+    platform::require_interactive_user()?;
+    require_background_profiles(&crate::profiles::load()?)?;
+    task.apply(Operation::Run)?;
+    Ok(())
+}
+
+pub(super) fn demand(
+    paths: &DaemonPaths,
+    state: &Enrollment,
+    run: impl FnOnce(&Task) -> Result<()>,
+) -> Result<()> {
+    active(state, state.generation)?;
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    entry.verify_scope(paths, state)?;
+    entry.verify_image()?;
+    ensure!(
+        state.enabled
+            && entry.phase == Phase::Registered
+            && bootstrap::resolve_installed_current(&state.selection.trusted_root)?
+                == state.selection,
+        "verify the enabled registration and selected version before activation"
+    );
+    // The scheduled entry rechecks withdrawal under the election and
+    // transition locks. Never call Enable or reset a budget from a client.
+    run(&entry.task()?)
 }
 
 pub(super) async fn probe(state: &Enrollment) -> crate::daemon::Result<()> {
@@ -959,12 +915,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             let task = proposed(&paths, &root)?.task()?;
             emit(
                 ctx.fmt,
-                &json!({"executable":task.executable,"interactive":true,"recovery_seconds":60}),
+                &json!({"executable":task.executable,"interactive":true,"activation":"on_demand"}),
                 || {
-                    println!(
-                        "Current user at logon and once per minute: {}",
-                        task.executable
-                    );
+                    println!("Current user, on demand only: {}", task.executable);
                 },
             );
             return Ok(0);
@@ -980,12 +933,12 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         _ => {
             if matches!(cmd, ServiceCmd::Disable) && super::read_record(&paths).is_err() {
                 // The independent private index and native definition can
-                // authorize stopping future triggers, never a guessed PID.
+                // authorize disabling the task, never stopping a guessed PID.
                 let entry = Entry::load(&root)?;
                 entry.verify_paths(&paths)?;
                 entry.task()?.apply(Operation::Disable)?;
                 return Err(super::refusal("conflicting_enrollment",
-                    "verified triggers disabled; damaged enrollment preserved, process exit unconfirmed").into());
+                    "verified task disabled; damaged enrollment preserved, process exit unconfirmed").into());
             }
             let mut state = read(&paths)?;
             #[cfg(all(debug_assertions, feature = "sqlite"))]
@@ -1007,7 +960,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     let task = entry.task()?;
                     wait_ready(&paths, generation, || {
                         entry.verify_image()?;
-                        task.apply(Operation::Run).map(|_| ())
+                        run_task(&task)
                     })
                     .await?;
                 }
@@ -1124,70 +1077,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_exhaustion_renews_once_only_for_a_later_verified_login() -> Result<()> {
-        let temp = std::env::temp_dir().join(random_token("telex-new-login")?);
-        let home = fs::ensure_owner_private_dir(&temp)?;
-        let root = fs::ensure_owner_private_dir(&home.join("install"))?;
-        let source = home.join("inert");
-        std::fs::write(&source, b"never executed")?;
-        let layout = crate::install::layout_for_root(&root);
-        crate::install::install_binary(&layout, "v1", &source, "test", true, None)?;
-        let paths = DaemonPaths::for_key(
-            crate::daemon::SingletonKey::from_parts(
-                platform::current_user_identity()?,
-                &home,
-                crate::daemon_ipc::PROTOCOL_MAJOR,
-            ),
-            home.join("run"),
-        );
-        let entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
-        register(&paths, entry, None, |_| Ok(State::Disabled))?;
-        let mut state = read(&paths)?;
-        state.starts = crate::daemon::CRASHLOOP_MAX;
-        state.latch_if_spent();
-        let exhausted_at = state.exhausted_since_ms.unwrap();
-        let later = exhausted_at + 1000;
-        assert!(!state.renew_after_login(later)?, "disabled");
-        state.enabled = true;
-        assert!(!state.renew_after_login(later)?, "explicit stop");
-        state.running = true;
-        state.exhausted_since_ms = None;
-        assert!(
-            !state.renew_after_login(later)?,
-            "unknown exhaustion boundary"
-        );
-        state.exhausted_since_ms = Some(exhausted_at);
-        for existing in [0, exhausted_at - 1000, exhausted_at] {
-            assert!(
-                !state.renew_after_login(existing)?,
-                "old or concurrent session"
-            );
-        }
-        assert_eq!(state.starts, crate::daemon::CRASHLOOP_MAX);
-        assert!(state.renew_after_login(later)?);
-        assert_eq!(state.starts, 0);
-        assert_eq!(state.generation, 2);
-        state.starts = 1;
-        assert!(!state.renew_after_login(later + 1000)?, "partial budget");
-        assert_eq!(state.starts, 1);
-        state.starts = crate::daemon::CRASHLOOP_MAX;
-        state.latch_if_spent();
-        // Even a clock correction cannot make a consumed login reusable.
-        state.exhausted_since_ms = Some(exhausted_at);
-        save(&paths, &state)?;
-        let mut restored = read(&paths)?;
-        assert!(
-            !restored.renew_after_login(later)?,
-            "same session after owner turnover"
-        );
-        assert_eq!(restored.generation, 2);
-        assert!(restored.renew_after_login(later + 2000)?);
-        assert_eq!(restored.generation, 3);
-        std::fs::remove_dir_all(temp)?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn service_registration_survives_denial_withdrawal_and_interrupted_removal() -> Result<()>
     {
         use crate::daemon::SingletonKey;
@@ -1236,11 +1125,28 @@ mod tests {
         assert_eq!(entry.phase, Phase::Registered);
         super::super::require_portable(&other, &entry.entry.target_exe)?;
         let original = read(&paths)?.generation;
+        assert!(demand(&paths, &read(&paths)?, |_| panic!("disabled task")).is_err());
         super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
         assert!(change_intent(&paths, Some(&entry), original, true).is_err());
         let enabled = change_intent(&paths, Some(&entry), read(&paths)?.generation, true)?;
+        let mut state = read(&paths)?;
+        let mut requests = 0;
+        demand(&paths, &state, |task| {
+            assert_eq!(task.name, entry.task()?.name);
+            assert_eq!(task.arguments, format!("daemon activate {}", entry.id));
+            requests += 1;
+            Ok(())
+        })?;
+        assert_eq!(requests, 1);
+        assert_eq!(read(&paths)?.generation, enabled);
+        state.exhausted = true;
+        assert!(demand(&paths, &state, |_| panic!("exhausted task")).is_err());
+        state.exhausted = false;
+        state.running = false;
+        assert!(demand(&paths, &state, |_| panic!("withdrawn task")).is_err());
         assert!(remove(&paths, load()?, |_| panic!("must disable first")).is_err());
         std::fs::remove_file(root.join(INDEX))?;
+        assert!(demand(&paths, &read(&paths)?, |_| panic!("missing index")).is_err());
         assert_eq!(withdraw_without_index(&paths, false)?, Some(enabled + 1));
         let withdrawn = read(&paths)?;
         assert!(!withdrawn.running && withdrawn.enabled && withdrawn.permit.is_none());

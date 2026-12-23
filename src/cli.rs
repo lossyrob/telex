@@ -450,7 +450,7 @@ pub struct ExportArgs {
 #[derive(Subcommand)]
 #[cfg(windows)]
 pub enum ServiceCmd {
-    /// Inspect the intended login action without registering a task.
+    /// Inspect the demand-only action without registering a task.
     Preview,
     /// Register a disabled task for this selected installation.
     Install {
@@ -468,7 +468,7 @@ pub enum ServiceCmd {
     Start,
     /// Withdraw permission to restart and drain the daemon.
     Stop,
-    /// Stop and disable the verified login and recovery triggers.
+    /// Stop and disable the verified demand-only task.
     Disable,
     /// Remove the disabled registration and return this scope to portable use.
     Remove {

@@ -2992,19 +2992,19 @@ withdrawal authorizes a generation-bound managed drain. This prevents accidental
 scope-wide shutdown by station cleanup; it is not an isolation boundary between
 same-user agents. See [the lifecycle contract](daemon.md#24-managed-ownership).
 
-Scheduling the daemon directly would remove the extra process but could leave
-every client without an exchange for a minute after each crash, well beyond
-the default three-second reconnect grace. A foreground supervisor can observe
-the exact child exit and retry promptly without a client. The independent
-minute trigger is still needed if the supervisor itself disappears. Neither
-mechanism promises continuous attendance. A readiness timeout is not proof
-of death. Both failed launches and short-lived children consume a bounded
-budget. Once exhausted, an enabled scope that still requests running gets
-one fresh three-attempt budget at the next proven user login. The owner
-records the renewal under the same generation lock as withdrawal. A timer,
-client retry, supervisor replacement, resume, unlock or reconnect to the
-same login is not a new login. Unknown evidence cannot renew the budget.
-Explicit stop and disable always take precedence.
+Agents manage the exchange; Windows owns its lifetime outside the requesting
+job. Use a demand-only task, not logon or timer triggers. A reboot may leave
+Telex offline until the next agent needs it. An eligible attach can request
+the verified task without enabling it or changing intent. An explicit
+`service start` can restore supervision of a surviving child.
+
+Scheduling the daemon directly would remove a process but require another
+agent request after every crash. A foreground supervisor can observe the
+exact child exit and retry promptly. This does not promise continuous
+attendance or a three-second reconnect. A timeout is not proof of death.
+Failed launches and short-lived children consume a bounded budget. After
+exhaustion an agent must address the cause and explicitly request recovery.
+Polling, attaching, signing in and replacing the supervisor never reset it.
 
 The fixed enrollment entry also recovers a managed upgrade. The requester
 records both approved bundles and the Watcher pins before drain. Until
@@ -3023,12 +3023,10 @@ does not imply a turn, ACK or restored attendance. Cross-host recovery still
 requires proven handoff or a backend-clock stale lease and a fresh fenced
 epoch, never a matching session ID alone.
 
-For platform handoff, a login manager must supply trustworthy login evidence
-for the authorized principal, distinct from process creation, a supervisor
-restart or the latest connection time. Test duplicate activation and replay
-from an older concurrent login. A headless owner with no such evidence does
-not synthesize a login; only explicit authorized start or the stable-child
-rule can restore credit there.
+For platform handoff, prove that the native owner survives closure of the
+requesting job, that a second demand does not duplicate it and that an
+agent can restart it without reviving withdrawn roles or stations.
+Registration alone must not schedule automatic starts.
 
 **Consequences.** This changes neither lease epochs nor producer proof (0052).
 An authenticated successor may still have no restored stations. Native adapters

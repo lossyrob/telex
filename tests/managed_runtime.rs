@@ -86,6 +86,8 @@ async fn managed_preview_and_unknown_activation_leave_the_install_portable() {
     let result = iso.run_cli(["--json", "service", "preview"], LIMIT);
     result.assert_success("inspect the intended action");
     let preview: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(preview["activation"], "on_demand");
+    assert!(preview.get("recovery_seconds").is_none());
     assert_eq!(
         std::fs::canonicalize(preview["executable"].as_str().unwrap()).unwrap(),
         std::fs::canonicalize(iso.current_binary()).unwrap()
@@ -828,7 +830,7 @@ fn assert_exhausted(iso: &Isolation, mut owner: Owner) {
 }
 
 #[tokio::test]
-async fn managed_login_after_final_charge_owner_death_renews_once() {
+async fn managed_final_charge_survives_owner_death_until_explicit_recovery() {
     let _guard = ENV_LOCK.lock().await;
     let iso = Isolation::new("managed-charge-cut");
     let _env = iso.apply_env();
@@ -854,15 +856,22 @@ async fn managed_login_after_final_charge_owner_death_renews_once() {
         telex::daemon::CRASHLOOP_MAX
     );
     assert_eq!(spent["managed"]["restart_exhausted"], false);
-    let login = telex::model::now_ms() + 1;
-    assert_eq!(
-        telex::daemon::test_support::fixture_login(1, login).unwrap(),
-        Some(2)
-    );
-    assert_eq!(
-        telex::daemon::test_support::fixture_login(1, login).unwrap(),
-        None
-    );
+    refused(&iso, &["daemon", "supervise", "--generation", "1"]);
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    for _ in 0..2 {
+        let report = status(&iso);
+        assert_eq!(report["managed"]["restart_exhausted"], true);
+        assert_eq!(report["managed"]["generation"], 1);
+        managed_refusal(
+            &iso,
+            &["--address", "addr:retry", "attach"],
+            "restart_exhausted",
+        );
+        // An abrupt exit can leave its old PID in the capability file.
+        // Exclusive bind, not deletion of that file, proves no new listener.
+        drop(telex::daemon::test_support::bind_listener(&paths).unwrap());
+    }
+    telex::daemon::test_support::set_fixture_intent(1, true).unwrap();
     let renewed = status(&iso);
     assert_eq!(renewed["managed"]["charged_starts"], 0);
     assert_eq!(renewed["managed"]["generation"], 2);
@@ -875,10 +884,6 @@ async fn managed_login_after_final_charge_owner_death_renews_once() {
     ready(&iso, &mut next, previous);
     assert_eq!(status(&iso)["managed"]["charged_starts"], 1);
     iso.stop_daemon();
-    assert_eq!(
-        telex::daemon::test_support::fixture_login(3, login + 1).unwrap(),
-        None
-    );
 }
 
 #[tokio::test]
@@ -915,10 +920,6 @@ async fn managed_delayed_exit_observer_cannot_credit_a_dead_adopted_child() {
     let _env = iso.apply_env();
     let (owner, pid) = last_charged_child(&iso);
     drop(owner);
-    assert_eq!(
-        telex::daemon::test_support::fixture_login(1, telex::model::now_ms() + 1).unwrap(),
-        Some(1)
-    );
     assert_eq!(
         status(&iso)["managed"]["charged_starts"],
         telex::daemon::CRASHLOOP_MAX

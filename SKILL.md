@@ -226,9 +226,20 @@ unconsumed counts.
 
 Station cleanup ends at `station stop`. Never follow it with a daemon-wide
 stop as routine cleanup. On Windows, inspect `telex --json daemon status`.
-For `mode: managed`, the service owns startup. Do not replace the binary,
-retry a refused drain as `service stop`, or undo a deliberate stop. Report
-the reason to the operator. If mode is unknown, verify ownership first.
+For `mode: managed` (Windows preview), the agent requests startup and
+Windows owns the process outside the agent's job. There is no login start.
+Inspect `telex --json service status`. If the verified task is enabled and
+`managed.desired` is `running`, `attach` can request startup. On
+`activation_due`, run `telex service start`; on `restart_exhausted`, fix
+the reported cause first and request one explicit start, never a retry loop.
+Verify `authenticated: true` and `managed.supervisor_pid`, then reattach
+the original address on its backend, check the inbox and re-arm the wait.
+Respect stop, disable and separate Watcher withdrawal. Never substitute
+`service stop` for a refused drain. If mode is unknown, verify ownership first.
+
+For authorized managed maintenance, use `telex upgrade` or `telex rollback
+--version TAG` with a verified compatible release. Inspect `managed_handoff`
+and service status before resuming work. Never manually replace the binary.
 
 For an operator-authorized **portable** local binary upgrade on Windows,
 coordinate with every user of that daemon, then use this order:

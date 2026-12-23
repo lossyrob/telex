@@ -260,7 +260,11 @@ to another owner; do not force takeover. Confirm actual delivery with a
 new pushed turn and acknowledge on that same backend.
 
 Check `telex --json daemon status` on Windows. In `managed` mode, the service
-owns startup. `daemon stop --drain` is refused, including while offline.
+owns the process outside the agent's job. There is no automatic login start.
+For an enabled service still requesting `running`, `copilot resume` can
+request the task. On `activation_due`, use `telex service start`, verify
+`telex --json service status`, then resume and verify the original binding.
+`daemon stop --drain` is refused, including while offline.
 Do not substitute `service stop` in session cleanup: that operator command
 withdraws restart permission for every station sharing the scope. A hook
 cannot override that stop or wake an unloaded conversation.

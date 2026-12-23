@@ -469,7 +469,15 @@ async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
     let original = loop {
         let observed = f.management(&["inspect"]);
         let owner = &observed["result"]["value"]["owner"];
-        if owner["productionReady"] == true {
+        // The runtime can report healthy before the supervisor records its
+        // authenticated launch. A switch needs both observations.
+        if owner["productionReady"] == true && {
+            let (status, _) = telex::daemon::test_support::fixture_service_status()
+                .await
+                .unwrap();
+            let role = &status["managed"]["watcher"];
+            role["startup_confirmed"] == true && role["runtime_id"] == owner["runtimeId"]
+        } {
             break owner.clone();
         }
         assert!(

@@ -1,4 +1,4 @@
-//! Native adapter for the two triggers of one per-user task. The scheduler
+//! Native adapter for a demand-only per-user task. The scheduler
 //! owns activation only: never use its Running state as a readiness check.
 use anyhow::{ensure, Context, Result};
 use windows::core::{Interface, BSTR};
@@ -16,7 +16,6 @@ pub(super) struct Task {
     pub executable: String,
     pub arguments: String,
     pub directory: String,
-    pub first_tick: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,20 +91,6 @@ impl Task {
             settings.SetWakeToRun(false.into())?;
             settings.SetAllowDemandStart(true.into())?;
             settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
-            let triggers = definition.Triggers()?;
-            let login = triggers.Create(TASK_TRIGGER_LOGON)?;
-            login
-                .cast::<ILogonTrigger>()?
-                .SetUserId(&BSTR::from(&self.sid))?;
-            login.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
-            login.SetEnabled(true.into())?;
-            // A separate timer is needed even when enrollment happens after
-            // logon. Native RestartOnFailure did not retry actual action exits.
-            let tick = triggers.Create(TASK_TRIGGER_TIME)?;
-            tick.SetStartBoundary(&BSTR::from(&self.first_tick))?;
-            tick.Repetition()?.SetInterval(&BSTR::from("PT1M"))?;
-            tick.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
-            tick.SetEnabled(true.into())?;
             let action: IExecAction = definition.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
             action.SetPath(&BSTR::from(&self.executable))?;
             action.SetArguments(&BSTR::from(&self.arguments))?;
@@ -147,36 +132,9 @@ impl Task {
                     && !field(|p| settings.WakeToRun(p))?.as_bool(),
                 "scheduled task limits or conditions changed"
             );
-            let triggers = definition.Triggers()?;
             ensure!(
-                field(|p| triggers.Count(p))? == 2,
-                "missing or extra trigger"
-            );
-            let login = triggers.get_Item(1)?;
-            let tick = triggers.get_Item(2)?;
-            for trigger in [&login, &tick] {
-                ensure!(
-                    field(|p| trigger.Enabled(p))?.as_bool()
-                        && field(|p| trigger.ExecutionTimeLimit(p))? == "PT0S"
-                        && field(|p| trigger.EndBoundary(p))?.is_empty(),
-                    "scheduled trigger disabled, expired or time limited"
-                );
-            }
-            let user: ILogonTrigger = login.cast()?;
-            let timer: ITimeTrigger = tick.cast()?;
-            let repeat = tick.Repetition()?;
-            ensure!(
-                self.matches_user(field(|p| user.UserId(p))?)?
-                    && field(|p| user.Delay(p))?.is_empty()
-                    && field(|p| login.StartBoundary(p))?.is_empty()
-                    && field(|p| login.Repetition()?.Interval(p))?.is_empty()
-                    && field(|p| timer.RandomDelay(p))?.is_empty()
-                    && field(|p| tick.Type(p))? == TASK_TRIGGER_TIME
-                    && field(|p| repeat.Interval(p))? == "PT1M"
-                    && field(|p| repeat.Duration(p))?.is_empty()
-                    && !field(|p| repeat.StopAtDurationEnd(p))?.as_bool()
-                    && field(|p| tick.StartBoundary(p))? == self.first_tick.as_str(),
-                "scheduled login or recovery trigger changed"
+                field(|p| definition.Triggers()?.Count(p))? == 0,
+                "managed task must have no automatic triggers"
             );
             Ok(())
         }
@@ -189,7 +147,7 @@ impl Task {
         let security = VARIANT::from(self.dacl().as_str());
         let mut registered = std::ptr::null_mut();
         // SAFETY: the generated wrapper discards success-with-warning HRESULTs
-        // (including SCHED_S_SOME_TRIGGERS_FAILED). Use the very same ABI and
+        // during registration. Use the very same ABI and
         // release the returned reference even on partial registration.
         let result = unsafe {
             let hr = (folder.vtable().RegisterTaskDefinition)(
@@ -318,7 +276,6 @@ mod tests {
             executable: r"C:\Program Files\Telex\telex.exe".into(),
             directory: r"C:\Program Files\Telex".into(),
             arguments: "daemon activate fixture".into(),
-            first_tick: "2030-02-01T00:00:00Z".into(),
         };
         let owner = BSTR::from(format!("O:{}", task.sid));
         let acl = BSTR::from(task.dacl());
@@ -349,9 +306,14 @@ mod tests {
             assert!(task.verify(&copy).is_err());
             copy.Settings()?.SetStopIfGoingOnBatteries(false.into())?;
             task.verify(&copy)?;
-            copy.Triggers()?.get_Item(2)?.SetEnabled(false.into())?;
+            copy.Settings()?.SetAllowDemandStart(false.into())?;
             assert!(task.verify(&copy).is_err());
-            copy.Triggers()?.get_Item(2)?.SetEnabled(true.into())?;
+            copy.Settings()?.SetAllowDemandStart(true.into())?;
+            for kind in [TASK_TRIGGER_LOGON, TASK_TRIGGER_TIME] {
+                copy.Triggers()?.Create(kind)?;
+                assert!(task.verify(&copy).is_err());
+                copy.Triggers()?.Clear()?;
+            }
             task.verify(&copy)?;
             copy.Actions()?
                 .get_Item(1)?

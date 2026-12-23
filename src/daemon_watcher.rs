@@ -1,4 +1,4 @@
-//! A v2 installation grants on-demand startup, not login supervision. Only
+//! A v2 installation grants on-demand startup, not service supervision. Only
 //! explicitly enrolled registries require a ticket from the native owner.
 use super::{active, read, save, service, transition, Child, Enrollment, Permit};
 use crate::commands::watcher_handoff;
@@ -70,7 +70,7 @@ impl Role {
     }
 
     pub(super) fn stopped(&self) -> bool {
-        self.permit.is_none() && !self.live()
+        self.permit.as_ref().is_none_or(|p| p.check().is_err()) && !self.live()
     }
 
     pub(super) fn status(&self) -> Value {

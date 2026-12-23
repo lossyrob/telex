@@ -92,9 +92,11 @@ compatibility and is intentionally not "aligned" with the Windows local-app-data
 ### 2.2 Auto-spawn (connect-or-spawn) and the spawn-lock
 
 Launch authority depends on the operation, not on whether it uses IPC.
-This matrix describes the **portable** client. In a managed scope **none**
-of these client paths may launch the daemon. They can reuse an authenticated
-peer, wait within an existing reconnect budget, or report refusal.
+This matrix describes the **portable** client. In a managed scope, operations
+that could start a private daemon may instead request the verified Windows
+task on a missing peer. They must never start a private daemon, enable the
+task, undo withdrawal or replenish a spent budget. Existing-peer-only
+operations and inspection do not request activation.
 
 | Operation | Portable behavior |
 |---|---|
@@ -141,8 +143,8 @@ complete within the readiness window" as not-ready and retries within backoff.
 ### 2.4 Managed ownership
 
 The auto-spawn path above is the **portable** default. The Windows implementation
-of ADR 0058 gates enrollment and activation to debug builds until coordinated
-upgrades are available. Upgrading Telex does not enroll a user, register a
+of ADR 0058 gates enrollment and activation to debug builds pending native
+and release qualification. Upgrading Telex does not enroll a user, register a
 task or adopt a running daemon. Either the private scope directory or its
 matching install-root index prevents portable startup. The selected daemon
 image determines which index to check, even for a separate application client.
@@ -158,7 +160,8 @@ refusals in JSON mode include `ok: false`, the mode and a stable `reason`:
 `conflicting_enrollment`, `peer_mismatch`, `managed_stop_required`, `switch_pending`,
 `repair_required`, `superseded` or `unverified_index`. An unverifiable index reports `mode: unknown`,
 not confirmed managed or portable ownership. `service status` can report
-`activation_due` when an enabled task has no verified supervisor. A portable
+`activation_due` when an enabled, desired-running task has no verified
+supervisor. This calls for agent action, not a scheduled retry. A portable
 `registration: records_absent` with `task: Unverified` does not rule out an
 orphaned native task.
 An unreadable enrollment is not permission to switch to portable mode.
@@ -212,24 +215,17 @@ The portable contract for future native adapters is:
   `observed_exit`, `startup_timeout` and `startup_unconfirmed`. A timeout
   does not prove a crash or authorize replacing a live process. After fixing
   the cause, an explicit `service start` clears the exhausted budget of an
-  enabled registration. An enabled, desired-running exhausted scope also
-  gets three fresh attempts once at a genuinely new interactive login. Windows
-  verifies the token session and its account SID, then checks WTS `LogonTime`
-  against both the final charge and the last consumed renewal. The owner
-  records the charge before spawn. If it dies before recording exhaustion,
-  the next activation must prove the child absent before renewing. A surviving
-  child is adopted without a refund. The owner does not use
-  `ConnectTime`, a session number alone, a command argument or task start time.
-  Missing or ambiguous evidence leaves the latch set. An activation has a five-second readiness
-  deadline. Supervisor exit requires an independent native activation, never a
-  station hook. These limits do not extend client reconnect or Watcher budgets.
+  enabled registration. Client retries, login and owner replacement never
+  reset the budget. A surviving child is adopted without a refund.
+  Native activation has a five-second readiness deadline. This does not
+  extend client reconnect or Watcher budgets.
 
 **Windows validation only.** In a disposable non-elevated user account, use
 the selected versioned CLI and the same home, configuration and runtime paths
 for every command. `service preview` shows the action without registering it.
 Stop any portable owner before `service install`. Installation reserves the
 scope, then creates a disabled `Telex-<random ID>` task. `service enable`
-enables both triggers and requests immediate startup. `service start` only
+enables demand start and requests immediate startup. `service start` only
 starts an enabled registration. Both wait for authenticated readiness and a
 live supervisor of the requested generation. While the old task exits,
 `IgnoreNew` can discard a demand start. The CLI retries at one-second
@@ -238,12 +234,13 @@ intervals within its 15-second startup window; a request is not proof of launch.
 The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's
 environment. Task Scheduler uses the user's interactive token without stored
-credentials, at least privilege, at logon and independently every minute.
+credentials, at least privilege, **only on demand**. Creation and subsequent
+inspection require zero triggers and no scheduler restart policy.
 The task ignores overlapping activations, requests priority 5 (normal),
 runs on battery, has no execution
-time limit and does not wake the computer. A minute tick is a fallback for
-supervisor loss, **not** a three-second reconnect guarantee. There is no
-pre-login, post-logout or sleep guarantee.
+time limit and does not wake the computer. After a reboot or loss of the
+supervisor, an agent can request startup. There is no automatic login,
+post-logout or sleep guarantee.
 
 The owner rechecks the generation at least once per 500 ms wait interval, even
 after stability. If withdrawal is interrupted before drain, the old owner
@@ -253,7 +250,7 @@ relinquishes its election and a new generation can adopt the surviving child.
 identity, desired state, exhaustion and peer authentication. A 500 ms peer
 probe timeout returns nonzero with the registration details and `timeout`,
 not a claim of absence. `service stop` withdraws restart
-permission across later triggers. `service disable` also disables the task.
+permission across later client requests. `service disable` also disables the task.
 `service remove --restore-portable` requires a disabled, quiescent registration
 and preserves the installation and user data. A failed registration stays
 inert; inspect it and explicitly remove it before retrying. A missing or
@@ -280,13 +277,13 @@ The requester durably publishes `pending_switch` before draining either role,
 under a single writer lock. `ManagedHandoff` is authenticated and addressed
 to that operation and child, not a withdrawal. `current` is the commit point.
 On requester death the OS releases the writer lock. The foreground owner
-or the next authorized activation reconciles either the original selection
+or the next explicit `service start` reconciles either the original selection
 or the approved target, including the original Watcher registry and pins.
 It does not switch a second time. `last_switch.committed` reports that
 decision, not readiness. An explicit stop supersedes activation on either
 side. When the runtime is exhausted, an explicit compatible rollback may
 take the vacant election and endpoint, settle pins offline and preserve
-exhaustion. It never starts a process as a substitute for the login task.
+exhaustion. It never starts a process as a substitute for the demand-only task.
 
 A confirmed maintenance drain retires only the current launch charge for
 each exact owner, never previous failures. The Watcher has its own budget.
@@ -305,8 +302,9 @@ If the original evidence is missing, preserve the journal for manual repair.
 `tests/managed_runtime.rs` exercises the ownership contract with real processes
 and a private versioned installation. Native definition tests use in-memory
 Task Scheduler XML; automated tests do not register a task. Standard-user
-registration, login, lock, requester exit and owner-loss reactivation still
-require interactive qualification. Also verify that the foreground action
+registration, demand start, lock, requester job closure, no-client delivery,
+clean stop and agent restart still require interactive qualification. Confirm
+that signing in alone does not start anything. Also verify that the foreground action
 does not leave a visible console and that an orphaned task can be diagnosed
 and removed with independent ownership evidence after loss of the home.
 There is no force-delete path. Application readiness, delivery and restored
