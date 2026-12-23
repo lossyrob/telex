@@ -13,6 +13,22 @@ an identity.
 (the spawning and recovery verb), then re-arm the wait. See
 [Exit codes](../reference/exit-codes.md).
 
+## Daemon recovered but the original wait exited
+
+A replacement daemon can be ready while the previous owner's lease is
+still fresh. Check `telex --json daemon status` and, on each original
+backend, `telex --json --address <addr> status`. A live lease without a
+matching `daemon_member_present` is not proof that the station is attended.
+Treat a lease conflict as suspended attendance. Do not change session IDs,
+force takeover or assume a fixed sleep proves expiry.
+
+Once the backend confirms expiry or a verified handoff, reattach only
+the intended addresses. Leave stopped, transferred and detached bindings
+alone. For pull, inspect the inbox, re-arm the wait and ACK the matching
+message on its original backend. For push, verify the loaded bridge and
+the individual binding instead. On an enrolled Windows installation use
+[guarded recovery](operating.md#the-daemon-lifecycle) before reattaching.
+
 ## `one live waiter is already armed`
 
 Only one live waiter per station is allowed. Let the current waiter complete, or

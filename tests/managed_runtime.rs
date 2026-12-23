@@ -70,6 +70,28 @@ fn enroll(iso: &Isolation) {
     telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
 }
 
+#[tokio::test]
+#[ignore = "setup child for windows_pull_continuity.py; no native registration"]
+async fn enroll_pull_continuity_fixture() {
+    if std::env::var_os("TELEX_TEST_PULL_SETUP").is_none() {
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
+    for (variable, name) in [
+        ("TELEX_HOME", "home"),
+        ("TELEX_INSTALL_ROOT", "install"),
+        ("TELEX_RUN_DIR", "run"),
+        ("TELEX_CONFIG", "config.toml"),
+    ] {
+        assert_eq!(
+            std::path::PathBuf::from(std::env::var_os(variable).unwrap()),
+            root.join(name)
+        );
+    }
+    let install = root.join("install").canonicalize().unwrap();
+    telex::daemon::test_support::enroll_managed_fixture(&install).unwrap();
+}
+
 fn wait_at_barrier(process: &mut Owner, marker: &std::path::Path) {
     let deadline = Instant::now() + LIMIT;
     while !marker.is_file() {

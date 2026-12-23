@@ -3,12 +3,14 @@
     python -B tests\\windows_pull_continuity.py --binary target\\debug\\telex.exe
     python -B tests\\windows_pull_continuity.py --binary target\\debug\\telex.exe --pg-bin PATH
 
+Add --managed-test PATH to the matching debug managed_runtime test executable
+to use the real foreground supervisor with fixture enrollment. It never
+registers a task. With --owner-loss the fixture supplies a second explicit
+activation after both processes exit; otherwise the initial owner recovers.
 Use a private SQLite file or create a fresh, password-protected loopback cluster
 from initdb.exe and pg_ctl.exe. No existing server or profile is accepted.
-The foreground replacement models the supervisor boundary, not enrollment.
-This characterizes portable suspension. A managed continuity claim must instead
-prove both original waiter PIDs on the authorized successor before any explicit
-attach and use those same waiters for delivery. Keep the foreign-owner control.
+Both modes test suspension and explicit re-arm, not seamless continuity,
+native job independence, a real reboot or push attendance.
 """
 
 import argparse
@@ -24,8 +26,9 @@ import time
 from types import SimpleNamespace
 
 from release_candidate import (
-    CANDIDATE_PROTOCOL_MINOR, Proof, clean_environment, create_fixture_root, require,
+    CANDIDATE_PROTOCOL_MINOR, Proof, clean_environment, create_fixture_root, read_fixture_identity, require,
 )
+from watcher_release_archive import OwnedDaemon
 
 
 @contextmanager
@@ -61,7 +64,7 @@ def stop_waiter(child):
     child.communicate(timeout=10)
 
 
-def qualify(binary, root, pg_bin, stack):
+def qualify(binary, root, pg_bin, stack, managed_test, owner_loss):
     report = {"commands": [], "daemons": [], "cleanup": []}
     proof = Proof(SimpleNamespace(postgres_url=None), root, report)
     local = clean_environment(root)
@@ -79,11 +82,48 @@ def qualify(binary, root, pg_bin, stack):
             env["TELEX_BACKEND"] = "private-pg"
     stack.callback(proof.cleanup)
 
+    if managed_test:
+        proof.telex(binary, local, "upgrade", "--from", binary, "--version", "fixture")
+        binary = root / "install" / "versions" / "fixture" / "telex.exe"
+        proof.run([managed_test, "--ignored", "--exact", "enroll_pull_continuity_fixture"],
+                  dict(local, TELEX_TEST_PULL_SETUP="1"))
+        require((root / "home" / "managed-runtime").is_dir(), "missing fixture enrollment")
+
     def start(env):
         return proof.start_daemon(binary, env, CANDIDATE_PROTOCOL_MINOR)
 
     def status(env):
         return json.loads(proof.telex(binary, env, "daemon", "status").stdout)
+
+    def activate(generation):
+        return subprocess.Popen(
+            [binary, "daemon", "supervise", "--generation", str(generation)], env=local, cwd=root,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def managed_child(previous=None):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            require(supervisor.poll() is None, "supervisor exited")
+            identity = read_fixture_identity(Path(local["TELEX_RUN_DIR"]))
+            if identity and identity["instance_id"] != previous:
+                current = status(local)
+                if (current.get("instance_id") == identity["instance_id"]
+                        and current["managed"]["supervisor_pid"] == supervisor.pid):
+                    daemon = OwnedDaemon(identity, binary)
+                    stack.callback(daemon.close)
+                    return daemon
+            time.sleep(0.05)
+        raise RuntimeError("supervisor did not authenticate a new daemon")
+
+    def stop_managed():
+        try:
+            proof.telex(binary, local, "service", "stop")
+            require(supervisor.wait(timeout=15) == 0, "supervisor did not stop")
+            require(status(local)["managed"]["desired"] == "stopped", "withdrawal lost")
+        finally:
+            if supervisor.poll() is None:
+                supervisor.kill()
+                supervisor.wait(timeout=10)
 
     def session(address):
         return "fixture-" + address.split(":")[1]
@@ -150,7 +190,13 @@ def qualify(binary, root, pg_bin, stack):
         return message_id
 
     a, b, other = "route:a", "route:b", "route:peer"
-    predecessor = start(local)
+    if managed_test:
+        require(status(local)["mode"] == "managed", "unexpected portable scope")
+        supervisor = activate(1)
+        stack.callback(stop_managed)
+        predecessor = managed_child()
+    else:
+        predecessor = start(local)
     start(foreign)
     run(foreign, other, "attach")
     peer_waiter = wait(foreign, other)
@@ -161,12 +207,26 @@ def qualify(binary, root, pg_bin, stack):
     before = armed(local, original)
     require(set(epochs(before)) == {a, b}, "missing original leases")
 
+    if owner_loss:
+        supervisor.kill()
+        supervisor.wait(timeout=10)
+        require(status(local)["instance_id"] == before["instance_id"], "lost surviving child")
     predecessor.kill()
     predecessor.wait(timeout=10)
     lost = time.monotonic()
-    # Managed integration seam: await the owner's authenticated successor here
-    # instead of starting one. Never let a client launch a competing daemon.
-    start(local)
+    if managed_test:
+        if owner_loss:
+            offline = status(local)
+            scope = offline["managed"]
+            require(offline["running"] is False and not scope["supervisor_pid"]
+                    and scope["enabled"] and scope["desired"] == "running"
+                    and not scope["restart_exhausted"]
+                    and scope["generation"] == before["managed"]["generation"],
+                    "unexpected state before explicit fixture activation")
+            supervisor = activate(scope["generation"])
+        managed_child(before["instance_id"])
+    else:
+        start(local)
     ready = status(local)
     ready_ms = round((time.monotonic() - lost) * 1000)
     require(ready["instance_id"] != before["instance_id"], "no new daemon identity")
@@ -206,6 +266,8 @@ def qualify(binary, root, pg_bin, stack):
                               send(local, a, other))
     require(len(set(receipts.values())) == 4, "expected distinct message receipts")
     return {"backend": "postgres" if pg_bin else "sqlite", "ready_ms": ready_ms,
+            "activation": ("fixture_reactivation" if owner_loss else
+                           "fixture_supervisor" if managed_test else "portable_control"),
             "attendance": "suspended_until_explicit_rearm", "rearmed_ms": rearmed_ms,
             "epochs": epochs(after), "preserved_foreign_epoch": epochs(peer)[other],
             "acknowledged": receipts}
@@ -214,14 +276,19 @@ def qualify(binary, root, pg_bin, stack):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--managed-test", type=Path)
+    parser.add_argument("--owner-loss", action="store_true")
     parser.add_argument("--pg-bin", type=Path)
     args = parser.parse_args()
     require(os.name == "nt", "native Windows required")
+    require(not args.owner_loss or args.managed_test, "--owner-loss needs --managed-test")
     root = create_fixture_root()
     try:
         with ExitStack() as stack:
             result = qualify(args.binary.resolve(strict=True), root,
-                             args.pg_bin.resolve(strict=True) if args.pg_bin else None, stack)
+                             args.pg_bin.resolve(strict=True) if args.pg_bin else None, stack,
+                             args.managed_test.resolve(strict=True) if args.managed_test else None,
+                             args.owner_loss)
     finally:
         if not (root / "data" / "postmaster.pid").exists():
             shutil.rmtree(root)

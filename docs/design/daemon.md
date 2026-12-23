@@ -333,6 +333,33 @@ withdraws its restart permission. Service stop suspends both roles and leaves
 the per-role choice intact. A Watcher receipt proves durable acceptance, not
 an attended bridge, a delivered turn or a recipient ACK.
 
+**Pull recovery qualification.** In a Windows development checkout, build
+the matching debug CLI and enrollment fixture, then run:
+
+```powershell
+$fixture = cargo test --locked --test managed_runtime --no-run --message-format=json |
+    ConvertFrom-Json | Where-Object { $_.target.name -eq 'managed_runtime' -and $_.executable } |
+    Select-Object -ExpandProperty executable
+if ($LASTEXITCODE -ne 0 -or !$fixture) { throw 'Missing managed runtime test executable' }
+python -B tests\windows_pull_continuity.py --binary target\debug\telex.exe --managed-test $fixture
+python -B tests\windows_pull_continuity.py --binary target\debug\telex.exe --managed-test $fixture --owner-loss
+```
+
+Use PowerShell 7.4+ and Python 3. The test needs a new private directory
+at the drive root. Run each case again with `--pg-bin PATH` pointing to
+matching `initdb.exe`, `pg_ctl.exe` and `postgres.exe` for a new loopback
+cluster. Omit both managed options for the portable control. The fixture
+supplies the first activation and, only for `--owner-loss`, the returning
+agent's activation. It does not register a task. The PostgreSQL fixture
+supplies its own ephemeral credentials, not a scheduled profile.
+
+Both original pull waits must refuse the dead predecessor's fresh leases.
+The test sends work during that suspension and waits for backend-confirmed
+expiry before explicitly reattaching both addresses. It checks incremented
+epochs, an unchanged foreign lease, and matching ACKs for buffered and fresh
+messages. Do not call this seamless recovery: the original waiters exited.
+This does not exercise a bridge, a reboot, or an interactive desktop.
+
 ## 3. Lifecycle contract
 
 A normative state machine for the daemon process:
