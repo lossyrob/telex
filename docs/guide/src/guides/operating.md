@@ -53,7 +53,8 @@ the operator to reconcile it. None authorizes a private launch.
 
 ### Windows x64 RC trial
 
-`v0.4.0-rc.1` is a **Windows x64-only public prerelease**. It does not
+`v0.4.0-rc.1` targets **Windows x64 only**. This guide can go live before
+the public prerelease. Wait for the published ZIP and checksum. RC1 does not
 change GitHub Latest. Windows ARM64, macOS and Linux have no RC1 bundle;
 keep their existing stable installations. The optional Windows service
 is a **daemon-only, on-demand** trial. It does not enroll on
@@ -67,8 +68,7 @@ from the [RC1 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.
 Do **not** run `install.ps1` or `telex upgrade --version v0.4.0-rc.1`
 before this procedure. An ordinary portable upgrade may replace the
 launcher, drain a live daemon and select the candidate immediately.
-First verify the Windows
-x64 ZIP and sidecar against the approved
+First verify the Windows x64 ZIP and sidecar against the approved
 source revision and the [signing procedure](https://github.com/lossyrob/telex/blob/main/docs/developing/release-signing.md).
 Check both executables' signatures, timestamp and expected publisher profile
 before running them. For a published tag also check the release attestation.
@@ -86,11 +86,8 @@ This is a change of daemon owner, not a live takeover of the old process.
 An eligible signed `v0.3.1` installation can stage this RC directly; no
 `v0.3.2` intermediate is required. Verify the actual installed version.
 Do not assume an older bridge has a later startup hook.
-If an earlier portable upgrade already selected the RC, stop here.
-Do not record the RC as its own predecessor, overwrite the immutable
-tag or replay the offline switch. Reconstruct and verify the original
-selection, launchers, current owner and station inventory with the
-operator before planning recovery.
+If an earlier portable upgrade already selected the RC, stop here and
+follow [portable RC recovery](#already-selected-a-portable-rc).
 
 1. **Inventory before touching the installation.** Check `Get-Command telex -All`
    and the versioned root's `current` selector in the operator shell and
@@ -130,7 +127,8 @@ operator before planning recovery.
    ```
 
    Require the intended backend, live lease and original member. For a push
-   station require `attended_push`; record pull coverage separately.
+   station require `station_health: "attended_push"` and
+   `push_registered: true`; record pull coverage separately.
    This v0.3.1 status command queries the store and an existing daemon.
    `copilot push-status` is not a v0.3.1 command and requires the recipient
    session on the RC. Do not print tokens. Neither the shell check nor a
@@ -167,7 +165,9 @@ operator before planning recovery.
    if ((Get-FileHash -LiteralPath (Join-Path $bundle 'telex.exe')).Hash -ne $rcHash) { throw 'Unexpected candidate' }
    ```
 
-   **First staging only**, with the predecessor selected and RC tag absent:
+   **First staging only**, with the predecessor selected and RC tag absent.
+   If the verified RC is already staged after portable recovery, skip this
+   block and use the launcher refresh below. Never overwrite an installed tag.
 
    ```powershell
    if ((Get-FileHash -LiteralPath $launcher).Hash -ne $beforeHash) { throw 'Launcher changed' }
@@ -180,8 +180,8 @@ operator before planning recovery.
    the expected build. If staging fails or the launcher is stale, **do
    not drain**. A mapped launcher can leave an immutable staged version
    with exit 0 and a warning. Do not repeat staging, use `--force` or
-   overwrite the tag. Only if the sole problem was launcher refresh, the
-   version is fully verified, and the blocker is gone, run:
+   overwrite the tag. For a fully verified staged RC, if only the launcher
+   needs refreshing and the blocker is gone, run:
 
    ```powershell
    & $entry --json service refresh-launcher --version $tag --expect-current $prior `
@@ -266,6 +266,32 @@ the barrier only once the original verified setup is ready. Complete
 Never roll back a database to undo a CLI switch. To try another RC, remove
 the current service first, then repeat the signed portable cutover. The
 trial does not qualify managed upgrade or rollback between releases.
+
+#### Already selected a portable RC
+
+An ordinary portable upgrade does **not** enroll the service. If you want
+only the portable CLI, no cutover is required. Otherwise, do not enroll over
+a live daemon or treat RC1 as its own predecessor.
+
+1. From an independent terminal, reconstruct the private inventory and
+   step 4 variables **without staging**. Use the independently verified
+   pre-upgrade tag for `$prior`, not a guess from `previous`. Confirm
+   the RC is selected. Use the verified `$entry` (not `$old`) for the
+   status checks in steps 1-2. Require the expected portable peer or
+   confirmed absence, no registration or interrupted handoff, and no
+   remaining Watcher conflict. If the original selection, ownership,
+   stations or launcher cannot be verified, stop: this installation is
+   not eligible for the trial.
+2. With downtime approved, establish the [maintenance barrier](#desktop-maintenance-barrier).
+   Drain only the identified portable RC peer with `& $entry --json daemon
+   stop --drain` and verify exit. If already offline, verify absence instead.
+   Use `& $entry --json rollback --offline-from $tag --version $prior`.
+   A late owner is a refusal, not permission for a second drain.
+3. Follow the **Backout and later RCs** launcher restoration and attendance
+   checks above. Verify the signed predecessor, original stations and fresh
+   delivery before a new attempt. Begin again at step 1 with a new inventory.
+   The RC remains staged: verify the full bundle and refresh only its
+   launcher in step 4, without repeating `upgrade`.
 
 #### Desktop maintenance barrier
 

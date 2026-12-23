@@ -18,7 +18,8 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**v0.4.0-rc.1 is a Windows x64-only prerelease.** For managed testing,
+**v0.4.0-rc.1 targets Windows x64 only.** This guide can appear before
+publication. Wait for the public release and its ZIP and checksum. For managed testing,
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
 instead of installing or upgrading first. With `TELEX_VERSION` unset,
 the command below installs GitHub Latest (stable), not the RC.
@@ -161,13 +162,16 @@ installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
 For a **portable-only** installation on a supported target, use
-`telex upgrade --version <tag>` (for example, `v0.4.0-rc.1` on Windows x64).
+`telex upgrade --version <tag>` (for example, `v0.4.0-rc.1` on Windows x64
+once published).
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release
 instead of installing another platform's binary. For the RC1 daemon trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
-do not use this shortcut or the fresh-install commands. For a fresh portable
-install, pin both the installer source and the requested version:
+do not use this shortcut or the fresh-install commands. If you already
+selected RC1 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
+For a fresh portable install, pin both the installer source and the
+requested version:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lossyrob/telex/<tag>/install.sh |
@@ -229,11 +233,12 @@ selector change, or prove that an already-open or fresh agent discovered them.
 
 ## Copilot CLI plugin
 
-If you drive agents with GitHub Copilot CLI, install the telex plugin from the
-marketplace so messages arrive as turns (push delivery):
+The unpinned marketplace tracks `main`, including prerelease plugin versions
+on every platform. To stay on stable, pin the tag matching your installed CLI,
+for example `v0.3.2`:
 
 ```sh
-copilot plugin marketplace add lossyrob/telex
+copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 ```
 
