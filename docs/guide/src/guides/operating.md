@@ -316,9 +316,10 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    default. For a stopped bundle-following v2 record use [the RC2 record
    procedure](#rc1-to-rc2-and-watcher-opt-in) and pass `@pins` on both offline
    selection and backout. Otherwise require no remaining default record,
-   pending handoff or legacy client sharing the scope. For an active external
-   installation, **switch to the [replacement runbook](watcher-replacement.md)
-   now**. It tells you when to return to step 4. For retired work only,
+   pending handoff or legacy client sharing the scope. For active external
+   watches on portable v0.3.1 or v0.3.2, **switch to the
+   [replacement runbook](watcher-replacement.md) now**. It tells you when
+   to return to step 4. Stop for other active external versions. For retired work only,
    see [parking a retired external Watcher](#parking-a-retired-external-watcher).
    With no existing record
    use `$pins = @()`. Do not just move a live record.
@@ -492,9 +493,11 @@ if ((Get-Command telex).Source -ne $launcher -or
 ```
 
 Confirm the predecessor publisher, selected tag, `current_exe` and build ID.
-If locked, missing or unverifiable, stop for manual repair. Restore only
-the predecessor's [retired external pair](#parking-a-retired-external-watcher)
-if applicable and authorized. **Keep any RC2 pair parked or inactive.**
+If locked, missing or unverifiable, stop for manual repair. For replaced
+active watches, [restore the original consumers and reconcile deliveries](watcher-replacement.md#back-out-and-reconcile-deliveries)
+before resuming anything. Otherwise restore only the predecessor's
+[retired external pair](#parking-a-retired-external-watcher) if applicable
+and authorized. **Keep any RC2 pair parked or inactive.**
 To re-enter RC2 from v0.3.x, park any restored external pair again, verify
 the retained bundles and refresh the RC2 launcher. Drain the identified
 portable daemon as in step 5 if running. Select RC2 offline
