@@ -613,6 +613,11 @@ cancellation and compensation evidence and keeps affected senders non-ready.
 Startup, registry changes, periodic reconciliation, and membership loss drive
 repair without force takeover. Graceful shutdown detaches known senders.
 
+Use `senderReady` for the sender, `productionReady` for the runtime, and
+`inspect` for the owner state. The membership `degraded` flag is diagnostic,
+not a readiness check. Older builds, including v0.4.0-rc.2, can set it after
+a successful reconciliation even when the sender is ready.
+
 ### Daemon and backend outages
 
 A Telex daemon exit, daemon replacement or backend connection termination does

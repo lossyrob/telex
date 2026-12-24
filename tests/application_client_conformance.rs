@@ -35,12 +35,12 @@ use std::time::Duration;
 use telex::application_client::{
     AckResult, AddressLifecycleResult, AddressSpec, ApplicationCapability, ApplicationClient,
     ApplicationClientConfig, ApplicationClientError, ApplicationDaemonBootstrap,
-    ApplicationResponsibility, ApplicationStoreMaintenance, CompensationAction,
-    CompoundDispositionRequest, CompoundStep, DaemonBootstrapFailure, EvidenceState,
-    LifecycleOperationKind, LogicalStoreId, MembershipLossReason, OperationId,
-    OperationReconciliation, PrincipalVerification, RecordedOperationOutcome, RecoveryHandle,
-    RecoveryPolicy, RejectionRetryability, ReplyRequest, SendRequest, SourceReference,
-    SourceResolution,
+    ApplicationLifecycleEvidence, ApplicationResponsibility, ApplicationStoreMaintenance,
+    CompensationAction, CompoundDispositionRequest, CompoundStep, DaemonBootstrapFailure,
+    EvidenceState, LifecycleOperationKind, LogicalStoreId, MembershipLossReason, OperationId,
+    OperationReconciliation, PrincipalVerification, ReconciliationEvidence,
+    RecordedOperationOutcome, RecoveryHandle, RecoveryPolicy, RejectionRetryability, ReplyRequest,
+    SendRequest, SourceReference, SourceResolution,
 };
 use telex::backend::Backend;
 use telex::model::{
@@ -298,29 +298,22 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Privileged daemon request used only to induce a fault (session end).
+    /// Privileged daemon requests used only to induce a fault.
     ///
     /// Runs through the installed binary rather than an in-process daemon
     /// connection: `connect_existing` authenticates the peer image against the
     /// *calling* executable, which a test binary is not.
-    async fn induce_session_end(&self, runtime_id: &str) {
+    fn induce_with_daemon(&self, args: &[&str]) {
         let mut command = self.iso.command();
         command
             // The harness sets `TELEX_DB` for default-store isolation; the
             // scenario store is selected by profile, so the ambient override
             // must not reinterpret it.
             .env_remove("TELEX_DB")
-            .args([
-                "--json",
-                "--backend",
-                &self.store.profile,
-                "daemon",
-                "session-end",
-                "--session",
-                runtime_id,
-            ]);
+            .args(["--json", "--backend", &self.store.profile, "daemon"])
+            .args(args);
         let output = isolation::run_with_timeout(command, Duration::from_secs(20));
-        output.assert_success("session-end fault induction");
+        output.assert_success(args[0]);
     }
 
     /// Stop the daemon process and bring a fresh one up.
@@ -568,7 +561,7 @@ async fn deliberate_detach_blocks_strict_recovery(ctx: &Ctx<'_>) {
     assert!(
         detached.lifecycle.iter().any(|evidence| matches!(
             evidence,
-            telex::application_client::ApplicationLifecycleEvidence::DeliberateDetach { .. }
+            ApplicationLifecycleEvidence::DeliberateDetach { .. }
         )),
         "deliberate detach must be durable public evidence: {detached:?}"
     );
@@ -580,7 +573,7 @@ async fn predicate_death_ends_receive_with_typed_loss(ctx: &Ctx<'_>) {
     attach_one(&client, &spec).await;
 
     // Fault induction: the daemon ends this runtime's presence.
-    ctx.induce_session_end(&client.runtime_id().0).await;
+    ctx.induce_with_daemon(&["session-end", "--session", &client.runtime_id().0]);
 
     match client.receive(&spec.address, Some(500)).await {
         Err(ApplicationClientError::MembershipLost {
@@ -758,6 +751,38 @@ async fn multi_address_attach_is_atomic_or_compensable(ctx: &Ctx<'_>) {
     for handle in &outcome.compensation {
         assert_eq!(&handle.runtime_id, client.runtime_id());
     }
+
+    // Strict confirmation does not undo the partial attach.
+    client
+        .reconcile(&last, RecoveryPolicy::Strict)
+        .await
+        .unwrap();
+    let health = client.health().await.unwrap();
+    let sender = health.iter().find(|m| m.address == last.address).unwrap();
+    assert!(sender.sender_ready && sender.degraded);
+    assert!(sender.lifecycle.iter().any(|item| matches!(
+        item,
+        ApplicationLifecycleEvidence::CompensationPending(handle)
+            if handle.address == last.address && outcome.compensation.contains(handle)
+    )));
+    assert!(sender.lifecycle.iter().any(|item| matches!(
+        item,
+        ApplicationLifecycleEvidence::Reconciliation {
+            state: ReconciliationEvidence::Succeeded,
+            ..
+        }
+    )));
+    client
+        .detach(&last.address)
+        .await
+        .expect("compensate attach");
+    let health = client.health().await.unwrap();
+    let detached = health.iter().find(|m| m.address == last.address).unwrap();
+    assert!(detached.stopped_or_unattended && !detached.registered);
+    assert!(!detached
+        .lifecycle
+        .iter()
+        .any(|item| matches!(item, ApplicationLifecycleEvidence::CompensationPending(_))));
 
     // Duplicate addresses fail validation before any work is attempted.
     let duplicates = vec![first.clone(), first.clone()];
@@ -1040,6 +1065,22 @@ async fn send_only_membership_has_no_inbound_attendance(ctx: &Ctx<'_>) {
         .expect("bidirectional health record");
     assert!(peer_record.registered);
     assert_eq!(peer_record.capability, ApplicationCapability::Bidirectional);
+
+    client
+        .reconcile(&watcher, RecoveryPolicy::Strict)
+        .await
+        .expect("confirm the live sender before reset");
+    ctx.induce_with_daemon(&["reset", "--address", &watcher.address]);
+    let health = client.health().await.expect("health after reset");
+    let idle = health
+        .iter()
+        .find(|m| m.address == watcher.address)
+        .unwrap();
+    assert!(idle.registered && idle.stopped_or_unattended && !idle.sender_ready);
+    assert!(
+        idle.degraded,
+        "idle sender must not look healthy after reset"
+    );
 }
 
 async fn bidirectional_receive_binds_exact_delivery_and_ack(ctx: &Ctx<'_>) {
