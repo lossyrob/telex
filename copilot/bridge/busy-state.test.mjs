@@ -38,14 +38,15 @@ test("only root idle drains deferred work, once, after any continuation", () => 
   tracker.onEvent(sub("assistant.idle"));
   tracker.onEvent(sub("session.idle"));
   assert.equal(tracker.currentlyBusy(), true);
-  assert.equal(tracker.takeForegroundWake(), false);
+  assert.equal(tracker.reserveForegroundWake(), undefined);
   tracker.onEvent(root("assistant.turn_start"));
   tracker.markDeferred();
   assert.equal(drains, 0);
   tracker.onEvent(root("assistant.idle"));
   assert.equal(drains, 1, "attached shells can hold session.idle indefinitely");
-  assert.equal(tracker.takeForegroundWake(), true);
-  assert.equal(tracker.takeForegroundWake(), false);
+  assert.equal(typeof tracker.reserveForegroundWake(), "function");
+  assert.equal(tracker.currentlyBusy(), true);
+  assert.equal(tracker.reserveForegroundWake(), undefined);
   tracker.onEvent(root("session.idle"));
   assert.equal(tracker.currentlyBusy(), false);
   assert.equal(drains, 1);
@@ -56,8 +57,31 @@ test("a new user turn or full idle cancels the foreground-only wake", () => {
     const tracker = createBusyTracker();
     tracker.onEvent(root("assistant.idle"));
     tracker.onEvent(root(boundary));
-    assert.equal(tracker.takeForegroundWake(), false, boundary);
+    assert.equal(tracker.reserveForegroundWake(), undefined, boundary);
   }
+});
+
+test("a rejected wake releases only its own reservation and retries waiting peers", () => {
+  let drains = 0;
+  const tracker = createBusyTracker({ onDeferredIdle: () => drains++ });
+  tracker.onEvent(root("assistant.idle"));
+  const reject = tracker.reserveForegroundWake();
+  tracker.markDeferred();
+  tracker.onEvent(sub("assistant.idle"));
+  assert(tracker.currentlyBusy());
+  reject();
+  assert.equal(drains, 1);
+  assert(!tracker.currentlyBusy());
+  const next = tracker.reserveForegroundWake();
+  reject();
+  assert(tracker.currentlyBusy());
+  tracker.onEvent(root("user.message"));
+  tracker.markDeferred();
+  next();
+  assert(tracker.currentlyBusy());
+  assert.equal(drains, 1);
+  tracker.onEvent(root("assistant.idle"));
+  assert.equal(drains, 2);
 });
 
 test("sub-agent turn events do NOT clear busy (agentId filter)", () => {

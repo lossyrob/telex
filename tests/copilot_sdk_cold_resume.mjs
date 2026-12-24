@@ -22,7 +22,8 @@ const crossSession = process.argv[5] === "--cross-session";
 const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
 const replaceDaemon = process.argv[5] === "--cold-new-daemon";
 const refuseCold = process.argv[5] === "--cold-refusals";
-const background = process.argv[5] === "--busy-background";
+const rejectWake = process.argv[5] === "--busy-rejection";
+const background = rejectWake || process.argv[5] === "--busy-background";
 const coldStart = background || replaceDaemon || refuseCold || process.argv[5] === "--cold-same-daemon";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
@@ -78,11 +79,13 @@ async function startWatch(args, timeout = 35000) {
   return { stopped, expect, pid: child.pid, get diagnostics() { return diagnostics; } };
 }
 
+const pushedTurn = (e, body) => e.type === "user.message" && e.data.content.startsWith("[telex]") &&
+  e.data.transformedContent?.includes(body);
+
 async function acknowledgePushedTurn(session, messageId, store = backend, body = nonce, timeout) {
   assert(Number.isSafeInteger(messageId));
-  const turn = await until(async () => (await session.getEvents()).find(e =>
-    e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(body)),
-  "Message did not become a separate pushed user turn", timeout);
+  const turn = await until(async () => (await session.getEvents()).find(e => pushedTurn(e, body)),
+    `Message ${messageId} did not become a separate pushed user turn`, timeout);
   const ack = cmd("--backend", store, "--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
   assert.equal(ack.message_id, messageId);
   assert.equal(ack.state, "acknowledged");
@@ -268,6 +271,26 @@ try {
   if (telexExe !== sourceExe) await cp(sourceExe, telexExe);
   if (coldStart) {
     await cp(resolve("copilot", "bridge"), extension, { recursive: true });
+    if (rejectWake) {
+      // Fault only the first foreground SDK call in this disposable copy.
+      // Keep the pipe handler, daemon backoff and all real deliveries intact.
+      const entry = join(extension, "extension.mjs");
+      const source = await readFile(entry, "utf8");
+      assert.equal(source.split("session.send(options)").length, 2);
+      await writeFile(entry, source.replace("session.send(options)", "fixtureSend(options)") + `
+        let rejected = false;
+        async function fixtureSend(options) {
+          if (!rejected && options.mode === "immediate") {
+            rejected = true;
+            await new Promise(resolve => setTimeout(resolve, 250));
+            const kind = options.prompt.includes("requires_disposition: true") ? "request" : "note";
+            await writeFile(join(homedir(), "rejected-" + kind), "");
+            throw new Error("fixture rejected foreground wake");
+          }
+          return session.send(options);
+        }
+      `);
+    }
   }
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
   if (reloadWatch && process.env.TELEX_PG_URL) {
@@ -366,12 +389,18 @@ try {
           });
           const running = background ? session.send({ prompt: "Hold this turn" })
             : session.sendAndWait({ prompt: "Hold this turn" }, 60000);
+          const note = randomUUID();
+          const sendNote = body => telex("send", "--session", "fixture-sender", "--from", sender,
+            "--to", address, "--body", body, "--attention", "background", "--subject", "notification").id;
+          let noteId;
           try {
             await until(() => heldTurn.started, "Model did not receive busy turn", 15000);
             messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
-              "--body", nonce, "--attention", "background", "--subject", "during busy turn").id;
-            await until(() => status().daemon_members.some(m => m.push_deferred_count === 1),
-              "Busy push not deferred", 10000);
+              "--body", nonce, "--attention", "background", "--subject", "during busy turn",
+              ...(background ? ["--requires-disposition"] : [])).id;
+            if (background) noteId = sendNote(note);
+            await until(() => status().daemon_members.some(m => m.push_deferred_count === (background ? 2 : 1)),
+              "Not all busy pushes were deferred", 10000);
             assert.throws(() => cmd("copilot", "bridge-ready", "--idle", "--session", sessionId,
               "--pid", String(process.pid), "--host-pid", String(host)), /does not match/);
             assert.throws(() => cmd("copilot", "bridge-ready", "--idle", "--session", randomUUID(),
@@ -380,17 +409,45 @@ try {
             release();
             await running;
           }
-          const receipt = await acknowledgePushedTurn(session, messageId, backend, nonce, 12000);
           if (background) {
+            await until(() => events.some(e => e.type === "assistant.idle"), "Missing foreground idle", 15000);
+            // A transient SDK failure uses the daemon's 15 s retry, not the
+            // 30 s busy backstop. A concurrent peer must still drain promptly.
+            if (rejectWake) {
+              const rejected = await until(async () => (await readdir(root))
+                .find(name => name === "rejected-request" || name === "rejected-note"),
+                "Missing injected rejection", 8000);
+              const peer = rejected === "rejected-request" ? note : nonce;
+              await until(() => events.some(e => pushedTurn(e, peer)),
+                "Rejection stranded the deferred peer", 6000);
+            }
+            const timeout = rejectWake ? 23000 : 12000;
+            const receipts = await Promise.all([
+              acknowledgePushedTurn(session, messageId, backend, nonce, timeout),
+              acknowledgePushedTurn(session, noteId, backend, note, timeout),
+            ]);
+            const later = randomUUID();
+            receipts.push(await acknowledgePushedTurn(session, sendNote(later), backend, later, 12000));
+            await until(() => events.some(e => e.type === "assistant.idle" && e.stops === 5),
+              "Foreground did not finish three distinct pushes", 5000);
+            assert.equal(new Set(receipts.map(r => r.turn)).size, 3);
+            for (const body of [nonce, note, later]) {
+              const matches = events.filter(e => pushedTurn(e, body));
+              assert.equal(matches.length, 1, "Expected exactly one real user turn per message");
+              assert(matches[0].data.transformedContent.includes(`requires_disposition: ${body === nonce}`));
+            }
             assert(events.some(e => e.type === "tool.execution_complete" && e.data.success &&
               e.data.result?.content?.includes("command started in background")));
             const idle = events.findIndex(e => e.type === "assistant.idle");
             assert(idle >= 0 && events[idle].stops === 2, "Idle must follow both stops");
             assert(events.findIndex(e => e.type === "user.message" && e.data.content.startsWith("[telex]")) > idle);
+            assert.deepEqual(events.filter(e => e.type === "user.message" && e.data.content.startsWith("[telex]"))
+              .map(e => e.stops), [2, 3, 4], "Each push must start after its predecessor stops");
             assert(!events.some(e => e.type === "session.idle"), "Shell must still hold full idle");
-            console.log("Deferred push received during attached shell after continuation", receipt);
+            console.log("Deferred fan-in and later traffic during attached shell after continuation", receipts);
             continue;
           }
+          const receipt = await acknowledgePushedTurn(session, messageId, backend, nonce, 12000);
           assert(!(await session.getEvents()).some(e => e.type === "hook.start" &&
             ["agentStop", "userPromptSubmitted", "sessionStart"].includes(e.data.hookType)));
           console.log("Hook-free idle retry before backstop:", receipt);

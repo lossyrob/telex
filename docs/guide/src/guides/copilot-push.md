@@ -85,9 +85,12 @@ After deferring a non-interrupt push, the Windows bridge uses the installed
 launcher at root `assistant.idle` (or full `session.idle`) to request a fresh
 daemon sweep, not at `assistant.turn_end` which may precede continuation.
 When attached background work prevents full idle, one push can wake the
-idle foreground directly. This never starts a daemon. Without hooks,
-other platforms, missing launchers, failed verification or
+idle foreground directly. Concurrent messages wait for the next idle boundary.
+This never starts a daemon. Missing launchers, failed verification or
 `TELEX_COPILOT_DRAIN=off` leave the 30-second daemon retry as the backstop.
+Linux and macOS may also wait for that retry even with hooks enabled:
+`agentStop` can run before root idle, and the bridge's idle notification
+is Windows-only.
 
 On Windows, bridge startup can finalize an armed first attach or record a
 warm successor after proving the old process exited and the original daemon
@@ -665,7 +668,10 @@ only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
 
 `--busy-background` holds an attached shell across a blocked stop and checks
-delivery after the continuation but before full idle. `--bridge-ready` tests
+that two deferred messages and a later notification each become a distinct
+user turn before full idle. `--busy-rejection` repeats this with the first
+foreground send rejected in the disposable extension to exercise the daemon
+retry and delivery of the waiting peer. `--bridge-ready` tests
 armed first attach and warm rotation without a watch, then replaces the daemon.
 
 Pass `--cold-same-daemon` or `--cold-new-daemon` to exercise startup discovery

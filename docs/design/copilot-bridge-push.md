@@ -516,8 +516,10 @@ queued turn arrived later as stale, already-handled work. Issue #65 replaces "qu
   set busy. `assistant.idle` or `session.idle` clears it; child events cannot.
   `assistant.turn_end` can precede a blocked stop. Full session idle alone can wait
   indefinitely on an attached shell. The first foreground-only idle wake uses SDK
-  `immediate` because `enqueue` can also wait on that shell. New root activity or
-  full idle cancels this exception. Boot and hard-ceiling self-healing remain.
+  `immediate` because `enqueue` can also wait on that shell. It reserves busy
+  before sending so concurrent ordinary pushes defer until the next idle.
+  Rejection restores idle and retries deferred peers only if no newer root
+  boundary superseded the reservation. Boot and hard-ceiling self-healing remain.
 - **Defer, don't send.** A non-`interrupt` push arriving while busy returns `deferred_until_idle`
   **without** calling `session.send`. `interrupt` (`immediate`) still sends immediately. A one-tick
   yield before answering lets an idle event settle before deferring.

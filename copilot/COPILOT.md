@@ -418,9 +418,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    On Windows the joined bridge requests a retry at root `assistant.idle`
    or `session.idle` only after deferring work. If an attached shell keeps
    the session busy, one message can wake the idle assistant directly.
-   Without the installed launcher, on other platforms without hooks,
-   or with `TELEX_COPILOT_DRAIN=off`, allow for the daemon's 30-second
-   retry cooldown. A raw turn end can precede a continuation.
+   Without the installed launcher or with `TELEX_COPILOT_DRAIN=off`, allow
+   for the daemon's 30-second retry cooldown. On Linux and macOS this
+   applies even with hooks: `agentStop` can run before root idle.
 
    ```sh
    telex ack --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID"

@@ -44,11 +44,20 @@ export function createBusyTracker(options = {}) {
 
   let deferred = false;
   let assistantOnlyIdle = false;
+  let reservation;
+
+  function drainDeferred() {
+    if (deferred) {
+      deferred = false;
+      options.onDeferredIdle?.();
+    }
+  }
 
   function onEvent(event) {
     lastActivityAt = now();
     if (!event || event.agentId) return; // sub-agent or malformed: not the root turn boundary
     if (event.type === "assistant.turn_start" || event.type === "user.message") {
+      reservation = undefined;
       assistantOnlyIdle = false;
       busy = true;
       busySince = now();
@@ -56,14 +65,12 @@ export function createBusyTracker(options = {}) {
     } else if (event.type === "assistant.idle" || event.type === "session.idle") {
       // turn_end precedes stop hooks and may still lead to a continuation.
       // Attached shells may postpone session.idle indefinitely.
+      reservation = undefined;
       assistantOnlyIdle = event.type === "assistant.idle";
       busy = false;
       busySince = null;
       observedRootTurn = true;
-      if (deferred) {
-        deferred = false;
-        options.onDeferredIdle?.();
-      }
+      drainDeferred();
     }
   }
 
@@ -73,6 +80,7 @@ export function createBusyTracker(options = {}) {
       const ceilingHit = t - busySince > maxTurnMs;
       const idleHit = !observedRootTurn && t - lastActivityAt > idleStaleMs;
       if (ceilingHit || idleHit) {
+        reservation = undefined;
         busy = false;
         busySince = null;
         staleHealCount += 1;
@@ -85,12 +93,24 @@ export function createBusyTracker(options = {}) {
     return { busy, busySince, observedRootTurn, staleHealCount };
   }
 
-  function takeForegroundWake() {
-    // Do not steer a second message into the turn the first one is starting.
-    if (!assistantOnlyIdle || busy) return false;
+  function reserveForegroundWake() {
+    if (!assistantOnlyIdle || busy) return;
+    // The daemon fans out a drain before the SDK reports user.message.
+    // A later root boundary supersedes this reservation, even on rejection.
+    busy = true;
+    busySince = now();
     assistantOnlyIdle = false;
-    return true;
+    const release = () => {
+      if (reservation !== release) return;
+      reservation = undefined;
+      busy = false;
+      busySince = null;
+      assistantOnlyIdle = true;
+      drainDeferred();
+    };
+    reservation = release;
+    return release;
   }
 
-  return { onEvent, currentlyBusy, snapshot, markDeferred() { deferred = true; }, takeForegroundWake };
+  return { onEvent, currentlyBusy, snapshot, markDeferred() { deferred = true; }, reserveForegroundWake };
 }

@@ -24,8 +24,8 @@
 //   {"ok": true, "sessionId": "...", "mode": "enqueue", "accepted": "queued"|"pending"}
 // or, when a non-`interrupt` push arrives while a root turn is running (issue #65):
 //   {"ok": false, "sessionId": "...", "mode": "enqueue", "error": "deferred_until_idle"}
-// The bridge forwards `mode` verbatim; the attention->mode decision
-// (interrupt -> immediate, else -> enqueue) is made by `telex copilot push`.
+// The response echoes the requested mode. An idle foreground wake may
+// use immediate internally when background work blocks the SDK queue.
 
 import { mkdir, writeFile, rm, chmod, readFile, rename } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -127,12 +127,14 @@ function sendAckTimeout() {
   });
 }
 
-function observeSendPromise(sendPromise) {
-  const observed = Promise.resolve(sendPromise)
+function observeSend(options, releaseWake) {
+  const observed = Promise.resolve()
+    .then(() => session.send(options))
     .then((messageId) => ({ ok: true, messageId }))
     .catch((e) => {
+      releaseWake?.();
       console.error(
-        "telex-bridge: session.send rejected after push acknowledgement:",
+        "telex-bridge: session.send rejected:",
         (e && e.message) || e,
       );
       return { ok: false, error: String((e && e.message) || e) };
@@ -229,12 +231,13 @@ async function handleConnection(socket) {
     }
     // Enqueue waits for full session idle even after the assistant is free
     // when an attached shell is running. Wake only the idle foreground loop.
-    const options = { prompt: input.prompt, mode: busyTracker.takeForegroundWake() ? "immediate" : mode };
+    const releaseWake = busyTracker.reserveForegroundWake();
+    const options = { prompt: input.prompt, mode: releaseWake ? "immediate" : mode };
     if (typeof input.displayPrompt === "string" && input.displayPrompt) {
       options.displayPrompt = input.displayPrompt;
     }
     try {
-      const observedSend = observeSendPromise(session.send(options));
+      const observedSend = observeSend(options, releaseWake);
       // Wait briefly for the SDK's `session.send` RPC ack. In the normal/idle path this preserves
       // the old positive confirmation and message id. When the agent is busy, that promise can sit
       // behind the current turn; if `telex copilot push` times out first, the daemon records a failed

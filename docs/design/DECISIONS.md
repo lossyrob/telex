@@ -1781,7 +1781,9 @@ idle boundary because a stop hook can still request continuation after turn end.
 Full `session.idle` also clears busy but is not required. An attached shell can
 delay both full idle and SDK queue processing; the first send while the foreground
 alone is idle uses `immediate` to wake it. This is a narrow exception to the
-enqueue mapping, never permission to steer a confirmed running turn. On Windows
+enqueue mapping, never permission to steer a confirmed running turn. The bridge
+reserves the foreground synchronously so concurrent ordinary pushes defer. A
+failed send releases only its own reservation, never a newer turn. On Windows
 the joined bridge asks the existing daemon to drain after actual deferral.
 The original plugin retains its hooks for compatibility; the skill-only entry
 does not depend on command hooks.
