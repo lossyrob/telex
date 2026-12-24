@@ -293,6 +293,15 @@ async fn battery(iso: &isolation::Isolation) {
     assert_eq!(inbound.axes.occupied_at_acceptance, Some(false));
     clients.reconcile(&registry.list().unwrap()).await;
     assert!(clients.health["watcher-test"].ready);
+    let reconciled = &clients.health["watcher-test"].membership[0];
+    assert!(reconciled.sender_ready && !reconciled.degraded);
+    assert!(reconciled.lifecycle.iter().any(|evidence| matches!(
+        evidence,
+        ApplicationLifecycleEvidence::Reconciliation {
+            state: ReconciliationEvidence::Succeeded,
+            ..
+        }
+    )));
     assert!(clients.health["watcher-test"]
         .membership
         .iter()

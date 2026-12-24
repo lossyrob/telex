@@ -3048,7 +3048,15 @@ impl ApplicationClient {
                 if let Some(observation) = lifecycle.get(&local.handle.address) {
                     projected.lifecycle.extend(observation.evidence.clone());
                 }
-                projected.degraded |= !projected.lifecycle.is_empty();
+                projected.degraded |= projected.lifecycle.iter().any(|evidence| {
+                    !matches!(
+                        evidence,
+                        ApplicationLifecycleEvidence::Reconciliation {
+                            state: ReconciliationEvidence::Succeeded,
+                            ..
+                        }
+                    )
+                });
                 (local.handle.address.clone(), projected)
             })
             .collect();
@@ -3183,12 +3191,9 @@ impl ApplicationClient {
         state: ReconciliationEvidence,
         detail: Option<String>,
     ) {
-        self.lifecycle_observations.lock().unwrap().insert(
-            spec.address.clone(),
-            LifecycleObservation {
-                capability: spec.capability,
-                evidence: vec![ApplicationLifecycleEvidence::Reconciliation { state, detail }],
-            },
+        self.record_observation(
+            spec,
+            ApplicationLifecycleEvidence::Reconciliation { state, detail },
         );
     }
 
@@ -3208,13 +3213,25 @@ impl ApplicationClient {
                 detail: Some(error.to_string()),
             },
         };
-        self.lifecycle_observations.lock().unwrap().insert(
-            spec.address.clone(),
-            LifecycleObservation {
-                capability: spec.capability,
-                evidence: vec![evidence],
-            },
-        );
+        self.record_observation(spec, evidence);
+    }
+
+    fn record_observation(&self, spec: &AddressSpec, evidence: ApplicationLifecycleEvidence) {
+        let mut observations = self.lifecycle_observations.lock().unwrap();
+        let observation =
+            observations
+                .entry(spec.address.clone())
+                .or_insert_with(|| LifecycleObservation {
+                    capability: spec.capability,
+                    evidence: Vec::new(),
+                });
+        // Observing membership does not complete compensation. Successful attach
+        // and detach replace the observation when they commit the new membership.
+        observation.capability = spec.capability;
+        observation
+            .evidence
+            .retain(|item| matches!(item, ApplicationLifecycleEvidence::CompensationPending(_)));
+        observation.evidence.push(evidence);
     }
 
     fn finish_multi_address_outcome(
@@ -3433,6 +3450,7 @@ fn health_projection(
         .iter()
         .filter(|(_, recipient, _)| recipient == &local.handle.address)
         .count();
+    let sender_ready = member.is_some_and(|member| !member.idle);
     let receive_ready = registered
         && local.handle.capability == ApplicationCapability::Bidirectional
         && member
@@ -3481,13 +3499,14 @@ fn health_projection(
                     .collect()
             })
             .unwrap_or_default(),
-        sender_ready: registered && !member.map(|member| member.idle).unwrap_or(true),
+        sender_ready,
         receive_ready,
         attended_but_deaf: bidirectional && member.map(|member| member.deaf_warn).unwrap_or(false),
         recovering: local.recovering,
         last_recovery_failure: local.last_recovery_failure.clone(),
-        degraded: (bidirectional
-            && (actionable > 0 || member.map(|member| member.deaf_warn).unwrap_or(false)))
+        degraded: !sender_ready
+            || (bidirectional
+                && (actionable > 0 || member.map(|member| member.deaf_warn).unwrap_or(false)))
             || local.recovering
             || local.last_recovery_failure.is_some()
             || (bidirectional && !receive_ready),
