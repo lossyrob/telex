@@ -227,7 +227,9 @@ async function handleConnection(socket) {
         return;
       }
     }
-    const options = { prompt: input.prompt, mode };
+    // Enqueue waits for full session idle even after the assistant is free
+    // when an attached shell is running. Wake only the idle foreground loop.
+    const options = { prompt: input.prompt, mode: busyTracker.takeForegroundWake() ? "immediate" : mode };
     if (typeof input.displayPrompt === "string" && input.displayPrompt) {
       options.displayPrompt = input.displayPrompt;
     }

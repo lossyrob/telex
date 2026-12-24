@@ -1776,6 +1776,16 @@ attached, stop push) and auto-expiry of stale leases remain deferred.
 - **Date:** 2026-07-07
 - **Status:** Accepted (`bridge-idle-drain` node / issue #65)
 
+**Amendment (#354).** Root `assistant.idle` replaces `assistant.turn_end` as the
+idle boundary because a stop hook can still request continuation after turn end.
+Full `session.idle` also clears busy but is not required. An attached shell can
+delay both full idle and SDK queue processing; the first send while the foreground
+alone is idle uses `immediate` to wake it. This is a narrow exception to the
+enqueue mapping, never permission to steer a confirmed running turn. On Windows
+the joined bridge asks the existing daemon to drain after actual deferral.
+The original plugin retains its hooks for compatibility; the skill-only entry
+does not depend on command hooks.
+
 **Context.** ADR 0041 kept the bridge's busy path as `accepted:"pending"`: when a root turn was
 running, the bridge still called `session.send(...)` for a non-`interrupt` message and, if the send
 RPC did not settle within the short window, reported `pending` success. That queues the turn behind

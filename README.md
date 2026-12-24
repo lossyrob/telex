@@ -10,9 +10,9 @@ One small binary, `telex`. Carries its own usage instructions for agents: run
 `telex skill`.
 
 The repository also ships a Copilot plugin marketplace (`.github/plugin/`)
-whose `copilot/plugin/` supplies a bootstrap skill without global command
-hooks. Push uses a session-scoped bridge. For upgrades and the optional
-pull waiter guard, see [Copilot setup](docs/guide/src/guides/copilot-push.md#install-the-plugin).
+whose `telex@telex` entry supplies a bootstrap skill and lifecycle hooks.
+For compatible push clients, `telex-skill-only@telex` is a separate
+hook-free choice. Install only one. See [Copilot setup](docs/guide/src/guides/copilot-push.md#install-the-plugin).
 
 ## Documentation
 

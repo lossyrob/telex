@@ -1,8 +1,7 @@
 # Copilot Plugin Validation Matrix
 
-This matrix describes the historical plugin. After #354 the marketplace
-source is skill-only. The command adapters and POSIX launcher below live
-in the separate `copilot/lifecycle/` opt-in; see the [current setup and SDK
+This matrix describes `telex@telex`. The separate `telex-skill-only@telex`
+entry has no command adapters; see the [current setup and SDK
 checks](../guide/src/guides/copilot-push.md#install-the-plugin).
 
 Validation target: issue #41, local-daemon `copilot-plugin` node; extended by issue #61,

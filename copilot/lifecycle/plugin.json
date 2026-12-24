@@ -1,6 +1,0 @@
-{
-  "name": "telex-lifecycle",
-  "description": "Optional legacy Telex command hooks, including the pull waiter guard.",
-  "version": "1.0.0",
-  "hooks": "hooks.json"
-}

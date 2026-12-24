@@ -15,19 +15,21 @@ assert(process.platform === "win32" && sourceExe, "Expected Windows and argument
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
 const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
+const readyOnly = process.argv[5] === "--bridge-ready";
 const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
 const restoredWatch = process.argv[5] === "--watch-after-restore";
 const crossSession = process.argv[5] === "--cross-session";
 const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
 const replaceDaemon = process.argv[5] === "--cold-new-daemon";
 const refuseCold = process.argv[5] === "--cold-refusals";
-const coldStart = replaceDaemon || refuseCold || process.argv[5] === "--cold-same-daemon";
+const background = process.argv[5] === "--busy-background";
+const coldStart = background || replaceDaemon || refuseCold || process.argv[5] === "--cold-same-daemon";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
 const registry = join(home, "telex-bridge", `${sessionId}.json`);
 // The CLI verifies the daemon's image path. Start both from the same private install.
-const telexExe = coldStart && !refuseCold ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
+const telexExe = (coldStart && !refuseCold) || readyOnly ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(systemroot|comspec|pathext|temp|tmp|os|processor_architecture|programfiles)$/i.test(key)));
 Object.assign(env, {
@@ -219,6 +221,8 @@ async function crossSessionLoss(session, firstPid) {
 // this canned assistant response or a positive session.send return value.
 let reloadRequests = 0;
 let heldTurn;
+let shellRequested = false;
+const shellCommand = "Start-Sleep -Seconds 45";
 const model = createServer(async (req, res) => {
   const parts = [];
   for await (const part of req) parts.push(part);
@@ -229,9 +233,16 @@ const model = createServer(async (req, res) => {
     await heldTurn.release;
   }
   const recovery = latest?.role === "user" && JSON.stringify(latest).includes("extensions_reload");
-  const tool = recovery && request.tools?.find(t => t.function?.name === "extensions_reload");
+  const shell = background && heldTurn?.started && !shellRequested;
+  const tool = (shell || recovery) && request.tools?.find(t => t.function?.name === (shell ? "powershell" : "extensions_reload"));
+  if (shell) {
+    assert(tool, "Native runtime must expose PowerShell");
+    shellRequested = true;
+  }
   const answer = tool ? { role: "assistant", tool_calls: [{ id: "reload", type: "function",
-    function: { name: tool.function.name, arguments: "{}" } }] } : { role: "assistant", content: "Received." };
+    function: { name: tool.function.name, arguments: shell ? JSON.stringify({
+      command: shellCommand, description: "Hold fixture shell", mode: "async", detach: false,
+    }) : "{}" } }] } : { role: "assistant", content: "Received." };
   if (tool) reloadRequests++;
   const finish = tool ? "tool_calls" : "stop";
   if (request.stream) {
@@ -254,8 +265,8 @@ const status = () => telex("--address", address, "status");
 let original, manifest, originalOwner;
 try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
+  if (telexExe !== sourceExe) await cp(sourceExe, telexExe);
   if (coldStart) {
-    if (!refuseCold) await cp(sourceExe, telexExe);
     await cp(resolve("copilot", "bridge"), extension, { recursive: true });
   }
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
@@ -283,7 +294,7 @@ try {
     if (replaceDaemon) runtimeEnv.COPILOT_AGENT_SESSION_ID = "unrelated-wrapper";
   }
   let firstPid, messageId;
-  for (const phase of watchOnly || reloadWatch || crossSession ? ["setup"] : ["setup", "without-controller", "restored"]) {
+  for (const phase of readyOnly || background || watchOnly || reloadWatch || crossSession ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
     if (coldStart && phase === "without-controller") continue;
     const client = new CopilotClient({
@@ -296,19 +307,26 @@ try {
           args: [join(dirname(runtimeExe), "preloads", "extension_bootstrap.mjs")], env: { EXTENSION_PATH: modulePath } } };
       } } },
     });
+    let stops = 0;
     const config = {
+      ...(background && { hooks: { handlers: { onAgentStop(input) {
+        stops++;
+        if (stops === 1) return { decision: "block", reason: "Continue the held turn once" };
+        if (stops === 2) assert(input.stopHookActive);
+      } } } }),
       workingDirectory: work, enableConfigDiscovery: true, model: "fixture/offline",
       github: { capi: { enabled: false }, telemetry: false },
       inference: { providers: [{ name: "fixture", baseUrl: `http://127.0.0.1:${model.address().port}/v1` }],
         models: [{ provider: "fixture", id: "offline", modelId: "gpt-4o", maxContextWindowTokens: 128000 }],
         defaultProvider: "fixture" },
       permissions: { onRequest: async r =>
+        (background && r.kind === "shell" && r.fullCommandText === shellCommand) ||
         (r.kind === "extension-launch" && r.extensionName === `session:${sessionId}:telex-bridge` && !r.capabilities?.length) ||
         (!denyReload && r.kind === "extension-management" && r.operation === "reload")
         ? { kind: "approve-once" } : { kind: "denied-interactively-by-user" } },
-      plugins: { directories: coldStart || watchOnly || reloadWatch || crossSession
-        ? [resolve("copilot", "plugin")]
-        : [resolve("copilot", "plugin"), resolve("copilot", "lifecycle")] },
+      plugins: { directories: readyOnly || coldStart || watchOnly || reloadWatch || crossSession
+        ? [resolve("copilot", "skill-only")]
+        : [resolve("copilot", "plugin")] },
       extensions: phase === "without-controller" ? { sdkPath: sdkDir } : { enabled: true, sdkPath: sdkDir },
     };
     try {
@@ -342,7 +360,12 @@ try {
         if (!refuseCold) {
           let release;
           heldTurn = { release: new Promise(resolve => { release = resolve; }) };
-          const running = session.sendAndWait({ prompt: "Hold this turn" }, 60000);
+          const events = [];
+          session.on(event => {
+            if (background) events.push({ type: event.type, stops, data: event.data });
+          });
+          const running = background ? session.send({ prompt: "Hold this turn" })
+            : session.sendAndWait({ prompt: "Hold this turn" }, 60000);
           try {
             await until(() => heldTurn.started, "Model did not receive busy turn", 15000);
             messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
@@ -358,6 +381,16 @@ try {
             await running;
           }
           const receipt = await acknowledgePushedTurn(session, messageId, backend, nonce, 12000);
+          if (background) {
+            assert(events.some(e => e.type === "tool.execution_complete" && e.data.success &&
+              e.data.result?.content?.includes("command started in background")));
+            const idle = events.findIndex(e => e.type === "assistant.idle");
+            assert(idle >= 0 && events[idle].stops === 2, "Idle must follow both stops");
+            assert(events.findIndex(e => e.type === "user.message" && e.data.content.startsWith("[telex]")) > idle);
+            assert(!events.some(e => e.type === "session.idle"), "Shell must still hold full idle");
+            console.log("Deferred push received during attached shell after continuation", receipt);
+            continue;
+          }
           assert(!(await session.getEvents()).some(e => e.type === "hook.start" &&
             ["agentStop", "userPromptSubmitted", "sessionStart"].includes(e.data.hookType)));
           console.log("Hook-free idle retry before backstop:", receipt);
@@ -366,13 +399,36 @@ try {
       } else if (phase === "setup") {
         await cp(resolve("copilot", "bridge"), extension, { recursive: true });
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Provisioning alone must not request reload");
-        if (watchOnly) {
+        if (watchOnly || readyOnly) {
           bound = true;
           telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
         }
         await session.rpc.extensions.reload();
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
+        if (readyOnly) {
+          const intentRoot = join(env.TELEX_RUN_DIR, "intents");
+          const files = (await readdir(intentRoot, { recursive: true })).filter(f => f.endsWith(".intent.json"));
+          assert.equal(files.length, 1);
+          const live = async expected => {
+            const intent = JSON.parse(await readFile(join(intentRoot, files[0])));
+            return intent.state === "live" && intent.producer.pid === expected && intent;
+          };
+          const first = await until(() => live(firstPid), "Ready did not finalize first attach", 15000);
+          const { lease_epoch: epoch } = status().lease;
+          await session.rpc.extensions.reload();
+          const next = await until(async () => {
+            const replacement = await pid();
+            return replacement && replacement !== firstPid && live(replacement);
+          }, "Ready did not refresh warm replacement", 15000);
+          assert.deepEqual(next.armed, first.armed);
+          assert.equal(status().lease.lease_epoch, epoch);
+          cmd("daemon", "stop", "--drain");
+          cmd("daemon", "reconcile");
+          await until(() => status().station_health === "attended_push", "Warm replacement not restored");
+          console.log("First attach, warm reload and daemon replacement verified without watch or hooks");
+          continue;
+        }
         if (crossSession) {
           await crossSessionLoss(session, firstPid);
           continue;

@@ -6,16 +6,15 @@ document (from your installed `telex`) is the source of truth** for the Copilot 
 For exact flags, run the `--help` commands listed at the end rather than trusting any
 static copy of the syntax.
 
-**The default plugin installs no lifecycle hooks.** For the optional CLI
-adapters, launch `copilot --plugin-dir <matching-source>/copilot/lifecycle`
-only in sessions that need them. This enables the legacy prompt, start,
-end, guard and drain commands together. Windows `TELEX_COPILOT_HOOKS=off`
-still suppresses those adapters. Without them, check each
+**Choose one plugin.** `telex@telex` keeps the prompt, start, end, guard
+and drain hooks. Windows `TELEX_COPILOT_HOOKS=off` still suppresses those
+adapters. `telex-skill-only@telex` is the hook-free alternative for matching
+new push clients, not v0.3.2 or RC2. Without hooks, check each
 binding with `copilot push-status`, use `copilot resume` only for a
 still-authorized missing binding, and keep the independent `watch-bridge`
 running. Re-arm pull waits manually and detach explicitly when leaving.
 For mixed sessions, verify coverage separately for each pull address.
-Hook instructions below apply only to the optional plugin. Update the
+Hook instructions below apply only to `telex@telex`. Update the
 marketplace plugin separately from the binary, restart the host to clear
 cached hooks and refresh the session bridge with the matching binary.
 
@@ -416,8 +415,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    **by id**. For CC observer pushes, the prompt says `delivery_role: cc` and
    `requires_disposition: false`; ack it for transport consumption/dedupe, but do not
    treat the primary recipient's required-disposition flag as your own obligation.
-   On Windows the joined bridge requests a retry at `session.idle` only
-   after deferring work. Without the installed launcher, on other platforms,
+   On Windows the joined bridge requests a retry at root `assistant.idle`
+   or `session.idle` only after deferring work. If an attached shell keeps
+   the session busy, one message can wake the idle assistant directly.
+   Without the installed launcher, on other platforms without hooks,
    or with `TELEX_COPILOT_DRAIN=off`, allow for the daemon's 30-second
    retry cooldown. A raw turn end can precede a continuation.
 

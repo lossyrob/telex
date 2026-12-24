@@ -13,15 +13,13 @@ use std::{
 static NEXT_LAUNCHER_TEST: AtomicUsize = AtomicUsize::new(1);
 
 #[test]
-// "root skill source" here means the repository-root `SKILL.md` (the canonical embedded
-// skill source), which stays at the root; the plugin manifest itself now lives under
-// `copilot/plugin/`.
-fn marketplace_plugin_is_skill_only() {
-    let manifest: Value = serde_json::from_str(include_str!("../copilot/plugin/plugin.json"))
+fn separate_skill_only_plugin_has_no_command_hooks() {
+    let manifest: Value = serde_json::from_str(include_str!("../copilot/skill-only/plugin.json"))
         .expect("plugin.json parses");
-    assert_eq!(manifest["name"], "telex");
+    assert_eq!(manifest["name"], "telex-skill-only");
     assert!(manifest.get("hooks").is_none());
-    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("copilot/plugin");
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("copilot/skill-only");
+    assert!(plugin.join("skills/telex/SKILL.md").is_file());
     assert!(!plugin.join("hooks.json").exists());
     assert!(!plugin.join("hooks").exists());
     assert_eq!(
@@ -43,7 +41,14 @@ fn marketplace_manifest_advertises_telex_plugin() {
             .expect("marketplace.json parses");
     assert_eq!(marketplace["name"], "telex");
     let plugins = marketplace["plugins"].as_array().expect("plugins array");
-    assert_eq!(plugins.len(), 1);
+    let alternative: Value =
+        serde_json::from_str(include_str!("../copilot/skill-only/plugin.json")).unwrap();
+    let entry = plugins
+        .iter()
+        .find(|p| p["name"] == alternative["name"])
+        .unwrap();
+    assert_eq!(entry["source"], "copilot/skill-only");
+    assert_eq!(entry["version"], alternative["version"]);
     let plugin = &plugins[0];
     assert_eq!(plugin["name"], "telex");
     assert_eq!(plugin["source"], "copilot/plugin");
@@ -62,9 +67,11 @@ fn marketplace_manifest_advertises_telex_plugin() {
 }
 
 #[test]
-fn optional_lifecycle_plugin_wires_session_end_and_agent_stop_adapters() {
+fn existing_plugin_keeps_session_end_and_agent_stop_adapters() {
     let manifest: Value =
-        serde_json::from_str(include_str!("../copilot/lifecycle/plugin.json")).unwrap();
+        serde_json::from_str(include_str!("../copilot/plugin/plugin.json")).unwrap();
+    assert_eq!(manifest["name"], "telex");
+    assert_eq!(manifest["skills"], "skills/");
     assert_eq!(manifest["hooks"], "hooks.json");
     let hooks = lifecycle_hooks();
     assert_eq!(hooks["version"], 1);
@@ -121,7 +128,7 @@ fn optional_lifecycle_plugin_wires_session_end_and_agent_stop_adapters() {
 
 #[cfg(windows)]
 #[test]
-fn optional_powershell_hooks_respect_the_existing_opt_out() {
+fn powershell_hooks_run_by_default_and_skip_telex_only_on_opt_out() {
     let hooks = lifecycle_hooks();
     let root = launcher_test_root();
     std::fs::write(
@@ -183,7 +190,7 @@ fn bridge_registry_publishes_atomic_lifecycle_snapshots() {
 }
 
 fn lifecycle_hooks() -> Value {
-    serde_json::from_str(include_str!("../copilot/lifecycle/hooks.json")).expect("hooks json")
+    serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).expect("hooks json")
 }
 
 #[test]
@@ -192,7 +199,7 @@ fn drain_hook_launchers_keep_the_plugin_boundary_thin_and_actionable() {
     let powershell = hooks["hooks"]["agentStop"][1]["powershell"]
         .as_str()
         .expect("PowerShell hook command");
-    let shell = include_str!("../copilot/lifecycle/drain-hook.sh");
+    let shell = include_str!("../copilot/plugin/drain-hook.sh");
     assert!(powershell.contains("@('off', '0', 'false')"));
     assert!(shell.contains("tr '[:upper:]' '[:lower:]'"));
     assert!(shell.contains("sed 's/^[[:space:]]*//;s/[[:space:]]*$//'"));
@@ -409,7 +416,9 @@ fn plugin_skill_is_thin_bootstrap_that_defers_to_the_binary() {
             && comps[2] == "skills"
             && comps[4] == "SKILL.md";
         assert!(
-            f == &root_skill || is_harness_bootstrap,
+            f == &root_skill
+                || is_harness_bootstrap
+                || rel == Path::new("copilot/skill-only/skills/telex/SKILL.md"),
             "unexpected SKILL.md at {rel:?}: skill files must be the neutral root skill or a \
              <harness>/plugin/skills/<name>/SKILL.md bootstrap (see ADR 0044)"
         );
@@ -1128,7 +1137,7 @@ fn run_drain_hook(
             "COPILOT_PLUGIN_ROOT",
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("copilot")
-                .join("lifecycle"),
+                .join("plugin"),
         )
         .env("PATH", path)
         .env("TELEX_FAKE_CAPTURE", capture)

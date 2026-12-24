@@ -43,16 +43,20 @@ export function createBusyTracker(options = {}) {
   let staleHealCount = 0;
 
   let deferred = false;
+  let assistantOnlyIdle = false;
 
   function onEvent(event) {
     lastActivityAt = now();
     if (!event || event.agentId) return; // sub-agent or malformed: not the root turn boundary
     if (event.type === "assistant.turn_start" || event.type === "user.message") {
+      assistantOnlyIdle = false;
       busy = true;
       busySince = now();
       observedRootTurn = true;
-    } else if (event.type === "session.idle") {
+    } else if (event.type === "assistant.idle" || event.type === "session.idle") {
       // turn_end precedes stop hooks and may still lead to a continuation.
+      // Attached shells may postpone session.idle indefinitely.
+      assistantOnlyIdle = event.type === "assistant.idle";
       busy = false;
       busySince = null;
       observedRootTurn = true;
@@ -81,5 +85,12 @@ export function createBusyTracker(options = {}) {
     return { busy, busySince, observedRootTurn, staleHealCount };
   }
 
-  return { onEvent, currentlyBusy, snapshot, markDeferred() { deferred = true; } };
+  function takeForegroundWake() {
+    // Do not steer a second message into the turn the first one is starting.
+    if (!assistantOnlyIdle || busy) return false;
+    assistantOnlyIdle = false;
+    return true;
+  }
+
+  return { onEvent, currentlyBusy, snapshot, markDeferred() { deferred = true; }, takeForegroundWake };
 }

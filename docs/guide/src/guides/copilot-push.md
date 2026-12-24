@@ -49,23 +49,32 @@ copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 ```
 
-**After v0.4.0-rc.2:** the marketplace plugin supplies only the skill. It
-does not launch a shell on prompts, stops or session boundaries. Older pins
-(including the example above) retain their original hooks. Select a release
-containing the change, run `copilot plugin update telex@telex` against that
-source and fully restart Copilot. A binary upgrade alone changes neither
-cached hooks nor a provisioned bridge. Refresh authorized bindings with
-the matching binary and reload the session extension as described below.
-Verify each original address and keep the Windows `watch-bridge` running.
+**Existing installations:** `telex@telex` keeps its prompt recovery, session
+start/end, turn guard and drain hooks, even on unpinned marketplace updates.
+The [RC2 Windows opt-out](operating.md#windows-trial-hook-opt-out) still works.
+Stay on this plugin with v0.3.2 or RC2. A binary upgrade alone changes
+neither cached hooks nor a provisioned bridge.
 
-**Pull or mixed sessions:** re-arm each pull waiter yourself before ending
-a turn. A live push station never covers another address. For automatic
-guard prompts on CLI, launch `copilot --plugin-dir <matching-source>/copilot/lifecycle`
-from a trusted checkout. This opts that host into the full legacy suite:
-prompt recovery, session start/end, turn guard and drain. It also restores
-shell startup costs and possible identity mismatch refusals. Do not load
-it alongside an older plugin with the same hooks. The [RC2 Windows switch](operating.md#windows-trial-hook-opt-out)
-still applies to these adapters. All hook behavior below assumes this opt-in.
+**Hook-free push:** only after upgrading the binary, daemon and session
+bridge to a release with authenticated host anchoring and idle retry, select
+that release's marketplace and switch explicitly. Refresh authorized bridges
+using the matching binary and reload the extension. Check for the new entry
+before removing the old one. Never enable both: they provide the same skill.
+
+```sh
+copilot plugin marketplace update telex
+copilot plugin marketplace browse telex
+copilot plugin uninstall telex@telex
+copilot plugin install telex-skill-only@telex
+copilot plugin list
+```
+
+Fully restart Copilot to clear cached hooks. Verify each original address
+and keep the Windows `watch-bridge` running. To restore hooks, reverse the
+plugin switch and restart. On Desktop or CLI with pull or mixed bindings,
+keep `telex@telex` for automatic guard prompts; otherwise re-arm each pull
+waiter manually before ending a turn. Push never covers a second address.
+Hook behavior below assumes `telex@telex` with hooks enabled.
 
 **Push:** the authenticated bridge reports its host to the daemon during
 reconciliation of finalized bindings. Host exit releases anchored attendance;
@@ -73,10 +82,20 @@ turn completion and extension reload do not end the session. Detach explicitly
 to withdraw intent. Verify setup before leaving it unattended: a pending intent
 or an older bridge without a host anchor cannot guarantee exit cleanup.
 After deferring a non-interrupt push, the Windows bridge uses the installed
-launcher at `session.idle` to request a fresh daemon sweep, not at a raw
-`assistant.turn_end` that may precede continuation. It never starts a daemon
-from that signal. Other platforms, missing launchers, failed verification or
+launcher at root `assistant.idle` (or full `session.idle`) to request a fresh
+daemon sweep, not at `assistant.turn_end` which may precede continuation.
+When attached background work prevents full idle, one push can wake the
+idle foreground directly. This never starts a daemon. Without hooks,
+other platforms, missing launchers, failed verification or
 `TELEX_COPILOT_DRAIN=off` leave the 30-second daemon retry as the backstop.
+
+On Windows, bridge startup can finalize an armed first attach or record a
+warm successor after proving the old process exited and the original daemon
+and lease still match. An active watch owns its own rotations. On POSIX,
+check `telex --backend <name> --address <addr> --json status` for `station_intents`
+after loading or replacing a bridge. If pending or stale and still authorized,
+repeat `telex --backend <name> --address <addr> copilot attach --copilot-bridge`
+with the original options and verify again. Do not reattach after a handoff or stop.
 
 ## App session installer
 
@@ -637,13 +656,17 @@ node .\tests\copilot_sdk_cold_resume.mjs $sdkDirectory $nativeRuntimeExe $versio
 Use the App's bundled JavaScript SDK directory, matching `copilot-runtime.exe`
 with its adjacent `preloads` directory, and the actual versioned Telex binary
 (not the launcher). This opt-in test uses fresh SDK processes, a disposable
-named SQLite backend and a loopback model. The default test loads the optional
+named SQLite backend and a loopback model. The default test loads the original
 lifecycle plugin. It compares a cold resume without
 an extension controller to a session that missed the module at startup but
 offers the native reload tool. The first ordinary user prompt must cause the
 fixture model to request that tool in response to the hook; the test acknowledges
 only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
+
+`--busy-background` holds an attached shell across a blocked stop and checks
+delivery after the continuation but before full idle. `--bridge-ready` tests
+armed first attach and warm rotation without a watch, then replaces the daemon.
 
 Pass `--cold-same-daemon` or `--cold-new-daemon` to exercise startup discovery
 without manual resume. Both load only the skill plugin, hold a turn open,

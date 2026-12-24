@@ -137,12 +137,8 @@ def main():
         extension = copilot / "session-state" / session / "extensions" / "telex-bridge"
         extension.mkdir(parents=True)
         for name, digest in RC1_MODULES.items():
-            contents = (ROOT / "copilot" / "bridge" / name).read_bytes()
-            if name == "extension.mjs":
-                # The ready notification is appended to the frozen RC1 module.
-                # Run the exact old producer through upgrade, not a mock.
-                contents, marker, _ = contents.partition(b"\n// Windows can launch the extension on resume")
-                require(marker, "cannot locate the ready notification after the frozen RC1 module")
+            # Frozen at 264e650fbba45ab029f5e796d85039ad50d0a224, independent of current sources.
+            contents = (ROOT / "tests" / "fixtures" / "bridge-rc1" / name).read_bytes()
             require(hashlib.sha256(contents).hexdigest() == digest, "bridge module differs from RC1: " + name)
             (extension / name).write_bytes(contents)
             os.utime(extension / name, (1_600_000_000, 1_600_000_000))
@@ -157,7 +153,7 @@ def main():
             "export async function joinSession(){return {sessionId:process.env.ACL_SESSION,"
             "on(cb){if(process.env.IDLE_MARKER){cb({type:'assistant.turn_start'});"
             "const t=setInterval(()=>{if(existsSync(process.env.IDLE_MARKER)){clearInterval(t);"
-            "cb({type:'assistant.turn_end'});console.log('FIXTURE_IDLE')}},50)}},"
+            "cb({type:'assistant.turn_end'});cb({type:'assistant.idle'});console.log('FIXTURE_IDLE')}},50)}},"
             "async log(x){console.log(x)},async send(x){console.log('FIXTURE_SEND '+x.prompt);"
             "return 'fixture-message'}}}", encoding="ascii")
         log_path = root / "producer.log"
@@ -194,11 +190,13 @@ def main():
         current_daemon = proof.start_daemon(binary, env, CANDIDATE_PROTOCOL_MINOR)
         finalized("fixture:existing")
         upgraded = snapshot(extension)
+        current = {name: (ROOT / "copilot" / "bridge" / name).read_bytes() for name in RC1_MODULES}
+        outdated = {name for name, data in current.items() if hashlib.sha256(data).hexdigest() != RC1_MODULES[name]}
         require({name for name in modules_before.keys() | upgraded.keys()
-                 if modules_before.get(name) != upgraded.get(name)} == {"extension.mjs"},
-                "upgrade must replace only the outdated entry module")
-        require((extension / "extension.mjs").read_bytes() == (ROOT / "copilot/bridge/extension.mjs").read_bytes(),
-                "upgrade did not stage the current bridge")
+                 if modules_before.get(name) != upgraded.get(name)} == outdated,
+                "upgrade must replace only outdated modules")
+        for name, data in current.items():
+            require((extension / name).read_bytes() == data, "upgrade did not stage " + name)
         modules_before = upgraded
         finalized("fixture:existing")
         require(snapshot(extension) == modules_before, "matching modules/markers were rewritten")

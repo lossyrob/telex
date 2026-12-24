@@ -1,11 +1,12 @@
 {
   "name": "telex",
-  "description": "Telex bootstrap skill for version-matched messaging and session bridge setup.",
+  "description": "Telex Copilot CLI plugin: session lifecycle hooks, push-delivery bridge provisioning, and a bootstrap skill that loads version-matched instructions from the installed telex binary.",
   "version": "0.4.0-rc.2",
   "author": {
     "name": "Rob Emanuele"
   },
   "license": "MIT",
-  "keywords": ["telex", "copilot", "skill", "agent-session"],
+  "keywords": ["telex", "copilot", "hooks", "skill", "agent-session"],
+  "hooks": "hooks.json",
   "skills": "skills/"
 }

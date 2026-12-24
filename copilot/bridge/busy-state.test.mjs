@@ -35,15 +35,29 @@ test("only root idle drains deferred work, once, after any continuation", () => 
   assert.equal(tracker.currentlyBusy(), true);
   tracker.markDeferred();
   tracker.onEvent(root("assistant.turn_end"));
+  tracker.onEvent(sub("assistant.idle"));
   tracker.onEvent(sub("session.idle"));
   assert.equal(tracker.currentlyBusy(), true);
+  assert.equal(tracker.takeForegroundWake(), false);
   tracker.onEvent(root("assistant.turn_start"));
   tracker.markDeferred();
   assert.equal(drains, 0);
-  tracker.onEvent(root("session.idle"));
+  tracker.onEvent(root("assistant.idle"));
+  assert.equal(drains, 1, "attached shells can hold session.idle indefinitely");
+  assert.equal(tracker.takeForegroundWake(), true);
+  assert.equal(tracker.takeForegroundWake(), false);
   tracker.onEvent(root("session.idle"));
   assert.equal(tracker.currentlyBusy(), false);
   assert.equal(drains, 1);
+});
+
+test("a new user turn or full idle cancels the foreground-only wake", () => {
+  for (const boundary of ["user.message", "assistant.turn_start", "session.idle"]) {
+    const tracker = createBusyTracker();
+    tracker.onEvent(root("assistant.idle"));
+    tracker.onEvent(root(boundary));
+    assert.equal(tracker.takeForegroundWake(), false, boundary);
+  }
 });
 
 test("sub-agent turn events do NOT clear busy (agentId filter)", () => {
