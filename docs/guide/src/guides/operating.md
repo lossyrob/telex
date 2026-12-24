@@ -265,7 +265,9 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    see [legacy installation recovery](../getting-started/install.md#upgrade-from-v021).
    Never add or change the key yourself.
 
-   Check `Get-Command telex -All`
+   If `.cargo\bin` appears first, [distinguish a PATH shadow from a
+   different install root](watcher-replacement.md#identify-the-installation)
+   before changing anything. Check `Get-Command telex -All`
    and the versioned root's `current` selector in the operator shell and
    the original hosts. Require the standard user paths below,
    no custom home/config/run/install overrides, the same portable selection,
@@ -314,8 +316,11 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    default. For a stopped bundle-following v2 record use [the RC2 record
    procedure](#rc1-to-rc2-and-watcher-opt-in) and pass `@pins` on both offline
    selection and backout. Otherwise require no remaining default record,
-   pending handoff or legacy client sharing the scope. See [parking a retired external
-   Watcher](#parking-a-retired-external-watcher). With no existing record
+   pending handoff or legacy client sharing the scope. For an active external
+   installation, **switch to the [replacement runbook](watcher-replacement.md)
+   now**. It tells you when to return to step 4. For retired work only,
+   see [parking a retired external Watcher](#parking-a-retired-external-watcher).
+   With no existing record
    use `$pins = @()`. Do not just move a live record.
 4. **Stage without selecting.** Run each command separately. Inspect the
    result and stop on any error, unexpected warning or change of ownership.
@@ -695,7 +700,8 @@ hashes and empty destination paths. Restore the companion first, the record
 last. If interrupted, inspect each pin before completing either direction.
 Preserve any pre-existing selector drift: do not start a legacy owner unless
 the original pins and selected build match and the operator authorizes it.
-For active monitoring, use a separately qualified migration instead.
+For active monitoring, follow the separate [external Watcher replacement
+procedure](watcher-replacement.md) instead of treating it as retired.
 
 #### Isolated test scope
 
