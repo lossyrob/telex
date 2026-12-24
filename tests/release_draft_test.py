@@ -363,12 +363,12 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.client.patches, [{"draft": False, "prerelease": True, "make_latest": "false"}])
 
     def test_windows_rc_publishes_only_the_verified_pair_and_requires_linux_proof(self):
-        self.args.tag = "v0.4.0-rc.2"
+        self.args.tag = "v0.4.0-rc.3"
         self.args.stable_tag = "v0.3.2"
         self.args.dist = self.root / "rc-dist"
         self.args.dist.mkdir()
         self.prepare_release(("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"), proof_only_linux=True)
-        name = "telex-v0.4.0-rc.2-x86_64-pc-windows-msvc.zip"
+        name = f"telex-{self.args.tag}-x86_64-pc-windows-msvc.zip"
         self.assertEqual(set(self.assets), {name, name + ".sha256"})
         self.assertNotIn("aarch64", self.client.release["body"])
         self.assertEqual(self.client.release["body"].count("| `x86_64-pc-windows-msvc`"), 2)

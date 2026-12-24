@@ -107,12 +107,16 @@ class SigningTest(unittest.TestCase):
             signing.stage(self.inputs, target, self.dest, "true", hashes, "workflow_dispatch")
         env["GITHUB_EVENT_NAME"] = "push"
         run("check", success=False)
-        for tag in ("v0.4.0-rc.1", "v0.4.0-rc.2"):
+        for tag in ("v0.4.0-rc.1", "v0.4.0-rc.2", "v0.4.0-rc.3", "v0.4.0-rc.10"):
             env["GITHUB_REF"] = "refs/tags/" + tag
             self.assertEqual(run("check"), ["files<<EOF", *files, "EOF"])
             self.assertIn(target, json.loads(run("record")[0].removeprefix("hashes=")))
-        for tag in ("v0.4.0", "v0.4.0-rc.10", "v0.4.0-rc.1+build", "v0.4.0-rc.2+build", "v0.4.0-rc.3"):
+        for tag in ("v0.4.0", "v0.4.1-rc.3", "v0.4.0-beta.3", "v0.4.0-rc.0", "v0.4.0-rc.03",
+                    "v0.4.0-rc.3+build", "v0.4.0-rc.3.extra", "v0.4.0-rc.3\u0661"):
             env["GITHUB_REF"] = "refs/tags/" + tag
+            run("check", success=False)
+        for ref in ("v0.4.0-rc.3", "refs/heads/v0.4.0-rc.3"):
+            env["GITHUB_REF"] = ref
             run("check", success=False)
         env["X64_ONLY"] = "false"
         run("check", success=False)  # A full build still requires ARM.
@@ -170,8 +174,8 @@ class SigningTest(unittest.TestCase):
 
         dist = self.root / "limited"
         dist.mkdir()
-        env["GITHUB_REF_NAME"] = "v0.4.0-rc.2"
-        archive = dist / "telex-v0.4.0-rc.2-x86_64-pc-windows-msvc.zip"
+        env["GITHUB_REF_NAME"] = "v0.4.0-rc.3"
+        archive = dist / "telex-v0.4.0-rc.3-x86_64-pc-windows-msvc.zip"
         archive.write_bytes(b"windows")
         checksum = archive.with_suffix(".zip.sha256")
         checksum.write_text(f"{hashlib.sha256(b'windows').hexdigest()}  {archive.name}")
@@ -184,7 +188,7 @@ class SigningTest(unittest.TestCase):
         env["PRERELEASE"] = "false"
         self.assertNotEqual(run(check), 0)
         env["PRERELEASE"] = "true"
-        extra = dist / "telex-v0.4.0-rc.2-x86_64-unknown-linux-gnu.tar.gz"
+        extra = dist / "telex-v0.4.0-rc.3-x86_64-unknown-linux-gnu.tar.gz"
         extra.write_bytes(b"proof only")
         self.assertNotEqual(run(check), 0)
         self.assertNotEqual(run(publish), 0)
@@ -238,8 +242,11 @@ class SigningTest(unittest.TestCase):
             ("push", "tags/v0.4.0-rc.2", "none", "0", ("true", "false")),
             ("push", "tags/v0.4.0-rc.2", "none", "1", None),
             ("push", "tags/v0.4.0-rc.2+build", "windows-x64", "0", ("true", "true")),
-            ("push", "tags/v0.4.0-rc.3", "windows-x64", "0", ("true", "true")),
-            ("push", "tags/v0.4.0-rc.10", "windows-x64", "0", ("true", "true")),
+            ("push", "tags/v0.4.0-rc.3", "both", "0", ("true", "false")),
+            ("push", "tags/v0.4.0-rc.3", "none", "1", None),
+            ("push", "tags/v0.4.0-rc.10", "none", "0", ("true", "false")),
+            ("push", "tags/v0.4.0-rc.03", "windows-x64", "0", ("true", "true")),
+            ("push", "tags/v0.5.0-rc.3", "windows-x64", "0", ("true", "true")),
             ("push", "tags/v0.4.0-rc.1+build", "windows-x64", "0", ("true", "true")),
             ("push", "tags/v0.4.0", "windows-x64", "0", ("true", "true")),
             ("workflow_dispatch", "tags/v0.4.0-rc.1", "windows-x64", "0", None),
@@ -252,9 +259,11 @@ class SigningTest(unittest.TestCase):
             ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false")),
             ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.1"),
             ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.2"),
+            ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.3"),
             ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.10"),
             ("workflow_dispatch", "heads/main", "windows-x64", "0", ("true", "false"), "0.4.0-rc.1+build"),
             ("workflow_dispatch", "heads/main", "both", "0", ("true", "true"), "0.4.0-rc.1"),
+            ("workflow_dispatch", "heads/main", "macos", "0", ("false", "true"), "0.4.0-rc.3"),
             ("workflow_dispatch", "heads/feature", "windows-x64", "0", None, "0.4.0-rc.1"),
             ("workflow_dispatch", "heads/feature", "windows-x64", "0", None),
             ("workflow_dispatch", "tags/v1", "windows-x64", "0", None),
@@ -279,8 +288,8 @@ class SigningTest(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                     rehearsal = event == "workflow_dispatch" and mode == "windows-x64"
-                    limited = (event == "push" and ref in ("tags/v0.4.0-rc.1", "tags/v0.4.0-rc.2")) or (
-                        rehearsal and version in ("0.4.0-rc.1", "0.4.0-rc.2"))
+                    limited = (event == "push" and expected == ("true", "false")) or (
+                        rehearsal and version in ("0.4.0-rc.1", "0.4.0-rc.2", "0.4.0-rc.3", "0.4.0-rc.10"))
                     only = limited or rehearsal
                     flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
                     targets = json.loads(flags.pop("targets"))

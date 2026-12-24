@@ -8,7 +8,7 @@ import shutil
 import struct
 import sys
 
-from release_policy import WINDOWS_RCS
+from release_policy import is_windows_rc
 
 
 def members(target):
@@ -84,7 +84,8 @@ if __name__ == "__main__":
         if x64_only:
             event, ref = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"]
             require((event == "workflow_dispatch" and ref == "refs/heads/main") or
-                    (event == "push" and ref in {f"refs/tags/{tag}" for tag in WINDOWS_RCS}),
+                    (event == "push" and ref.startswith("refs/tags/") and
+                     is_windows_rc(ref.removeprefix("refs/tags/"))),
                     "expected a main dispatch or a limited Windows RC tag")
         root = Path("inputs").absolute()
         receipt = inspect_inputs(root, value, x64_only=x64_only)

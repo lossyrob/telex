@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       signing:
-        description: "Signing on main only; windows-x64 includes Linux proofs for Windows RC1/RC2 (never publishes)"
+        description: "Signing on main only; windows-x64 includes Linux proofs for 0.4.0 Windows RCs (never publishes)"
         type: choice
         options: [none, windows, macos, both, windows-x64]
         default: none
