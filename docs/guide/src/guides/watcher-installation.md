@@ -538,6 +538,10 @@ runtime identity and launch environment. If no record exists, those are operator
 inputs; do not adopt the installation by guessing. Preserve its records and
 registry. Initial bootstrap deliberately refuses an existing registry.
 
+For a Windows x64 RC2 cutover with active external watches, follow
+[Replace an active external Watcher](watcher-replacement.md). The procedure
+keeps the old registry paused and uses a new managed installation.
+
 For an independently provisioned candidate, create an explicit new record path, a retained candidate
 Watcher (and its same-build Linux guard) and a new registry. Stop the old owner
 only with explicit operator approval. Decide how permanent watch IDs and opaque
