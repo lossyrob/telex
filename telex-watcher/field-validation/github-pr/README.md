@@ -5,6 +5,88 @@ result. It never merges, approves, comments, changes labels, or launches
 follow-up work. Provider logic stays in this example, outside the Watcher core.
 Python 3.10 or later is required; there are no third-party Python dependencies.
 
+## Register and verify a PR on Windows
+
+Use an existing [managed Watcher](../../../docs/guide/src/guides/watcher-installation.md#use-an-existing-installation-from-telex)
+under the Windows user who signs in to GitHub CLI. Check `telex --json watcher inspect`
+and confirm the receiving address on that installation's backend. Keep
+`watch_pr.py` and `github_pr_detector.py` together in a trusted, durable directory
+outside a session worktree. These scripts come from the checkout, not the executable
+bundle. Use a stable Python install, not a session virtual environment.
+
+From that directory in PowerShell, replace the URL, expected GitHub login and
+receiving address:
+
+```powershell
+$watch = @('https://github.com/OWNER/REPO/pull/123', '--account', 'LOGIN',
+           '--target', 'project:example/reviews')
+# For a nondefault installation or approved separate gh profile, add before running:
+# $watch += @('--record', 'C:\private\watcher\installation.json')
+# $watch += @('--profile', 'C:\private\gh-work')
+python -B .\watch_pr.py @watch
+```
+
+Use the actual host in the PR URL, including for GitHub Enterprise. The helper
+defaults to `%APPDATA%\GitHub CLI` and `%ProgramFiles%\GitHub CLI\gh.exe`.
+For other locations pass `--profile` and/or `--gh` with absolute paths.
+It ignores shell `GH_CONFIG_DIR`, `GH_HOST`, XDG profile selection and tokens.
+It stores paths, host and expected login, **not credentials**. Scheduled reads
+do not need `APPDATA` or any GitHub variable from the registering agent.
+Use `--telex` to select the trusted Telex executable if it isn't on PATH.
+
+The helper registers once or matches the exact existing watch, then checks
+local Watcher evidence for up to 60 seconds (`--wait-seconds` adjusts this for
+longer intervals or backoff). It never polls GitHub itself. Keep the ID and
+arguments for subsequent sessions. Running the same command again waits for
+a **new** scheduled attempt, not a previous success.
+
+| Result | Meaning |
+|---|---|
+| `registration: register` or `register-match` | Enrolled or already present. **Not** proof of access. |
+| `access: verified`, exit 0 | The detector read this PR as the expected account and Watcher committed the result. `readAt`, `revision`, `attemptId` identify the observation. `terminal` means monitoring ended. |
+| `access: unverified`, nonzero exit | No fresh proof. Check the returned ID before retrying. A timeout does not cancel the watch. |
+
+The first open read establishes a quiet baseline. A sender lease, a successful
+agent-side `gh` command, or a historical `lastSuccessAt` alone proves nothing
+about current access. `watcher show ID` must match `watcher attempts ID --limit 1`
+on revision and last attempt ID, with `stateCommitted: true` and `startedAt`
+equal to `lastSuccessAt`. A pending send is not a committed result.
+Check `watcher events ID` and the recipient inbox separately for delivery.
+Prefix these commands with `telex` and repeat `--record PATH` after `watcher`
+if used. A long-lived owner does not keep a recipient bridge alive.
+
+### If access is unverified
+
+Read the latest attempt's `stderrExcerpt` locally. If the profile is missing,
+check the path first. If the identity is unavailable, check network and host
+before asking the user to sign in. For a wrong account, **do not switch it**:
+use another approved profile or a new dedicated directory. For a failed PR
+read, verify the URL, repository access, SSO authorization and API availability.
+
+Only the user signs in, once per intended host/profile as needed. In a **new
+interactive PowerShell window** under the Watcher user, set the exact directory
+and hostname, confirm the intended account in the browser, then close the window:
+
+```powershell
+Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN, Env:GH_ENTERPRISE_TOKEN, Env:GITHUB_ENTERPRISE_TOKEN, Env:GH_HOST -ErrorAction SilentlyContinue
+$env:GH_CONFIG_DIR = "$env:APPDATA\GitHub CLI"  # or the approved --profile path
+& "$env:ProgramFiles\GitHub CLI\gh.exe" auth login --hostname github.com --web
+```
+
+Use the selected `--gh` executable and host instead if different. Never request,
+print or forward tokens. If the directory already has a different active login,
+stop and choose a dedicated profile instead. Rerun `python -B .\watch_pr.py @watch`
+to recheck the same registration. Do not restart the owner or create another watch.
+
+Changing a profile, login or executable for the same PR and address intentionally
+collides. Inspect the existing ID. For an authorized correction, adjust `$watch`,
+run `python -B .\watch_pr.py @watch --print-registration > corrected.json`
+in PowerShell 7.4+, and use `telex watcher pause ID`, `telex watcher update ID
+corrected.json`, then `telex watcher resume ID` on the same record. Do not pass
+`--state-file`. Recheck with the corrected command. Never resume a deliberately
+paused watch or replace a removed ID. If the installation is missing, stopped or
+unverified, follow the operator's recovery procedure, not a session-owned worker.
+
 ## Start with committed fixtures
 
 From the repository root, run:
@@ -40,18 +122,15 @@ not a shell expression.
 
 ## Live observation is opt-in
 
-Remove `fixture` from `watch.parameters` (or registration `parameters`) and set
-`repo` and `pullRequest` to the intended PR. The only provider command is:
-
-```text
-gh pr view <number> --repo <owner/name> --json <fixed field list>
-```
-
-It runs through `subprocess.Popen` with an argv list and `shell=False`.
-Authentication belongs to the locally configured `gh` profile. If needed,
-explicitly allowlist `GH_CONFIG_DIR`, `GH_TOKEN`, or other required credential
-environment names in your registration; do not put credential values into
-parameters or fixtures. No live GitHub access is needed for the tests.
+For manual registration omit `fixture` and supply all four live fields below.
+Older live registrations without those fields degrade until updated. No
+credential allowlist is needed. Each attempt checks the selected profile's
+`gh config get user --host HOST`, then `gh api --hostname HOST user` to verify
+the authenticated login before requesting PR data via
+`gh api --hostname HOST graphql`. The same response must identify the expected
+viewer, PR URL, number and head. All calls use direct argv, a shared deadline,
+`GH_CONFIG_DIR` set only for the child and prompts disabled. Provider stderr
+is not relayed. No live GitHub access is needed for the tests.
 
 Parameters:
 
@@ -59,11 +138,13 @@ Parameters:
 |---|---|
 | `repo` | Required `owner/name`; bounded, validated before command construction. |
 | `pullRequest` | Required integer, 1 through 2147483647. |
+| `host`, `account` | Live only: lowercase DNS hostname and expected GitHub login. |
+| `ghConfigDir`, `ghExecutable` | Live only: absolute paths to the approved profile directory and CLI. |
 | `fixture` | Optional trusted-local file path; presence disables live queries. |
 | `emitInitialSnapshot` | Optional boolean; default `false`. |
 | `ghTimeoutSeconds` | Optional integer, 1 through 20; default 15. |
 
-The live query has a 1 MiB stdout cap, 64 KiB stderr cap, and bounded timeout.
+Each live call has a 1 MiB stdout cap and a 64 KiB stderr cap.
 Both streams are drained concurrently into bounded buffers. The example
 registration gives the whole detector 30 seconds; keep the outer Watcher
 timeout larger than the provider timeout. Watcher remains responsible for
@@ -84,14 +165,15 @@ Each changed snapshot produces one summary event listing changed categories.
 Closed and merged PRs produce `terminal`. The detector neither interprets a
 green check as permission to merge nor acts on review instructions.
 
-**Inline review threads are excluded.** The `reviews` collection describes
-submitted review records, not every inline comment, reply, resolution, or
-thread state. The `comments` collection covers PR issue comments. This is a
+Live reads include review submissions, inline threads (resolution, outdated
+state and comment IDs/update times), top-level comments and checks on the head
+commit. There is no author filter. Inline activity appears under `reviews`.
+The older flat fixtures do not model threads. This is a
 polling snapshot detector, not a complete GitHub activity log: intermediate
 changes that revert between polls may be missed, and a batch of changes is
 summarized rather than replayed individually.
 
-`gh pr view` uses bounded connections. Any reviews/comments/checks collection
+GraphQL uses bounded connections. Any reviews/threads/comments/checks collection
 with 100 or more entries is treated as potentially truncated and degrades
 without advancing the cursor. There is no hidden pagination or unbounded
 history fetch. A PR needing larger collections needs a separate detector with

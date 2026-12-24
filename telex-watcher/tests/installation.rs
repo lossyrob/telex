@@ -279,7 +279,11 @@ impl ManagedFixture {
         (Self::prepare(fixture, pin), bundle)
     }
 
-    fn prepare(mut fixture: Fixture, pin: bool) -> Self {
+    fn prepare(fixture: Fixture, pin: bool) -> Self {
+        Self::with_interval(fixture, pin, 30)
+    }
+
+    fn with_interval(mut fixture: Fixture, pin: bool, seconds: u32) -> Self {
         fixture.registry = fixture
             .isolation
             .home
@@ -288,6 +292,7 @@ impl ManagedFixture {
         let mut parameters = fixture.parameters();
         parameters["Managed"] = json!(true);
         parameters["PinWatcher"] = json!(pin);
+        parameters["PollIntervalSeconds"] = json!(seconds);
         let output = fixture.tool(parameters);
         output.assert_success("operator prepares managed registry");
         let record: Value = serde_json::from_str(&output.stdout).unwrap();
@@ -1460,6 +1465,86 @@ fn telex_discovery_uses_only_the_requested_record_and_never_starts_an_owner() {
     let rejected = fixture.0.telex_watcher(&["inspect"]);
     assert_eq!(rejected["error"]["code"], "installation-invalid");
     assert!(!rejected.to_string().contains("test-only-private-marker"));
+}
+
+#[cfg(windows)]
+#[test]
+fn scheduled_github_read_survives_fresh_sessions_and_profile_repair() {
+    let fixture = ManagedFixture::with_interval(Fixture::new(), false, 3);
+    let f = &fixture.0;
+    let root = &f.isolation.root;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("field-validation/github-pr");
+    for name in ["github_pr_detector.py", "watch_pr.py"] {
+        std::fs::copy(source.join(name), root.join(name)).unwrap();
+    }
+    // Substitute python.exe for gh.exe so each gh verb runs a private script.
+    for verb in ["config", "api"] {
+        std::fs::copy(source.join("fixtures/fake_gh.py"), root.join(verb)).unwrap();
+    }
+    std::fs::copy(source.join("fixtures/pr-open.json"), root.join("pr.json")).unwrap();
+    let mut probe = f.process(Path::new("python"));
+    probe.args(["-c", "import sys; print(sys.executable)"]);
+    let python = run_with_timeout(probe, Duration::from_secs(10));
+    python.assert_success("locate Python for the offline provider");
+    let profile = root.join("GitHub CLI");
+    std::fs::create_dir(&profile).unwrap();
+    let hosts = profile.join("hosts.yml");
+    let session = |name: &str, success: bool| {
+        let mut cmd = f.process(Path::new(python.stdout.trim()));
+        cmd.env("TELEX_SESSION_ID", name)
+            .env("GH_TOKEN", "unusable-fixture")
+            .env("GH_HOST", "other.invalid")
+            .env("GH_CONFIG_DIR", root.join("wrong"))
+            .args(["-B"])
+            .arg(root.join("watch_pr.py"))
+            .args([
+                "https://github.com/example/project/pull/162",
+                "--account",
+                "expected",
+            ])
+            .args(["--target", "agent:fixture", "--gh", python.stdout.trim()])
+            .arg("--telex")
+            .arg(f.isolation.current_binary())
+            .arg("--record")
+            .arg(f.record_path());
+        if name == "first" {
+            cmd.env("APPDATA", root);
+        } else {
+            cmd.env_remove("APPDATA").arg("--profile").arg(&profile);
+        }
+        let out = run_with_timeout(cmd, Duration::from_secs(120));
+        let reply: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            out.code,
+            Some(if success { 0 } else { 1 }),
+            "{name}: {out:?}\n{}",
+            f.management(&["attempts", reply["id"].as_str().unwrap(), "--limit", "1"])
+        );
+        assert_eq!(reply["access"] == "verified", success, "{reply}");
+        reply
+    };
+    let missing = session("first", false);
+    assert_eq!(missing["registration"], "register", "{missing}");
+    let id = missing["id"].as_str().unwrap();
+    let show = || f.management(&["show", id])["result"]["value"].clone();
+    assert!(show()["lastSuccessAt"].is_null());
+    std::fs::write(&hosts, "expected").unwrap();
+    let verified = session("second", true);
+    assert_eq!(verified["registration"], "register-match");
+    let baseline = show();
+    assert!(baseline["lastSuccessAt"].is_string());
+    std::fs::write(&hosts, "different").unwrap();
+    let wrong = session("third", false);
+    assert_eq!(wrong["registration"], "register-match");
+    let failed = show();
+    assert_eq!(failed["stateHash"], baseline["stateHash"]);
+    assert_eq!(failed["lastSuccessAt"], baseline["lastSuccessAt"]);
+    assert_eq!(failed["health"], "degraded");
+    std::fs::write(&hosts, "expected").unwrap();
+    let repaired = session("fourth", true);
+    assert_ne!(repaired["attemptId"], verified["attemptId"]);
+    assert_eq!(show()["lastAllocatedEventSequence"], 0);
+    assert_eq!(show()["registrationRevision"], 1);
 }
 
 #[test]

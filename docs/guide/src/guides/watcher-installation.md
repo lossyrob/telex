@@ -84,6 +84,10 @@ executable and registry before retrying, and never replace an owner by PID.
 An accepted registration is not proof of delivery: verify the route, sender
 health, committed event receipt and the target's Telex inbox.
 
+For a Windows GitHub PR, use the [registration and verification helper](https://github.com/lossyrob/telex/tree/main/telex-watcher/field-validation/github-pr#register-and-verify-a-pr-on-windows)
+from a trusted checkout. It uses the user's existing GitHub CLI sign-in and
+checks a fresh scheduled read of the intended PR, not the agent's credentials.
+
 If registration loses its reply, use `telex watcher show my-watch`. An
 identical managed retry returns `audit.action: register-match` without
 resetting state or resuming a paused or terminal watch. Reusing an ID with

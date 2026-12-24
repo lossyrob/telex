@@ -25,6 +25,30 @@ FIELDS = (
     "number,url,title,state,headRefOid,isDraft,reviewDecision,mergeStateStatus,"
     "mergeable,reviews,comments,statusCheckRollup"
 )
+LIVE_FIELDS = ("host", "account", "ghConfigDir", "ghExecutable")
+QUERY = """
+query($owner:String!, $repo:String!, $number:Int!) {
+  viewer { login }
+  repository(owner:$owner, name:$repo) {
+    pullRequest(number:$number) {
+      number url title state headRefOid isDraft reviewDecision mergeStateStatus mergeable
+      reviews(first:100) { nodes { id state updatedAt } }
+      comments(first:100) { nodes { id updatedAt } }
+      reviewThreads(first:100) {
+        nodes { id isResolved isOutdated comments(first:100) { nodes { id updatedAt } } }
+      }
+      commits(last:1) {
+        nodes { commit { oid statusCheckRollup {
+          contexts(first:100) { nodes {
+            ... on CheckRun { id name status conclusion }
+            ... on StatusContext { id context state }
+          } }
+        } } }
+      }
+    }
+  }
+}
+"""
 TIMESTAMP = re.compile(
     r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
     r"T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,3})?Z"
@@ -33,6 +57,10 @@ TIMESTAMP = re.compile(
 
 class ObservationError(Exception):
     """Failure that must not advance the detector's cursor."""
+
+
+class ProfileError(ObservationError):
+    """Only fixed, non-provider diagnostics may be exposed to the operator."""
 
 
 def _object(pairs):
@@ -148,7 +176,7 @@ def request_parameters(request):
     exact_object(
         parameters,
         ("repo", "pullRequest"),
-        ("fixture", "emitInitialSnapshot", "ghTimeoutSeconds"),
+        ("fixture", "emitInitialSnapshot", "ghTimeoutSeconds", *LIVE_FIELDS),
     )
     repo = parameters["repo"]
     if not isinstance(repo, str) or len(repo) > 256 or not re.fullmatch(
@@ -163,19 +191,34 @@ def request_parameters(request):
         raise ObservationError("invalid gh timeout")
     if type(parameters.get("emitInitialSnapshot", False)) is not bool:
         raise ObservationError("emitInitialSnapshot must be boolean")
-    if "fixture" in parameters and not non_control(parameters["fixture"]):
-        raise ObservationError("fixture must name a local file")
+    if "fixture" in parameters:
+        if not non_control(parameters["fixture"]) or any(k in parameters for k in LIVE_FIELDS):
+            raise ObservationError("fixtures and live profiles are mutually exclusive")
+    else:
+        validate_profile(parameters)
     if len(encode(parameters)) > 256 * 1024 or len(encode(request["state"])) > 256 * 1024:
         raise ObservationError("opaque request value exceeds its bound")
     return parameters
 
 
-def bounded_command(argv, timeout, stdout_cap=MAX_PROVIDER_BYTES, stderr_cap=MAX_PROVIDER_STDERR_BYTES):
+def validate_profile(parameters):
+    if not all(non_control(parameters.get(key)) for key in LIVE_FIELDS):
+        raise ProfileError("set host, account, ghConfigDir and ghExecutable")
+    host = parameters["host"]
+    if len(host) > 253 or "." not in host or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in host.split(".")
+    ):
+        raise ProfileError("expected a lowercase GitHub hostname")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}", parameters["account"]):
+        raise ProfileError("expected a GitHub login")
+    if not all(Path(parameters[k]).is_absolute() for k in ("ghConfigDir", "ghExecutable")):
+        raise ProfileError("use absolute profile and CLI paths")
+
+
+def bounded_command(argv, timeout, stdout_cap=MAX_PROVIDER_BYTES, stderr_cap=MAX_PROVIDER_STDERR_BYTES,
+                    *, environment=None):
     """Drain both pipes concurrently without unbounded communicate() buffering."""
-    environment = os.environ.copy()
-    environment.update(
-        GH_PROMPT_DISABLED="1", GH_PAGER="cat", PAGER="cat", GH_NO_UPDATE_NOTIFIER="1"
-    )
     process = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -248,15 +291,62 @@ def load_observation(parameters):
             raw = stream.read(MAX_PROVIDER_BYTES + 1)
         if len(raw) > MAX_PROVIDER_BYTES:
             raise ObservationError("fixture exceeds provider output limit")
-    else:
-        raw = bounded_command(
-            [
-                "gh", "pr", "view", str(parameters["pullRequest"]),
-                "--repo", parameters["repo"], "--json", FIELDS,
-            ],
-            parameters.get("ghTimeoutSeconds", DEFAULT_GH_TIMEOUT_SECONDS),
+        return decode(raw)
+    validate_profile(parameters)
+    host = parameters["host"]
+    account = parameters["account"].lower()
+    if not (Path(parameters["ghConfigDir"]) / "hosts.yml").is_file():
+        raise ProfileError("profile missing; check ghConfigDir or sign in interactively")
+    if not Path(parameters["ghExecutable"]).is_file():
+        raise ProfileError("GitHub CLI missing; check ghExecutable")
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(("GH_", "GITHUB_"))}
+    environment.update(GH_CONFIG_DIR=parameters["ghConfigDir"], GH_HOST=host,
+                       GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    deadline = time.monotonic() + parameters.get("ghTimeoutSeconds", DEFAULT_GH_TIMEOUT_SECONDS)
+
+    def gh(*args):
+        return bounded_command(
+            [parameters["ghExecutable"], *args], deadline - time.monotonic(), environment=environment
         )
-    return decode(raw)
+
+    # A profile for a different host must not borrow an OS-stored login.
+    try:
+        configured = gh("config", "get", "user", "--host", host).decode("utf-8").strip()
+    except (OSError, ObservationError, UnicodeError) as error:
+        raise ProfileError("host not configured; check profile or sign in interactively") from error
+    if configured.lower() != account:
+        raise ProfileError("wrong account; use an approved profile for the intended login")
+    try:
+        user = decode(gh("api", "--hostname", host, "user", "--jq", "{login}"))
+    except (OSError, ObservationError) as error:
+        raise ProfileError("identity unavailable; check host, network and interactive gh sign-in") from error
+    if not isinstance(user, dict) or user.get("login", "").lower() != account:
+        raise ProfileError("wrong account; use an approved profile for the intended login")
+    owner, repo = parameters["repo"].split("/")
+    number = parameters["pullRequest"]
+    try:
+        response = decode(gh("api", "--hostname", host, "graphql", "-f", "query=" + QUERY,
+                             "-f", "owner=" + owner, "-f", "repo=" + repo, "-F", f"number={number}"))
+    except (OSError, ObservationError) as error:
+        raise ProfileError("PR read failed; check target, repository access, SSO and network") from error
+    if response.get("errors") or response["data"]["viewer"]["login"].lower() != account:
+        raise ProfileError("PR read incomplete or account changed; recheck profile and permissions")
+    pr = response["data"]["repository"]["pullRequest"]
+    if pr["url"].lower() != f"https://{host}/{parameters['repo'].lower()}/pull/{number}":
+        raise ObservationError("unexpected target")
+    commits = pr.pop("commits")["nodes"]
+    if len(commits) != 1 or commits[0]["commit"]["oid"] != pr["headRefOid"]:
+        raise ObservationError("inconsistent PR head")
+    rollup = commits[0]["commit"]["statusCheckRollup"]
+    pr["statusCheckRollup"] = [] if rollup is None else rollup["contexts"]["nodes"]
+    if pr["reviewDecision"] is None:
+        pr["reviewDecision"] = ""
+    for key in ("reviews", "comments", "reviewThreads"):
+        pr[key] = pr[key]["nodes"]
+    for thread in pr["reviewThreads"]:
+        thread["comments"] = connection_digest(thread["comments"], "nodes")
+    return pr
 
 
 def digest(value):
@@ -267,7 +357,7 @@ def connection_digest(observation, field):
     entries = observation[field]
     if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
         raise ObservationError("invalid provider collection")
-    # gh pr view's connections are bounded. At the boundary we cannot prove
+    # GraphQL connections are bounded. At the boundary we cannot prove
     # completeness: fail closed instead of silently advancing past observations.
     if len(entries) >= MAX_CONNECTION_ITEMS:
         raise ObservationError("provider collection may be truncated")
@@ -287,16 +377,16 @@ def snapshot(observation, parameters):
     for field in ("url", "title", "headRefOid", "reviewDecision", "mergeStateStatus", "mergeable"):
         if not isinstance(observation[field], str):
             raise ObservationError("invalid provider field")
+    reviews = {"decision": observation["reviewDecision"], "items": connection_digest(observation, "reviews")}
+    if "fixture" not in parameters:
+        reviews["threads"] = connection_digest(observation, "reviewThreads")
     # Keep cursors small: raw provider bodies do not become detector state.
     return {
         "state": observation["state"],
         "head": observation["headRefOid"],
         "draft": observation["isDraft"],
         "title": digest(observation["title"]),
-        "reviews": digest({
-            "decision": observation["reviewDecision"],
-            "items": connection_digest(observation, "reviews"),
-        }),
+        "reviews": digest(reviews),
         "comments": connection_digest(observation, "comments"),
         "checks": connection_digest(observation, "statusCheckRollup"),
         "merge": digest({
@@ -310,13 +400,16 @@ def evaluate(request, observation):
     parameters = request_parameters(request)
     current = snapshot(observation, parameters)
     previous_state = request["state"]
+    scope = parameters["repo"]
+    if parameters.get("host", "github.com") != "github.com":
+        scope = parameters["host"] + "/" + scope
     previous = None
     if previous_state is not None:
         exact_object(previous_state, ("version", "repo", "pullRequest", "snapshot"))
         if (
             type(previous_state["version"]) is not int
             or previous_state["version"] != 1
-            or previous_state["repo"] != parameters["repo"]
+            or previous_state["repo"] != scope
             or previous_state["pullRequest"] != parameters["pullRequest"]
         ):
             raise ObservationError("cursor does not match this detector and PR")
@@ -330,7 +423,7 @@ def evaluate(request, observation):
             raise ObservationError("invalid cursor fields")
     next_state = {
         "version": 1,
-        "repo": parameters["repo"],
+        "repo": scope,
         "pullRequest": parameters["pullRequest"],
         "snapshot": current,
     }
@@ -354,7 +447,7 @@ def evaluate(request, observation):
             "kind": "github.pull-request." + label,
             "subject": f"PR #{number} {current['state'].lower()}: {label}",
             "body": (
-                f"{parameters['repo']} PR #{number}\n"
+                f"{scope} PR #{number}\n"
                 f"State: {current['state']}\n"
                 f"Changed: {', '.join(changed) if changed else 'initial observation'}"
             ),
@@ -381,7 +474,10 @@ def main():
         encoded = encode(result)
         if len(encoded) > MAX_RESULT_BYTES:
             raise ObservationError("result exceeds output limit")
-    except (ObservationError, OSError, ValueError, TypeError, KeyError, RecursionError):
+    except ProfileError as error:
+        sys.stderr.write(f"github-pr-detector: {error}; state unchanged\n")
+        encoded = encode({"schemaVersion": 2, "outcome": "degraded"})
+    except (ObservationError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
         # Bounded, content-free diagnostics. No cursor or partial event on failure.
         sys.stderr.write("github-pr-detector: observation failed; state unchanged\n")
         encoded = encode({"schemaVersion": 2, "outcome": "degraded"})

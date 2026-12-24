@@ -457,6 +457,15 @@ interval. Explicitly allowlist only environment names the detector needs.
 For external installations use the operator's running owner and full v2
 registration. If no installation is configured, report that to the operator.
 
+For Windows GitHub PRs, use the trusted `telex-watcher/field-validation/github-pr`
+scripts from a durable checkout (not bundled). Run `python -B watch_pr.py
+https://HOST/OWNER/REPO/pull/NUMBER --account LOGIN --target ADDRESS` there.
+Pass `--record PATH` for a nondefault managed owner and `--profile ABSOLUTE_DIR`
+for an approved gh directory other than `%APPDATA%\GitHub CLI`. Keep the same
+arguments for rechecks. Only `access: verified` proves a new scheduled PR read.
+If unverified, check the latest attempt and follow the scripts' README for
+user-interactive gh sign-in or profile repair. Never collect tokens or switch accounts.
+
 Inspect `telex watcher show ID`, `health ID`, `attempts ID` and `events ID`
 for the route, readiness, failures and receipt. Verify the recipient inbox.
 After an uncertain result, inspect first. Retry managed registration with the
