@@ -579,6 +579,9 @@ pub(crate) fn windows_account_sid(name: &str) -> Result<String> {
     imp::account_sid(name)
 }
 
+#[cfg(windows)]
+pub(crate) use imp::task_security_matches;
+
 /// Ensure an external producer directory exists and return its canonical path.
 ///
 /// Windows inherits the surrounding profile's policy without owner/ACL checks or repair.
@@ -2986,6 +2989,84 @@ mod imp {
     }
 
     struct LocalAllocGuard(*mut c_void);
+
+    /// Scheduler SDDL is a serialization, not an identity. Windows may add
+    /// SE_DACL_AUTO_INHERITED, reorder ACEs or use aliases for well-known SIDs.
+    pub(crate) fn task_security_matches(sddl: &[u16], user: &str) -> Result<bool> {
+        use windows_sys::Win32::Security::{
+            ACE_HEADER, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_DEFAULTED, SE_DACL_PROTECTED,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        if sddl.contains(&0) || user.contains('\0') {
+            return Ok(false);
+        }
+        let wide: Vec<_> = sddl.iter().copied().chain([0]).collect();
+        let expected = [
+            sid_from_string(user)?,
+            sid_from_string("S-1-5-18")?,
+            sid_from_string("S-1-5-32-544")?,
+        ];
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: Windows parses the terminated SDDL and owns the layout of
+        // the resulting descriptor. All borrowed SIDs and ACEs are used only
+        // while that allocation and the three owned trustee SIDs are live.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io_err(
+                    "decoding scheduled task security",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            let _guard = LocalAllocGuard(sd);
+            let (mut control, mut revision, mut present, mut defaulted) = (0, 0, 0, 0);
+            let mut owner = std::ptr::null_mut();
+            let mut dacl = std::ptr::null_mut();
+            if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
+                || owner.is_null()
+                || EqualSid(owner, expected[0].0) == 0
+                || GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
+                || control & SE_DACL_PROTECTED == 0
+                || control & (SE_DACL_AUTO_INHERIT_REQ | SE_DACL_DEFAULTED) != 0
+                || GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
+                || present == 0
+                || dacl.is_null()
+                || usize::from((*dacl).AceCount) != expected.len()
+            {
+                return Ok(false);
+            }
+            let mut seen = [false; 3];
+            for index in 0..u32::from((*dacl).AceCount) {
+                let mut raw = std::ptr::null_mut();
+                if GetAce(dacl, index, &mut raw) == 0 || raw.is_null() {
+                    return Ok(false);
+                }
+                let header = &*raw.cast::<ACE_HEADER>();
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
+                    return Ok(false);
+                }
+                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                let Some(slot) = expected
+                    .iter()
+                    .position(|trustee| EqualSid(sid, trustee.0) != 0)
+                else {
+                    return Ok(false);
+                };
+                if seen[slot] || ace.Mask != FILE_ALL_ACCESS {
+                    return Ok(false);
+                }
+                seen[slot] = true;
+            }
+            Ok(true)
+        }
+    }
 
     impl Drop for LocalAllocGuard {
         fn drop(&mut self) {

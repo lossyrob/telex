@@ -1,13 +1,12 @@
 //! Managed upgrades authenticate the release before extracting or probing it.
 //! The verifier is installed independently of Telex, never taken from PATH.
+use crate::bundle::verify_signature;
 use crate::{bundle, daemon_bootstrap as bootstrap, install, platform_fs, release};
 use anyhow::{ensure, Context, Result};
 use std::io::Read;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use windows_sys::Win32::Security::WinTrust::*;
 
 const REPO: &str = "lossyrob/telex";
 const WORKFLOW: &str = "lossyrob/telex/.github/workflows/release.yml";
@@ -45,37 +44,6 @@ fn verifier() -> Result<PathBuf> {
         "unexpected GitHub CLI installation path"
     );
     Ok(path)
-}
-
-fn verify_signature(path: &Path) -> Result<()> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: all optional fields are null, the selected union member and
-    // UTF-16 path remain live for WinVerifyTrust. No state handle is retained.
-    let status = unsafe {
-        let mut file = WINTRUST_FILE_INFO {
-            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
-            pcwszFilePath: wide.as_ptr(),
-            hFile: 0,
-            pgKnownSubject: std::ptr::null_mut(),
-        };
-        let mut data = WINTRUST_DATA {
-            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-            dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-            dwUnionChoice: WTD_CHOICE_FILE,
-            Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
-            dwStateAction: WTD_STATEACTION_IGNORE,
-            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_DISABLE_MD2_MD4,
-            ..std::mem::zeroed()
-        };
-        let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        WinVerifyTrust(-1, &mut policy, std::ptr::addr_of_mut!(data).cast())
-    };
-    ensure!(
-        status == 0,
-        "Windows signature verification failed ({status:#x})"
-    );
-    Ok(())
 }
 
 pub(super) struct VerifiedArchive {

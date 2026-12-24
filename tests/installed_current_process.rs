@@ -75,6 +75,30 @@ async fn release_trial_preview_and_refusals_do_not_register() {
     // The fixture config initially lives in home, not at the private trial root.
     let shared = iso.run_cli(["service", "install", "--experimental-windows"], limit);
     assert_eq!(shared.code, Some(1), "{shared:?}");
+    let with_watcher = iso.run_cli(
+        [
+            "service",
+            "install",
+            "--experimental-windows",
+            "--watcher-record",
+            "missing.json",
+        ],
+        limit,
+    );
+    assert_eq!(with_watcher.code, Some(1), "{with_watcher:?}");
+    if env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
+        assert!(
+            with_watcher.stderr.contains("use isolated install"),
+            "{with_watcher:?}"
+        );
+        let restart = iso.run_cli(["service", "watcher-start"], limit);
+        assert_eq!(restart.code, Some(1), "{restart:?}");
+        assert!(!restart.stderr.contains("validation build"), "{restart:?}");
+        let repair = iso.run_cli(["service", "settle"], limit);
+        assert!(repair.stderr.contains("validation build"), "{repair:?}");
+    } else {
+        assert!(with_watcher.stderr.contains("requires"), "{with_watcher:?}");
+    }
     if !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
         assert!(shared.stderr.contains("release candidate"), "{shared:?}");
         return;

@@ -2983,8 +2983,12 @@ updates the shipping documentation. The docs PR closes #252, not #172.
 
 ## 0058 - Separate managed daemon ownership from station attendance
 
-**Status:** Core implemented for Windows (#335). Windows registration (#337)
-and managed handoff (#336) are gated to validation builds. See #334 for qualification.
+**Status:** Core implemented for Windows (#335). Windows x64 RC1 opened
+demand registration (#337); RC2 also permits explicit bundled Watcher
+enrollment (#336). Live managed handoff and repair stay validation-only.
+RC2 maintenance removes the disabled registration, updates the stopped
+selection and compatible record together, then requires fresh consent.
+See #334 for qualification.
 
 **Context.** The owner of a client process can disappear with the client.
 In isolated headless Windows trials a scheduled action survived its requester's

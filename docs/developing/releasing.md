@@ -12,7 +12,7 @@ page cannot silently drift from them:
 ## How a release is produced
 
 Pushing a `v*` tag triggers `release.yml`. Except for the
-[Windows x64 RC1](#windows-x64-rc1) below, every tag follows the full matrix:
+[Windows x64 RC1](#windows-x64-rc1) and [RC2](#windows-x64-rc2), every tag follows the full matrix:
 
 1. Checks that the commit is on `main` and the tag matches `Cargo.toml`.
 2. Builds batteries-included Telex and Watcher (`entra`) for every target in
@@ -42,11 +42,37 @@ The build matrix (the supported targets), the archive grammar, and the checksum
 format are defined in `release.yml` and asserted by `tests/release_contract.rs` —
 consult those rather than a copy here.
 
+### Windows x64 RC2
+
+For **`v0.4.0-rc.2` only**, use this experimental prerelease checklist
+instead of the full pre-cut matrix. The [limited policy](../../.github/scripts/release_policy.py)
+names RC1 and RC2 exactly. Stable and all other tags keep the full process.
+
+1. Review one PR. Require the Windows checks and focused evidence for
+   release-mode consent, Watcher delivery after creator exit, independent
+   withdrawal and offline switch/backout. Check package, both locks, plugin,
+   marketplace, unchanged version axes and curated notes. Confirm the merged
+   `main` SHA, no existing tag or release, and Latest `v0.3.2`. Obtain the
+   release owner's publication decision for that SHA. Do not dispatch full
+   CI or a separate Release rehearsal. Native Desktop survival and signed
+   RC1-to-RC2 field testing are follow-ups, not pre-tag requirements.
+2. Use **one real tag run**. Require reviewed source, protected
+   `windows-signing` approval, timestamped CLI and Watcher signatures,
+   native Windows install, upgrade, bridge and Watcher proofs. Linux x64
+   native and PostgreSQL proofs are mandatory in this run but their
+   artifacts are evidence only. No Windows ARM64 or Mac jobs.
+3. Require attestation for `telex-v0.4.0-rc.2-x86_64-pc-windows-msvc.zip`
+   and exactly that archive and its `.sha256` in the draft. Require source,
+   run, attempt, proof and uploaded-byte verification before publication.
+   [Verify the published pair](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.2`, prerelease status and unchanged
+   Latest. Follow the [failed tag procedure](#failed-rc1-tag-run) on error.
+
 ### Windows x64 RC1
 
-Only a push of `v0.4.0-rc.1` can publish under the [limited release policy](../../.github/scripts/release_policy.py).
+The original `v0.4.0-rc.1` used the [limited release policy](../../.github/scripts/release_policy.py).
 It publishes one opt-in GitHub prerelease, not a second release channel.
-No other tag (including another RC or build metadata variant) inherits it.
+Only RC2 shares the asset policy; its checklist is separate.
 Do not append Mac assets later, replace public bytes or move the tag. Use a
 new reviewed RC for additional platforms.
 
@@ -71,7 +97,7 @@ new reviewed RC for additional platforms.
    and `gh api repos/lossyrob/telex/releases/latest --jq .tag_name`. Require a
    public prerelease, exactly the two verified files and unchanged stable Latest.
    Compare both downloads with `draft-verification-v0.4.0-rc.1` and
-   [verify the public bundle](release-signing.md#verify-the-published-windows-rc1).
+   [verify the public bundle](release-signing.md#verify-the-published-windows-rc) with `$tag` set to RC1.
    Installation requires explicit version selection; experimental daemon
    registration and enablement remain separate operator actions.
 
@@ -98,7 +124,7 @@ reviewed SHA. Recheck any existing draft and require fresh signing approval,
 proofs, attestation and draft verification for the new attempt. A dispatch
 cannot publish. If source must change, the outcome is ambiguous or the
 draft cannot be reconciled, stop. Resolve ambiguity first; ship fixes under
-a new reviewed version and tag. `v0.4.0-rc.2` would require the full matrix
+a new reviewed version and tag. `v0.4.0-rc.3` would require the full matrix
 unless a separate reviewed change explicitly scopes it to Windows.
 
 #### RC1 missing Mac evidence
@@ -173,7 +199,7 @@ to the matrix and an install.sh case arm is a self-contained follow-up.
   GitHub's default for newly published stable releases.
 - Prerelease assets and curated `docs/releases/<tag>.md` cautions upload to a draft
   using the pinned release action. `tests/release_draft.py` requires exactly five
-  archive/sidecar pairs (one for Windows x64 RC1), actual uploaded-byte equality, native source/build/
+  archive/sidecar pairs (one for Windows x64 RC1 or RC2), actual uploaded-byte equality, native source/build/
   payload receipts and unchanged stable Latest, then retains
   `draft-verification-<tag>` before finalization. A later successful step rechecks
   that exact draft ID/source/asset identities/body/Latest and publishes it,
@@ -351,6 +377,8 @@ packet. Never count a generic permission exception as transient or remove
 authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
+
+For `v0.4.0-rc.2` use the [RC2 checklist](#windows-x64-rc2) instead.
 
 For both final-commit Linux evidence and full CI qualification, reuse a full
 run at the final SHA or run `gh workflow run ci.yml --ref <ref> -f coverage=full`
