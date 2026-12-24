@@ -1279,6 +1279,89 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
     assert_eq!(offline["managed"]["watcher"]["desired"], false);
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn rc_offline_switch_repins_only_an_idle_registry_and_backs_out_without_launch() {
+    let after = format!("v{}", telex::daemon_ipc::DAEMON_VERSION);
+    if !after.contains("-rc.") {
+        return;
+    }
+    let mut f = Fixture::new();
+    let config = f.isolation.root.join("config.toml");
+    std::fs::rename(&f.isolation.config_path, &config).unwrap();
+    f.isolation.config_path = config;
+    let bundle = f.bundle();
+    let before = "v0.4.0-rc.1";
+    let after = after.as_str();
+    for tag in [before, after] {
+        let mut stage = f.process(&f.isolation.current_binary());
+        stage
+            .args(["upgrade", "--from"])
+            .arg(&bundle)
+            .args(["--version", tag, "--no-switch"]);
+        run_with_timeout(stage, Duration::from_secs(120)).assert_success("stage matched bundle");
+    }
+    let layout = f.isolation.layout();
+    telex::install::switch_to(&layout, before).unwrap();
+    f.watcher = f
+        .isolation
+        .current_binary()
+        .parent()
+        .unwrap()
+        .join(telex::bundle::WATCHER_DIRECTORY)
+        .join(telex::bundle::watcher_name());
+    let fixture = ManagedFixture::prepare(f, false);
+    let f = &fixture.0;
+    let record =
+        || serde_json::from_slice::<Value>(&std::fs::read(f.record_path()).unwrap()).unwrap();
+    let original = record();
+    let rc = layout.versions_dir.join(after).join("telex.exe");
+    let switch = |from: &str, to: &str, explicit: bool| {
+        let mut cmd = f.process(&rc);
+        cmd.env("PATH", &layout.bin_dir).args([
+            "--json",
+            "rollback",
+            "--offline-from",
+            from,
+            "--version",
+            to,
+        ]);
+        if explicit {
+            cmd.arg("--watcher-record").arg(f.record_path());
+        }
+        run_with_timeout(cmd, Duration::from_secs(120))
+    };
+    assert_eq!(switch(before, after, false).code, Some(1));
+    assert_eq!(f.telex_watcher(&["ensure"])["ok"], true);
+    assert_eq!(switch(before, after, true).code, Some(1));
+    assert_eq!(record(), original);
+    fixture.stop();
+    if f.isolation.daemon_pid().is_some() {
+        f.isolation.stop_daemon();
+    }
+    for (from, to) in [(before, after), (after, before)] {
+        let out = switch(from, to, true);
+        out.assert_success("move selector and stopped Watcher together");
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            report["watcher"]["registryId"],
+            original["managed"]["registryId"]
+        );
+        assert!(report["watcher"]["runtimeId"].is_null());
+        let current = record();
+        assert_eq!(current["managed"], original["managed"]);
+        assert_eq!(current["watcherRegistry"], original["watcherRegistry"]);
+        assert_eq!(
+            current["telexExecutable"],
+            json!(f.isolation.current_binary())
+        );
+        assert!(current["watcherExecutable"].as_str().unwrap().contains(to));
+        assert!(f.isolation.cap_json().is_none());
+        assert!(!f.isolation.install_root.join("managed-entry.json").exists());
+    }
+    assert_eq!(record(), original);
+}
+
 #[test]
 fn managed_first_use_converges_and_restart_preserves_the_registry() {
     let fixture = ManagedFixture::new();

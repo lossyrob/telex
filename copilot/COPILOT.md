@@ -6,6 +6,17 @@ document (from your installed `telex`) is the source of truth** for the Copilot 
 For exact flags, run the `--help` commands listed at the end rather than trusting any
 static copy of the syntax.
 
+**Windows:** the plugin's PowerShell lifecycle hooks run by default.
+With `TELEX_COPILOT_HOOKS=off` the updated plugin returns neutral JSON
+without invoking Telex. Do not depend on automatic prompt checks, resume,
+session-end cleanup, turn guard or immediate turn-stop drain. Check each
+binding with `copilot push-status`, use `copilot resume` only for a
+still-authorized missing binding, and keep the independent `watch-bridge`
+running. Re-arm pull waits manually and detach explicitly when leaving.
+Deferred push can wait for the daemon backstop. Hook instructions below
+apply only with hooks enabled. To restore hooks, remove the opt-out and
+fully restart Copilot from a refreshed environment.
+
 ## Choose delivery by host capability
 
 Check the current session's capabilities before provisioning a bridge:
@@ -42,7 +53,7 @@ operator does not need to request a background task separately.
 ## Recover your bridge on the first turn after an App restart
 
 If you previously attended a push station, check it on your **first available
-turn** after reopening. On Windows, the plugin's `userPromptSubmitted` hook
+turn** after reopening. On Windows with hooks enabled, `userPromptSubmitted`
 adds a recovery instruction to that turn if a provisioned bridge's pipe is
 absent and this session has recoverable push intent. Follow it before waiting
 for more messages. The turn-stop guard can also report a stale bridge.
@@ -331,9 +342,14 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `task_inspection_failed` or `task_disabled` to the operator. For
    `activation_unconfirmed`, inspect status again. Never loop on start
    or drop the guard if stopped or superseded.
-   The Windows x64 RC daemon trial has no managed upgrade, rollback,
-   settlement or Watcher enrollment. Only the operator can migrate an
-   existing scope. Leave healthy original bindings in place. The following
+   Windows x64 RC2 can supervise a separately enrolled Watcher on that
+   same task. On `watcher_owner_required`, use guarded recovery only if
+   due. Check `managed.watcher.desired`, `verified`, `startup_confirmed`
+   and `runtime_id` separately, then the original registry and receipts.
+   Never start a private replacement, reverse `watcher_stopped` or reset
+   an exhausted Watcher. Leave enrollment, `service watcher-start` and
+   offline migration to the operator. No managed upgrade, rollback, repair
+   or settlement is available. Leave healthy bindings in place. The following
    handoff guidance is for handoff-capable builds only.
    On `switch_pending` with no supervisor, use the same guarded start once
    for an interrupted handoff only if still enabled and desired running.
@@ -343,7 +359,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
    For `selection_unverified` or `repair_required`, do not attach or start.
    Report the failure. A separate `managed.watcher.reason` of
    `watcher_unverified` means monitoring is degraded. Report it, avoid
-   Watcher    startup and do not rely on wakes. It does not prevent normal
+   Watcher startup and do not rely on wakes. It does not prevent normal
    verified attach or guarded daemon recovery. Service status exit 0 is
    not a monitoring check. Missing `managed.watcher.verified` during a
    switch means unknown. Consult `managed.watcher.detail` read-only. If

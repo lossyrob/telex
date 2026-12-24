@@ -8,8 +8,9 @@ own workflow; see [Operator Station](#operator-station).
 ## Before enabling tagged releases
 
 Set up the two protected environments below before cutting a release from this
-workflow. Every version tag requires both except [Windows x64 RC1](releasing.md#windows-x64-rc1),
-which requires `windows-signing` only. There is no unsigned fallback.
+workflow. Every version tag requires both except [Windows x64 RC1](releasing.md#windows-x64-rc1)
+and [RC2](releasing.md#windows-x64-rc2), which require `windows-signing` only.
+There is no unsigned fallback. RC2 uses only the real tag run, not a separate rehearsal.
 Configure a required maintainer reviewer, disable admin bypass and
 select just the branch `main` and the tag pattern `v*` in each environment.
 Limit tag creation and changes to trusted release maintainers.
@@ -132,7 +133,7 @@ Require a successful x64 compile, signing and native package job, including
 installation, upgrade, bridge and Watcher proofs. Mac jobs, Windows ARM,
 attestation and publication must not run.
 
-For `[package].version = "0.4.0-rc.1"` this same dispatch **also requires**
+For package versions `0.4.0-rc.1` and `0.4.0-rc.2` this dispatch **also requires**
 Linux x64 compilation, native package proofs and the PostgreSQL upgrade job.
 Retain `proof-main-x86_64-unknown-linux-gnu`, `release-evidence-x86_64-unknown-linux-gnu`
 and `release-evidence-postgres`. Match both proof reports' candidate archive,
@@ -163,7 +164,7 @@ This run never publishes or changes Latest. It replaces `signing=both` only
 for [Windows x64 RC1](releasing.md#windows-x64-rc1). The actual RC tag run
 must sign again and repeat the Linux/PostgreSQL proof before publication.
 
-### Verify the published Windows RC1
+### Verify the published Windows RC
 
 Use PowerShell 7.4+, current `gh` and the Windows SDK from a clean checkout
 of the independently reviewed release commit. Replace the three placeholders
@@ -179,7 +180,7 @@ $sha = 'REVIEWED_MAIN_SHA'
 $id = 'RELEASE_RUN_ID'
 $attempt = 'RELEASE_ATTEMPT'
 $repo = 'lossyrob/telex'
-$tag = 'v0.4.0-rc.1'
+$tag = 'v0.4.0-rc.2'
 $target = 'x86_64-pc-windows-msvc'
 $zip = "telex-$tag-$target.zip"
 $run = gh api "repos/$repo/actions/runs/$id" | ConvertFrom-Json

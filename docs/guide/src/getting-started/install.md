@@ -18,10 +18,12 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**v0.4.0-rc.1 targets Windows x64 only.** This guide can appear before
+**v0.4.0-rc.2 targets Windows x64 only.** This guide can appear before
 publication. Wait for the public release and its ZIP and checksum. For managed testing,
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
-instead of installing or upgrading first. With `TELEX_VERSION` unset,
+instead of installing or upgrading first. Already enrolled on RC1?
+Use the [RC2 offline update and Watcher opt-in](../guides/operating.md#rc1-to-rc2-and-watcher-opt-in).
+With `TELEX_VERSION` unset,
 the command below installs GitHub Latest (stable), not the RC.
 
 ```powershell
@@ -56,7 +58,7 @@ Stable release binaries are published for Windows (x86_64 and ARM64), Linux
 Linux (Raspberry Pi, Graviton, ARM WSL) — install from source with `cargo install`
 (the install script points ARM-Linux users there automatically).
 
-Prereleases can target a subset. RC1 has no Windows ARM64, Linux or
+Prereleases can target a subset. Neither RC1 nor RC2 has a Windows ARM64, Linux or
 macOS bundle. Stay on the existing stable release on those platforms.
 Do not substitute the Windows x64 ZIP or a source build for a missing asset.
 
@@ -102,7 +104,7 @@ wanted addresses after ordered daemon replacement.
 
 ### Upgrade from v0.3.0 or v0.3.1
 
-For the Windows x64 RC1 daemon trial, use the [offline cutover](../guides/operating.md#existing-desktop-conversations)
+For the Windows x64 RC2 trial, use the [offline cutover](../guides/operating.md#existing-desktop-conversations)
 instead of the ordinary portable upgrade below.
 
 Coordinate the daemon drain with other sessions. Once the target release is
@@ -156,9 +158,9 @@ admission `1`. Verify its raw manifest, `version.install.current_watcher`
 and an actual client attach. This sequence was checked on Windows x64;
 do not infer coverage on other platforms.
 
-**Portable Windows x64 RC1, once published:** if opting directly into the
-RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.1` on **both**
-launcher invocations. The second runs RC1, reports `bundle_completed` and
+**Portable Windows x64 RC2, once published:** if opting directly into the
+RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.2` on **both**
+launcher invocations. The second runs RC2, reports `bundle_completed` and
 preserves the absent key. An unversioned command requests stable Latest.
 The portable client can verify the exact executable on demand. This is
 **not** a [managed trial](../guides/operating.md#windows-x64-rc-trial)
@@ -201,14 +203,14 @@ installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
 For a **portable-only** installation on a supported target, use
-`telex upgrade --version <tag>` (for example, `v0.4.0-rc.1` on Windows x64
+`telex upgrade --version <tag>` (for example, `v0.4.0-rc.2` on Windows x64
 once published).
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release
-instead of installing another platform's binary. For the RC1 daemon trial,
+instead of installing another platform's binary. For the RC2 trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
 do not use this shortcut or the fresh-install commands. If you already
-selected RC1 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
+selected RC2 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
 For a fresh portable install, pin both the installer source and the
 requested version:
 

@@ -716,19 +716,47 @@ pub async fn rollback(ctx: &Ctx, args: RollbackArgs) -> Result<i32> {
     };
     #[cfg(windows)]
     if let Some(expected) = args.offline_from {
-        Switch::check_pending(&layout, None)?;
-        let switched = crate::daemon::managed::service::select_offline(
+        let record = args.watcher_record.as_deref();
+        Switch::check_pending(&layout, record)?;
+        let (from, _endpoint) = crate::daemon::managed::service::admit_offline(
             &layout,
             &selector_admission,
             &expected,
             &target,
+            record,
         )?;
-        emit(ctx.fmt, &json!({"offline":true,"switch":switched}), || {
-            println!(
-                "Selected {} offline; launcher and service unchanged",
-                switched.switched_to
-            )
-        });
+        let watcher = if let Some(path) = record {
+            let mut reservation = Switch::reserve(&layout, &target, Some(path), false)?
+                .context("expected a stopped bundle-following Watcher")?;
+            reservation.require_idle();
+            let (exclusive, switch) = reservation
+                .quiesce(
+                    &layout,
+                    selector_admission,
+                    Some(&from),
+                    args.drain_timeout_ms,
+                )
+                .await
+                .context(HANDOFF_RECOVERY)?;
+            selector_admission = exclusive;
+            crate::daemon::managed::service::reject_managed_switch(&layout.root)?;
+            Some(switch)
+        } else {
+            None
+        };
+        let switched = switch_with_watcher(&layout, &target, watcher.as_ref()).await?;
+        drop(selector_admission);
+        let handoff = finish_watcher(watcher).await?;
+        emit(
+            ctx.fmt,
+            &json!({"offline":true,"switch":switched,"watcher":handoff}),
+            || {
+                println!(
+                    "Selected {} offline; launcher and service unchanged",
+                    switched.switched_to
+                )
+            },
+        );
         return Ok(0);
     }
     #[cfg(windows)]

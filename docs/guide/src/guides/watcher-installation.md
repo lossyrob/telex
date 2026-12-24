@@ -7,7 +7,9 @@ or universal App acceptance claim. This procedure
 creates a discoverable installation record. For a new installation the operator
 can authorize shared startup once; otherwise the operator runs the process.
 It requires **PowerShell 7.4 or newer**. It does not install a service or restart
-supervisor.
+supervisor. On Windows x64 RC2, [separately enroll the stopped bundled
+Watcher](operating.md#rc1-to-rc2-and-watcher-opt-in) to run under the
+daemon's demand-only task. A v2 record alone does not grant supervision.
 
 An agent reads an operator-supplied absolute record path, or otherwise exactly
 `<config root>/watcher/installation.json`. The config root is `TELEX_HOME` when
@@ -72,7 +74,11 @@ the record or the registration. For `external` installations supply a full
 v2 registration and use the operator's existing owner. Older clients without
 `inspect` may support `telex watcher status` instead.
 
-Use `telex watcher ensure` to request readiness separately. On an uncertain
+For a service-enrolled record only the supervisor may launch the owner.
+Check `telex --json service status` and use [guarded recovery](operating.md#windows-x64-rc-trial)
+if activation is due. `service watcher-stop` leaves the daemon running;
+`service watcher-start` is an explicit operator restart, not an agent retry.
+For portable records use `telex watcher ensure` to request readiness separately. On an uncertain
 launch a detached child may still become ready: inspect the runtime ID,
 executable and registry before retrying, and never replace an owner by PID.
 An accepted registration is not proof of delivery: verify the route, sender
@@ -280,7 +286,7 @@ installing a managed registry. After reboot, Watcher delivery stays offline
 until the first eligible daemon demand. `ensure` alone does not issue it.
 Use [guarded service recovery](operating.md#the-daemon-lifecycle) and verify
 Watcher readiness before relying on wakes. For a registry explicitly selected with
-`service install --watcher-record PATH`, `ensure` and `register` can reuse
+`service install --experimental-windows --watcher-record PATH`, `ensure` and `register` can reuse
 a ready owner but cannot start one. `watcher_owner_required`, `watcher_stopped`
 and `watcher_exhausted` are not instructions to spawn another runtime.
 Inspect `service status` and the
@@ -431,7 +437,9 @@ compatible even when operator policy pins the current Watcher.
 
 ## Upgrade or roll back a managed bundle
 
-If the Windows **service** also owns this registry, use the
+If the Windows **service** also owns this registry, RC2 requires
+[disable, removal and offline selection](operating.md#rc1-to-rc2-and-watcher-opt-in).
+Only handoff-capable validation builds use the
 [managed upgrade procedure](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
 Its result is `managed_handoff`, not `watcher_handoff`. Do not run a separate
 `watcher recover` or launch a replacement. The procedure below covers the
