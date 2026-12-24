@@ -37,7 +37,7 @@ def registration(args):
     key = detector.digest([params["host"], params["repo"], number, args.target])
     return {
         "schemaVersion": 2, "id": f"github-pr-{number}-{key[:20]}",
-        "command": [sys.executable, "-I", "-B", str(script)],
+        "command": [sys.executable, "-I", "-B", str(script), "--profile-bound"],
         "workingDirectory": str(script.parent), "target": args.target,
         "timeoutSeconds": 30, "environmentAllowlist": [], "parameters": params,
     }

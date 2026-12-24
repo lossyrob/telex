@@ -671,9 +671,11 @@ an eligible scope. Report a stopped or exhausted role; do not replace it.
 An externally managed installation needs its existing operator-run
 owner. If verification fails, report it rather than starting another copy.
 
-For Windows GitHub PRs, use `watch_pr.py` and `github_pr_detector.py` from
-`telex-watcher/field-validation/github-pr` in a trusted persistent directory
-outside the session. See `telex skill` for the command. Pin the URL host,
+For Windows GitHub PRs, check `telex watcher list` first. Keep legacy watches
+on their original command through completion. For new watches use `watch_pr.py`
+and `github_pr_detector.py` from `telex-watcher/field-validation/github-pr` in
+a trusted persistent directory outside the session. The scripts are not bundled;
+see `telex skill` for discovery and the command. Pin the URL host,
 expected login and approved gh profile. Never forward tokens or switch accounts.
 Only `access: verified` proves a fresh scheduled target read. If unverified,
 check the attempt, guide the user through the README's interactive sign-in

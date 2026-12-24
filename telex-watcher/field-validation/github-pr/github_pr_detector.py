@@ -194,7 +194,7 @@ def request_parameters(request):
     if "fixture" in parameters:
         if not non_control(parameters["fixture"]) or any(k in parameters for k in LIVE_FIELDS):
             raise ObservationError("fixtures and live profiles are mutually exclusive")
-    else:
+    elif any(k in parameters for k in LIVE_FIELDS):
         validate_profile(parameters)
     if len(encode(parameters)) > 256 * 1024 or len(encode(request["state"])) > 256 * 1024:
         raise ObservationError("opaque request value exceeds its bound")
@@ -219,6 +219,11 @@ def validate_profile(parameters):
 def bounded_command(argv, timeout, stdout_cap=MAX_PROVIDER_BYTES, stderr_cap=MAX_PROVIDER_STDERR_BYTES,
                     *, environment=None):
     """Drain both pipes concurrently without unbounded communicate() buffering."""
+    if environment is None:
+        environment = os.environ.copy()
+        environment.update(
+            GH_PROMPT_DISABLED="1", GH_PAGER="cat", PAGER="cat", GH_NO_UPDATE_NOTIFIER="1"
+        )
     process = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -292,6 +297,13 @@ def load_observation(parameters):
         if len(raw) > MAX_PROVIDER_BYTES:
             raise ObservationError("fixture exceeds provider output limit")
         return decode(raw)
+    # Existing path-based registrations retain their original CLI and cursor contract.
+    if not any(k in parameters for k in LIVE_FIELDS):
+        return decode(bounded_command(
+            ["gh", "pr", "view", str(parameters["pullRequest"]),
+             "--repo", parameters["repo"], "--json", FIELDS],
+            parameters.get("ghTimeoutSeconds", DEFAULT_GH_TIMEOUT_SECONDS),
+        ))
     validate_profile(parameters)
     host = parameters["host"]
     account = parameters["account"].lower()
@@ -378,7 +390,7 @@ def snapshot(observation, parameters):
         if not isinstance(observation[field], str):
             raise ObservationError("invalid provider field")
     reviews = {"decision": observation["reviewDecision"], "items": connection_digest(observation, "reviews")}
-    if "fixture" not in parameters:
+    if "host" in parameters:
         reviews["threads"] = connection_digest(observation, "reviewThreads")
     # Keep cursors small: raw provider bodies do not become detector state.
     return {
@@ -400,15 +412,15 @@ def evaluate(request, observation):
     parameters = request_parameters(request)
     current = snapshot(observation, parameters)
     previous_state = request["state"]
-    scope = parameters["repo"]
-    if parameters.get("host", "github.com") != "github.com":
-        scope = parameters["host"] + "/" + scope
+    # gh pr view and the profile-bound GraphQL query hash different evidence.
+    version = 2 if "host" in parameters else 1
+    scope = parameters["host"] + "/" + parameters["repo"] if version == 2 else parameters["repo"]
     previous = None
     if previous_state is not None:
         exact_object(previous_state, ("version", "repo", "pullRequest", "snapshot"))
         if (
             type(previous_state["version"]) is not int
-            or previous_state["version"] != 1
+            or previous_state["version"] != version
             or previous_state["repo"] != scope
             or previous_state["pullRequest"] != parameters["pullRequest"]
         ):
@@ -422,7 +434,7 @@ def evaluate(request, observation):
         ):
             raise ObservationError("invalid cursor fields")
     next_state = {
-        "version": 1,
+        "version": version,
         "repo": scope,
         "pullRequest": parameters["pullRequest"],
         "snapshot": current,
@@ -463,13 +475,17 @@ def evaluate(request, observation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--profile-bound", action="store_true",
+                        help="require an explicit GitHub CLI profile, host and expected login")
+    args = parser.parse_args()
     try:
         raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         if len(raw) > MAX_REQUEST_BYTES:
             raise ObservationError("request exceeds input limit")
         request = decode(raw)
         parameters = request_parameters(request)
+        if args.profile_bound != ("host" in parameters):
+            raise ProfileError("--profile-bound requires all four profile fields and no fixture")
         result = evaluate(request, load_observation(parameters))
         encoded = encode(result)
         if len(encoded) > MAX_RESULT_BYTES:

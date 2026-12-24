@@ -8,20 +8,61 @@ Python 3.10 or later is required; there are no third-party Python dependencies.
 ## Register and verify a PR on Windows
 
 Use an existing [managed Watcher](../../../docs/guide/src/guides/watcher-installation.md#use-an-existing-installation-from-telex)
-under the Windows user who signs in to GitHub CLI. Check `telex --json watcher inspect`
-and confirm the receiving address on that installation's backend. Keep
-`watch_pr.py` and `github_pr_detector.py` together in a trusted, durable directory
-outside a session worktree. These scripts come from the checkout, not the executable
-bundle. Use a stable Python install, not a session virtual environment.
+under the Windows user who signs in to GitHub CLI. First check for an existing
+subscription, including a [legacy watch](#existing-live-watches). Do not
+register a second watch just because the helper derives a different ID.
 
-From that directory in PowerShell, replace the URL, expected GitHub login and
-receiving address:
+### Find the installation and scripts
+
+In PowerShell, check the owner and confirm your receiving address is attended on
+the record's backend. Use the operator-supplied record if not the default:
 
 ```powershell
+$record = @()
+# $record = @('--record', 'C:\private\watcher\installation.json')
+telex --json watcher @record inspect
+telex --json watcher @record list
+telex --version
+python --version
+```
+
+Require `installation.management: managed` and `installation.selectionMatches:
+true` in `result.value`. A healthy owner can be reused. If unowned, `register`
+requests authorized startup. Stop on a missing, stopped or mismatched installation;
+do not create a private owner. Use a persistent Python 3.10+ installation, not a
+session virtual environment.
+
+The scripts **are not in the executable bundle or plugin**. Reuse the operator's
+approved directory and interpreter. For first setup, obtain the matching Telex
+source tag containing this helper (`v0.4.0-rc.3` once published) or an approved
+full commit from [lossyrob/telex](https://github.com/lossyrob/telex). The RC2
+source tag predates the helper. From that clean, verified source root, copy
+the pair and instructions once into a new private versioned directory:
+
+```powershell
+$revision = git rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0 -or (git status --porcelain)) { throw 'Use a clean trusted checkout' }
+$dir = Join-Path $env:LOCALAPPDATA "TelexDetectors\github-pr\$revision"
+New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+$source = 'telex-watcher\field-validation\github-pr'
+Copy-Item "$source\watch_pr.py", "$source\github_pr_detector.py", "$source\README.md" -Destination $dir
+```
+
+Give later agents the directory, record, watch ID, Python path and non-secret
+arguments. Do not overwrite live scripts or point a watch at a temporary worktree.
+
+### Register or recheck
+
+From the retained directory, replace the URL, expected GitHub login and receiving
+address. **For multiple accounts, choose a separate approved `--profile` for
+each host/login from the start.** Keep that profile's active account stable.
+Profiles separate CLI selection, not necessarily OS credential storage: logout
+or revocation of the same login elsewhere can also require rechecking.
+
+```powershell
+Set-Location -LiteralPath $dir
 $watch = @('https://github.com/OWNER/REPO/pull/123', '--account', 'LOGIN',
-           '--target', 'project:example/reviews')
-# For a nondefault installation or approved separate gh profile, add before running:
-# $watch += @('--record', 'C:\private\watcher\installation.json')
+           '--target', 'project:example/reviews') + $record
 # $watch += @('--profile', 'C:\private\gh-work')
 python -B .\watch_pr.py @watch
 ```
@@ -87,6 +128,38 @@ corrected.json`, then `telex watcher resume ID` on the same record. Do not pass
 paused watch or replace a removed ID. If the installation is missing, stopped or
 unverified, follow the operator's recovery procedure, not a session-owned worker.
 
+### Existing live watches
+
+**No change is required.** Existing `github_pr_detector.py` commands without
+`--profile-bound` keep `gh pr view`, the original environment allowlist and
+the original cursor on every platform. They do not gain verified profile
+selection or inline-thread coverage. Keep their IDs, commands and state intact.
+Do not treat a legacy read as profile-bound proof.
+
+The safest switch is at a PR boundary: let the old watch finish, reconcile its
+last event and inbox, retire only that ID, then use the helper for the **next**
+PR. Never apply the helper's generated ID to `update OLD_ID`. IDs are immutable
+and the two snapshot formats are incompatible. Do not reset the old cursor.
+
+If a switch on an open PR cannot wait, coordinate a quiet window with the
+recipient and keep just one active watch:
+
+1. Check the old watch's `show`, `attempts` and `events`. Pause it, confirm no
+   running attempt or pending operation remains, and reconcile accepted events
+   with the inbox. Record the last committed read time and head.
+2. Register the profile-bound watch on the same route. Wait for `access: verified`.
+   Its first open read is a baseline, not a replay. Compare GitHub activity and
+   check history from the old read through `readAt` with both event histories;
+   handle any uncovered changes once. If the PR closed, account for the new
+   terminal event. Retire the old ID only after reconciliation.
+3. If verification fails, pause the new watch and reconcile any pending work
+   before resuming the old one with its original cursor. Keep the new ID for
+   repair; removing it prevents reuse.
+
+There is no atomic handoff between snapshot detectors. If the interval cannot
+be reconciled or exact continuity is required, keep the original watch until
+the PR ends. Running both in parallel can duplicate notifications.
+
 ## Start with committed fixtures
 
 From the repository root, run:
@@ -122,9 +195,10 @@ not a shell expression.
 
 ## Live observation is opt-in
 
-For manual registration omit `fixture` and supply all four live fields below.
-Older live registrations without those fields degrade until updated. No
-credential allowlist is needed. Each attempt checks the selected profile's
+For new manual registrations append `--profile-bound` after the detector path,
+omit `fixture`, and supply all four profile fields below. The helper does this
+automatically. Missing or partial profiles cannot fall back to the legacy path.
+No credential allowlist is needed. Each profile-bound attempt checks the selected profile's
 `gh config get user --host HOST`, then `gh api --hostname HOST user` to verify
 the authenticated login before requesting PR data via
 `gh api --hostname HOST graphql`. The same response must identify the expected
@@ -138,11 +212,11 @@ Parameters:
 |---|---|
 | `repo` | Required `owner/name`; bounded, validated before command construction. |
 | `pullRequest` | Required integer, 1 through 2147483647. |
-| `host`, `account` | Live only: lowercase DNS hostname and expected GitHub login. |
-| `ghConfigDir`, `ghExecutable` | Live only: absolute paths to the approved profile directory and CLI. |
+| `host`, `account` | Profile-bound only: lowercase DNS hostname and expected GitHub login. |
+| `ghConfigDir`, `ghExecutable` | Profile-bound only: absolute paths to the approved profile directory and CLI. |
 | `fixture` | Optional trusted-local file path; presence disables live queries. |
 | `emitInitialSnapshot` | Optional boolean; default `false`. |
-| `ghTimeoutSeconds` | Optional integer, 1 through 20; default 15. |
+| `ghTimeoutSeconds` | Optional integer, 1 through 20; default 15. One budget for all three profile-bound calls or the single legacy call. |
 
 Each live call has a 1 MiB stdout cap and a 64 KiB stderr cap.
 Both streams are drained concurrently into bounded buffers. The example
@@ -165,17 +239,20 @@ Each changed snapshot produces one summary event listing changed categories.
 Closed and merged PRs produce `terminal`. The detector neither interprets a
 green check as permission to merge nor acts on review instructions.
 
-Live reads include review submissions, inline threads (resolution, outdated
+Profile-bound reads include review submissions, inline threads (resolution, outdated
 state and comment IDs/update times), top-level comments and checks on the head
 commit. There is no author filter. Inline activity appears under `reviews`.
-The older flat fixtures do not model threads. This is a
+Legacy reads and the older flat fixtures do not model threads. This is a
 polling snapshot detector, not a complete GitHub activity log: intermediate
 changes that revert between polls may be missed, and a batch of changes is
 summarized rather than replayed individually.
 
 GraphQL uses bounded connections. Any reviews/threads/comments/checks collection
 with 100 or more entries is treated as potentially truncated and degrades
-without advancing the cursor. There is no hidden pagination or unbounded
+without advancing the cursor. This includes 100 inline threads or 100 comments
+in any one thread; a large PR can remain degraded even if the legacy detector
+could still read it. Check `health ID` and `attempts ID`; a degraded read sends
+no PR event. There is no hidden pagination or unbounded
 history fetch. A PR needing larger collections needs a separate detector with
 an explicit bounded pagination/cursor policy. Changes in `gh` response shape
 may also require updating this example. An incompatible or foreign cursor

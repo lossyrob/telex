@@ -137,6 +137,36 @@ class GitHubPrDetectorTests(unittest.TestCase):
                 detector.load_observation(request()["watch"]["parameters"]), fixture()
             )
 
+    def test_existing_live_registration_keeps_command_cursor_and_next_change(self):
+        value = request()
+        value["watch"]["parameters"] = {"repo": "example/project", "pullRequest": 162}
+        # Before profile-bound reads, the fixture and live paths serialized identical cursors.
+        value["state"] = detector.evaluate(request(), fixture())["nextState"]
+        with patch.object(detector, "bounded_command", side_effect=[
+            detector.encode(fixture()), detector.encode(fixture("pr-changed"))
+        ]) as command:
+            params = detector.request_parameters(value)
+            replay = detector.evaluate(value, detector.load_observation(params))
+            self.assertEqual(replay, {"schemaVersion": 2, "outcome": "idle"})
+            command.assert_called_once_with([
+                "gh", "pr", "view", "162", "--repo", "example/project", "--json", detector.FIELDS
+            ], detector.DEFAULT_GH_TIMEOUT_SECONDS)
+            change = detector.evaluate(value, detector.load_observation(params))
+            self.assertEqual(change["event"]["metadata"]["changed"], ["checks", "comments", "merge", "reviews"])
+
+    def test_profile_bound_command_cannot_fall_back_to_legacy_or_fixture(self):
+        for fixture_mode in (True, False):
+            value = request()
+            if not fixture_mode:
+                del value["watch"]["parameters"]["fixture"]
+            process = subprocess.run(
+                [sys.executable, "-I", "-B", str(HERE / "github_pr_detector.py"), "--profile-bound"],
+                input=detector.encode(value), capture_output=True, timeout=5, check=True,
+                env={**os.environ, "PATH": ""},
+            )
+            self.assertIn(b"--profile-bound", process.stderr)
+            self.assertEqual(detector.decode(process.stdout), {"schemaVersion": 2, "outcome": "degraded"})
+
     def test_invalid_repository(self):
         for invalid in ("--help", "a/b;echo bad", "a/b/extra"):
             value = request()
