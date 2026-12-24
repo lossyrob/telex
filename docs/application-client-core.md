@@ -616,9 +616,11 @@ backend evidence. Postgres exposes the configured connection user as
   receive readiness, backlog, ack-pending, recovering, degraded, and unattended
   evidence separate. Its typed lifecycle evidence includes membership loss,
   collision, reconciliation, pending compensation, and durable deliberate
-  detach. Known restart, predicate-death, owner-demotion, and collision reasons
-  remain distinct. Daemon status carries terminal predicate-loss evidence, and
-  unknown future `needs_attach_reason` values retain the exact raw wire token.
+  detach. A successful reconciliation remains visible in `lifecycle` but does
+  not by itself set `degraded`. Known restart, predicate-death, owner-demotion,
+  and collision reasons remain distinct. Daemon status carries terminal
+  predicate-loss evidence, and unknown future `needs_attach_reason` values
+  retain the exact raw wire token.
 - `reconcile_operation` checks the durable operation-to-message mapping written
   in the same transaction as message acceptance. After a crash in the
   accepted-send/local-result window, it promotes a matching pending operation to

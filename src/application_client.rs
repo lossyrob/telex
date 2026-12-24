@@ -3048,7 +3048,15 @@ impl ApplicationClient {
                 if let Some(observation) = lifecycle.get(&local.handle.address) {
                     projected.lifecycle.extend(observation.evidence.clone());
                 }
-                projected.degraded |= !projected.lifecycle.is_empty();
+                projected.degraded |= projected.lifecycle.iter().any(|evidence| {
+                    !matches!(
+                        evidence,
+                        ApplicationLifecycleEvidence::Reconciliation {
+                            state: ReconciliationEvidence::Succeeded,
+                            ..
+                        }
+                    )
+                });
                 (local.handle.address.clone(), projected)
             })
             .collect();

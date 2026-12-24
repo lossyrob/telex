@@ -920,8 +920,17 @@ async fn crash_continuation_reattaches_after_daemon_restart(ctx: &Ctx<'_>) {
     let b = ctx.spec("continue-b", ApplicationCapability::SendOnly);
     let outcome = client.attach(&[a.clone(), b.clone()]).await;
     assert!(outcome.ready, "initial attach: {outcome:?}");
+    client
+        .reconcile(&b, RecoveryPolicy::Strict)
+        .await
+        .expect("confirm the send-only membership");
 
     ctx.restart_daemon().await;
+
+    // The earlier success must not mask a new membership loss.
+    let health = client.health().await.expect("health after restart");
+    let lost = health.iter().find(|m| m.address == b.address).unwrap();
+    assert!(lost.degraded && !lost.registered);
 
     // Continuation after a daemon crash/restart: the same declarative set is
     // re-applied and every address is reconciled, with typed results.
