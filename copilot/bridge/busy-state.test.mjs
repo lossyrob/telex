@@ -26,13 +26,24 @@ test("defaults to busy before any root turn boundary is observed", () => {
   assert.equal(tracker.currentlyBusy(), true);
 });
 
-test("root turn_end clears busy; root turn_start sets it", () => {
+test("only root idle drains deferred work, once, after any continuation", () => {
   const clock = fakeClock();
-  const tracker = createBusyTracker({ now: clock.now });
+  let drains = 0;
+  const tracker = createBusyTracker({ now: clock.now, onDeferredIdle: () => drains++ });
+  tracker.onEvent(root("session.idle"));
+  tracker.onEvent(root("user.message"));
+  assert.equal(tracker.currentlyBusy(), true);
+  tracker.markDeferred();
   tracker.onEvent(root("assistant.turn_end"));
-  assert.equal(tracker.currentlyBusy(), false, "root turn_end => idle");
+  tracker.onEvent(sub("session.idle"));
+  assert.equal(tracker.currentlyBusy(), true);
   tracker.onEvent(root("assistant.turn_start"));
-  assert.equal(tracker.currentlyBusy(), true, "root turn_start => busy");
+  tracker.markDeferred();
+  assert.equal(drains, 0);
+  tracker.onEvent(root("session.idle"));
+  tracker.onEvent(root("session.idle"));
+  assert.equal(tracker.currentlyBusy(), false);
+  assert.equal(drains, 1);
 });
 
 test("sub-agent turn events do NOT clear busy (agentId filter)", () => {

@@ -134,10 +134,9 @@ node .\push.mjs --latest --prompt "Write BRIDGE-PUSH-OK to .\peer-proof.txt" --d
   turn; non-telex sessions never load it.
 - **The same session-scoped extension supports Copilot App.** A separate
   App-only extension would duplicate the pipe, authentication, and turn-injection
-  protocol without adding lifecycle information. App compatibility instead lives
-  at the hook boundary: `sessionEnd(reason=complete)` preserves attendance while
-  this extension's heartbeat remains live, then binds daemon membership to the
-  extension host PID. The host remains stable across extension reloads and dies
+  protocol without adding lifecycle information. For finalized push bindings,
+  the daemon learns the extension host PID from the authenticated probe.
+  The host remains stable across extension reloads and dies
   on a true App or one-shot CLI exit. These lifecycle semantics assume a loaded
   bridge; they do not establish that every App session can load one.
 - **Push delivers as a queued turn**, non-interrupting (enqueue mode).

@@ -13,14 +13,14 @@
 //  - Default is busy (deferring is the safe action; injecting a stale turn is the risk). This
 //    conservative default is "boot-unknown": we have not yet observed an authoritative root turn
 //    boundary.
-//  - Self-heal clears a stuck busy so a missed/never-fired `turn_end` (crash, SDK drift, or a load
+//  - Self-heal clears a stuck busy so a missed/never-fired `session.idle` (crash, SDK drift, or a load
 //    outside any turn) cannot defer forever:
 //      * IDLE heal (short window of no activity) applies ONLY in the boot-unknown state -- before a
 //        root `turn_start` has been observed. After a confirmed `turn_start`, a quiet window is a
 //        legitimately-running-but-silent turn, not idleness, so the idle heal must not fire there
 //        (that false-clear would re-queue a push behind the running turn -- the exact bug #65 fixes).
 //      * CEILING heal (busy older than a full turn budget) always applies as a hard backstop against
-//        a missed `turn_end` even while unrelated activity continues.
+//        a missed `session.idle` even while unrelated activity continues.
 
 // Cross-language contract string (issue #65): the bridge returns this exact `error` value for a
 // busy-deferred push, and `telex copilot push` (Rust) matches the same literal to map it to
@@ -37,22 +37,29 @@ export function createBusyTracker(options = {}) {
   let busy = true;
   let busySince = now();
   let lastActivityAt = now();
-  // Whether we have observed an authoritative root turn boundary (turn_start/turn_end). Until then
+  // Whether we have observed an authoritative root turn boundary. Until then
   // `busy` is only a conservative boot guess and the short idle heal is allowed.
   let observedRootTurn = false;
   let staleHealCount = 0;
 
+  let deferred = false;
+
   function onEvent(event) {
     lastActivityAt = now();
     if (!event || event.agentId) return; // sub-agent or malformed: not the root turn boundary
-    if (event.type === "assistant.turn_start") {
+    if (event.type === "assistant.turn_start" || event.type === "user.message") {
       busy = true;
       busySince = now();
       observedRootTurn = true;
-    } else if (event.type === "assistant.turn_end") {
+    } else if (event.type === "session.idle") {
+      // turn_end precedes stop hooks and may still lead to a continuation.
       busy = false;
       busySince = null;
       observedRootTurn = true;
+      if (deferred) {
+        deferred = false;
+        options.onDeferredIdle?.();
+      }
     }
   }
 
@@ -74,5 +81,5 @@ export function createBusyTracker(options = {}) {
     return { busy, busySince, observedRootTurn, staleHealCount };
   }
 
-  return { onEvent, currentlyBusy, snapshot };
+  return { onEvent, currentlyBusy, snapshot, markDeferred() { deferred = true; } };
 }

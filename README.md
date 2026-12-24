@@ -10,14 +10,9 @@ One small binary, `telex`. Carries its own usage instructions for agents: run
 `telex skill`.
 
 The repository also ships a Copilot plugin marketplace (`.github/plugin/`)
-whose plugin lives under `copilot/plugin/` (`plugin.json` + `hooks.json` +
-bootstrap skill). All Copilot-specific content is nested under `copilot/`
-(`COPILOT.md`, the `bridge/` source, and `plugin/`), so the repository root stays
-harness-neutral with room for future sibling harness plugins. The plugin maps Copilot
-session env into generic telex session inputs, handles CLI and Copilot App
-`sessionEnd` semantics, and guards turn-end re-arming. Windows hooks stay
-on unless you [opt out](docs/guide/src/guides/operating.md#windows-trial-hook-opt-out);
-the skill and push bridge work independently.
+whose `copilot/plugin/` supplies a bootstrap skill without global command
+hooks. Push uses a session-scoped bridge. For upgrades and the optional
+pull waiter guard, see [Copilot setup](docs/guide/src/guides/copilot-push.md#install-the-plugin).
 
 ## Documentation
 

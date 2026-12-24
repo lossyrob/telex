@@ -129,7 +129,13 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
             session,
             pid,
             host_pid,
+            idle,
         } => {
+            if idle {
+                retry_deferred_push(&session, pid, host_pid).await?;
+                print_json(&serde_json::json!({}));
+                return Ok(0);
+            }
             let result = recover_cold_bridge(&session, pid, host_pid).await;
             let (reason_code, detail) = match &result {
                 Ok(0) => ("no_cold_binding", None),
@@ -2705,6 +2711,51 @@ fn cold_bridge_candidate(
 }
 
 #[cfg(windows)]
+async fn retry_deferred_push(session: &str, pid: u32, host_pid: u32) -> Result<()> {
+    crate::station_intent::validate_session_id(session)?;
+    anyhow::ensure!(
+        env_nonempty("COPILOT_AGENT_SESSION_ID").as_deref() == Some(session),
+        "idle notification differs from the current Copilot session"
+    );
+    if !drain_enabled() {
+        return Ok(());
+    }
+    let registry = read_bridge_registry(session)?.context("bridge registry disappeared")?;
+    anyhow::ensure!(
+        pid != host_pid && registry.pid == Some(pid) && registry.lifecycle_pid == Some(host_pid),
+        "idle notification does not match the registered producer and host"
+    );
+    let (producer, secret) = registered_producer_identity(registry)?;
+    let _bridge = authenticate_watch_producer(session, &producer, &secret).await?;
+    // DrainDeferred rechecks all push members across stores. Never bootstrap,
+    // reconcile, or register a member from an idle notification.
+    let Some((_, intents)) = recoverable_intents(session)? else {
+        return Ok(());
+    };
+    let Some(intent) = intents
+        .iter()
+        .find(|i| i.producer.names_same_process(&producer))
+    else {
+        return Ok(());
+    };
+    let (mut client, cap) = connect_existing_with_cap(&intent.store_key)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    verify_watch_registry(session, &producer, &secret, Some(host_pid))?;
+    let request = Request::DrainDeferred {
+        store_key: intent.store_key.clone(),
+        session_id: session.to_owned(),
+        proof: Some(cap.admin_cap),
+    };
+    let response = tokio::time::timeout(DRAIN_IPC_DEADLINE, client.request(&request)).await??;
+    anyhow::ensure!(
+        matches!(response, Response::Ack { .. }),
+        "daemon refused idle retry"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
 async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<usize> {
     use crate::session_watch::{capture_process_start_time, ProcessExitWatch};
     crate::station_intent::validate_session_id(session)?;
@@ -3769,7 +3820,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                                 eprintln!(
                                     "telex: push is registered, but station-intent recovery is not finalized yet ({e}). \
                                      {PUSH_BRIDGE_RECOVERY_GUIDANCE} \
-                                     The next turn boundary retries finalization once the live producer can be verified."
+                                     After loading the bridge, start watch-bridge on Windows or repeat the authorized attach to finalize recovery."
                                 );
                             } else {
                                 // Tell the daemon straight away. The pre-drain report is projected
@@ -3791,7 +3842,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                         Ok(None) | Err(_) => {
                             eprintln!(
                                 "telex: push is armed, but the member status needed to finalize station-intent recovery was unavailable; \
-                                 the next turn boundary retries."
+                                 verify attendance and retry the authorized attach."
                             );
                         }
                     }

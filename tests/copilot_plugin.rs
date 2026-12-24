@@ -16,11 +16,14 @@ static NEXT_LAUNCHER_TEST: AtomicUsize = AtomicUsize::new(1);
 // "root skill source" here means the repository-root `SKILL.md` (the canonical embedded
 // skill source), which stays at the root; the plugin manifest itself now lives under
 // `copilot/plugin/`.
-fn plugin_manifest_declares_hooks_and_root_skill_source() {
+fn marketplace_plugin_is_skill_only() {
     let manifest: Value = serde_json::from_str(include_str!("../copilot/plugin/plugin.json"))
         .expect("plugin.json parses");
     assert_eq!(manifest["name"], "telex");
-    assert_eq!(manifest["hooks"], "hooks.json");
+    assert!(manifest.get("hooks").is_none());
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("copilot/plugin");
+    assert!(!plugin.join("hooks.json").exists());
+    assert!(!plugin.join("hooks").exists());
     assert_eq!(
         manifest["skills"], "skills/",
         "plugin skill discovery uses Copilot's supported plugin skills directory"
@@ -59,9 +62,11 @@ fn marketplace_manifest_advertises_telex_plugin() {
 }
 
 #[test]
-fn hook_manifest_wires_session_end_and_agent_stop_adapters() {
-    let hooks: Value = serde_json::from_str(include_str!("../copilot/plugin/hooks.json"))
-        .expect("hooks.json parses");
+fn optional_lifecycle_plugin_wires_session_end_and_agent_stop_adapters() {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../copilot/lifecycle/plugin.json")).unwrap();
+    assert_eq!(manifest["hooks"], "hooks.json");
+    let hooks = lifecycle_hooks();
     assert_eq!(hooks["version"], 1);
     for shell in ["powershell", "bash"] {
         assert!(hooks["hooks"]["sessionStart"][0][shell]
@@ -116,8 +121,8 @@ fn hook_manifest_wires_session_end_and_agent_stop_adapters() {
 
 #[cfg(windows)]
 #[test]
-fn powershell_hooks_run_by_default_and_skip_telex_only_on_opt_out() {
-    let hooks: Value = serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).unwrap();
+fn optional_powershell_hooks_respect_the_existing_opt_out() {
+    let hooks = lifecycle_hooks();
     let root = launcher_test_root();
     std::fs::write(
         root.join("telex.cmd"),
@@ -177,14 +182,17 @@ fn bridge_registry_publishes_atomic_lifecycle_snapshots() {
     );
 }
 
+fn lifecycle_hooks() -> Value {
+    serde_json::from_str(include_str!("../copilot/lifecycle/hooks.json")).expect("hooks json")
+}
+
 #[test]
 fn drain_hook_launchers_keep_the_plugin_boundary_thin_and_actionable() {
-    let hooks: Value =
-        serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).expect("hooks json");
+    let hooks = lifecycle_hooks();
     let powershell = hooks["hooks"]["agentStop"][1]["powershell"]
         .as_str()
         .expect("PowerShell hook command");
-    let shell = include_str!("../copilot/plugin/drain-hook.sh");
+    let shell = include_str!("../copilot/lifecycle/drain-hook.sh");
     assert!(powershell.contains("@('off', '0', 'false')"));
     assert!(shell.contains("tr '[:upper:]' '[:lower:]'"));
     assert!(shell.contains("sed 's/^[[:space:]]*//;s/[[:space:]]*$//'"));
@@ -1024,8 +1032,7 @@ fn run_drain_hook(
     payload: &str,
 ) -> Output {
     let powershell = pwsh_path();
-    let hooks: Value =
-        serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).expect("hooks json");
+    let hooks = lifecycle_hooks();
     let hook_command = hooks["hooks"]["agentStop"][1]["powershell"]
         .as_str()
         .expect("PowerShell hook command");
@@ -1061,8 +1068,7 @@ fn run_drain_hook_with_execution_policy(
     payload: &str,
     policy: &str,
 ) -> Output {
-    let hooks: Value =
-        serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).expect("hooks json");
+    let hooks = lifecycle_hooks();
     let hook_command = hooks["hooks"]["agentStop"][1]["powershell"]
         .as_str()
         .expect("PowerShell hook command");
@@ -1111,8 +1117,7 @@ fn run_drain_hook(
     drain_setting: Option<&str>,
     payload: &str,
 ) -> Output {
-    let hooks: Value =
-        serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).expect("hooks json");
+    let hooks = lifecycle_hooks();
     let hook_command = hooks["hooks"]["agentStop"][1]["bash"]
         .as_str()
         .expect("POSIX hook command");
@@ -1123,7 +1128,7 @@ fn run_drain_hook(
             "COPILOT_PLUGIN_ROOT",
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("copilot")
-                .join("plugin"),
+                .join("lifecycle"),
         )
         .env("PATH", path)
         .env("TELEX_FAKE_CAPTURE", capture)
@@ -1141,8 +1146,7 @@ fn run_drain_hook(
 
 #[cfg(unix)]
 fn run_drain_hook_missing_plugin_root(payload: &str) -> Output {
-    let hooks: Value =
-        serde_json::from_str(include_str!("../copilot/plugin/hooks.json")).expect("hooks json");
+    let hooks = lifecycle_hooks();
     let hook_command = hooks["hooks"]["agentStop"][1]["bash"]
         .as_str()
         .expect("POSIX hook command");

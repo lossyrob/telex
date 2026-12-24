@@ -1,5 +1,10 @@
 # Copilot Plugin Validation Matrix
 
+This matrix describes the historical plugin. After #354 the marketplace
+source is skill-only. The command adapters and POSIX launcher below live
+in the separate `copilot/lifecycle/` opt-in; see the [current setup and SDK
+checks](../guide/src/guides/copilot-push.md#install-the-plugin).
+
 Validation target: issue #41, local-daemon `copilot-plugin` node; extended by issue #61,
 `harness-skill-layout` node (nested Copilot plugin root), and issue #79 (drain-launch
 plugin/binary skew detection).

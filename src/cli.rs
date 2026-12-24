@@ -618,6 +618,8 @@ pub enum CopilotCmd {
         pid: u32,
         #[arg(long)]
         host_pid: u32,
+        #[arg(long)]
+        idle: bool,
     },
     /// Contribute recovery context on a Windows user turn if its expected bridge is absent.
     #[command(hide = true)]
