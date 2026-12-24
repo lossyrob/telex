@@ -287,9 +287,12 @@ before dereferencing `TOKEN_USER`. A `Vec<u8>` regression fails the element chec
 even if the allocator happens to return an aligned address. The daemon tests also
 check that an invalid token retains the existing sizing error.
 
-The `windows-token-user` CI job runs this proof with default features, SQLite-only,
-PostgreSQL-only, Entra-only, SQLite+PostgreSQL, SQLite+Entra, SQLite+self-update, and
-all features. SQLite-disabled profiles exercise the daemon path. The existing
+The `windows-token-user` CI job uses two parallel Windows runners. One runs
+SQLite-only, SQLite+self-update, default and SQLite+PostgreSQL; the other runs
+PostgreSQL-only, Entra-only, SQLite+Entra and all features. Each profile runs
+as its own Cargo invocation and named step, reusing its group's build artifacts.
+A failure fails the group without suppressing later profiles or the other group.
+SQLite-disabled profiles exercise the daemon path. The existing
 Windows process suite also exercises the aligned owner-private fixture helper in
 `tests/daemon_process_sqlite.rs`.
 
