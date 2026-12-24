@@ -105,13 +105,14 @@ export function validateProbeRequest(input, expectedSecret) {
  * The nonce is echoed byte-for-byte: that, combined with the daemon having verified the peer's
  * process identity before sending, is what makes a replayed or forged answer useless.
  */
-export function buildProbeResponse({ nonce, sessionId, bridgeGeneration }) {
+export function buildProbeResponse({ nonce, sessionId, bridgeGeneration, lifecyclePid }) {
   return {
     ok: true,
     nonce,
     sessionId,
     protocol: COPILOT_BRIDGE_PROTOCOL,
     bridgeGeneration,
+    ...(lifecyclePid ? { lifecyclePid } : {}),
   };
 }
 

@@ -6,16 +6,17 @@ document (from your installed `telex`) is the source of truth** for the Copilot 
 For exact flags, run the `--help` commands listed at the end rather than trusting any
 static copy of the syntax.
 
-**Windows:** the plugin's PowerShell lifecycle hooks run by default.
-With `TELEX_COPILOT_HOOKS=off` the updated plugin returns neutral JSON
-without invoking Telex. Do not depend on automatic prompt checks, resume,
-session-end cleanup, turn guard or immediate turn-stop drain. Check each
+**Choose one plugin.** `telex@telex` keeps the prompt, start, end, guard
+and drain hooks. Windows `TELEX_COPILOT_HOOKS=off` still suppresses those
+adapters. `telex-skill-only@telex` is the hook-free alternative for matching
+new push clients, not v0.3.2 or RC2. Without hooks, check each
 binding with `copilot push-status`, use `copilot resume` only for a
 still-authorized missing binding, and keep the independent `watch-bridge`
 running. Re-arm pull waits manually and detach explicitly when leaving.
-Deferred push can wait for the daemon backstop. Hook instructions below
-apply only with hooks enabled. To restore hooks, remove the opt-out and
-fully restart Copilot from a refreshed environment.
+For mixed sessions, verify coverage separately for each pull address.
+Hook instructions below apply only to `telex@telex`. Update the
+marketplace plugin separately from the binary, restart the host to clear
+cached hooks and refresh the session bridge with the matching binary.
 
 ## Choose delivery by host capability
 
@@ -158,13 +159,10 @@ recovery; reinstalling is not a drop-in replacement for reload.
    CC push is opt-in, live-only, and notification-only: historical CC backlog is not
    replayed, and CC messages still do not require a terminal disposition from the observer.
 
-   GitHub Copilot App reports `sessionEnd(reason=complete)` after each completed
-   turn even though the durable App session and its bridge remain live. Telex
-   preserves attendance while the bridge heartbeat is fresh and binds the station
-   to the bridge host process, avoiding a manual `copilot resume` after every
-   response. The host remains stable across extension reloads. When a one-shot CLI
-   run or the App session really exits, host-process death reaps attendance normally.
-   Terminal reasons and a missing or stale bridge retain immediate session-end behavior.
+   For finalized push bindings the daemon learns the bridge host from an
+   authenticated probe. Completing a turn does not end attendance. Host exit
+   releases anchored attendance without revoking resume intent. Use explicit
+   detach for a deliberate stop, including before closing an unverified setup.
 
 2. **Load or verify the bridge.**
 
@@ -417,9 +415,12 @@ recovery; reinstalling is not a drop-in replacement for reload.
    **by id**. For CC observer pushes, the prompt says `delivery_role: cc` and
    `requires_disposition: false`; ack it for transport consumption/dedupe, but do not
    treat the primary recipient's required-disposition flag as your own obligation.
-   (Deferred delivery runs on a turn-stop drain hook; an operator can disable it with
-   `TELEX_COPILOT_DRAIN=off`, independent of `TELEX_TURN_GUARD` — deferred messages then
-   arrive on the daemon's slower backstop instead of promptly at turn-stop.)
+   On Windows the joined bridge requests a retry at root `assistant.idle`
+   or `session.idle` only after deferring work. If an attached shell keeps
+   the session busy, one message can wake the idle assistant directly.
+   Without the installed launcher or with `TELEX_COPILOT_DRAIN=off`, allow
+   for the daemon's 30-second retry cooldown. On Linux and macOS this
+   applies even with hooks: `agentStop` can run before root idle.
 
    ```sh
    telex ack --address <addr> --id <message-id> --session "$COPILOT_AGENT_SESSION_ID"

@@ -1,5 +1,9 @@
 # Copilot Plugin Validation Matrix
 
+This matrix describes `telex@telex`. The separate `telex-skill-only@telex`
+entry has no command adapters; see the [current setup and SDK
+checks](../guide/src/guides/copilot-push.md#install-the-plugin).
+
 Validation target: issue #41, local-daemon `copilot-plugin` node; extended by issue #61,
 `harness-skill-layout` node (nested Copilot plugin root), and issue #79 (drain-launch
 plugin/binary skew detection).

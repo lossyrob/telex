@@ -19,6 +19,15 @@
       "repository": "https://github.com/lossyrob/telex",
       "license": "MIT",
       "keywords": ["telex", "copilot", "hooks", "skill", "agent-session"]
+    },
+    {
+      "name": "telex-skill-only",
+      "description": "Explicit hook-free alternative for clients with bridge idle retry and daemon host anchoring. Do not install alongside telex.",
+      "version": "1.0.0",
+      "source": "copilot/skill-only",
+      "repository": "https://github.com/lossyrob/telex",
+      "license": "MIT",
+      "keywords": ["telex", "copilot", "skill", "agent-session"]
     }
   ]
 }

@@ -129,10 +129,16 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
             session,
             pid,
             host_pid,
+            idle,
         } => {
-            let result = recover_cold_bridge(&session, pid, host_pid).await;
+            if idle {
+                retry_deferred_push(&session, pid, host_pid).await?;
+                print_json(&serde_json::json!({}));
+                return Ok(0);
+            }
+            let result = record_ready_bridge(&session, pid, host_pid).await;
             let (reason_code, detail) = match &result {
-                Ok(0) => ("no_cold_binding", None),
+                Ok(0) => ("no_refresh_needed", None),
                 Ok(_) => ("producer_refreshed", None),
                 Err(error) => ("recovery_deferred", Some(error.to_string())),
             };
@@ -2705,7 +2711,95 @@ fn cold_bridge_candidate(
 }
 
 #[cfg(windows)]
-async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<usize> {
+async fn retry_deferred_push(session: &str, pid: u32, host_pid: u32) -> Result<()> {
+    crate::station_intent::validate_session_id(session)?;
+    anyhow::ensure!(
+        env_nonempty("COPILOT_AGENT_SESSION_ID").as_deref() == Some(session),
+        "idle notification differs from the current Copilot session"
+    );
+    if !drain_enabled() {
+        return Ok(());
+    }
+    let registry = read_bridge_registry(session)?.context("bridge registry disappeared")?;
+    anyhow::ensure!(
+        pid != host_pid && registry.pid == Some(pid) && registry.lifecycle_pid == Some(host_pid),
+        "idle notification does not match the registered producer and host"
+    );
+    let (producer, secret) = registered_producer_identity(registry)?;
+    let _bridge = authenticate_watch_producer(session, &producer, &secret).await?;
+    // DrainDeferred rechecks all push members across stores. Never bootstrap,
+    // reconcile, or register a member from an idle notification.
+    let Some((_, intents)) = recoverable_intents(session)? else {
+        return Ok(());
+    };
+    let Some(intent) = intents
+        .iter()
+        .find(|i| i.producer.names_same_process(&producer))
+    else {
+        return Ok(());
+    };
+    let (mut client, cap) = connect_existing_with_cap(&intent.store_key)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    verify_watch_registry(session, &producer, &secret, Some(host_pid))?;
+    let request = Request::DrainDeferred {
+        store_key: intent.store_key.clone(),
+        session_id: session.to_owned(),
+        proof: Some(cap.admin_cap),
+    };
+    let response = tokio::time::timeout(DRAIN_IPC_DEADLINE, client.request(&request)).await??;
+    anyhow::ensure!(
+        matches!(response, Response::Ack { .. }),
+        "daemon refused idle retry"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn verify_ready_member(
+    previous: &StationIntentV1,
+    producer: &ProducerIdentity,
+) -> Result<MemberStatus> {
+    let key = &previous.store_key;
+    let timeout = DEFAULT_WATCH_BACKEND_PROOF_TIMEOUT;
+    let member = verify_initial_attendance(
+        daemon_member_status(key, &previous.session_id, &previous.address),
+        timeout,
+    )
+    .await?;
+    let pending = previous.state == crate::daemon_ipc::IntentRecoveryState::Pending;
+    let first = pending
+        && previous
+            .producer
+            .names_same_process(&placeholder_producer_identity());
+    anyhow::ensure!(
+        previous
+            .armed
+            .as_ref()
+            .is_some_and(|proof| proof.daemon_instance_id == member.owner_instance_id)
+            && (first
+                || previous.producer.names_same_process(producer)
+                || watch_started_after_reload(previous, &member, producer)?),
+        "cannot verify the arming daemon or previous bridge exit"
+    );
+    let selector =
+        crate::daemon_reconcile::store_selector_for_key(key).map_err(anyhow::Error::msg)?;
+    let db = selector.db.as_deref();
+    let profile = if db.is_some() {
+        crate::profiles::implicit_sqlite(db)
+    } else {
+        crate::profiles::resolve(selector.backend.as_deref(), None)?.1
+    };
+    anyhow::ensure!(
+        crate::profiles::store_key(&profile, db) == *key,
+        "backend selection changed"
+    );
+    require_watch_ownership(&member, &profile, db, timeout).await?;
+    Ok(member)
+}
+
+#[cfg(windows)]
+async fn record_ready_bridge(session: &str, pid: u32, host_pid: u32) -> Result<usize> {
     use crate::session_watch::{capture_process_start_time, ProcessExitWatch};
     crate::station_intent::validate_session_id(session)?;
     anyhow::ensure!(
@@ -2722,19 +2816,60 @@ async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
     );
     let host_start = capture_process_start_time(host_pid).context("cannot identify bridge host")?;
     let (producer, secret) = registered_producer_identity(registry)?;
+    anyhow::ensure!(
+        host_start <= producer.start_time,
+        "bridge host was replaced"
+    );
     let host = ProcessExitWatch::open(host_pid, host_start).map_err(anyhow::Error::msg)?;
     let mut eligible = Vec::new();
     let mut failures = Vec::new();
     for previous in &mine {
         match cold_bridge_candidate(previous, host_start, &producer) {
-            Ok(true) => eligible.push(previous),
+            Ok(true) => eligible.push((previous, true)),
+            Ok(false)
+                if previous.armed.is_some()
+                    && (previous.state == crate::daemon_ipc::IntentRecoveryState::Pending
+                        || !previous.producer.names_same_process(&producer)) =>
+            {
+                eligible.push((previous, false))
+            }
             Ok(false) => {}
             Err(error) => failures.push(format!("{}: {error}", previous.address)),
         }
     }
-    if let Some(first) = eligible.first() {
+    let mut refreshed = 0;
+    if let Some((first, _)) = eligible.first() {
         let bridge = authenticate_watch_producer(session, &producer, &secret).await?;
-        for previous in &eligible {
+        for &(previous, cold) in &eligible {
+            // A running watch owns its rotation. Do not compete with it or
+            // hold its lock across backend IPC if a watch is starting.
+            let id = previous.id();
+            let watch_lock = || {
+                crate::platform_fs::try_acquire_owner_private_advisory_lock(
+                    &store.root().join(format!("{id}.bridge-watch.lock")),
+                )
+            };
+            let member = if cold {
+                None
+            } else {
+                match watch_lock() {
+                    Ok(_) => {}
+                    Err(crate::platform_fs::FsError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        continue
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                match verify_ready_member(previous, &producer).await {
+                    Ok(member) => Some(member),
+                    Err(error) => {
+                        failures.push(format!("{}: {error}", previous.address));
+                        continue;
+                    }
+                }
+            };
+            let _guard = if cold { None } else { Some(watch_lock()?) };
             verify_watch_registry(session, &producer, &secret, Some(host_pid))?;
             for watch in [&host, &bridge] {
                 anyhow::ensure!(
@@ -2746,8 +2881,14 @@ async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
             }
             // Change only the producer under the original binding lock. Never
             // attach, start a daemon, take a lease or re-arm a stopped watch.
-            if let Err(error) = refresh_watch_producer(&store, previous, &producer) {
-                failures.push(format!("{}: {error}", previous.address));
+            let result = if let Some(member) = member.as_ref() {
+                finalize_probed_intent(&store, &id, &producer, Some(member), Some(previous))
+            } else {
+                refresh_watch_producer(&store, previous, &producer)
+            };
+            match result {
+                Ok(_) => refreshed += 1,
+                Err(error) => failures.push(format!("{}: {error}", previous.address)),
             }
         }
         // Do not bootstrap from an extension's potentially restricted environment.
@@ -2758,7 +2899,7 @@ async fn recover_cold_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
         "bindings deferred: {}",
         failures.join("; ")
     );
-    Ok(eligible.len())
+    Ok(refreshed)
 }
 
 /// Outer `Err` is fatal; see [`classify_member_check`] for which failures are only `Unconfirmed`.
@@ -3769,7 +3910,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                                 eprintln!(
                                     "telex: push is registered, but station-intent recovery is not finalized yet ({e}). \
                                      {PUSH_BRIDGE_RECOVERY_GUIDANCE} \
-                                     The next turn boundary retries finalization once the live producer can be verified."
+                                     After loading the bridge, start watch-bridge on Windows or repeat the authorized attach to finalize recovery."
                                 );
                             } else {
                                 // Tell the daemon straight away. The pre-drain report is projected
@@ -3791,7 +3932,7 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
                         Ok(None) | Err(_) => {
                             eprintln!(
                                 "telex: push is armed, but the member status needed to finalize station-intent recovery was unavailable; \
-                                 the next turn boundary retries."
+                                 verify attendance and retry the authorized attach."
                             );
                         }
                     }

@@ -1357,6 +1357,7 @@ pub(super) async fn backend_open_existing_only(
 
 #[derive(Debug, Clone)]
 struct ProbeSuccess {
+    lifecycle: Option<super::WatchPidRecord>,
     #[allow(dead_code)]
     bridge_generation: u64,
     verified_at_ms: i64,
@@ -1544,7 +1545,25 @@ async fn probe_producer(
             "legacy_producer",
         ));
     }
+    // A host may release only this binding, never end a session. Reject
+    // reused PIDs: the parent must already have existed when the bridge began.
+    let lifecycle = parsed.get("lifecyclePid").and_then(|v| {
+        if intent.handler.kind != handler_kinds::COPILOT_PUSH_HANDLER_KIND {
+            return None;
+        }
+        let pid = u32::try_from(v.as_u64()?).ok()?;
+        let start = crate::session_watch::capture_process_start_time(pid)?;
+        (pid != 0 && pid != intent.producer.pid && start <= intent.producer.start_time).then_some(
+            super::WatchPidRecord {
+                pid,
+                start_time: Some(start),
+                role: crate::daemon_ipc::WatchPidRole::Anchor,
+                binding_lifetime: true,
+            },
+        )
+    });
     Ok(ProbeSuccess {
+        lifecycle,
         bridge_generation: parsed
             .get("bridgeGeneration")
             .and_then(|v| v.as_u64())
@@ -1994,9 +2013,8 @@ pub async fn reconcile_intent_locked(
         }
     };
 
-    // If the member already exists and is push-covered with exactly the argv this daemon builds,
-    // nothing needs proving: skip the probe entirely so a healthy steady state costs no I/O at
-    // all. A *different* argv means the stored handler names a stale daemon instance, which must
+    // An already anchored, push-covered member with the expected argv needs no probe.
+    // A *different* argv means the stored handler names a stale daemon instance, which must
     // be repaired rather than short-circuited.
     if let Some(existing) = state.get_member(&intent.store_key, &intent.session_id, &intent.address)
     {
@@ -2004,6 +2022,17 @@ pub async fn reconcile_intent_locked(
             && !existing.idle
             && existing.on_deliver.as_deref() == Some(argv.as_slice())
         {
+            if existing.watch_pids.is_empty()
+                && intent.handler.kind == handler_kinds::COPILOT_PUSH_HANDLER_KIND
+            {
+                // First attach may predate bridge loading. Do not re-register
+                // (or take another lease) just to anchor an existing member.
+                if let Ok(secret) = resolve_credential(intent) {
+                    if let Ok(probe) = probe_producer(intent, &secret).await {
+                        anchor_bridge_host(&state, intent, probe.lifecycle);
+                    }
+                }
+            }
             return IntentOutcome::RefreshedNoOp;
         }
         // An operator `telex station reset` marks the member idle **and** clears
@@ -2030,6 +2059,7 @@ pub async fn reconcile_intent_locked(
 
     let outcome = register_member_reconciled(&state, intent, argv).await;
     if outcome.is_success() {
+        anchor_bridge_host(&state, intent, probe.lifecycle);
         let key = IntentKey::from_intent(intent);
         if let Some(mut entry) = state.index_entry(&key) {
             entry.producer_verified_ms = Some(probe.verified_at_ms);
@@ -2037,6 +2067,20 @@ pub async fn reconcile_intent_locked(
         }
     }
     outcome
+}
+
+fn anchor_bridge_host(
+    state: &DaemonState,
+    intent: &StationIntentV1,
+    host: Option<super::WatchPidRecord>,
+) {
+    let Some(host) = host else { return };
+    let key = DaemonState::member_key(&intent.store_key, &intent.session_id, &intent.address);
+    if let Some(member) = state.members.lock().unwrap().get_mut(&key) {
+        if !member.idle && member.on_deliver.is_some() && member.watch_pids.is_empty() {
+            member.watch_pids.push(host);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

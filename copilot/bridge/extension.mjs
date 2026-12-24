@@ -24,8 +24,8 @@
 //   {"ok": true, "sessionId": "...", "mode": "enqueue", "accepted": "queued"|"pending"}
 // or, when a non-`interrupt` push arrives while a root turn is running (issue #65):
 //   {"ok": false, "sessionId": "...", "mode": "enqueue", "error": "deferred_until_idle"}
-// The bridge forwards `mode` verbatim; the attention->mode decision
-// (interrupt -> immediate, else -> enqueue) is made by `telex copilot push`.
+// The response echoes the requested mode. An idle foreground wake may
+// use immediate internally when background work blocks the SDK queue.
 
 import { mkdir, writeFile, rm, chmod, readFile, rename } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -54,7 +54,12 @@ const pendingSends = new Set();
 // contract is unit-tested (busy-state.test.mjs). The bridge defers non-`interrupt` pushes while a
 // root turn is running so a queued turn cannot land behind (and duplicate) work the agent handles
 // manually mid-turn. This is liveness/scheduling state only -- durable Telex state stays authoritative.
-const busyTracker = createBusyTracker();
+const busyTracker = createBusyTracker({
+  onDeferredIdle() {
+    if (!isPosix) void notifyBridgeReady(true).catch(() =>
+      session.log("Telex idle retry unavailable; deferred messages remain on the daemon retry timer.", { level: "warning" }));
+  },
+});
 const currentlyBusy = () => busyTracker.currentlyBusy();
 
 const registryDir = join(homedir(), ".copilot", "telex-bridge");
@@ -122,12 +127,14 @@ function sendAckTimeout() {
   });
 }
 
-function observeSendPromise(sendPromise) {
-  const observed = Promise.resolve(sendPromise)
+function observeSend(options, releaseWake) {
+  const observed = Promise.resolve()
+    .then(() => session.send(options))
     .then((messageId) => ({ ok: true, messageId }))
     .catch((e) => {
+      releaseWake?.();
       console.error(
-        "telex-bridge: session.send rejected after push acknowledgement:",
+        "telex-bridge: session.send rejected:",
         (e && e.message) || e,
       );
       return { ok: false, error: String((e && e.message) || e) };
@@ -193,6 +200,7 @@ async function handleConnection(socket) {
           nonce: validated.nonce,
           sessionId,
           bridgeGeneration,
+          lifecyclePid: process.ppid,
         }),
       );
       socket.end();
@@ -206,12 +214,11 @@ async function handleConnection(socket) {
     const mode = input.mode === "immediate" ? "immediate" : "enqueue";
     // Defer-until-idle (issue #65): a non-`interrupt` push while a root turn is running must NOT be
     // sent yet, or it queues behind the current turn and can duplicate work the agent handles
-    // manually mid-turn. Yield once first so a just-arrived root `turn_end` event settles before we
-    // decide -- this collapses the common `agentStop`-drain-vs-`turn_end` race into a single
-    // non-deferred attempt instead of a re-defer. `immediate` (interrupt) is never deferred.
+    // manually mid-turn. Allow a pending session.idle event to settle before deferring.
     if (mode === "enqueue" && currentlyBusy()) {
       await new Promise((r) => setImmediate(r));
       if (currentlyBusy()) {
+        busyTracker.markDeferred();
         writeResponse(socket, {
           ok: false,
           error: DEFERRED_UNTIL_IDLE,
@@ -222,12 +229,15 @@ async function handleConnection(socket) {
         return;
       }
     }
-    const options = { prompt: input.prompt, mode };
+    // Enqueue waits for full session idle even after the assistant is free
+    // when an attached shell is running. Wake only the idle foreground loop.
+    const releaseWake = busyTracker.reserveForegroundWake();
+    const options = { prompt: input.prompt, mode: releaseWake ? "immediate" : mode };
     if (typeof input.displayPrompt === "string" && input.displayPrompt) {
       options.displayPrompt = input.displayPrompt;
     }
     try {
-      const observedSend = observeSendPromise(session.send(options));
+      const observedSend = observeSend(options, releaseWake);
       // Wait briefly for the SDK's `session.send` RPC ack. In the normal/idle path this preserves
       // the old positive confirmation and message id. When the agent is busy, that promise can sit
       // behind the current turn; if `telex copilot push` times out first, the daemon records a failed
@@ -389,7 +399,7 @@ process.once("SIGINT", cleanup);
 
 // Windows can launch the extension on resume but defer sessionStart until the
 // first prompt. Never wait for a prompt to discover the buffered first turn.
-async function notifyBridgeReady() {
+async function notifyBridgeReady(idle = false) {
   // The teardown refcount is only a hint to skip unbound sessions. The CLI
   // checks the armed intent and authenticates this process over the live pipe.
   const { stat } = await import("node:fs/promises");
@@ -408,6 +418,7 @@ async function notifyBridgeReady() {
   await promisify(execFile)(join(bin, "telex.exe"), [
     "--json", "copilot", "bridge-ready", "--session", sessionId,
     "--pid", String(process.pid), "--host-pid", String(process.ppid),
+    ...(idle ? ["--idle"] : []),
   ], {
     // Desktop's extension host may inherit an unrelated shell session ID.
     // Scope the CLI child to the session joined by this bridge.

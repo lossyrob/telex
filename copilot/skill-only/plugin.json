@@ -1,0 +1,7 @@
+{
+  "name": "telex-skill-only",
+  "description": "Telex messaging without lifecycle hooks. Requires the bridge idle retry and daemon host anchor.",
+  "version": "1.0.0",
+  "license": "MIT",
+  "skills": "skills/"
+}

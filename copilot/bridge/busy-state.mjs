@@ -13,14 +13,14 @@
 //  - Default is busy (deferring is the safe action; injecting a stale turn is the risk). This
 //    conservative default is "boot-unknown": we have not yet observed an authoritative root turn
 //    boundary.
-//  - Self-heal clears a stuck busy so a missed/never-fired `turn_end` (crash, SDK drift, or a load
+//  - Self-heal clears a stuck busy so a missed/never-fired `session.idle` (crash, SDK drift, or a load
 //    outside any turn) cannot defer forever:
 //      * IDLE heal (short window of no activity) applies ONLY in the boot-unknown state -- before a
 //        root `turn_start` has been observed. After a confirmed `turn_start`, a quiet window is a
 //        legitimately-running-but-silent turn, not idleness, so the idle heal must not fire there
 //        (that false-clear would re-queue a push behind the running turn -- the exact bug #65 fixes).
 //      * CEILING heal (busy older than a full turn budget) always applies as a hard backstop against
-//        a missed `turn_end` even while unrelated activity continues.
+//        a missed `session.idle` even while unrelated activity continues.
 
 // Cross-language contract string (issue #65): the bridge returns this exact `error` value for a
 // busy-deferred push, and `telex copilot push` (Rust) matches the same literal to map it to
@@ -37,22 +37,40 @@ export function createBusyTracker(options = {}) {
   let busy = true;
   let busySince = now();
   let lastActivityAt = now();
-  // Whether we have observed an authoritative root turn boundary (turn_start/turn_end). Until then
+  // Whether we have observed an authoritative root turn boundary. Until then
   // `busy` is only a conservative boot guess and the short idle heal is allowed.
   let observedRootTurn = false;
   let staleHealCount = 0;
 
+  let deferred = false;
+  let assistantOnlyIdle = false;
+  let reservation;
+
+  function drainDeferred() {
+    if (deferred) {
+      deferred = false;
+      options.onDeferredIdle?.();
+    }
+  }
+
   function onEvent(event) {
     lastActivityAt = now();
     if (!event || event.agentId) return; // sub-agent or malformed: not the root turn boundary
-    if (event.type === "assistant.turn_start") {
+    if (event.type === "assistant.turn_start" || event.type === "user.message") {
+      reservation = undefined;
+      assistantOnlyIdle = false;
       busy = true;
       busySince = now();
       observedRootTurn = true;
-    } else if (event.type === "assistant.turn_end") {
+    } else if (event.type === "assistant.idle" || event.type === "session.idle") {
+      // turn_end precedes stop hooks and may still lead to a continuation.
+      // Attached shells may postpone session.idle indefinitely.
+      reservation = undefined;
+      assistantOnlyIdle = event.type === "assistant.idle";
       busy = false;
       busySince = null;
       observedRootTurn = true;
+      drainDeferred();
     }
   }
 
@@ -62,6 +80,7 @@ export function createBusyTracker(options = {}) {
       const ceilingHit = t - busySince > maxTurnMs;
       const idleHit = !observedRootTurn && t - lastActivityAt > idleStaleMs;
       if (ceilingHit || idleHit) {
+        reservation = undefined;
         busy = false;
         busySince = null;
         staleHealCount += 1;
@@ -74,5 +93,24 @@ export function createBusyTracker(options = {}) {
     return { busy, busySince, observedRootTurn, staleHealCount };
   }
 
-  return { onEvent, currentlyBusy, snapshot };
+  function reserveForegroundWake() {
+    if (!assistantOnlyIdle || busy) return;
+    // The daemon fans out a drain before the SDK reports user.message.
+    // A later root boundary supersedes this reservation, even on rejection.
+    busy = true;
+    busySince = now();
+    assistantOnlyIdle = false;
+    const release = () => {
+      if (reservation !== release) return;
+      reservation = undefined;
+      busy = false;
+      busySince = null;
+      assistantOnlyIdle = true;
+      drainDeferred();
+    };
+    reservation = release;
+    return release;
+  }
+
+  return { onEvent, currentlyBusy, snapshot, markDeferred() { deferred = true; }, reserveForegroundWake };
 }

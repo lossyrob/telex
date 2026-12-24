@@ -512,17 +512,17 @@ one. If the agent inspected Telex and acked/handled the message manually during 
 queued turn arrived later as stale, already-handled work. Issue #65 replaces "queue while busy" with
 "defer until the turn stops, then revalidate durable state and push."
 
-- **Busy = the root-agent turn boundary.** The bridge tracks busy from `assistant.turn_start` /
-  `assistant.turn_end`, **only for root-agent events** (`agentId` absent). A sub-agent's inner
-  `turn_end` must not clear the gate while the parent turn runs. Full `session.idle` is intentionally
-  not used: it also waits for background shells/sub-agents, which is stronger than #65 needs and can
-  starve delivery after a long tool run. The bridge defaults to busy and self-heals to not-busy after
-  a bound of no activity, so a missed `turn_end` (crash/abort, or a load outside any turn) does not
-  defer forever.
+- **Busy = the root-agent turn boundary.** Root `user.message` and `assistant.turn_start`
+  set busy. `assistant.idle` or `session.idle` clears it; child events cannot.
+  `assistant.turn_end` can precede a blocked stop. Full session idle alone can wait
+  indefinitely on an attached shell. The first foreground-only idle wake uses SDK
+  `immediate` because `enqueue` can also wait on that shell. It reserves busy
+  before sending so concurrent ordinary pushes defer until the next idle.
+  Rejection restores idle and retries deferred peers only if no newer root
+  boundary superseded the reservation. Boot and hard-ceiling self-healing remain.
 - **Defer, don't send.** A non-`interrupt` push arriving while busy returns `deferred_until_idle`
   **without** calling `session.send`. `interrupt` (`immediate`) still sends immediately. A one-tick
-  yield before answering lets a just-arrived `turn_end` settle, collapsing the drain-vs-`turn_end`
-  race into a single non-deferred attempt.
+  yield before answering lets an idle event settle before deferring.
 - **Deferred is a distinct daemon outcome.** `telex copilot push` maps `deferred_until_idle` to
   `PUSH_EXIT_DEFERRED`; the daemon records a **deferred** attempt that is neither accepted (not
   queued, no CC lower-bound advance) nor a transient failure (no fast re-push, no error log), does
@@ -530,7 +530,9 @@ queued turn arrived later as stale, already-handled work. Issue #65 replaces "qu
   (invariant `HEARTBEAT_INTERVAL <= deferred < accepted backstop`). `telex status` reports a
   member's `push_deferred_count`, so deferred is diagnosable distinctly from accepted-unacked and
   failed-transient.
-- **Turn-stop drains it.** A dedicated `agentStop` hook entry runs a small plugin launcher that
+- **Idle drains it.** After deferral the Windows bridge uses the installed launcher
+  and authenticated `bridge-ready --idle` to request `DrainDeferred` without starting
+  a daemon. In `telex@telex` a dedicated `agentStop` hook also runs a small launcher that
   forwards the hook payload to `telex --json copilot drain`, independent of `TELEX_TURN_GUARD` /
   its nudge cap, with its own `TELEX_COPILOT_DRAIN` off-switch. It sends `DrainDeferred`; the daemon
   clears the deferred skip for the session's on-deliver members (leaving accepted attempts

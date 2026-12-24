@@ -80,6 +80,10 @@ authenticate your source for you.
 
 #### Windows trial hook opt-out
 
+This procedure applies to `telex@telex` starting with RC2.
+The [skill-only plugin](copilot-push.md#install-the-plugin)
+registers no hooks, regardless of this variable.
+
 For the trial account on **each machine**, record the previous User value
 and set only Telex's hook switch. This affects all of that user's Windows
 Copilot hosts with the updated plugin, not other users, Bash or other plugins.

@@ -15,19 +15,22 @@ assert(process.platform === "win32" && sourceExe, "Expected Windows and argument
 const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(join(sdkDir, "index.js")));
 const denyReload = process.argv[5] === "--deny-reload";
 const watchOnly = process.argv[5] === "--watch-bridge";
+const readyOnly = process.argv[5] === "--bridge-ready";
 const refuseRotation = process.argv[5] === "--watch-rotation-refusals";
 const restoredWatch = process.argv[5] === "--watch-after-restore";
 const crossSession = process.argv[5] === "--cross-session";
 const reloadWatch = process.argv[5] === "--watch-after-reload" || refuseRotation || restoredWatch;
 const replaceDaemon = process.argv[5] === "--cold-new-daemon";
 const refuseCold = process.argv[5] === "--cold-refusals";
-const coldStart = replaceDaemon || refuseCold || process.argv[5] === "--cold-same-daemon";
+const rejectWake = process.argv[5] === "--busy-rejection";
+const background = rejectWake || process.argv[5] === "--busy-background";
+const coldStart = background || replaceDaemon || refuseCold || process.argv[5] === "--cold-same-daemon";
 const root = await mkdtemp(join(tmpdir(), "telex-cold-sdk-"));
 const home = join(root, ".copilot"), work = join(root, "work"), sessionId = randomUUID();
 const extension = join(home, "session-state", sessionId, "extensions", "telex-bridge");
 const registry = join(home, "telex-bridge", `${sessionId}.json`);
 // The CLI verifies the daemon's image path. Start both from the same private install.
-const telexExe = coldStart && !refuseCold ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
+const telexExe = (coldStart && !refuseCold) || readyOnly ? join(root, "local", "telex", "bin", "telex.exe") : sourceExe;
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(systemroot|comspec|pathext|temp|tmp|os|processor_architecture|programfiles)$/i.test(key)));
 Object.assign(env, {
@@ -76,11 +79,13 @@ async function startWatch(args, timeout = 35000) {
   return { stopped, expect, pid: child.pid, get diagnostics() { return diagnostics; } };
 }
 
-async function acknowledgePushedTurn(session, messageId, store = backend, body = nonce) {
+const pushedTurn = (e, body) => e.type === "user.message" && e.data.content.startsWith("[telex]") &&
+  e.data.transformedContent?.includes(body);
+
+async function acknowledgePushedTurn(session, messageId, store = backend, body = nonce, timeout) {
   assert(Number.isSafeInteger(messageId));
-  const turn = await until(async () => (await session.getEvents()).find(e =>
-    e.type === "user.message" && e.data.content.startsWith("[telex]") && e.data.transformedContent?.includes(body)),
-  "Message did not become a separate pushed user turn");
+  const turn = await until(async () => (await session.getEvents()).find(e => pushedTurn(e, body)),
+    `Message ${messageId} did not become a separate pushed user turn`, timeout);
   const ack = cmd("--backend", store, "--address", address, "ack", "--session", sessionId, "--id", String(messageId), "--recipient", address);
   assert.equal(ack.message_id, messageId);
   assert.equal(ack.state, "acknowledged");
@@ -218,15 +223,29 @@ async function crossSessionLoss(session, firstPid) {
 // Keep inference local. The assertion is against a real SDK user.message, not
 // this canned assistant response or a positive session.send return value.
 let reloadRequests = 0;
+let heldTurn;
+let shellRequested = false;
+const shellCommand = "Start-Sleep -Seconds 45";
 const model = createServer(async (req, res) => {
   const parts = [];
   for await (const part of req) parts.push(part);
   const request = JSON.parse(Buffer.concat(parts));
   const latest = request.messages?.at(-1);
+  if (heldTurn && latest?.role === "user" && JSON.stringify(latest).includes("Hold this turn")) {
+    heldTurn.started = true;
+    await heldTurn.release;
+  }
   const recovery = latest?.role === "user" && JSON.stringify(latest).includes("extensions_reload");
-  const tool = recovery && request.tools?.find(t => t.function?.name === "extensions_reload");
+  const shell = background && heldTurn?.started && !shellRequested;
+  const tool = (shell || recovery) && request.tools?.find(t => t.function?.name === (shell ? "powershell" : "extensions_reload"));
+  if (shell) {
+    assert(tool, "Native runtime must expose PowerShell");
+    shellRequested = true;
+  }
   const answer = tool ? { role: "assistant", tool_calls: [{ id: "reload", type: "function",
-    function: { name: tool.function.name, arguments: "{}" } }] } : { role: "assistant", content: "Received." };
+    function: { name: tool.function.name, arguments: shell ? JSON.stringify({
+      command: shellCommand, description: "Hold fixture shell", mode: "async", detach: false,
+    }) : "{}" } }] } : { role: "assistant", content: "Received." };
   if (tool) reloadRequests++;
   const finish = tool ? "tool_calls" : "stop";
   if (request.stream) {
@@ -249,9 +268,29 @@ const status = () => telex("--address", address, "status");
 let original, manifest, originalOwner;
 try {
   for (const directory of [home, work, env.TELEX_HOME]) await mkdir(directory);
+  if (telexExe !== sourceExe) await cp(sourceExe, telexExe);
   if (coldStart) {
-    if (!refuseCold) await cp(sourceExe, telexExe);
     await cp(resolve("copilot", "bridge"), extension, { recursive: true });
+    if (rejectWake) {
+      // Fault only the first foreground SDK call in this disposable copy.
+      // Keep the pipe handler, daemon backoff and all real deliveries intact.
+      const entry = join(extension, "extension.mjs");
+      const source = await readFile(entry, "utf8");
+      assert.equal(source.split("session.send(options)").length, 2);
+      await writeFile(entry, source.replace("session.send(options)", "fixtureSend(options)") + `
+        let rejected = false;
+        async function fixtureSend(options) {
+          if (!rejected && options.mode === "immediate") {
+            rejected = true;
+            await new Promise(resolve => setTimeout(resolve, 250));
+            const kind = options.prompt.includes("requires_disposition: true") ? "request" : "note";
+            await writeFile(join(homedir(), "rejected-" + kind), "");
+            throw new Error("fixture rejected foreground wake");
+          }
+          return session.send(options);
+        }
+      `);
+    }
   }
   await new Promise((ok, fail) => model.once("error", fail).listen(0, "127.0.0.1", ok));
   if (reloadWatch && process.env.TELEX_PG_URL) {
@@ -278,7 +317,7 @@ try {
     if (replaceDaemon) runtimeEnv.COPILOT_AGENT_SESSION_ID = "unrelated-wrapper";
   }
   let firstPid, messageId;
-  for (const phase of watchOnly || reloadWatch || crossSession ? ["setup"] : ["setup", "without-controller", "restored"]) {
+  for (const phase of readyOnly || background || watchOnly || reloadWatch || crossSession ? ["setup"] : ["setup", "without-controller", "restored"]) {
     const launches = [];
     if (coldStart && phase === "without-controller") continue;
     const client = new CopilotClient({
@@ -291,17 +330,26 @@ try {
           args: [join(dirname(runtimeExe), "preloads", "extension_bootstrap.mjs")], env: { EXTENSION_PATH: modulePath } } };
       } } },
     });
+    let stops = 0;
     const config = {
+      ...(background && { hooks: { handlers: { onAgentStop(input) {
+        stops++;
+        if (stops === 1) return { decision: "block", reason: "Continue the held turn once" };
+        if (stops === 2) assert(input.stopHookActive);
+      } } } }),
       workingDirectory: work, enableConfigDiscovery: true, model: "fixture/offline",
       github: { capi: { enabled: false }, telemetry: false },
       inference: { providers: [{ name: "fixture", baseUrl: `http://127.0.0.1:${model.address().port}/v1` }],
         models: [{ provider: "fixture", id: "offline", modelId: "gpt-4o", maxContextWindowTokens: 128000 }],
         defaultProvider: "fixture" },
       permissions: { onRequest: async r =>
+        (background && r.kind === "shell" && r.fullCommandText === shellCommand) ||
         (r.kind === "extension-launch" && r.extensionName === `session:${sessionId}:telex-bridge` && !r.capabilities?.length) ||
         (!denyReload && r.kind === "extension-management" && r.operation === "reload")
         ? { kind: "approve-once" } : { kind: "denied-interactively-by-user" } },
-      plugins: { directories: [resolve("copilot", "plugin")] },
+      plugins: { directories: readyOnly || coldStart || watchOnly || reloadWatch || crossSession
+        ? [resolve("copilot", "skill-only")]
+        : [resolve("copilot", "plugin")] },
       extensions: phase === "without-controller" ? { sdkPath: sdkDir } : { enabled: true, sdkPath: sdkDir },
     };
     try {
@@ -328,23 +376,116 @@ try {
           telex("--address", other, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
         assert(telex("--address", "sdk:stopped", "station", "stop", "--session", sessionId).detached);
         telex("--address", "sdk:detached", "copilot", "detach", "--session", sessionId);
-        // Model Desktop's turn-complete anchor. The runtime stop, disk
-        // resume, native startup discovery and pushed turns are real SDK calls.
-        const complete = JSON.parse(execFileSync(telexExe, ["--json", "copilot", "session-end"], {
-          env, cwd: work, input: JSON.stringify({ sessionId, reason: "complete" }), timeout: 20000,
-        }));
-        assert.equal(complete.outcome, "live_bridge_complete");
+        const host = JSON.parse(await readFile(registry)).lifecyclePid;
+        await until(() => status().daemon_members.some(m => m.session_id === sessionId &&
+          m.watch_pids.some(w => w.pid === host && w.binding_lifetime)), "Missing automatic host anchor");
         telex("--address", sender, "attach", "--session", "fixture-sender", "--description", "fixture");
+        if (!refuseCold) {
+          let release;
+          heldTurn = { release: new Promise(resolve => { release = resolve; }) };
+          const events = [];
+          session.on(event => {
+            if (background) events.push({ type: event.type, stops, data: event.data });
+          });
+          const running = background ? session.send({ prompt: "Hold this turn" })
+            : session.sendAndWait({ prompt: "Hold this turn" }, 60000);
+          const note = randomUUID();
+          const sendNote = body => telex("send", "--session", "fixture-sender", "--from", sender,
+            "--to", address, "--body", body, "--attention", "background", "--subject", "notification").id;
+          let noteId;
+          try {
+            await until(() => heldTurn.started, "Model did not receive busy turn", 15000);
+            messageId = telex("send", "--session", "fixture-sender", "--from", sender, "--to", address,
+              "--body", nonce, "--attention", "background", "--subject", "during busy turn",
+              ...(background ? ["--requires-disposition"] : [])).id;
+            if (background) noteId = sendNote(note);
+            await until(() => status().daemon_members.some(m => m.push_deferred_count === (background ? 2 : 1)),
+              "Not all busy pushes were deferred", 10000);
+            assert.throws(() => cmd("copilot", "bridge-ready", "--idle", "--session", sessionId,
+              "--pid", String(process.pid), "--host-pid", String(host)), /does not match/);
+            assert.throws(() => cmd("copilot", "bridge-ready", "--idle", "--session", randomUUID(),
+              "--pid", String(firstPid), "--host-pid", String(host)), /differs from the current Copilot session/);
+          } finally {
+            release();
+            await running;
+          }
+          if (background) {
+            await until(() => events.some(e => e.type === "assistant.idle"), "Missing foreground idle", 15000);
+            // A transient SDK failure uses the daemon's 15 s retry, not the
+            // 30 s busy backstop. A concurrent peer must still drain promptly.
+            if (rejectWake) {
+              const rejected = await until(async () => (await readdir(root))
+                .find(name => name === "rejected-request" || name === "rejected-note"),
+                "Missing injected rejection", 8000);
+              const peer = rejected === "rejected-request" ? note : nonce;
+              await until(() => events.some(e => pushedTurn(e, peer)),
+                "Rejection stranded the deferred peer", 6000);
+            }
+            const timeout = rejectWake ? 23000 : 12000;
+            const receipts = await Promise.all([
+              acknowledgePushedTurn(session, messageId, backend, nonce, timeout),
+              acknowledgePushedTurn(session, noteId, backend, note, timeout),
+            ]);
+            const later = randomUUID();
+            receipts.push(await acknowledgePushedTurn(session, sendNote(later), backend, later, 12000));
+            await until(() => events.some(e => e.type === "assistant.idle" && e.stops === 5),
+              "Foreground did not finish three distinct pushes", 5000);
+            assert.equal(new Set(receipts.map(r => r.turn)).size, 3);
+            for (const body of [nonce, note, later]) {
+              const matches = events.filter(e => pushedTurn(e, body));
+              assert.equal(matches.length, 1, "Expected exactly one real user turn per message");
+              assert(matches[0].data.transformedContent.includes(`requires_disposition: ${body === nonce}`));
+            }
+            assert(events.some(e => e.type === "tool.execution_complete" && e.data.success &&
+              e.data.result?.content?.includes("command started in background")));
+            const idle = events.findIndex(e => e.type === "assistant.idle");
+            assert(idle >= 0 && events[idle].stops === 2, "Idle must follow both stops");
+            assert(events.findIndex(e => e.type === "user.message" && e.data.content.startsWith("[telex]")) > idle);
+            assert.deepEqual(events.filter(e => e.type === "user.message" && e.data.content.startsWith("[telex]"))
+              .map(e => e.stops), [2, 3, 4], "Each push must start after its predecessor stops");
+            assert(!events.some(e => e.type === "session.idle"), "Shell must still hold full idle");
+            console.log("Deferred fan-in and later traffic during attached shell after continuation", receipts);
+            continue;
+          }
+          const receipt = await acknowledgePushedTurn(session, messageId, backend, nonce, 12000);
+          assert(!(await session.getEvents()).some(e => e.type === "hook.start" &&
+            ["agentStop", "userPromptSubmitted", "sessionStart"].includes(e.data.hookType)));
+          console.log("Hook-free idle retry before backstop:", receipt);
+          nonce = randomUUID();
+        }
       } else if (phase === "setup") {
         await cp(resolve("copilot", "bridge"), extension, { recursive: true });
         assert.deepEqual(cmd("copilot", "prompt-start"), {}, "Provisioning alone must not request reload");
-        if (watchOnly) {
+        if (watchOnly || readyOnly) {
           bound = true;
           telex("--address", address, "copilot", "attach", "--session", sessionId, "--copilot-bridge");
         }
         await session.rpc.extensions.reload();
         firstPid = await until(pid, "Initial bridge never registered");
         bound = true;
+        if (readyOnly) {
+          const intentRoot = join(env.TELEX_RUN_DIR, "intents");
+          const files = (await readdir(intentRoot, { recursive: true })).filter(f => f.endsWith(".intent.json"));
+          assert.equal(files.length, 1);
+          const live = async expected => {
+            const intent = JSON.parse(await readFile(join(intentRoot, files[0])));
+            return intent.state === "live" && intent.producer.pid === expected && intent;
+          };
+          const first = await until(() => live(firstPid), "Ready did not finalize first attach", 15000);
+          const { lease_epoch: epoch } = status().lease;
+          await session.rpc.extensions.reload();
+          const next = await until(async () => {
+            const replacement = await pid();
+            return replacement && replacement !== firstPid && live(replacement);
+          }, "Ready did not refresh warm replacement", 15000);
+          assert.deepEqual(next.armed, first.armed);
+          assert.equal(status().lease.lease_epoch, epoch);
+          cmd("daemon", "stop", "--drain");
+          cmd("daemon", "reconcile");
+          await until(() => status().station_health === "attended_push", "Warm replacement not restored");
+          console.log("First attach, warm reload and daemon replacement verified without watch or hooks");
+          continue;
+        }
         if (crossSession) {
           await crossSessionLoss(session, firstPid);
           continue;

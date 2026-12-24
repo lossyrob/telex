@@ -49,28 +49,56 @@ copilot plugin marketplace add lossyrob/telex#v0.3.2
 copilot plugin install telex@telex
 ```
 
-**Windows:** PowerShell hooks stay enabled by default, including for
-stable users who track the unpinned marketplace. With the updated plugin,
-[opting out for a trial](operating.md#windows-trial-hook-opt-out) sets
-`TELEX_COPILOT_HOOKS=off`. The adapters then return `{}` without running
-Telex. This pauses prompt-start,
-session-start/end, turn guard and turn-stop drain, not the skill, push
-extension, independent `watch-bridge` or manual commands. A host can
-still start PowerShell. Bash and pinned stable plugins are unchanged.
-Updating the binary alone does not change a loaded plugin. Load the
-matching plugin and restart Copilot. Check each original `copilot push-status`,
-resume only missing authorized bindings, explicitly detach when leaving
-and re-arm pull waits yourself. Deferred delivery can be slower. Hook behavior
-described below assumes enabled hooks.
+**Existing installations:** `telex@telex` keeps its prompt recovery, session
+start/end, turn guard and drain hooks, even on unpinned marketplace updates.
+The [RC2 Windows opt-out](operating.md#windows-trial-hook-opt-out) still works.
+Stay on this plugin with v0.3.2 or RC2. A binary upgrade alone changes
+neither cached hooks nor a provisioned bridge.
 
-The plugin contributes session lifecycle hooks and provisions the push bridge. It
-maps `$COPILOT_AGENT_SESSION_ID` to the generic telex session id. In bridge mode,
-the extension heartbeat, not `$COPILOT_LOADER_PID`, is the push liveness signal.
-GitHub Copilot App emits `sessionEnd(reason=complete)` when each turn becomes idle;
-while the bridge heartbeat remains live, Telex keeps the station attended instead
-of requiring `copilot resume` after every response. Telex also binds attendance to
-the bridge host PID, which survives extension reloads but exits with a true App
-exit or one-shot CLI completion.
+**Hook-free push:** only after upgrading the binary, daemon and session
+bridge to a release with authenticated host anchoring and idle retry, select
+that release's marketplace and switch explicitly. Refresh authorized bridges
+using the matching binary and reload the extension. Check for the new entry
+before removing the old one. Never enable both: they provide the same skill.
+
+```sh
+copilot plugin marketplace update telex
+copilot plugin marketplace browse telex
+copilot plugin uninstall telex@telex
+copilot plugin install telex-skill-only@telex
+copilot plugin list
+```
+
+Fully restart Copilot to clear cached hooks. Verify each original address
+and keep the Windows `watch-bridge` running. To restore hooks, reverse the
+plugin switch and restart. On Desktop or CLI with pull or mixed bindings,
+keep `telex@telex` for automatic guard prompts; otherwise re-arm each pull
+waiter manually before ending a turn. Push never covers a second address.
+Hook behavior below assumes `telex@telex` with hooks enabled.
+
+**Push:** the authenticated bridge reports its host to the daemon during
+reconciliation of finalized bindings. Host exit releases anchored attendance;
+turn completion and extension reload do not end the session. Detach explicitly
+to withdraw intent. Verify setup before leaving it unattended: a pending intent
+or an older bridge without a host anchor cannot guarantee exit cleanup.
+After deferring a non-interrupt push, the Windows bridge uses the installed
+launcher at root `assistant.idle` (or full `session.idle`) to request a fresh
+daemon sweep, not at `assistant.turn_end` which may precede continuation.
+When attached background work prevents full idle, one push can wake the
+idle foreground directly. Concurrent messages wait for the next idle boundary.
+This never starts a daemon. Missing launchers, failed verification or
+`TELEX_COPILOT_DRAIN=off` leave the 30-second daemon retry as the backstop.
+Linux and macOS may also wait for that retry even with hooks enabled:
+`agentStop` can run before root idle, and the bridge's idle notification
+is Windows-only.
+
+On Windows, bridge startup can finalize an armed first attach or record a
+warm successor after proving the old process exited and the original daemon
+and lease still match. An active watch owns its own rotations. On POSIX,
+check `telex --backend <name> --address <addr> --json status` for `station_intents`
+after loading or replacing a bridge. If pending or stale and still authorized,
+repeat `telex --backend <name> --address <addr> copilot attach --copilot-bridge`
+with the original options and verify again. Do not reattach after a handoff or stop.
 
 ## App session installer
 
@@ -576,14 +604,14 @@ ran can write `bridgeReady` diagnostics (`no_cold_binding` includes warm
 reloads). Verify ownership and attendance before
 using `copilot resume` with the original options.
 
-On Windows, the plugin's `sessionStart` hook checks this session's existing live
+On Windows, the optional `sessionStart` hook checks this session's existing live
 or previously armed push intents. It verifies the current bridge, refreshes its
 process identity, and connects to the daemon (starting it normally if missing).
 If startup runs before bridge discovery, the enabled turn-stop drain retries.
 Neither hook creates a binding from bridge files alone or overrides a detach
 or a recorded session end. A binding withdrawn at shutdown needs an explicit,
 authorized `copilot resume` with its original backend and options.
-When the turn-complete hook binds attendance to a Windows bridge host, loss of
+When the daemon binds attendance to a Windows bridge host, loss of
 that process releases the station lease without withdrawing its push intent.
 While the App session is unloaded it cannot accept pushed turns; after resume,
 check `--address <addr> --json status` for this session's `attended_push` member.
@@ -631,15 +659,24 @@ node .\tests\copilot_sdk_cold_resume.mjs $sdkDirectory $nativeRuntimeExe $versio
 Use the App's bundled JavaScript SDK directory, matching `copilot-runtime.exe`
 with its adjacent `preloads` directory, and the actual versioned Telex binary
 (not the launcher). This opt-in test uses fresh SDK processes, a disposable
-named SQLite backend and a loopback model. It compares a cold resume without
+named SQLite backend and a loopback model. The default test loads the original
+lifecycle plugin. It compares a cold resume without
 an extension controller to a session that missed the module at startup but
 offers the native reload tool. The first ordinary user prompt must cause the
 fixture model to request that tool in response to the hook; the test acknowledges
 only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
 
+`--busy-background` holds an attached shell across a blocked stop and checks
+that two deferred messages and a later notification each become a distinct
+user turn before full idle. `--busy-rejection` repeats this with the first
+foreground send rejected in the disposable extension to exercise the daemon
+retry and delivery of the waiting peer. `--bridge-ready` tests
+armed first attach and warm rotation without a watch, then replaces the daemon.
+
 Pass `--cold-same-daemon` or `--cold-new-daemon` to exercise startup discovery
-without a prompt or manual resume. Both model the App's turn-complete hook,
+without manual resume. Both load only the skill plugin, hold a turn open,
+verify deferred delivery before the daemon backstop, check the automatic host anchor,
 stop the SDK runtime, queue a peer message while unattended, and resume the
 same session from disk. The second drains and replaces the disposable daemon
 before resume. The first omits `COPILOT_AGENT_SESSION_ID` from the runtime;
