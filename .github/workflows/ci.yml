@@ -885,39 +885,49 @@ jobs:
 
   windows-token-user:
     needs: coverage
-    name: Windows token-user alignment (${{ matrix.profile }})
+    name: Windows token-user alignment (${{ matrix.group }} group)
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - profile: default
-            flags: ""
-          - profile: sqlite
-            flags: --no-default-features --features sqlite
-          - profile: postgres
-            flags: --no-default-features --features postgres
-          - profile: entra
-            flags: --no-default-features --features entra
-          - profile: sqlite-postgres
-            flags: --no-default-features --features sqlite,postgres
-          - profile: sqlite-entra
-            flags: --no-default-features --features sqlite,entra
-          - profile: sqlite-self-update
-            flags: --no-default-features --features sqlite,self-update
-          - profile: all
-            flags: --all-features
+        group: [sqlite, entra]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install Rust stable
+        id: rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
 
-      - name: Prove token-user alignment and identity before dereference
-        run: cargo test --lib ${{ matrix.flags }} windows_token_user_alignment
+      # Share Cargo artifacts, not feature resolution. A failed test stays red
+      # but must not skip the remaining profiles after a successful setup.
+      - name: Token-user alignment (sqlite)
+        if: &sqlite-profiles ${{ !cancelled() && steps.rust.outcome == 'success' && matrix.group == 'sqlite' }}
+        run: cargo test --lib --no-default-features --features sqlite windows_token_user_alignment
+      - name: Token-user alignment (sqlite-self-update)
+        if: *sqlite-profiles
+        run: cargo test --lib --no-default-features --features sqlite,self-update windows_token_user_alignment
+      - name: Token-user alignment (default)
+        if: *sqlite-profiles
+        run: cargo test --lib windows_token_user_alignment
+      - name: Token-user alignment (sqlite-postgres)
+        if: *sqlite-profiles
+        run: cargo test --lib --no-default-features --features sqlite,postgres windows_token_user_alignment
+
+      - name: Token-user alignment (postgres)
+        if: &entra-profiles ${{ !cancelled() && steps.rust.outcome == 'success' && matrix.group == 'entra' }}
+        run: cargo test --lib --no-default-features --features postgres windows_token_user_alignment
+      - name: Token-user alignment (entra)
+        if: *entra-profiles
+        run: cargo test --lib --no-default-features --features entra windows_token_user_alignment
+      - name: Token-user alignment (sqlite-entra)
+        if: *entra-profiles
+        run: cargo test --lib --no-default-features --features sqlite,entra windows_token_user_alignment
+      - name: Token-user alignment (all)
+        if: *entra-profiles
+        run: cargo test --lib --all-features windows_token_user_alignment
 
   feature-check:
     needs: coverage
