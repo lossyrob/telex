@@ -404,6 +404,13 @@ async fn perform_upgrade(
         &plan.source,
         &plan.source_label,
         Some(source_metadata),
+        |_directory, _manifest| {
+            #[cfg(all(windows, feature = "self-update"))]
+            if let Some(proof) = &plan.authenticated {
+                proof.record(_directory, _manifest)?;
+            }
+            Ok(())
+        },
     )?;
     let validation = (|| -> Result<()> {
         let manifest = install::read_manifest(layout, &plan.tag)?;
@@ -421,8 +428,7 @@ async fn perform_upgrade(
         };
     }
     #[cfg(all(windows, feature = "self-update"))]
-    if let Some(proof) = &plan.authenticated {
-        proof.record(layout, &plan.tag)?;
+    if plan.authenticated.is_some() {
         if !args.no_switch {
             return managed_switch(
                 ctx,
