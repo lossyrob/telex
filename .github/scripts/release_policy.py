@@ -1,26 +1,30 @@
-"""Exact partial public releases. No dispatch input selects public assets."""
+"""Windows x64 release candidates. No dispatch input selects public assets."""
 import json
 import os
 from pathlib import Path
+import re
 
 
-WINDOWS_RCS = ("v0.4.0-rc.1", "v0.4.0-rc.2")
 WINDOWS_X64 = "x86_64-pc-windows-msvc"
 LINUX_X64 = "x86_64-unknown-linux-gnu"
 
 
+def is_windows_rc(tag):
+    return tag is not None and re.fullmatch(r"v0\.4\.0-rc\.[1-9][0-9]*", tag) is not None
+
+
 def public_targets(tag, targets):
-    return (WINDOWS_X64,) if tag in WINDOWS_RCS else targets
+    return (WINDOWS_X64,) if is_windows_rc(tag) else targets
 
 
 def proof_targets(tag, targets):
-    return (WINDOWS_X64, LINUX_X64) if tag in WINDOWS_RCS else targets
+    return (WINDOWS_X64, LINUX_X64) if is_windows_rc(tag) else targets
 
 
 def select(event, ref, request):
     if event == "push" and ref.startswith("refs/tags/v"):
         tag = ref.removeprefix("refs/tags/")
-        mode = "windows-x64" if tag in WINDOWS_RCS else "both"
+        mode = "windows-x64" if is_windows_rc(tag) else "both"
     elif event == "workflow_dispatch" and (request == "none" or ref == "refs/heads/main"):
         tag, mode = None, request
         if mode == "windows-x64":
@@ -42,7 +46,7 @@ def select(event, ref, request):
         "windows": mode in ("windows", "windows-x64", "both"),
         "macos": mode in ("macos", "both"),
         "x64_only": mode == "windows-x64",
-        "limited_rc": tag in WINDOWS_RCS,
+        "limited_rc": is_windows_rc(tag),
         "targets": targets,
     }
 

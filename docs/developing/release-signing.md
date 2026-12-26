@@ -8,9 +8,10 @@ own workflow; see [Operator Station](#operator-station).
 ## Before enabling tagged releases
 
 Set up the two protected environments below before cutting a release from this
-workflow. Every version tag requires both except [Windows x64 RC1](releasing.md#windows-x64-rc1)
-and [RC2](releasing.md#windows-x64-rc2), which require `windows-signing` only.
-There is no unsigned fallback. RC2 uses only the real tag run, not a separate rehearsal.
+workflow. Every version tag requires both except the
+[0.4.0 Windows x64 RCs](releasing.md#windows-x64-release-candidates),
+which require `windows-signing` only. There is no unsigned fallback.
+The [RC2 checklist](releasing.md#windows-x64-rc2) used only the real tag run.
 Configure a required maintainer reviewer, disable admin bypass and
 select just the branch `main` and the tag pattern `v*` in each environment.
 Limit tag creation and changes to trusted release maintainers.
@@ -133,7 +134,8 @@ Require a successful x64 compile, signing and native package job, including
 installation, upgrade, bridge and Watcher proofs. Mac jobs, Windows ARM,
 attestation and publication must not run.
 
-For package versions `0.4.0-rc.1` and `0.4.0-rc.2` this dispatch **also requires**
+For [limited `0.4.0-rc.N` package versions](releasing.md#windows-x64-release-candidates)
+this dispatch **also requires**
 Linux x64 compilation, native package proofs and the PostgreSQL upgrade job.
 Retain `proof-main-x86_64-unknown-linux-gnu`, `release-evidence-x86_64-unknown-linux-gnu`
 and `release-evidence-postgres`. Match both proof reports' candidate archive,
@@ -167,7 +169,7 @@ must sign again and repeat the Linux/PostgreSQL proof before publication.
 ### Verify the published Windows RC
 
 Use PowerShell 7.4+, current `gh` and the Windows SDK from a clean checkout
-of the independently reviewed release commit. Replace the three placeholders
+of the independently reviewed release commit. Replace the four placeholders
 from the approved publication record. Run in a fresh shell with access to
 the run artifacts and the protected environment variable. If unavailable,
 ask the release operator for the verified inventory; never derive the
@@ -180,7 +182,7 @@ $sha = 'REVIEWED_MAIN_SHA'
 $id = 'RELEASE_RUN_ID'
 $attempt = 'RELEASE_ATTEMPT'
 $repo = 'lossyrob/telex'
-$tag = 'v0.4.0-rc.2'
+$tag = 'REVIEWED_RC_TAG'
 $target = 'x86_64-pc-windows-msvc'
 $zip = "telex-$tag-$target.zip"
 $run = gh api "repos/$repo/actions/runs/$id" | ConvertFrom-Json
