@@ -166,28 +166,32 @@ impl Authenticated {
             .verify(directory, &self.archive.bundle.build_id, false)
     }
 
-    pub(super) fn record(&self, layout: &install::InstallLayout, tag: &str) -> Result<()> {
-        let directory = layout.versions_dir.join(tag);
-        let manifest = install::read_manifest(layout, tag)?;
+    pub(super) fn record(
+        &self,
+        directory: &Path,
+        manifest: &install::VersionManifest,
+    ) -> Result<()> {
+        let raw = serde_json::to_vec_pretty(manifest)?;
         ensure!(
-            tag == self.archive.tag
-                && manifest.tag == tag
-                && manifest.bundle.as_ref() == Some(&self.archive.bundle),
+            manifest.tag == self.archive.tag
+                && manifest.bundle.as_ref() == Some(&self.archive.bundle)
+                && std::fs::read(directory.join("manifest.json"))? == raw,
             "installed manifest differs from authenticated release"
         );
         self.archive
             .bundle
-            .verify(&directory, &manifest.build_id, true)?;
+            .verify(directory, &manifest.build_id, true)?;
         let receipt = serde_json::json!({
             "version":1, "managed_runtime":crate::daemon::managed::CONTRACT_VERSION,
             "journal":crate::daemon::managed::JOURNAL,
-            "tag":tag, "archive_sha256":self.archive.digest,
-            "manifest_sha256":bundle::file_sha256(&directory.join("manifest.json"))?,
+            "tag":manifest.tag, "archive_sha256":self.archive.digest,
+            "manifest_sha256":platform_fs::sha256_hex(&raw),
         });
         platform_fs::write_owner_only_file_exact(
             &directory.join("managed-release.json"),
             &serde_json::to_vec(&receipt)?,
-        )?;
+        )
+        .context("writing managed release receipt")?;
         Ok(())
     }
 }
@@ -227,6 +231,122 @@ mod tests {
         let verified = proof.bind(&staging.path)?;
         verified.check_source(&source, "v0.3.2")?;
         assert!(verified.check_source(&source, "v0.3.3").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_publication_is_atomic_and_retryable() -> Result<()> {
+        use std::fs;
+
+        const CUT: &str = "TELEX_TEST_CUT_BEFORE_RECEIPT";
+        let child_root = std::env::var_os(CUT);
+        let scratch;
+        let root = if let Some(path) = &child_root {
+            Path::new(path)
+        } else {
+            let path = std::env::temp_dir().join(format!(
+                "telex-receipt-{}-{}",
+                std::process::id(),
+                crate::model::now_ms()
+            ));
+            scratch = super::super::Staging {
+                path: platform_fs::open_or_create_owner_private_dir(&path)?,
+            };
+            &scratch.path
+        };
+        let layout = install::layout_for_root(root);
+        let (source, metadata) = install::tests::bundled_source(root);
+        // Test publication with known member digests; never execute the fixture images.
+        let proof = Authenticated {
+            archive: VerifiedArchive {
+                tag: "candidate".into(),
+                digest: "a".repeat(64),
+                bundle: metadata.bundle.clone().unwrap(),
+            },
+            _witnesses: Vec::new(),
+        };
+        let target = layout.versions_dir.join("candidate");
+        let stage = |block_receipt: bool| {
+            install::install_binary_without_launcher(
+                &layout,
+                "candidate",
+                &source,
+                "fixture",
+                Some(metadata.clone()),
+                |dir, manifest| {
+                    assert!(!target.try_exists()?);
+                    assert!(dir.join("manifest.json").is_file());
+                    if child_root.is_some() {
+                        install::verify_installed_bundle(dir, manifest)?;
+                        // Exit without unwinding the installer's staging cleanup.
+                        std::process::exit(73);
+                    }
+                    if block_receipt {
+                        fs::write(dir.join("managed-release.json"), b"occupied")?;
+                    }
+                    proof.record(dir, manifest)
+                },
+            )
+        };
+        if child_root.is_some() {
+            stage(false)?;
+            panic!("interruption point not reached");
+        }
+
+        let original = root.join("original.exe");
+        fs::write(&original, b"original launcher")?;
+        for tag in ["previous", "selected"] {
+            install::install_binary(&layout, tag, &original, "fixture", true, None)?;
+        }
+        let selected = layout.versions_dir.join("selected");
+        let previous = layout.versions_dir.join("previous");
+        let preserved = [
+            layout.current_path.clone(),
+            layout.previous_path.clone(),
+            layout.bin_dir.join(install::exe_name()),
+            selected.join("manifest.json"),
+            previous.join("manifest.json"),
+            selected.join(install::exe_name()),
+            previous.join(install::exe_name()),
+        ];
+        let snapshot = || preserved.each_ref().map(|path| fs::read(path).unwrap());
+        let before = snapshot();
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "commands::upgrade::managed_release::tests::managed_publication_is_atomic_and_retryable",
+            ])
+            .env(CUT, root)
+            .status()?;
+        assert_eq!(status.code(), Some(73));
+        assert!(!target.try_exists()?);
+        assert_eq!(snapshot(), before);
+
+        assert_eq!(
+            stage(true).unwrap_err().to_string(),
+            "writing managed release receipt"
+        );
+        assert!(!target.try_exists()?);
+        assert_eq!(snapshot(), before);
+
+        stage(false)?;
+        let path = target.join("managed-release.json");
+        let raw = platform_fs::read_owner_only_file(&path, 4096)?;
+        let receipt: serde_json::Value = serde_json::from_slice(&raw)?;
+        assert_eq!(
+            receipt,
+            serde_json::json!({
+                "version": 1, "managed_runtime": crate::daemon::managed::CONTRACT_VERSION,
+                "journal": crate::daemon::managed::JOURNAL, "tag": "candidate",
+                "archive_sha256": proof.archive.digest,
+                "manifest_sha256": bundle::file_sha256(&target.join("manifest.json"))?,
+            })
+        );
+        let manifest = install::read_manifest(&layout, "candidate")?;
+        install::verify_installed_bundle(&target, &manifest)?;
+        assert!(stage(false).unwrap_err().to_string().contains("immutable"));
+        assert_eq!(fs::read(path)?, raw);
+        assert_eq!(snapshot(), before);
         Ok(())
     }
 

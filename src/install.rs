@@ -337,9 +337,8 @@ pub fn install_binary(
         tag,
         source_binary,
         source_label,
-        switch_current,
         source_metadata,
-        true,
+        Publication::Launcher { switch_current },
     )
 }
 
@@ -349,16 +348,21 @@ pub(crate) fn install_binary_without_launcher(
     source_binary: &Path,
     source_label: &str,
     source_metadata: Option<SourceMetadata>,
+    finalize: impl Fn(&Path, &VersionManifest) -> Result<()>,
 ) -> Result<InstallResult> {
     install_binary_inner(
         layout,
         tag,
         source_binary,
         source_label,
-        false,
         source_metadata,
-        false,
+        Publication::Staged(&finalize),
     )
+}
+
+enum Publication<'a> {
+    Launcher { switch_current: bool },
+    Staged(&'a dyn Fn(&Path, &VersionManifest) -> Result<()>),
 }
 
 fn install_binary_inner(
@@ -366,9 +370,8 @@ fn install_binary_inner(
     tag: &str,
     source_binary: &Path,
     source_label: &str,
-    switch_current: bool,
     source_metadata: Option<SourceMetadata>,
-    refresh_path_launcher: bool,
+    publication: Publication<'_>,
 ) -> Result<InstallResult> {
     validate_tag(tag)?;
     if !source_binary.is_file() {
@@ -427,6 +430,11 @@ fn install_binary_inner(
         );
         let raw = serde_json::to_string_pretty(&manifest)?;
         atomic_write(&staging_dir.join("manifest.json"), &raw)?;
+        // A crash before the rename may leave scratch files, but must not
+        // claim an immutable tag without its managed release receipt.
+        if let Publication::Staged(finalize) = publication {
+            finalize(&staging_dir, &manifest)?;
+        }
         std::fs::rename(&staging_dir, &version_dir).with_context(|| {
             format!(
                 "publishing immutable version directory {}",
@@ -441,10 +449,11 @@ fn install_binary_inner(
     }
 
     let launcher = layout.bin_dir.join(exe_name());
-    let warnings = if refresh_path_launcher {
-        refresh_launcher(layout, &version_binary)?
-    } else {
-        Vec::new()
+    let (warnings, switch_current) = match publication {
+        Publication::Launcher { switch_current } => {
+            (refresh_launcher(layout, &version_binary)?, switch_current)
+        }
+        Publication::Staged(_) => (Vec::new(), false),
     };
 
     if switch_current {
@@ -979,7 +988,7 @@ fn validate_tag(tag: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1000,7 +1009,7 @@ mod tests {
         path
     }
 
-    fn bundled_source(root: &Path) -> (PathBuf, SourceMetadata) {
+    pub(crate) fn bundled_source(root: &Path) -> (PathBuf, SourceMetadata) {
         let source = source_binary(root, "bundle");
         let directory = source.parent().unwrap();
         let members = bundle::member_names()
@@ -1240,7 +1249,8 @@ mod tests {
                     "bad",
                     &source,
                     "test",
-                    Some(metadata.clone())
+                    Some(metadata.clone()),
+                    |_, _| Ok(())
                 )
                 .is_err());
                 assert!(complete_bundle(&layout, "legacy", &source, &metadata).is_err());
