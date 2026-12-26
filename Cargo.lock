@@ -2493,6 +2493,8 @@ dependencies = [
  "ratatui",
  "serde_json",
  "telex",
+ "telex-watcher",
+ "tempfile",
  "tokio",
  "unicode-width 0.2.0",
 ]

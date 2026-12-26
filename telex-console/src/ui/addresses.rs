@@ -138,7 +138,7 @@ fn render_messages(f: &mut Frame, area: Rect, msgs: &[InboxItem], sel: usize, fo
     );
 }
 
-fn title(text: &str, focused: bool) -> Span<'static> {
+pub(super) fn title(text: &str, focused: bool) -> Span<'static> {
     if focused {
         Span::styled(
             text.to_string(),
@@ -151,7 +151,7 @@ fn title(text: &str, focused: bool) -> Span<'static> {
     }
 }
 
-fn highlight(focused: bool) -> Style {
+pub(super) fn highlight(focused: bool) -> Style {
     if focused {
         Style::default()
             .bg(Color::Rgb(40, 40, 55))
