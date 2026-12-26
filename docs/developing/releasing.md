@@ -55,7 +55,8 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   The RC1 and RC2 evidence exceptions below do not carry forward.
+   Use the [RC3 checklist](#windows-x64-rc3) for RC3 only. No evidence
+   exception carries over to later releases.
 2. Require `windows-signing` approval, timestamped CLI and Watcher signatures
    and all native Windows x64 proofs. Require Linux x64 native and PostgreSQL
    proofs in the same run and attempt. Keep the Linux archive as evidence
@@ -67,6 +68,36 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC3
+
+For **`v0.4.0-rc.3` only**, the release owner chose the RC2 evidence scope
+instead of the full [pre-cut checklist](#pre-cut-checklist). This does not
+qualify stable, change its full CI and signed rehearsal requirements, or
+expand service activation.
+
+1. Review one preparation PR. Check the package, both lockfiles, primary
+   plugin and marketplace, proof default, unchanged compatibility axes and
+   curated notes. Keep the skill-only plugin independently versioned.
+   Require normal Windows CI on the candidate and the final reviewed `main`
+   commit. Record focused isolated Windows evidence for release-mode consent
+   and preview, offline selection and backout with the stopped registry,
+   Watcher delivery and withdrawal, and atomic managed receipt publication.
+   Do not request full CI, automatic Mac jobs or a separate Release rehearsal.
+   Signed RC2-to-RC3 field cutover is a post-publication trial.
+2. Recheck the exact merged SHA, absence of the tag and release (including
+   drafts), and stable Latest `v0.3.2`. Obtain a separate publication
+   decision for that SHA. Use **one real tag run** with protected
+   `windows-signing` approval, timestamped CLI and Watcher signatures and
+   native Windows x64 install, upgrade, bridge and Watcher proofs. Require
+   Linux x64 native **and** PostgreSQL proofs for the same SHA, run and
+   attempt, as evidence only. No Windows ARM64 or Mac jobs.
+3. Require attestation of `telex-v0.4.0-rc.3-x86_64-pc-windows-msvc.zip`.
+   Check draft notes, source, run, attempt, proof receipts and uploaded
+   bytes for exactly that ZIP and its `.sha256` sidecar before finalization.
+   [Verify the public downloads](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.3`, prerelease status and unchanged
+   Latest. On failure [stop and preserve the evidence](#failed-rc1-tag-run).
 
 ### Windows x64 RC2
 
@@ -301,13 +332,13 @@ sidecar and reject mismatches before installation.
 Every native leg also runs `tests/bundled_install.py` against the actual packaged
 archive. Its receipt binds the bundle hashes to fresh installation, matching
 Telex-only completion, a running pinned Watcher and retained receipt, and
-gc/rollback. The Windows x64 leg downloads genuine published RC3 (release
+gc/rollback. The Windows x64 leg downloads genuine published v0.3.0-rc.3 (release
 463923890, source `63caf6bb1339e4066886982554af2c2103f09854`) and stable v0.2.1
 (release 400301560, source `212b76a4c586101bdc2a53264e2a4c3e2326671a`). For
 each it verifies the tag, prerelease flag, GitHub digests and sidecar, and runs
 its real installed launcher on its own disposable root. The receipts distinguish
 the missing-Watcher first hop, successor-selected normal completion, repeat and
-unchanged selected files; only RC3 adds forced-original refusal controls, since
+unchanged selected files; only v0.3.0-rc.3 adds forced-original refusal controls, since
 v0.2.1 `--force` reinstalls. Candidate bytes are release-packaged but served on
 loopback; this is not a public release or already-open/fresh-agent acceptance.
 The draft validator requires both receipts on Windows x64.
@@ -372,7 +403,8 @@ archives and sidecars become public assets. Assemble one immutable readiness pac
 - A hash inventory for the packet and its evidence files, with the tracker field
   report and the separate operator publication decision.
 
-When the preparation merge changes source SHA, run CI and the build-only Release
+Except where a release-specific checklist replaces the rehearsal,
+when the preparation merge changes source SHA, run CI and the build-only Release
 proof again at the actual final tag target. Do not relabel PR-head binaries as
 merged-source evidence or assume archive reproducibility. Head movement invalidates
 the prior exact-head claim. Preserve earlier evidence as history and bind the
@@ -402,6 +434,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.3` use the [RC3 checklist](#windows-x64-rc3) instead.
 For `v0.4.0-rc.2` use the [RC2 checklist](#windows-x64-rc2) instead.
 For [later Windows x64 RCs](#windows-x64-release-candidates), confirm the
 qualification plan with the release owner before requesting additional CI

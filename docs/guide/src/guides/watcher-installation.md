@@ -7,8 +7,8 @@ or universal App acceptance claim. This procedure
 creates a discoverable installation record. For a new installation the operator
 can authorize shared startup once; otherwise the operator runs the process.
 It requires **PowerShell 7.4 or newer**. It does not install a service or restart
-supervisor. On Windows x64 RC2, [separately enroll the stopped bundled
-Watcher](operating.md#rc1-to-rc2-and-watcher-opt-in) to run under the
+supervisor. On Windows x64 RC3, [separately enroll the stopped bundled
+Watcher](operating.md#rc2-to-rc3-and-watcher-opt-in) to run under the
 daemon's demand-only task. A v2 record alone does not grant supervision.
 
 An agent reads an operator-supplied absolute record path, or otherwise exactly
@@ -116,7 +116,7 @@ Choose and record the exact trusted binaries before running bootstrap:
   bundle, even if a leftover directory exists. Never search PATH or pin an
   unpublished directory. From v0.2.1 follow the [version-specific upgrade
   instructions](../getting-started/install.md#upgrade-from-v021); do not
-  repeat the same stable upgrade. Published RC3 installs only Telex on its
+  repeat the same stable upgrade. Published v0.3.0-rc.3 installs only Telex on its
   first hop; use the successor through the launcher to complete the bundle.
   Require a non-null `current_watcher` and a successful client attach.
 - Alternatively build Watcher from a trusted pinned checkout and retain it
@@ -444,8 +444,8 @@ compatible even when operator policy pins the current Watcher.
 
 ## Upgrade or roll back a managed bundle
 
-If the Windows **service** also owns this registry, RC2 requires
-[disable, removal and offline selection](operating.md#rc1-to-rc2-and-watcher-opt-in).
+If the Windows **service** also owns this registry, RC2 and RC3 require
+[disable, removal and offline selection](operating.md#rc2-to-rc3-and-watcher-opt-in).
 Only handoff-capable validation builds use the
 [managed upgrade procedure](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
 Its result is `managed_handoff`, not `watcher_handoff`. Do not run a separate
@@ -545,7 +545,7 @@ runtime identity and launch environment. If no record exists, those are operator
 inputs; do not adopt the installation by guessing. Preserve its records and
 registry. Initial bootstrap deliberately refuses an existing registry.
 
-For a Windows x64 RC2 cutover with active external watches, follow
+For a Windows x64 RC3 cutover with active external watches, follow
 [Replace an active external Watcher](watcher-replacement.md). The procedure
 keeps the old registry paused and uses a new managed installation.
 
@@ -562,7 +562,7 @@ must preserve that adjacency themselves. Never mix a new Watcher with an old
 guard or replace a running member. Telex rollback selects an existing complete
 bundle, or a valid legacy Telex-only version without inventing a Watcher.
 Ordinary bundle-aware `gc` retains both old and new bundles even with `--force`.
-For explicit named cleanup and the **pre-bundle/RC3 gc hazard**, follow the
+For explicit named cleanup and the **pre-bundle/v0.3.0-rc.3 gc hazard**, follow the
 [operating guide](operating.md#retain-and-remove-a-bundled-version).
 
 For a **manual** cutover that preserves the existing registry, stop its exact owner

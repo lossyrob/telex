@@ -340,7 +340,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `task_inspection_failed` or `task_disabled` to the operator. For
    `activation_unconfirmed`, inspect status again. Never loop on start
    or drop the guard if stopped or superseded.
-   Windows x64 RC2 can supervise a separately enrolled Watcher on that
+   Windows x64 RC2 and RC3 can supervise a separately enrolled Watcher on that
    same task. On `watcher_owner_required`, use guarded recovery only if
    due. Check `managed.watcher.desired`, `verified`, `startup_confirmed`
    and `runtime_id` separately, then the original registry and receipts.

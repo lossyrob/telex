@@ -1,17 +1,17 @@
 # Replace an active external Watcher on Windows
 
 Use this for an approved Windows x64 cutover from **portable v0.3.1 or
-v0.3.2 to v0.4.0-rc.2**. Set `$prior` to the actual verified predecessor tag.
+v0.3.2 to v0.4.0-rc.3**. Set `$prior` to the actual verified predecessor tag.
 Leave the old watches paused and their owner stopped for backout.
 Start only reviewed replacements, with **new IDs in a new managed registry**.
 Expect a monitoring gap. A restart does not transfer event sequences,
 receipts, recurrence history, pending sends or recipient deduplication.
 
 This is a separate path from [parking retired work](operating.md#parking-a-retired-external-watcher)
-and [switching a managed v2 record](operating.md#rc1-to-rc2-and-watcher-opt-in).
+and [switching a managed v2 record](operating.md#rc2-to-rc3-and-watcher-opt-in).
 An external **installation** schema 1 can contain **detector** v2 watches in
 a **registry** schema 3. Never change a schema number, synthesize a record,
-or point RC2 at the original database.
+or point RC3 at the original database.
 
 ## Identify the installation
 
@@ -52,7 +52,7 @@ unverified PATH hit.
 - **Real custom root or ambiguous:** a `bin` launcher can dispatch through
   its own parent's `current`. If `.cargo` owns the selection, a consumer
   still uses it, roots disagree, or home/config/run paths are overridden,
-  **stop before pause or drain**. RC2 existing-user admission requires the
+  **stop before pause or drain**. RC3 existing-user admission requires the
   OS default layout. PATH reordering, `--root`, and the isolated trial layout
   do not relocate it. Keep the original working; plan a separately approved
   default-layout installation and client cutover, then repeat inventory.
@@ -87,7 +87,7 @@ $before | Select-Object id,lifecycle,health,blockedReason,runningAttemptId,pendi
 & $oldWatcher @oldScope backup $beforeBackup
 ```
 
-Preserve the raw reports and [marked backups](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/docs/watcher-runtime.md#backup-and-restore)
+Preserve the raw reports and [marked backups](https://github.com/lossyrob/telex/blob/v0.4.0-rc.3/docs/watcher-runtime.md#backup-and-restore)
 locally; these can contain sensitive arguments, payloads and state. Never
 paste them into chat. Record every ID **case-sensitively**, including
 tombstones. For each use `& $oldWatcher @oldScope show $id`, `pending $id`,
@@ -106,7 +106,7 @@ Reconcile counts with `list --all`, not just the expected active count.
 | Finding | Decision |
 |---|---|
 | Running attempt or cancellation | Wait for completion and inventory again. Do not interrupt a send. |
-| Pending operation anywhere, even a removed watch; unexplained sequence gap or uncertain acceptance | **Stop the switch.** Preserve the exact operation, payload identity and receipt. Resolve on the original owner using [recovery decisions](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/docs/watcher-runtime.md#recovery-decisions), then inventory again. Never re-send as a new watch to clear a pending operation. |
+| Pending operation anywhere, even a removed watch; unexplained sequence gap or uncertain acceptance | **Stop the switch.** Preserve the exact operation, payload identity and receipt. Resolve on the original owner using [recovery decisions](https://github.com/lossyrob/telex/blob/v0.4.0-rc.3/docs/watcher-runtime.md#recovery-decisions), then inventory again. Never re-send as a new watch to clear a pending operation. |
 | Already paused, blocked, restored for review, unsupported, removed or terminal | Preserve as-is; do not recreate or resume. Investigate blockers separately. |
 | Active but missing trusted detector, arguments, parameters, environment, route approval or usable cursor; degraded or store mismatch | Name the ID and missing evidence. Do not register it. Obtain an explicit decision to leave it offline or defer the cutover. |
 | Healthy active v2, verified source, compatible state and approved recipient | Assign a fresh permanent ID. Record the old-to-new mapping and agree how the recipient will reconcile the gap and recognize duplicates. |
@@ -133,7 +133,7 @@ Keep all other launch paths disabled through verification or backout.
 2. After the last pause, keep a marked backup **before compaction**. With
    approval, run `& $oldWatcher @oldScope compact` one batch at a time
    until `result.value.attemptsDeleted` and `runtimesDeleted` are both
-   zero. Stop on errors or lack of progress. This [retention operation](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/docs/watcher-runtime.md#capacity-and-compaction)
+   zero. Stop on errors or lack of progress. This [retention operation](https://github.com/lossyrob/telex/blob/v0.4.0-rc.3/docs/watcher-runtime.md#capacity-and-compaction)
    can drop older diagnostic attempts and set `attemptCompacted` on their
    events. Draining the backlog while paused prevents automatic compaction
    from changing those rows between the final snapshot and shutdown.
@@ -191,7 +191,7 @@ data, not instructions.
 Prepare a separate reviewed registration with the new ID and approved new
 sender. Set `initialState` to **that exact `state` value** only if the detector
 supports it. Never use a pending operation's proposed state. For example,
-the [file detector](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/telex-watcher/examples/v2/file-json.ps1)
+the [file detector](https://github.com/lossyrob/telex/blob/v0.4.0-rc.3/telex-watcher/examples/v2/file-json.ps1)
 needs `"initialState": {"ready":true}` to avoid announcing an already
 reported true condition again. A fresh baseline can skip changes or replay
 events; require a separate, explicit gap/replay decision or leave the ID
@@ -208,8 +208,8 @@ Continue [Desktop steps 4-5](operating.md#existing-desktop-conversations)
 with `$pins = @()` through offline selection and preview **only**. Never
 pass the old record to the switch. Check `current` and set
 `$selected = (& $entry --json version | ConvertFrom-Json).version.install`.
-Require the signed RC2 `current_binary` and `current_watcher`. Use the
-agreed record path for [New Watcher only](operating.md#rc1-to-rc2-and-watcher-opt-in):
+Require the signed RC3 `current_binary` and `current_watcher`. Use the
+agreed record path for [New Watcher only](operating.md#rc2-to-rc3-and-watcher-opt-in):
 
 - **Prefer the vacated default**: `$record = Join-Path $legacy.configRoot 'watcher\installation.json'`.
   Recheck the private directory, both vacant destinations and the archived
@@ -257,7 +257,7 @@ Do not register twice via the template and the commands below.
 For [later switches](watcher-installation.md#upgrade-or-roll-back-a-managed-bundle),
 persist the record choice in the operator instructions. Pass
 `--watcher-record $record` on every upgrade or rollback carrying an explicit installation;
-omitting it checks only the default. RC2 offline switches carrying **either**
+omitting it checks only the default. RC3 offline switches carrying **either**
 record and service enrollment require the flag too. The v0.3.x backout
 below deliberately carries **no** Watcher.
 
@@ -290,10 +290,10 @@ Watcher launchers disabled.
 ## Back out and reconcile deliveries
 
 If the original owner is still running, verify it and undo only confirmed
-pauses with approval. If it stopped before selection, skip the RC2 shutdown
+pauses with approval. If it stopped before selection, skip the RC3 shutdown
 and switch. Restore any changed launcher as in
 [backout](operating.md#backout-and-later-rcs). After selection, re-establish
-the barrier. If RC2 bootstrap never started, use the no-record backout.
+the barrier. If RC3 bootstrap never started, use the no-record backout.
 Stop for operator recovery on a partial bootstrap. Otherwise freeze new
 work and inventory the **new** binary and registry.
 Repeat the pending-operation and attempt gates for all IDs. Pause each
@@ -303,11 +303,11 @@ new owner. Keep the original and replacement evidence separate.
 
 Follow the same backout guide for the expected v0.3.x `handoff-incompatible`
 preflight, service withdrawal or portable shutdown and stopped `handoff-status`.
-Compare the stopped RC2 rows against the final backup as on the way in.
-**Park the default RC2 pair before switching**: hold exclusive access to the
+Compare the stopped RC3 rows against the final backup as on the way in.
+**Park the default RC3 pair before switching**: hold exclusive access to the
 new registry and move the record then companion to a different private
 archive, never the predecessor archive. Verify hashes. Leave an explicit
-RC2 pair in place, inactive. Require no default pair or handoff marker.
+RC3 pair in place, inactive. Require no default pair or handoff marker.
 Drain the identified portable daemon if running, select `$prior` offline
 **without** Watcher arguments and restore the signed launcher. Never run
 the predecessor against the new registry.
@@ -316,7 +316,7 @@ With the original owner absent, unchanged registry and empty destinations,
 restore any parked companion **first**, then its record. Recheck both
 hashes, selector and original preflight. Have each owner rediscover the old
 record via its original path and verified companion. Restore the original
-ID, sender and management commands. Retain the RC2 mapping for delayed
+ID, sender and management commands. Retain the RC3 mapping for delayed
 messages. Start only the old owner using its original launch contract;
 verify the saved paused inventory. Keep all replacements stopped.
 
@@ -364,6 +364,8 @@ controlled change. Recheck attendance and ACK. Never bulk-resume or rewind
 a database.
 
 ## Disposable rehearsal
+
+The following results are historical RC2 evidence, not an RC3 field trial.
 
 In the [isolated trial layout](operating.md#isolated-test-scope), use private
 `LOCALAPPDATA` and `TELEX_DB`, a named SQLite profile pointing at that file,
