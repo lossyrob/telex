@@ -53,9 +53,9 @@ the operator to reconcile it. None authorizes a private launch.
 
 ### Windows x64 RC trial
 
-`v0.4.0-rc.2` targets **Windows x64 only**. Wait for the published ZIP and
+`v0.4.0-rc.3` targets **Windows x64 only**. Wait for the published ZIP and
 checksum. GitHub Latest stays stable. Windows ARM64, macOS and Linux have no
-RC2 bundle. The same demand-only Windows task can now supervise both the
+RC3 bundle. The same demand-only Windows task can supervise both the
 daemon and an explicitly enrolled Watcher. Neither installation nor login
 starts the task. Closing Desktop need not stop monitoring, but a Watcher
 cannot load a bridge or attend a conversation.
@@ -65,9 +65,9 @@ Numeric `rc.N` builds on Windows x64 require explicit consent. The version
 gate is not proof of origin. Stable releases remain portable by default.
 
 Use a non-elevated PowerShell outside an agent. After publication, download
-`telex-v0.4.0-rc.2-x86_64-pc-windows-msvc.zip` and its `.sha256` sidecar
-from the [RC2 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.2).
-Do **not** run `install.ps1` or `telex upgrade --version v0.4.0-rc.2`
+`telex-v0.4.0-rc.3-x86_64-pc-windows-msvc.zip` and its `.sha256` sidecar
+from the [RC3 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.3).
+Do **not** run `install.ps1` or `telex upgrade --version v0.4.0-rc.3`
 before this procedure. An ordinary portable upgrade may replace the
 launcher, drain a live daemon and select the candidate immediately.
 First verify the Windows x64 ZIP and sidecar against the approved
@@ -76,7 +76,11 @@ Check both executables' signatures, timestamp and expected publisher profile
 before running them. For a published tag also check the release attestation.
 Use the matching x64 Visual C++ v14 runtime. Extract to a private directory
 and set `$bundle` to that directory. The CLI's local installer does **not**
-authenticate your source for you.
+authenticate your source for you. Follow [RC2 cutover](#rc2-to-rc3-and-watcher-opt-in),
+[portable Desktop maintenance](#existing-desktop-conversations) or the
+[isolated trial](#isolated-test-scope) as appropriate. For RC1, including a
+failed registration, use the [original RC2 procedure](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/docs/guide/src/guides/operating.md#rc1-to-rc2-and-watcher-opt-in)
+first. Never mix tags within a procedure.
 
 #### Windows trial hook opt-out
 
@@ -95,11 +99,11 @@ $env:TELEX_COPILOT_HOOKS = 'off'
 ```
 
 Save `$previousHooks` outside the shell for reversal. Refresh the Telex
-plugin, not just the CLI: for an existing marketplace tracking the RC2
+plugin, not just the CLI: for an existing marketplace tracking the RC3
 source run `copilot plugin marketplace update telex` then
 `copilot plugin update telex@telex`. For an older pinned source, use the
 [plugin installation steps](copilot-push.md#install-the-plugin) with
-`lossyrob/telex#v0.4.0-rc.2` instead. Verify the installed `hooks.json`
+`lossyrob/telex#v0.4.0-rc.3` instead. Verify the installed `hooks.json`
 checks `TELEX_COPILOT_HOOKS` before invoking Telex. An older or already
 loaded plugin can ignore the switch. Keep existing local hook disables
 in place until the refreshed plugin and environment are confirmed.
@@ -118,21 +122,16 @@ To reverse, restore the saved value (`$null` if originally absent) with
 and `$env:TELEX_COPILOT_HOOKS = $previousHooks`. Fully restart again and
 confirm a lifecycle invocation in the host hook log.
 
-#### RC1 to RC2 and Watcher opt-in
+#### RC2 to RC3 and Watcher opt-in
 
 Use the same non-elevated account, default paths and PowerShell 7.4+.
-For a **portable RC1** (including after removing a failed registration),
-follow [existing Desktop conversations](#existing-desktop-conversations)
-with `$prior = 'v0.4.0-rc.1'`. Stage while the old daemon is still running,
-drain that exact portable daemon once, switch offline and run the preview.
-Before `service install`, set `$record` and `$pins` as below, read
-`$selected = (& $entry --json version | ConvertFrom-Json).version.install`
-and continue at **New Watcher only** or **Enroll**. Skip the service
-disable/removal steps. Back out to portable operation, not a new RC1 task.
-For an enrolled RC1, keep the original station intents, profiles, addresses,
-sessions and databases. Check both approved bundles, explicit manifest
-admission `1`, launcher, credentials and bindings as in steps 1-2 below.
-Save the original enabled/running intent and hashes for backout. Establish
+This is **not a live managed upgrade**. Keep the original station intents,
+profiles, addresses, sessions and databases. Follow the inventory, launcher
+and credential checks in [Desktop steps 1-2](#existing-desktop-conversations)
+for the actual owner (expect a verified registration for supervised RC2).
+Require explicit admission `1` in the predecessor's raw manifest. Save
+`$oldHash`, `$beforeHash`, `$rcHash`, the original task and Watcher enrollment,
+enabled/running intent and any deliberate withdrawal for backout. Establish
 the [maintenance barrier](#desktop-maintenance-barrier) across all clients.
 Run commands individually; stop on any error or unexpected identity.
 
@@ -140,52 +139,60 @@ Run commands individually; stop on any error or unexpected identity.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Join-Path $env:LOCALAPPDATA 'telex'
-$prior = 'v0.4.0-rc.1'
-$tag = 'v0.4.0-rc.2'
+$prior = 'v0.4.0-rc.2'
+$tag = 'v0.4.0-rc.3'
 $old = Join-Path $root "versions\$prior\telex.exe"
 $entry = Join-Path $root "versions\$tag\telex.exe"
 $launcher = Join-Path $root 'bin\telex.exe'
 $record = Join-Path $HOME '.telex\watcher\installation.json'
 $pins = @()
-# For a failed RC1 install, use the standalone recovery check below instead.
 & $old --json service status
 ```
 
-**If RC1 failed after creating a disabled task:** Windows can report the
-same protected ACL as `D:PAI` instead of `D:P`. Use the verified standalone
-RC2 CLI outside `bin` and `versions` in the original scope:
-`& "$bundle\telex.exe" --json service status`. An incomplete `preparing`
-registration still returns nonzero; inspect its JSON separately. Only if
-`entry_verified` is true, the task is `Disabled`, `managed.enabled` is
-false, `managed.desired` is `stopped` and no owner is running, use
-`& "$bundle\telex.exe" service remove --restore-portable`. Confirm removal
-of that exact task and registration, then skip RC1 disable/removal below.
-Never edit the ACL, enable a partial registration or delete files by hand.
-
 **Existing Watcher:** for one compatible, bundle-following managed v2
-record, use its exact absolute `$record`. Freeze clients, inspect with
+record, replace `$record` with its exact absolute path, including for a
+non-default installation. Freeze clients, inspect with
 `& $old --json watcher --record $record inspect`, save the registry ID,
-file identity, revision, watches, cursors, pending work and receipts.
-Stop only its verified owner with the recorded Watcher executable
-`--registry <original-file> shutdown`. Require `unowned`, no in-flight
-attempts or interrupted switch, then set `$pins = @('--watcher-record', $record)`.
+file identity and revision. Save `list`, per-watch `show`, attempts,
+events, cursors, paused states, pending work and receipts. Reconcile
+uncertain sends before proceeding. Set `$pins = @('--watcher-record', $record)`.
 Do not recreate, edit or copy the registry. Never substitute a second
 record, standalone program, pinned or external installation. Leave already
 archived records and their databases alone. With **no record**, keep
 `$pins` empty through selection.
 
+**Supervised RC2 only:** disable the task through its pinned CLI, not
+`daemon stop` or a direct shutdown of its supervised Watcher. Confirm
+the exact task is disabled and the supervisor and both children are gone.
+
 ```powershell
 & $old service disable
 & $old --json service status
-# Require the exact disabled task and confirmed exit before removal.
+# Only after confirmed exit:
 & $old service remove --restore-portable
-& $old --json upgrade --from $bundle --version $tag --no-switch
+& $old --json service status
 ```
 
-Check that `current` still names RC1 and both installed RC2 executables
-and the launcher match the approved hashes. If the launcher was busy, use
-the guarded refresh in step 4 below. Do not stage twice. With no running
-owner, use **the staged RC2 entry** for the switch in either direction:
+Confirm removal of the task and registration and return to portable mode.
+Stop on a partial registration or unknown owner. **Already portable RC2:**
+skip service removal. For a separately running portable Watcher, stop only
+its verified owner with the recorded Watcher executable and
+`--registry <original-file> shutdown`. With a record, confirm `unowned`
+and use the [stopped `handoff-status` check](#backout-and-later-rcs).
+Reconcile the final revision and positions with the saved inventory. Stop
+on an in-flight operation, interrupted switch or unexplained difference.
+
+**Stage in portable mode.** Follow step 4 below with the saved hashes and
+verified RC3 bundle. The managed receipt fix applies only when a fixed
+installer stages an authenticated managed release. It neither repairs old
+immutable tags nor adds a managed receipt to this portable local install.
+Never force, edit or reinstall a tag. Require `current` still names RC2,
+the RC3 launcher and both staged executables match the approved hashes,
+and both raw manifests have explicit admission `1`. With a record require
+`& $old --json watcher --record $record preflight --version $tag` to pass.
+Only if a verified **portable** daemon was running, drain that exact peer
+once with `& $old --json daemon stop --drain` and confirm exit. Never
+drain a late owner. With the endpoint free, use **the staged RC3 entry**:
 
 ```powershell
 & $entry --json rollback --offline-from $prior --version $tag @pins
@@ -193,14 +200,17 @@ owner, use **the staged RC2 entry** for the switch in either direction:
 $selected = (& $entry --json version | ConvertFrom-Json).version.install
 ```
 
-Require RC2 and a non-null `current_watcher`. If moving an existing
-record, check the same registry ID and revision and no runtime in the
-switch report. On an interrupted Watcher switch, inspect `current` and
+Require RC3 and a non-null `current_watcher`. If moving an existing
+record, require the same registry ID and revision and no runtime in the
+switch report. Verify the record's unchanged registry path and file identity
+and updated executable pins. On an interrupted Watcher switch, inspect `current` and
 use `& $entry --json watcher --record $record recover` with the original
 record before enrollment. Recovery follows `current`, never another switch.
+To stay portable, skip enrollment and restore only authorized portable
+operation and [attendance](#restore-desktop-attendance).
 
 **New Watcher only:** when no current record or companion exists and the
-operator wants monitoring, use the [RC2 bootstrap tool](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/telex-watcher/installation.ps1)
+operator wants monitoring, use the [RC3 bootstrap tool](https://github.com/lossyrob/telex/blob/v0.4.0-rc.3/telex-watcher/installation.ps1)
 from the verified source checkout. Supply an existing named `$profileName`,
 a new distinct send-only `$sender`, and the checkout's absolute `$tool` path.
 Keep any retired registry in place. Use a new private registry path:
@@ -208,13 +218,14 @@ Keep any retired registry in place. Use a new private registry path:
 ```powershell
 & $tool -Action create -Managed -RecordPath $record `
   -TelexExecutable $selected.current_binary -WatcherExecutable $selected.current_watcher `
-  -InstallRoot $root -WatcherRegistry (Join-Path $HOME '.telex\watcher-rc2\registry.sqlite') `
+  -InstallRoot $root -WatcherRegistry (Join-Path $HOME '.telex\watcher-rc3\registry.sqlite') `
   -BackendProfile $profileName -Sender $sender -EnvironmentNames @('TELEX_HOME','LOCALAPPDATA')
 $pins = @('--watcher-record', $record)
 ```
 
-**Enroll:** use `$pins` only for explicit Watcher consent. Pass no record
-for daemon-only operation. If monitoring was deliberately withdrawn,
+**Enroll:** use `@pins` on the install line only for explicit Watcher
+consent. Omit `@pins` on that line for daemon-only operation, but keep it
+for both offline switches with a record. If monitoring was deliberately withdrawn,
 do not re-enroll it without renewed approval. Do not enable a previously
 stopped or disabled service without authorization.
 
@@ -226,24 +237,34 @@ stopped or disabled service without authorization.
 & $entry --json service status
 ```
 
-Check `authenticated`, `managed.supervisor_pid` and, separately,
+Check `authenticated` and `managed.supervisor_pid`. For an enrolled Watcher check
 `managed.watcher.verified`, `desired`, `startup_confirmed` and `runtime_id`.
 Confirm `watcher --record <path> inspect` shows the intended owner and
 registry. Restore [original attendance](#restore-desktop-attendance).
-Verify independent receipts and inbox rows after both registering clients
-exit; remove one watch and check the other still delivers. Check live turns
+Verify independent receipts and inbox rows with two disposable watches
+after both registering clients exit; remove one test watch and check the
+other still delivers. Leave existing watches intact. Check live turns
 and ACKs separately. `service watcher-stop` suspends just monitoring;
 only an authorized `service watcher-start` restores it. A damaged Watcher
 does not require stopping healthy messaging.
 
-**Backout to RC1:** follow [backout and later RCs](#backout-and-later-rcs)
-below, including the compatibility check before disabling the task.
-If RC1 was portable or its registration failed, return to **portable RC1**;
-do not retry the failed registration. Only for a previously working RC1
-task, with fresh approval, use `& $old service install --experimental-windows
---existing-user` and restore the prior intent. RC1 cannot supervise Watcher.
-Require `unowned` after backout. A later authorized `watcher ensure` or
-`register` can start a portable owner; inspect its identity before reuse.
+Check `senderReady` and `productionReady`, not the membership `degraded`
+flag alone. For a **new** PR watch, use the [retained helper instructions](https://github.com/lossyrob/telex/tree/v0.4.0-rc.3/telex-watcher/field-validation/github-pr).
+Pin both Python scripts outside the worktree from the verified RC3 source
+or an approved full SHA; neither the bundle nor the plugin contains them.
+Pass the exact record, receiving address, GitHub CLI `--profile` and
+`--account`. Keep normal cadence. Require a fresh committed scheduled read
+and check delivery separately. Do not migrate or reset legacy watches.
+
+**Backout to RC2:** follow [backout and later RCs](#backout-and-later-rcs)
+including compatibility preflight, service removal if enrolled, the same
+`@pins` for offline selection and signed launcher restoration. Compare
+the original registry identity, latest stopped positions, paused states
+and receipts before restart. Restore the matching RC2 plugin and bridge,
+not skill-only. Return a portable predecessor to portable operation.
+For a previously supervised RC2 only, with approval, repeat **Enroll**
+using `$old` and only the originally authorized roles. Restore the saved
+intent, not unconditional enablement. Recheck delivery and attendance.
 
 #### Existing Desktop conversations
 
@@ -317,8 +338,8 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    successful enable proves scheduled access; require delivery through the
    actual scheduled owner. Never copy shell credentials into a task.
 3. **Resolve Watcher first.** Check all explicit records as well as the
-   default. For a stopped bundle-following v2 record use [the RC2 record
-   procedure](#rc1-to-rc2-and-watcher-opt-in) and pass `@pins` on both offline
+   default. For a stopped bundle-following v2 record use [the RC3 record
+   procedure](#rc2-to-rc3-and-watcher-opt-in) and pass `@pins` on both offline
    selection and backout. Otherwise require no remaining default record,
    pending handoff or legacy client sharing the scope. For active external
    watches on portable v0.3.1 or v0.3.2, **switch to the
@@ -341,12 +362,13 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    **Re-enter from a fresh independent terminal:** as the same user,
    restore those five values from the saved inventory (never recalculate
    `$beforeHash` after staging). Verify no `TELEX_*` overrides or inherited
-   agent identity, then run just this path and hash block. Inspect the
+   agent identity (the trial hook opt-out is allowed), then run just this
+   path and hash block. Inspect the
    selector, registration and task before choosing the recovery step.
 
    ```powershell
    $root = Join-Path $env:LOCALAPPDATA 'telex'
-   $tag = 'v0.4.0-rc.2'
+   $tag = 'v0.4.0-rc.3'
    $old = Join-Path $root "versions\$prior\telex.exe"
    $entry = Join-Path $root "versions\$tag\telex.exe"
    $launcher = Join-Path $root 'bin\telex.exe'
@@ -394,7 +416,7 @@ follow [portable RC recovery](#already-selected-a-portable-rc).
    & $old --json daemon stop --drain
    & $entry --json rollback --offline-from $prior --version $tag @pins
    & $entry --json service preview --existing-user
-   # For monitoring, use the RC2 Watcher opt-in above instead of this daemon-only line.
+   # For monitoring, use the RC3 Watcher opt-in above instead of this daemon-only line.
    & $entry --json service install --experimental-windows --existing-user
    & $entry --json service status
    ```
@@ -433,7 +455,7 @@ fails, stop the switch and seek operator recovery. This does not prevent
 emergency withdrawal. Re-establish the maintenance barrier. If `current`
 already names `$prior`, skip to launcher restoration. Stop on any unexpected tag.
 
-**Before disabling RC2**, identify the exact record (default or explicit)
+**Before disabling RC3**, identify the exact record (default or explicit)
 and original registry. With no Watcher record use `$pins = @()` and skip
 the Watcher-specific steps, not service removal. Otherwise
 verify both bundles, the record and companion hashes, registry identity
@@ -444,7 +466,7 @@ pending sends, receipts and revision. Run the read-only compatibility check:
 & $entry --json watcher --record $record preflight --version $prior
 ```
 
-- **Compatible target (including RC1):** require successful preflight.
+- **Compatible target (including RC2):** require successful preflight.
   Set `$pins = @('--watcher-record', $record)` even for a newly created
   or withdrawn role. The stopped record will follow the selector.
 - **v0.3.0 through v0.3.2:** the old Watcher lacks `handoff-info`. Expect
@@ -474,8 +496,12 @@ access to the stopped registry. For a default v2 record, move
 new owner-private directory on the same volume, without overwriting.
 Verify both hashes. Do not move the enclosing directory or any registry.
 For a non-default explicit record, leave the verified pair in place,
-unused and still pinned to RC2. Require no default record or handoff
-marker in either case. Do not run the old Watcher against the RC2 registry.
+unused and still pinned to RC3. Require no default record or handoff
+marker in either case. Do not run the old Watcher against the RC3 registry.
+
+For portable RC3, drain only the originally verified portable daemon if
+running (`& $entry --json daemon stop --drain`) and confirm exit. Do not
+drain a late peer.
 
 With the endpoint free, run `& $entry --json rollback --offline-from $tag
 --version $prior @pins` (no Watcher arguments for v0.3.x). Restore the signed
@@ -501,11 +527,12 @@ If locked, missing or unverifiable, stop for manual repair. For replaced
 active watches, [restore the original consumers and reconcile deliveries](watcher-replacement.md#back-out-and-reconcile-deliveries)
 before resuming anything. Otherwise restore only the predecessor's
 [retired external pair](#parking-a-retired-external-watcher) if applicable
-and authorized. **Keep any RC2 pair parked or inactive.**
-To re-enter RC2 from v0.3.x, park any restored external pair again, verify
-the retained bundles and refresh the RC2 launcher. Drain the identified
-portable daemon as in step 5 if running. Select RC2 offline
-without Watcher arguments. Only then restore a parked RC2 companion first
+and authorized. For an RC2 predecessor, [restore its original roles](#rc2-to-rc3-and-watcher-opt-in).
+**For v0.3.x only, keep any RC3 pair parked or inactive.**
+To re-enter RC3 from v0.3.x, park any restored external pair again, verify
+the retained bundles and refresh the RC3 launcher. Drain the identified
+portable daemon as in step 5 if running. Select RC3 offline
+without Watcher arguments. Only then restore a parked RC3 companion first
 and its record last to empty original paths. For an explicit record use its
 unchanged path. Verify both hashes, registry identity, revision, retained
 work and unowned status before any fresh enrollment. Never run `create`
@@ -527,7 +554,7 @@ on the portable RC, no cutover is required. An unversioned `telex upgrade`
 requests stable Latest, even when it is older. For an ordinary portable
 return to a verified compatible installed tag, coordinate the drain and
 use `telex rollback --version <prior>`; it does not restore launcher bytes.
-For the service trial, do not enroll over a live daemon or treat RC2 as
+For the service trial, do not enroll over a live daemon or treat RC3 as
 its own predecessor.
 
 1. From an independent terminal, reconstruct the private inventory and
@@ -739,9 +766,9 @@ $env:TELEX_HOME = Join-Path $base 'home'
 $env:TELEX_RUN_DIR = Join-Path $base 'run'
 $env:TELEX_CONFIG = Join-Path $base 'config.toml'
 $env:PATH = (Join-Path $env:TELEX_INSTALL_ROOT 'bin') + ';' + $env:PATH
-$entry = Join-Path $env:TELEX_INSTALL_ROOT 'versions\v0.4.0-rc.2\telex.exe'
+$entry = Join-Path $env:TELEX_INSTALL_ROOT 'versions\v0.4.0-rc.3\telex.exe'
 $base # Retain this path and these process-only settings for removal.
-& (Join-Path $bundle 'telex.exe') upgrade --from $bundle --version v0.4.0-rc.2 --root $env:TELEX_INSTALL_ROOT
+& (Join-Path $bundle 'telex.exe') upgrade --from $bundle --version v0.4.0-rc.3 --root $env:TELEX_INSTALL_ROOT
 if ($LASTEXITCODE) { throw 'Trial installation failed' }
 & $entry --json version
 & $entry --json service preview
@@ -763,7 +790,7 @@ approval. Check `& $entry --json service status` for a **disabled** task
 before running `& $entry service enable` separately. Stop on any failure.
 Verify `entry_verified`, `authenticated`, `task: Enabled`, desired `running`
 and a live supervisor. Preserve the original executable and its manifest.
-On a disposable desktop, run the optional [native job test](https://github.com/lossyrob/telex/blob/v0.4.0-rc.2/docs/design/daemon.md#25-native-owner-qualification-and-macos-handoff)
+On a disposable desktop, run the optional [native job test](https://github.com/lossyrob/telex/blob/v0.4.0-rc.3/docs/design/daemon.md#25-native-owner-qualification-and-macos-handoff)
 separately, not alongside this trial.
 
 **Live PostgreSQL push is a separate test.** Use a new, authorized database
@@ -776,7 +803,7 @@ Do not change guest egress for this test.
 
 Use a clean test account with no other Telex plugin. Check out the reviewed
 source matching the binary's build ID separately; set `$plugin` to its
-absolute `copilot\plugin` directory. Verify `plugin.json` reports `0.4.0-rc.2`.
+absolute `copilot\plugin` directory. Verify `plugin.json` reports `0.4.0-rc.3`.
 `service enable` has **already started** the daemon. To prove on-demand
 startup, sign out and back in on the disposable desktop only. Re-enter the
 trial environment. Require `activation_due`, enabled/running intent, no
@@ -1103,11 +1130,11 @@ last, without draining/restarting the daemon, refreshing the launcher or changin
 without overwriting members, then publishes metadata; a mismatch refuses.
 An identical complete bundle stays unchanged.
 
-Published RC3 cannot do that completion. Its first hop to RC4 selects the new
+Published v0.3.0-rc.3 cannot do that completion. Its first hop to v0.3.0-rc.4 selects the new
 Telex but discards archive companions. Repeat
 `telex upgrade --version v0.3.0-rc.4` through the installed launcher so the new
 updater can complete the bundle. This is two invocations. Forcing the original
-RC3 binary remains an immutable-version refusal, not a bootstrap.
+v0.3.0-rc.3 binary remains an immutable-version refusal, not a bootstrap.
 
 `telex --json version` reports the verified `current_watcher` path only after
 complete bundle metadata exists. A damaged selected bundle reports a null path plus
@@ -1139,7 +1166,7 @@ The command does not discover or stop Watcher owners: explicit removal is the
 operator's confirmation that the named bundle is no longer pinned or running.
 Do not delete `versions/` files manually.
 
-**After rolling back to a pre-bundle binary such as RC3, do not run that old
+**After rolling back to a pre-bundle binary such as v0.3.0-rc.3, do not run that old
 binary's `gc` while any record points into `versions/`.** It ignores additive
 bundle metadata and can delete pinned companions. Use the retained bundle-aware
 Telex's absolute path for deliberate cleanup, still respecting its active-version

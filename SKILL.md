@@ -252,7 +252,7 @@ Report `activation_host_ineligible`, `activation_profile_unavailable`,
 `task_inspection_failed` or `task_disabled` without changing the task.
 On `activation_unconfirmed`, inspect status again; do not loop on start.
 If superseded or stopped, inspect again; never retry without the guard.
-On Windows x64 RC2 the same task can own a separately enrolled Watcher.
+On Windows x64 RC2 and RC3 the same task can own a separately enrolled Watcher.
 On `watcher_owner_required`, inspect service status and use the guarded
 daemon recovery above only if due. Check `managed.watcher.desired`,
 `verified`, `startup_confirmed` and `runtime_id` separately; confirm the
@@ -260,7 +260,7 @@ original registry and receipts. Do not start a private owner or reverse
 `watcher_stopped`. Report exhaustion or damage; `service watcher-start`
 can reset the budget and undo withdrawal. Only the operator may enroll,
 restart a withdrawn role or perform the offline RC cutover. No managed
-`upgrade`, `rollback`, `service settle` or repair is available in RC2.
+`upgrade`, `rollback`, `service settle` or repair is available in RC2 or RC3.
 The handoff instructions below apply only to handoff-capable builds.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
