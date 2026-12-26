@@ -24,7 +24,9 @@ behavior, not durable delivery or production operational acceptance.
 | [command.ps1](command.ps1) | `command` argv array | Observational native command: exit 0 means ready, 1 means not ready, anything else is an execution failure. Same edge policy as file. |
 
 All five only observe. The GitHub example does not evaluate CI, reviews, inline
-review threads, or merge readiness. Azure observes one build, not a branch's
+review threads, or merge readiness. For a managed Windows PR subscription use
+the [profile-bound detector and registration helper](../../field-validation/github-pr/README.md)
+instead. Azure observes one build, not a branch's
 latest run or PR approval policy. The scripts sample current state rather than
 replaying provider history; transitions between polls or during downtime can be
 missed. Edit that policy locally if your source needs a cursor or history query.

@@ -2,12 +2,16 @@ import copy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
+
+import watch_pr
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("github_pr_detector", HERE / "github_pr_detector.py")
@@ -133,17 +137,37 @@ class GitHubPrDetectorTests(unittest.TestCase):
                 detector.load_observation(request()["watch"]["parameters"]), fixture()
             )
 
-    def test_live_query_is_direct_read_only_argv(self):
-        parameters = request()["watch"]["parameters"]
-        del parameters["fixture"]
-        parameters["ghTimeoutSeconds"] = 7
-        with patch.object(detector, "bounded_command", return_value=detector.encode(fixture())) as command:
-            detector.load_observation(parameters)
-        argv, timeout = command.call_args.args
-        self.assertEqual(argv, [
-            "gh", "pr", "view", "162", "--repo", "example/project", "--json", detector.FIELDS
-        ])
-        self.assertEqual(timeout, 7)
+    def test_existing_live_registration_keeps_command_cursor_and_next_change(self):
+        value = request()
+        value["watch"]["parameters"] = {"repo": "example/project", "pullRequest": 162}
+        # Before profile-bound reads, the fixture and live paths serialized identical cursors.
+        value["state"] = detector.evaluate(request(), fixture())["nextState"]
+        with patch.object(detector, "bounded_command", side_effect=[
+            detector.encode(fixture()), detector.encode(fixture("pr-changed"))
+        ]) as command:
+            params = detector.request_parameters(value)
+            replay = detector.evaluate(value, detector.load_observation(params))
+            self.assertEqual(replay, {"schemaVersion": 2, "outcome": "idle"})
+            command.assert_called_once_with([
+                "gh", "pr", "view", "162", "--repo", "example/project", "--json", detector.FIELDS
+            ], detector.DEFAULT_GH_TIMEOUT_SECONDS)
+            change = detector.evaluate(value, detector.load_observation(params))
+            self.assertEqual(change["event"]["metadata"]["changed"], ["checks", "comments", "merge", "reviews"])
+
+    def test_profile_bound_command_cannot_fall_back_to_legacy_or_fixture(self):
+        for fixture_mode in (True, False):
+            value = request()
+            if not fixture_mode:
+                del value["watch"]["parameters"]["fixture"]
+            process = subprocess.run(
+                [sys.executable, "-I", "-B", str(HERE / "github_pr_detector.py"), "--profile-bound"],
+                input=detector.encode(value), capture_output=True, timeout=5, check=True,
+                env={**os.environ, "PATH": ""},
+            )
+            self.assertIn(b"--profile-bound", process.stderr)
+            self.assertEqual(detector.decode(process.stdout), {"schemaVersion": 2, "outcome": "degraded"})
+
+    def test_invalid_repository(self):
         for invalid in ("--help", "a/b;echo bad", "a/b/extra"):
             value = request()
             value["watch"]["parameters"]["repo"] = invalid
@@ -230,6 +254,108 @@ class GitHubPrDetectorTests(unittest.TestCase):
             self.assertEqual(detector.main(), 0)
         self.assertEqual(detector.decode(stdout.buffer.getvalue()), {"schemaVersion": 2, "outcome": "degraded"})
         self.assertNotIn("SECRET", stderr.getvalue())
+
+
+class LiveProfileTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.profile = Path(directory.name)
+        (self.profile / "hosts.yml").touch()
+        self.params = {
+            "host": "work.example.com", "account": "expected", "repo": "example/project",
+            "pullRequest": 162, "ghExecutable": sys.executable, "ghConfigDir": str(self.profile),
+        }
+        self.request = request()
+        self.request["watch"]["parameters"] = self.params
+        self.pr = fixture()
+        self.pr["url"] = "https://work.example.com/example/project/pull/162"
+        self.pr["commits"] = {"nodes": [{"commit": {
+            "oid": self.pr["headRefOid"], "statusCheckRollup": {"contexts": {"nodes": self.pr.pop("statusCheckRollup")}}
+        }}]}
+        for field in ("comments", "reviews", "reviewThreads"):
+            self.pr[field] = {"nodes": []}
+        self.response = {"data": {"viewer": {"login": "EXPECTED"}, "repository": {"pullRequest": self.pr}}}
+
+    def observe(self):
+        with patch.object(detector, "bounded_command", side_effect=[
+            b"expected\n", b'{"login":"expected"}', detector.encode(self.response),
+        ]) as command:
+            result = detector.evaluate(self.request, detector.load_observation(self.params))
+        return result, command.call_args_list
+
+    def test_calls_pinned_and_ambient_credentials_removed(self):
+        ambient = {name: "wrong" for name in (
+            "GH_HOST", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN", "GH_CONFIG_DIR", "GH_DEBUG", "GH_REPO",
+        )}
+        with patch.dict(os.environ, ambient):
+            result, calls = self.observe()
+        self.assertEqual(result["outcome"], "idle")
+        self.assertEqual(len(calls), 3)
+        for call, endpoint in zip(calls, [None, "user", "graphql"]):
+            argv, timeout = call.args
+            if endpoint:
+                self.assertEqual(argv[:5], [sys.executable, "api", "--hostname", "work.example.com", endpoint])
+            else:
+                self.assertEqual(argv, [sys.executable, "config", "get", "user", "--host", "work.example.com"])
+            self.assertLessEqual(timeout, 15)
+            env = call.kwargs["environment"]
+            self.assertEqual(env["GH_CONFIG_DIR"], str(self.profile))
+            self.assertEqual(env["GH_HOST"], "work.example.com")
+            self.assertEqual(env["GH_PROMPT_DISABLED"], "1")
+            self.assertFalse(any(env.get(k) == "wrong" for k in ambient))
+        self.assertEqual(argv[-6:], ["-f", "owner=example", "-f", "repo=project", "-F", "number=162"])
+        self.request["state"] = result["nextState"]
+        self.pr["reviewThreads"]["nodes"].append({"id": "thread", "comments": {"nodes": [{"id": "reply"}]}})
+        self.assertEqual(self.observe()[0]["event"]["metadata"]["changed"], ["reviews"])
+
+    def test_missing_profile_or_wrong_account_never_probes_target(self):
+        with patch.object(detector, "bounded_command", side_effect=[b"expected", b'{"login":"other"}']) as command:
+            with self.assertRaisesRegex(detector.ProfileError, "wrong account"):
+                detector.load_observation(self.params)
+            self.assertEqual(command.call_count, 2)
+            (self.profile / "hosts.yml").unlink()
+            with self.assertRaisesRegex(detector.ProfileError, "profile missing"):
+                detector.load_observation(self.params)
+            self.assertEqual(command.call_count, 2)
+
+    def test_reject_incomplete_or_ambiguous_profile(self):
+        for key, value in (("host", "github.com/other"), ("host", "host@github.com"),
+                           ("ghConfigDir", "."), ("account", ""), ("fixture", "fixture.json")):
+            with self.subTest(key=key), patch.dict(self.params, {key: value}):
+                with self.assertRaises(detector.ObservationError):
+                    detector.request_parameters(self.request)
+
+    def test_no_success_on_partial_data_changed_viewer_or_wrong_target(self):
+        for obj, key, value in (
+            (self.response, "errors", [{"message": "private"}]),
+            (self.response["data"]["viewer"], "login", "other"),
+            (self.pr, "url", "https://github.com/example/project/pull/162"),
+            (self.pr, "headRefOid", "2" * 40),
+            (self.pr, "number", 42),
+        ):
+            with self.subTest(field=key), patch.dict(obj, {key: value}):
+                with self.assertRaises(detector.ObservationError):
+                    self.observe()
+
+    def test_verification_rejects_stale_pending_and_wrong_revision_evidence(self):
+        args = type("Args", (), {"wait_seconds": 0})
+        watch = {"id": "test", "lastAttemptId": "new", "registrationRevision": 2,
+                 "lifecycle": "active", "blockedReason": None, "runningAttemptId": None,
+                 "pendingOperationId": None, "lastSuccessAt": "now"}
+        registered = {**watch, "lastAttemptId": "old"}
+        attempt = {"id": "new", "registrationRevision": 2, "outcome": "idle",
+                   "startedAt": "now", "stateCommitted": True}
+        for field, value in (("id", "old"), ("outcome", "pending"), ("startedAt", "then"),
+                             ("stateCommitted", False)):
+            with self.subTest(field=field), patch.object(watch_pr, "watcher",
+                    side_effect=[watch, [{**attempt, field: value}]]):
+                self.assertIsNone(watch_pr.verify(args, registered))
+        with patch.object(watch_pr, "watcher", return_value=watch):
+            self.assertIsNone(watch_pr.verify(args, watch))
+            with self.assertRaises(ValueError):
+                watch_pr.verify(args, {**registered, "registrationRevision": 1})
 
 
 if __name__ == "__main__":
