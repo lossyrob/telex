@@ -2173,6 +2173,104 @@ fn host_ownership_guard_outlives_the_runtime_until_endpoint_teardown() {
 }
 
 #[test]
+fn retention_counts_scoped_bytes_and_global_history() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    let empty = registry.retention(None).unwrap();
+    assert_eq!((empty.rows, empty.bytes, empty.warning), (0, 0, false));
+    assert_eq!(empty.compaction.unwrap().attempts, 0);
+
+    let data = "\"\u{2603}\"";
+    registry
+        .connection
+        .execute("INSERT INTO watcher_v2_watches VALUES('a',?1)", [data])
+        .unwrap();
+    registry
+        .connection
+        .execute_batch(
+            "INSERT INTO watcher_v2_watches VALUES('b','{}');
+             INSERT INTO watcher_v2_revisions VALUES('a',1,'{}');
+             INSERT INTO watcher_v2_attempts VALUES('attempt','a',1,'{}');
+             INSERT INTO watcher_v2_operations VALUES('op','a',1,'event','{}');
+             INSERT INTO watcher_v2_operation_evidence VALUES(1,'op','a',1,'{}');
+             INSERT INTO watcher_v2_audits VALUES(1,'a',1,'register','{}'),(2,NULL,2,'compact','{}');
+             INSERT INTO watcher_v2_runtimes VALUES('runtime','{}');",
+        )
+        .unwrap();
+    let mut total_bytes = data.len() as u64 + 8 * 2;
+    for (id, attempts, runtimes) in [("a", 2, 0), ("b", 3, 0), ("", 0, 4)] {
+        let stats = serde_json::to_string(&maintenance::CompactionStats {
+            attempts,
+            runtimes,
+            ..Default::default()
+        })
+        .unwrap();
+        registry
+            .connection
+            .execute(
+                "INSERT INTO watcher_v2_compaction VALUES(?1,1,?2)",
+                params![id, stats],
+            )
+            .unwrap();
+        total_bytes += stats.len() as u64;
+        if id == "a" {
+            registry.warning_bytes = (data.len() + 5 * 2 + stats.len()) as u64;
+        }
+    }
+
+    let a = registry.retention(Some("a")).unwrap();
+    assert_eq!(
+        (a.rows, a.bytes, a.warning),
+        (7, registry.warning_bytes, true)
+    );
+    let stats = a.compaction.unwrap();
+    assert_eq!((stats.attempts, stats.runtimes), (2, 0));
+    let b = registry.retention(Some("b")).unwrap();
+    assert_eq!((b.rows, b.warning), (2, false));
+    assert_eq!(b.compaction.unwrap().attempts, 3);
+    let missing = registry.retention(Some("missing")).unwrap();
+    assert_eq!(
+        (missing.rows, missing.bytes, missing.warning),
+        (0, 0, false)
+    );
+    assert_eq!(missing.compaction.unwrap().attempts, 0);
+
+    registry.warning_rows = 12;
+    registry.warning_bytes = total_bytes + 1;
+    let all = registry.retention(None).unwrap();
+    assert_eq!((all.rows, all.bytes, all.warning), (12, total_bytes, true));
+    let stats = all.compaction.unwrap();
+    assert_eq!((stats.attempts, stats.runtimes), (5, 4));
+}
+
+#[test]
+fn scoped_retention_skips_unrelated_attempts_and_compaction() {
+    let fixture = Fixture::new();
+    let registry = fixture.open();
+    registry
+        .connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+             INSERT INTO watcher_v2_attempts SELECT n,'other-'||n,n,'{}' FROM seq;",
+        )
+        .unwrap();
+    registry
+        .connection
+        .execute(
+            "INSERT INTO watcher_v2_compaction SELECT watch_id,1,?1 FROM watcher_v2_attempts",
+            [serde_json::to_string(&maintenance::CompactionStats::default()).unwrap()],
+        )
+        .unwrap();
+    // Interrupt any statement that does enough VM work to scan unrelated history.
+    registry.connection.progress_handler(4096, Some(|| true));
+    let retention = registry
+        .retention(Some("missing"))
+        .expect("scoped retention should not scan unrelated history");
+    assert_eq!(retention.rows, 0);
+    assert_eq!(retention.compaction.unwrap().attempts, 0);
+}
+
+#[test]
 fn cadence_coalesces_missed_ticks_and_retention_has_positive_warning_thresholds() {
     let fixture = Fixture::new();
     let mut registry = fixture.open();

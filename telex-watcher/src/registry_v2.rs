@@ -1353,6 +1353,7 @@ impl Registry {
     }
 
     pub fn retention(&self, watch_id: Option<&str>) -> Result<Retention> {
+        const TOTALS: &str = "SELECT count(*),coalesce(sum(length(CAST(data AS BLOB))),0)";
         let mut rows = 0_u64;
         let mut bytes = 0_u64;
         for (table, key) in [
@@ -1364,10 +1365,17 @@ impl Registry {
             ("watcher_v2_operation_evidence", "watch_id"),
             ("watcher_v2_compaction", "watch_id"),
         ] {
-            let query = format!("SELECT count(*),coalesce(sum(length(CAST(data AS BLOB))),0) FROM {table} WHERE ?1 IS NULL OR {key}=?1");
+            // A nullable OR predicate prevents SQLite from seeking by watch.
+            let query = if watch_id.is_some() {
+                format!("{TOTALS} FROM {table} WHERE {key}=?1")
+            } else {
+                format!("{TOTALS} FROM {table}")
+            };
             let (count, size): (u64, u64) =
                 self.connection
-                    .query_row(&query, [watch_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    .query_row(&query, rusqlite::params_from_iter(watch_id), |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
             rows += count;
             bytes += size;
         }
