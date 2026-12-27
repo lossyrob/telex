@@ -276,6 +276,125 @@ async fn inspection_observes_the_new_revision_without_persisting_a_health_refres
 }
 
 #[tokio::test]
+async fn routine_refresh_keeps_inspection_live_and_handoff_drains_until_rechecked() {
+    let fixture = Fixture::new();
+    let (mut runtime, _management) = fixture.owner();
+    runtime.installation = Some("fixture".into());
+    runtime.reconciled_registry_revision = Some(0);
+    runtime.clients.reconciliation_needed = false;
+    let target = telex::watcher_installation::HandoffTarget {
+        installation: "fixture".into(),
+        registry_id: lock(&runtime.registry).unwrap().responsibility.clone(),
+        registry_revision: 0,
+        runtime_id: runtime.id.clone(),
+        build_id: telex::install::BUILD_ID.into(),
+    };
+    let (reached, observed) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    runtime.clients.reconcile_barrier = Some((reached, released));
+    runtime.schedule(true).unwrap();
+    observed.await.unwrap();
+    let Response::Owner(owner) = runtime.manage(Command::Inspect).await.unwrap() else {
+        panic!("expected owner")
+    };
+    assert_eq!(owner.state(now_ms()), "healthy");
+    assert!(matches!(
+        runtime
+            .manage(Command::Handoff(target.clone()))
+            .await
+            .unwrap(),
+        Response::Draining { in_flight: 1 }
+    ));
+    runtime.refreshing_since = Some(tokio::time::Instant::now() - crate::client::CLIENT_TIMEOUT);
+    runtime.schedule(true).unwrap();
+    assert!(!health(&mut runtime).await.production_ready);
+    assert!(matches!(
+        runtime
+            .manage(Command::Handoff(target.clone()))
+            .await
+            .unwrap(),
+        Response::Draining { in_flight: 1 }
+    ));
+    resume.send(()).unwrap();
+    let (clients, revision, watches) = runtime.membership.join_next().await.unwrap().unwrap();
+    runtime.clients = clients;
+    runtime.apply_membership(revision, watches).unwrap();
+    assert!(matches!(
+        runtime.manage(Command::Handoff(target)).await.unwrap(),
+        Response::Stopping
+    ));
+}
+
+#[cfg(all(
+    feature = "sqlite",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_watcher_progress_between_superseded_membership_checks() {
+    use crate::isolation;
+    let _lock = isolation::ENV_LOCK.lock().await;
+    let iso = isolation::Isolation::new("wr-churn");
+    let _restore = iso.apply_env();
+    let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
+    iso.write_config(&telex::profiles::ConfigFile {
+        default: None,
+        backends: BTreeMap::from([("fixture".into(), profile)]),
+    });
+    let (mut runtime, _management) = Runtime::open(RuntimeConfig::installed(
+        iso.root.join("registry.sqlite"),
+        iso.trusted_root(),
+    ))
+    .unwrap();
+    lock(&runtime.registry)
+        .unwrap()
+        .start_runtime(&runtime.id, now_ms(), |_| true)
+        .unwrap();
+    let detector = isolation::branch_binary()
+        .with_file_name(format!("fake_detector{}", std::env::consts::EXE_SUFFIX));
+    let input = iso.root.join("detector.json");
+    std::fs::write(
+        &input,
+        r#"{"stdout":"{\"schemaVersion\":2,\"outcome\":\"terminal\"}"}"#,
+    )
+    .unwrap();
+    for id in ["first", "second", "third"] {
+        let result = runtime.manage(Command::Register {
+            json: serde_json::to_vec(&json!({
+                "schemaVersion":2,"id":id,"command":[detector,input],
+                "backendProfile":"fixture","sender":"service:required","target":"agent:recipient",
+                "intervalSeconds":1,"timeoutSeconds":30
+            })).unwrap(),
+            working_directory: iso.root.clone()
+        }).await.unwrap();
+        assert!(matches!(result, Response::Mutation(m) if m.refusal.is_none()));
+        if id != "first" {
+            let (clients, revision, watches) =
+                runtime.membership.join_next().await.unwrap().unwrap();
+            runtime.clients = clients;
+            runtime.apply_membership(revision, watches).unwrap();
+            assert!(!health(&mut runtime).await.production_ready);
+        }
+        runtime.schedule(false).unwrap();
+        assert_eq!(runtime.membership.len(), 1);
+        assert!(lock(&runtime.registry)
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .logical_store_id
+            .is_none());
+        if id != "first" {
+            assert_eq!(runtime.attempts.len(), 1, "only the covered watch can run");
+            let completed = runtime.attempts.join_next().await.unwrap().unwrap();
+            assert!(completed.output.is_ok(), "{:?}", completed.output);
+            runtime.complete_observation(completed).unwrap();
+        }
+    }
+    let (mut clients, _, _) = runtime.membership.join_next().await.unwrap().unwrap();
+    assert!(clients.shutdown().await.iter().all(|outcome| outcome.ready));
+}
+
+#[tokio::test]
 async fn handoff_does_not_cancel_an_attempt_or_permanently_pause_an_abandoned_owner() {
     let fixture = Fixture::new();
     let (mut runtime, _management) = fixture.owner();

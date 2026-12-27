@@ -571,26 +571,29 @@ async fn sqlite_watcher_slow_send() {
     assert_eq!(current.send_budget.used, 1);
     assert_eq!(current.reconciliation_budget.used, 0);
     assert_eq!(watch(&management).await.state, json!(0));
-    resume.send(()).unwrap();
-    wait_for_state(&management, 1).await;
-    let Response::ReceiptEvidence(evidence) = management
-        .execute(Command::ReceiptEvidence {
-            operation_id: frozen.operation_id,
-            limit: 10,
-        })
+    let removed = management
+        .execute(Command::Remove { id: WATCH.into() })
         .await
-        .unwrap()
-    else {
-        panic!("expected receipt evidence")
-    };
-    assert_eq!(evidence.len(), 1);
-    assert!(matches!(evidence[0].evidence, SendEvidence::Send(Ok(_))));
+        .unwrap();
+    assert!(matches!(removed, Response::Mutation(m) if m.refusal.is_none()));
     management.execute(Command::Shutdown).await.unwrap();
+    resume.send(()).unwrap();
     timeout(DEADLINE, &mut owner.0)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    let registry =
+        crate::registry_v2::Registry::open(&iso.root.join("registry.sqlite"), 10000, 10_000_000)
+            .unwrap();
+    let tombstone = registry.get(WATCH).unwrap().unwrap();
+    assert_eq!(tombstone.lifecycle, Lifecycle::Removed);
+    assert_eq!(tombstone.state, json!(1));
+    assert_eq!(tombstone.last_committed_event_sequence, 1);
+    assert!(tombstone.pending_operation_id.is_none());
+    let evidence = registry.receipt_evidence(&frozen.operation_id, 10).unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert!(matches!(evidence[0].evidence, SendEvidence::Send(Ok(_))));
 }
 
 #[cfg(feature = "sqlite")]

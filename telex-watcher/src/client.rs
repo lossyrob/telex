@@ -72,14 +72,13 @@ impl Clients {
     }
 
     /// Transfer lifecycle ownership to the single reconciliation task. Keep
-    /// handles for already running detectors' read-only preparation, not sends.
+    /// the last observation and handles for read-only preparation and queries.
     pub fn take_for_reconciliation(&mut self) -> Self {
         let mut snapshot = Self::new(self.responsibility.clone(), self.bootstrap.clone());
         snapshot.profiles.clone_from(&self.profiles);
+        snapshot.known.clone_from(&self.known);
         snapshot.health = std::mem::take(&mut self.health);
-        for sender in snapshot.health.values_mut() {
-            sender.ready = false;
-        }
+        snapshot.reconciliation_needed = self.reconciliation_needed;
         std::mem::replace(self, snapshot)
     }
 
