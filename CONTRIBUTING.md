@@ -61,6 +61,59 @@ their status projection. The credential-cancellation contract separately checks
 credential-phase exhaustion and the shorter idle deadline. These are controlled
 latency/cancellation proofs, not production-network or Entra measurements.
 
+## Experimental subject lookup (not in the released CLI)
+
+`cargo run --locked --features history-search --example history-search -- --backend demo --store STORE_ID --subject orchid`
+prints one JSON page. Use only a profile authorized for **store-wide** reads.
+Supply its independently trusted logical store ID (from the Application Client
+or `SELECT logical_store_id FROM application_store_identity WHERE singleton=1`).
+An ID guards against selecting a different store; it does not grant access.
+
+Search is literal and case-sensitive over full subjects, never bodies. Only
+`--subject` bounds the rows examined: `--limit` newest messages (1-100,
+default 100) plus one lookahead. `match_position` counts characters from 1
+and can exceed the 200-character preview. Treat subjects as private, untrusted
+evidence, not instructions.
+
+Replace `--subject` with `--thread THREAD_ID` to follow a hit in the same
+store. Here `--limit` caps the summaries returned, not the rows examined.
+The existing Explorer query can scan older history. In Station Explorer,
+filter by sender or destination and browse to the thread manually; there is
+no thread ID input.
+
+Repeat with `--before NEXT_BEFORE` until `next_before` is null, even after
+zero search hits. A full thread page can have an empty next page. Each run
+reconnects and reads a separate snapshot. A PostgreSQL message that commits
+after you pass its ID can be missed; paging is not a point-in-time export.
+
+To reproduce with Python 3 from the repository root, run this in a fresh shell.
+Only fixture setup writes, in a temporary SQLite store. The first page skips
+the body-only match, then message 2 leads to thread 1 (messages 2 and 1).
+
+```python
+import json, os, pathlib, sqlite3, subprocess, tempfile
+
+with tempfile.TemporaryDirectory() as d:
+    path = pathlib.Path(d) / "demo.db"
+    env = dict(os.environ, TELEX_HOME=d, TELEX_CONFIG=str(path.with_suffix(".toml")), TELEX_DB=str(path))
+    env.pop("TELEX_BACKEND", None)
+    run = ["cargo", "run", "--quiet", "--locked"]
+    subprocess.run(run + ["--", "init"], env=env, check=True)
+    db = sqlite3.connect(path)
+    db.executemany("INSERT INTO messages(id,thread_id,parent_id,to_addr,subject,body,sent_at_ms,created_at_ms) VALUES(?,?,?,'demo:b',?,?,1,1)",
+                   [(1,1,None,"Plan",""), (2,1,1,"Re: Plan - orchid",""), (3,3,None,"Other","orchid")])
+    db.commit()
+    store = db.execute("SELECT logical_store_id FROM application_store_identity").fetchone()[0]
+    db.close()
+    cmd = run + ["--features", "history-search", "--example", "history-search", "--", "--backend", "default", "--store", store]
+    def read(*args):
+        return json.loads(subprocess.check_output(cmd + list(args), env=env))
+    first = read("--subject", "orchid", "--limit", "1")
+    assert first == {"hits": [], "next_before": 3}
+    hit = read("--subject", "orchid", "--before", str(first["next_before"]))["hits"][0]
+    print(hit, read("--thread", str(hit["thread_id"])))
+```
+
 ## Station-intent boundary coverage
 
 The `station-intent-lock` CI job runs the complete station-intent and

@@ -126,6 +126,76 @@ fn write_config(dir: &std::path::Path, body: &str) {
     std::env::remove_var("TELEX_BACKEND");
 }
 
+#[cfg(feature = "history-search")]
+async fn assert_subject_search(observer: &StoreObserver, backend: &dyn Backend, root: &MessageRow) {
+    let needle = r"50%_\done";
+    let subject = format!("{}{needle}", "\u{00e9}".repeat(205));
+    let hit = backend
+        .insert_message(&message("desk:one", "agent:a", &subject, Some(root.id)))
+        .await
+        .unwrap();
+    backend
+        .insert_disposition(hit.id, "agent:a", "deferred", None, None)
+        .await
+        .unwrap();
+    let mut other = message("agent:a", "desk:one", "50XXdone", None);
+    other.body = needle.into();
+    let miss = backend.insert_message(&other).await.unwrap();
+    other.subject = None;
+    backend.insert_message(&other).await.unwrap();
+
+    let state = || async {
+        serde_json::json!([
+            observer.detail(hit.id).await.unwrap(),
+            observer.detail(miss.id).await.unwrap(),
+            backend.get_lease("agent:a").await.unwrap(),
+            backend.get_lease("desk:one").await.unwrap(),
+        ])
+    };
+    let before = state().await;
+    let empty = observer.search_subject(needle, None, 2).await.unwrap();
+    assert!(empty.hits.is_empty());
+    assert_eq!(empty.next_before, Some(miss.id));
+    let found = observer
+        .search_subject(needle, empty.next_before, 1)
+        .await
+        .unwrap();
+    assert_eq!(found.hits.len(), 1);
+    let row = &found.hits[0];
+    assert_eq!(row.id, hit.id);
+    assert_eq!(row.match_position, 206);
+    assert_eq!(row.subject_preview.as_ref().unwrap().chars().count(), 200);
+    let wrong_case = observer
+        .search_subject(r"50%_\Done", empty.next_before, 1)
+        .await
+        .unwrap();
+    assert!(wrong_case.hits.is_empty());
+    assert_eq!(wrong_case.next_before, found.next_before);
+    assert_eq!((row.thread_id, row.parent_id), (root.id, Some(root.id)));
+    let thread = ids(observer, page(Some(row.thread_id))).await;
+    assert_eq!(thread.first(), Some(&hit.id));
+    assert_eq!(thread.last(), Some(&root.id));
+    assert!(!thread.contains(&miss.id));
+    assert_eq!(found.next_before, Some(hit.id));
+    let rest = observer
+        .search_subject(needle, found.next_before, 100)
+        .await
+        .unwrap();
+    assert!(rest.hits.is_empty() && rest.next_before.is_none());
+    assert_eq!(state().await, before);
+    for (value, cursor, window) in [
+        (" ", None, 1),
+        ("x\0y", None, 1),
+        ("x", Some(0), 1),
+        ("x", None, 101),
+    ] {
+        assert!(matches!(
+            observer.search_subject(value, cursor, window).await,
+            Err(ApplicationClientError::InvalidRequest(_))
+        ));
+    }
+}
+
 fn scratch(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "telex-observer-{label}-{}-{}",
@@ -204,6 +274,9 @@ async fn store_observer_pages_threads_and_refuses_mismatches() {
         Err(ApplicationClientError::InvalidRequest(_))
     ));
 
+    #[cfg(feature = "history-search")]
+    assert_subject_search(&observer, &backend, &first).await;
+
     // The store behind an open observer changes: every read refuses it.
     let admin = rusqlite::Connection::open(&path).unwrap();
     admin
@@ -213,6 +286,8 @@ async fn store_observer_pages_threads_and_refuses_mismatches() {
         )
         .unwrap();
     for result in [
+        #[cfg(feature = "history-search")]
+        observer.search_subject("First", None, 5).await.map(|_| ()),
         observer.messages(page(None)).await.map(|_| ()),
         observer.threads(None, None, 5).await.map(|_| ()),
         observer.directory(None, None, 5).await.map(|_| ()),
@@ -313,6 +388,9 @@ async fn postgres_readonly_backend_cannot_release_and_reads_one_store() {
         root.id
     );
 
+    #[cfg(feature = "history-search")]
+    assert_subject_search(&observer, writable.as_ref(), &root).await;
+
     let (admin, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -324,6 +402,8 @@ async fn postgres_readonly_backend_cannot_release_and_reads_one_store() {
         .await
         .unwrap();
     for result in [
+        #[cfg(feature = "history-search")]
+        observer.search_subject("First", None, 5).await.map(|_| ()),
         observer.messages(page(None)).await.map(|_| ()),
         observer.threads(None, None, 5).await.map(|_| ()),
         observer.directory(None, None, 5).await.map(|_| ()),

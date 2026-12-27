@@ -3530,6 +3530,38 @@ impl Backend for SqliteBackend {
         })
         .await
     }
+    #[cfg(feature = "history-search")]
+    async fn observer_subject_window(
+        &self,
+        expected_store: &str,
+        needle: &str,
+        start: i64,
+        limit: i64,
+    ) -> Result<Vec<super::SubjectHit>> {
+        let expected = expected_store.to_owned();
+        let needle = needle.to_owned();
+        self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
+            let mut stmt = tx.prepare(&super::observer_sql::subject_window("instr"))?;
+            let rows = stmt.query_map(
+                rusqlite::named_params! {"$1":start,"$2":limit,"$3":needle},
+                |r| {
+                    Ok(super::SubjectHit {
+                        id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        parent_id: r.get(2)?,
+                        from_addr: r.get(3)?,
+                        to_addr: r.get(4)?,
+                        created_at_ms: r.get(5)?,
+                        subject_preview: r.get(6)?,
+                        match_position: r.get(7)?,
+                    })
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
     async fn observer_threads(
         &self,
         expected_store: &str,

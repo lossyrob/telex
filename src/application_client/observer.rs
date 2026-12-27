@@ -41,6 +41,30 @@ pub struct MessageSummary {
     pub latest_disposition: Option<String>,
 }
 
+/// Experimental subject search result. This API may change.
+#[cfg(feature = "history-search")]
+#[derive(Debug, Serialize)]
+pub struct SubjectHit {
+    pub id: i64,
+    pub thread_id: i64,
+    pub parent_id: Option<i64>,
+    pub from_addr: Option<String>,
+    pub to_addr: String,
+    pub created_at_ms: i64,
+    pub subject_preview: Option<String>,
+    /// One-based character position in the full subject, not the preview.
+    pub match_position: i64,
+}
+
+/// Experimental subject search page. This API may change.
+#[cfg(feature = "history-search")]
+#[derive(Debug, Serialize)]
+pub struct SubjectPage {
+    pub hits: Vec<SubjectHit>,
+    /// Exclusive cursor over examined messages, even when no subject matched.
+    pub next_before: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ThreadSummary {
     pub thread_id: i64,
@@ -134,6 +158,37 @@ impl StoreObserver {
             .await
             .map_err(|e| self.read_error(e))
     }
+    /// Experimental API; may change. Search `window` recent subjects for a
+    /// literal, case-sensitive substring, reading one extra row for lookahead.
+    /// Continue until `next_before` is absent, not until `hits` is empty.
+    #[cfg(feature = "history-search")]
+    pub async fn search_subject(
+        &self,
+        needle: &str,
+        before: Option<i64>,
+        window: i64,
+    ) -> Result<SubjectPage> {
+        if needle.trim().is_empty() || needle.contains('\0') {
+            return Err(invalid("provide a nonblank subject without NUL"));
+        }
+        if !(1..=100).contains(&window) || before.is_some_and(|id| id <= 0) {
+            return Err(invalid("invalid subject cursor or window size"));
+        }
+        let start = before.map_or(i64::MAX, |id| id - 1);
+        let mut rows = self
+            .backend
+            .observer_subject_window(&self.expected.0, needle, start, window + 1)
+            .await
+            .map_err(|e| self.read_error(e))?;
+        let next_before = (rows.len() > window as usize).then(|| rows[window as usize - 1].id);
+        rows.truncate(window as usize);
+        rows.retain(|row| row.match_position > 0);
+        Ok(SubjectPage {
+            hits: rows,
+            next_before,
+        })
+    }
+
     /// Threads newest activity first. `before` is the previous page's last
     /// `last_id`; the filter keeps threads with any matching sender or primary
     /// destination, while counts cover the whole thread.
