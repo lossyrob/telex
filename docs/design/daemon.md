@@ -848,7 +848,8 @@ and a multi-store, populated-Postgres deployment needs a schema contract:
   New ticks skip busy stores rather than duplicating their writes. Waiting stores keep their
   FIFO position and start as slots open, without waiting for the slowest pass. If all eight
   slots stall, further stores must wait. A pass still running after a full interval reports
-  once in recent errors. Periodic backlog reads are single-flight per member and run
+  once in the daemon-wide recent errors list (not in store-scoped status).
+  Periodic backlog reads are single-flight per member and run
   separately, but SQLite still serializes operations on the same store connection.
   (`SPAWNING` still requires the *requested* store to be reachable for the
   triggering client; other stores attach lazily.)

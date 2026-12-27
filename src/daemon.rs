@@ -4508,6 +4508,7 @@ async fn on_deliver_sweep_member(
     state: Arc<DaemonState>,
     backend: &Arc<dyn Backend>,
     member: &MemberRecord,
+    generation: u64,
 ) {
     let argv = match &member.on_deliver {
         Some(argv) if !argv.is_empty() => argv.clone(),
@@ -4515,7 +4516,6 @@ async fn on_deliver_sweep_member(
     };
     let member_key =
         DaemonState::member_key(&member.store_key, &member.session_id, &member.address);
-    let generation = state.on_deliver_generation(&member_key);
     let candidates = match backend
         .fetch_wait_candidates(
             &member.address,
@@ -4539,6 +4539,8 @@ async fn on_deliver_sweep_member(
         }
     };
     // A read can finish after detach, demotion, or an in-place push-to-pull change.
+    // CC acceptance can advance the watermark during the read. It does not
+    // invalidate primary rows or older CC wakes already selected by this sweep.
     if state.is_draining()
         || state.on_deliver_generation(&member_key) != generation
         || !state
@@ -4552,7 +4554,6 @@ async fn on_deliver_sweep_member(
                     && current.owner_instance_id == member.owner_instance_id
                     && current.on_deliver == member.on_deliver
                     && current.on_deliver_wake_on_cc == member.on_deliver_wake_on_cc
-                    && current.on_deliver_cc_after_ms == member.on_deliver_cc_after_ms
             })
     {
         return;
@@ -4585,9 +4586,14 @@ async fn on_deliver_sweep_member(
 
 /// Spawn a one-shot backlog sweep for a member on register/re-bind or deferred delivery.
 fn spawn_on_deliver_backlog(state: Arc<DaemonState>, member: MemberRecord) {
+    let generation = state.on_deliver_generation(&DaemonState::member_key(
+        &member.store_key,
+        &member.session_id,
+        &member.address,
+    ));
     tokio::spawn(async move {
         if let Ok(backend) = state.backend_for(&member.store_key).await {
-            on_deliver_sweep_member(state.clone(), &backend, &member).await;
+            on_deliver_sweep_member(state, &backend, &member, generation).await;
         }
     });
 }
@@ -4732,6 +4738,8 @@ async fn heartbeat_store(state: Arc<DaemonState>, store: String) {
         if state.is_draining() {
             return;
         }
+        // A same-epoch re-provision can replace the push binding during renewal.
+        let generation = state.on_deliver_generation(&key);
         let Some(member) = state.get_member(&store, &key.session_id, &key.address) else {
             continue;
         };
@@ -4803,7 +4811,7 @@ async fn heartbeat_store(state: Arc<DaemonState>, store: String) {
                         let state = state.clone();
                         tokio::spawn(async move {
                             let _guard = guard;
-                            on_deliver_sweep_member(state, &backend, &member).await;
+                            on_deliver_sweep_member(state, &backend, &member, generation).await;
                         });
                     }
                 }
@@ -11199,7 +11207,8 @@ mod p3_tests {
             matches!(request(state.clone(), ack()).await, Response::Error { message, .. } if message.contains("ack rejected"))
         );
         expire_backstop();
-        on_deliver_sweep_member(state.clone(), &backend, &member).await;
+        let generation = state.on_deliver_generation(&key);
+        on_deliver_sweep_member(state.clone(), &backend, &member, generation).await;
         assert!(wait_for(|| accepted(2)).await);
         take_descriptor();
 
@@ -11212,7 +11221,7 @@ mod p3_tests {
             }
         ));
         expire_backstop();
-        on_deliver_sweep_member(state.clone(), &backend, &member).await;
+        on_deliver_sweep_member(state.clone(), &backend, &member, generation).await;
         // The inflight slot is taken synchronously, before spawning the handler.
         assert!(wait_for(|| state.on_deliver.inflight.lock().unwrap().is_empty()).await);
         assert!(
@@ -13673,9 +13682,64 @@ mod p3_tests {
         state.insert_member(current);
         insert_message_to(&state, &store, "addr:primary", Some("addr:a")).await;
         let backend = state.backend_for(&store).await.unwrap();
-        on_deliver_sweep_member(state.clone(), &backend, &stale).await;
+        let generation = state.on_deliver_generation(&mk(&store, "s", "addr:a"));
+        on_deliver_sweep_member(state.clone(), &backend, &stale, generation).await;
         // Handlers take their inflight slot synchronously, before the spawned task runs.
         assert!(state.on_deliver.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sweep_distinguishes_cc_progress_from_reprovision() {
+        let state = test_state("heartbeat-cc-progress");
+        let store = store_key("heartbeat-cc-progress");
+        registered_epoch(state.clone(), &store, "s", "addr:a").await;
+        let key = mk(&store, "s", "addr:a");
+        let mut snapshot = state.get_member(&store, "s", "addr:a").unwrap();
+        snapshot.on_deliver = Some(exit_zero_argv());
+        snapshot.on_deliver_wake_on_cc = true;
+        snapshot.on_deliver_cc_after_ms = Some(0);
+        state.insert_member(snapshot.clone());
+        let backend = state.backend_for(&store).await.unwrap();
+        let primary = insert_to(&state, &store, "addr:a").await;
+        let older = insert_message_to(&state, &store, "addr:primary", Some("addr:a")).await;
+        let newer = insert_message_to(&state, &store, "addr:primary", Some("addr:a")).await;
+        let bound = backend
+            .get_message(newer)
+            .await
+            .unwrap()
+            .unwrap()
+            .created_at_ms;
+        let old_generation = state.on_deliver_generation(&key);
+        state.on_deliver_forget_member(&key);
+        on_deliver_sweep_member(state.clone(), &backend, &snapshot, old_generation).await;
+        assert!(state.on_deliver.inflight.lock().unwrap().is_empty());
+
+        // The same snapshot in the current generation remains valid when a
+        // newer fast-path CC is accepted before the sweep completes.
+        let generation = state.on_deliver_generation(&key);
+        state.on_deliver_record_attempt(
+            &key,
+            newer,
+            Instant::now(),
+            true,
+            false,
+            true,
+            Some(bound),
+            true,
+        );
+        state.on_deliver_advance_cc_lower_bound(&key, bound);
+        on_deliver_sweep_member(state.clone(), &backend, &snapshot, generation).await;
+        let mut fired: Vec<_> = state
+            .on_deliver
+            .inflight
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|k| k.message_id)
+            .collect();
+        fired.sort_unstable();
+        assert_eq!(fired, [primary, older]);
+        assert!(wait_for(|| state.on_deliver.inflight.lock().unwrap().is_empty()).await);
     }
 
     async fn insert_test_message(backend: &Arc<dyn Backend>, to: &str, cc: Option<&str>) -> i64 {
