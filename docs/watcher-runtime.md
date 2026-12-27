@@ -643,6 +643,20 @@ outcome retains its frozen operation identity for receipt reconciliation;
 recovery does not duplicate delivery or commit unaccepted state. Independent
 receipt, store, containment and exhausted-budget blockers remain in effect.
 
+Membership checks, event preparation, sends and receipt lookups run outside
+the registry owner's management loop. While a membership check is pending,
+`productionReady` is false. New detector launches and automatic recovery wait
+for the check; results for an older registry revision cannot certify a newer
+one. Management and already-running detector completions can still proceed.
+Local registry I/O, including lock contention, can still delay management.
+
+Preparation counts against detector concurrency. Recovery has a separate pool
+of the same size and allows one request per watch. `reconcile-now` can return
+`recovery-unavailable` if that watch is busy or the pool is full. A concurrent
+grant or closure for a busy watch also returns `recovery-unavailable`. Inspect
+`pending` and `events` before retrying. Removal stops new sends but cannot
+recall an admitted one. Shutdown collects admitted receipts before detach.
+
 Registry, ownership, management-transport, heartbeat and attempt-task failures
 can end the runtime; daemon and backend availability errors cannot. An
 unplanned `runtime-failed` exit retains the

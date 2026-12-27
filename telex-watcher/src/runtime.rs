@@ -5,7 +5,7 @@ use crate::process::{self, ContainmentIdentity, ProcessOutput, ProcessSpec};
 use crate::protocol_v2::{self, AttemptRequest, DetectorRequest, Outcome, WatchRequest};
 use crate::registry_v2::{now_ms, timestamp, Change, Refusal, Registry};
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -48,6 +48,10 @@ pub struct Runtime {
     requests: mpsc::Receiver<Request>,
     concurrency: usize,
     attempts: JoinSet<CompletedObservation>,
+    preparations: JoinSet<Vec<(Attempt, Result<Operation>)>>,
+    membership: JoinSet<(Clients, u64)>,
+    recoveries: JoinSet<CompletedRecovery>,
+    recovering: BTreeSet<String>,
     // process::execute cancels when the last interested watch drops its sender.
     cancellations: BTreeMap<String, Arc<oneshot::Sender<()>>>,
     containment_directory: PathBuf,
@@ -65,6 +69,16 @@ pub(crate) const SCHEDULER_TICK_MS: i64 = 200;
 struct CompletedObservation {
     members: Vec<(Watch, Attempt)>,
     output: Result<ProcessOutput, process::ProcessFailure>,
+}
+
+type Reply = oneshot::Sender<Result<Response>>;
+
+struct CompletedRecovery {
+    watch_id: String,
+    operation_id: String,
+    profile: String,
+    evidence: SendEvidence,
+    manual: Option<(Watch, Reply)>,
 }
 
 impl CompletedObservation {
@@ -180,6 +194,10 @@ impl Runtime {
                 requests,
                 concurrency: config.concurrency,
                 attempts: JoinSet::new(),
+                preparations: JoinSet::new(),
+                membership: JoinSet::new(),
+                recoveries: JoinSet::new(),
+                recovering: BTreeSet::new(),
                 cancellations: BTreeMap::new(),
                 containment_directory,
                 reconciled_registry_revision: None,
@@ -299,6 +317,17 @@ impl Runtime {
                 }
             }
         }
+        // Do not start new sends on stop. Collect already admitted evidence
+        // and recover the exact lifecycle handles before detaching.
+        while let Some(completed) = self.preparations.join_next().await {
+            self.finish_preparation(completed?)?;
+        }
+        while let Some(completed) = self.recoveries.join_next().await {
+            self.finish_recovery(completed?)?;
+        }
+        if let Some(completed) = self.membership.join_next().await {
+            (self.clients, _) = completed?;
+        }
         let detach = self.clients.shutdown().await;
         let heartbeat = heartbeat.0.take().context("heartbeat task missing")?;
         heartbeat.abort();
@@ -339,16 +368,28 @@ impl Runtime {
                 }
                 request = self.requests.recv() => {
                     if let Some(request) = request {
-                        let response = self.manage(request.command).await;
-                        // Losing a caller does not undo an admitted operation.
-                        let _ = request.reply.send(response);
+                        self.dispatch(request).await;
                     } else {
                         self.stopping = true;
                     }
                 }
                 completed = self.attempts.join_next(), if !self.attempts.is_empty() => {
                     let completed = completed.context("attempt completion missing")??;
-                    self.complete_observation(completed).await?;
+                    self.complete_observation(completed)?;
+                }
+                Some(completed) = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                    self.finish_preparation(completed?)?;
+                }
+                Some(completed) = self.recoveries.join_next(), if !self.recoveries.is_empty() => {
+                    self.finish_recovery(completed?)?;
+                }
+                Some(completed) = self.membership.join_next(), if !self.membership.is_empty() => {
+                    let (clients, revision) = completed?;
+                    self.clients = clients;
+                    if self.apply_membership(revision)? {
+                        next_membership = now_ms().saturating_add(30_000);
+                    }
+                    self.refresh_health()?;
                 }
                 _ = tick.tick() => {
                     #[cfg(windows)]
@@ -359,32 +400,8 @@ impl Runtime {
                         }
                     }
                     let now = now_ms();
-                    let revision = lock(&self.registry)?.revision()?;
-                    if now >= next_membership || Some(revision) != self.reconciled_registry_revision || self.clients.reconciliation_needed {
-                        let watches = lock(&self.registry)?.list()?;
-                        self.reconciled_registry_revision = None;
-                        self.refresh_health()?;
-                        self.clients.reconcile(&watches).await;
-                        for watch in watches {
-                            if let Some(registration) = &watch.registration {
-                                if let Some(client) = self.clients.get(&registration.backend_profile) {
-                                    lock(&self.registry)?.bind_store(&watch.id, &client.logical_store_id().0)?;
-                                }
-                            }
-                        }
-                        self.reconciled_registry_revision = Some(revision);
-                        next_membership = now_ms().saturating_add(30_000);
-                    }
                     lock(&self.registry)?.coalesce(now)?;
-                    let watches = lock(&self.registry)?.list()?;
-                    for watch in &watches {
-                        if watch.lifecycle == Lifecycle::Active {
-                            if let Some(operation) = &watch.pending_operation_id {
-                                self.recover(operation, false).await?;
-                            }
-                        }
-                    }
-                    self.launch_due()?;
+                    self.schedule(now >= next_membership)?;
                     if now >= next_compaction {
                         let result = lock(&self.registry)?.compact_automatic();
                         let delay = match result {
@@ -408,7 +425,28 @@ impl Runtime {
         Ok(())
     }
 
-    fn launch_due(&mut self) -> Result<()> {
+    fn apply_membership(&mut self, revision: u64) -> Result<bool> {
+        // A mutation may have landed while the client was working. Keep its
+        // handles for the next repair/detach, but not stale readiness or bindings.
+        let mut registry = lock(&self.registry)?;
+        if registry.revision()? != revision {
+            for sender in self.clients.health.values_mut() {
+                sender.ready = false;
+            }
+            return Ok(false);
+        }
+        for watch in registry.list()? {
+            if let Some(registration) = &watch.registration {
+                if let Some(client) = self.clients.get(&registration.backend_profile) {
+                    registry.bind_store(&watch.id, &client.logical_store_id().0)?;
+                }
+            }
+        }
+        self.reconciled_registry_revision = Some(revision);
+        Ok(true)
+    }
+
+    fn schedule(&mut self, periodic: bool) -> Result<()> {
         if self
             .quiesce_until
             .is_some_and(|until| until > tokio::time::Instant::now())
@@ -416,8 +454,43 @@ impl Runtime {
             return Ok(());
         }
         self.quiesce_until = None;
-        let now = now_ms();
+        let revision = lock(&self.registry)?.revision()?;
+        if periodic
+            || Some(revision) != self.reconciled_registry_revision
+            || self.clients.reconciliation_needed
+        {
+            // Drain admitted sends before changing membership. In particular,
+            // an older success must never overwrite a send-side invalidation.
+            self.reconciled_registry_revision = None;
+            if self.membership.is_empty() && self.recoveries.is_empty() {
+                let watches = lock(&self.registry)?.list()?;
+                let mut clients = self.clients.take_for_reconciliation();
+                self.membership.spawn(async move {
+                    clients.reconcile(&watches).await;
+                    (clients, revision)
+                });
+            }
+            return Ok(());
+        }
         let watches = lock(&self.registry)?.list()?;
+        for watch in &watches {
+            if self.recoveries.len() >= self.concurrency {
+                break;
+            }
+            if watch.lifecycle != Lifecycle::Active || self.recovering.contains(&watch.id) {
+                continue;
+            }
+            if let Some(id) = &watch.pending_operation_id {
+                if let Some(task) = self.reserve_recovery(id, false)? {
+                    self.recoveries.spawn(task);
+                }
+            }
+        }
+        self.launch_due(&watches)
+    }
+
+    fn launch_due(&mut self, watches: &[Watch]) -> Result<()> {
+        let now = now_ms();
         let mut due: Vec<_> = watches
             .iter()
             .rev()
@@ -439,7 +512,7 @@ impl Runtime {
             })
             .collect();
         while let Some(watch) = due.pop() {
-            if self.attempts.len() >= self.concurrency {
+            if self.attempts.len() + self.preparations.len() >= self.concurrency {
                 break;
             }
             let registration = watch
@@ -519,7 +592,7 @@ impl Runtime {
         Ok(())
     }
 
-    async fn complete_observation(&mut self, completion: CompletedObservation) -> Result<()> {
+    fn complete_observation(&mut self, completion: CompletedObservation) -> Result<()> {
         let result = completion
             .output
             .as_ref()
@@ -528,6 +601,7 @@ impl Runtime {
                 protocol_v2::parse_result(&output.stdout)
                     .map_err(|error| (protocol_category(&error), error.to_string()))
             });
+        let mut proposals = Vec::new();
         for (watch, attempt) in &completion.members {
             self.cancellations.remove(&watch.id);
             if let Some(excerpt) = completion.stderr_excerpt() {
@@ -542,7 +616,11 @@ impl Runtime {
                 )?;
             } else {
                 match &result {
-                    Ok(result) => self.complete_attempt(watch, attempt, result).await?,
+                    Ok(result) => {
+                        if let Some(proposal) = self.complete_attempt(watch, attempt, result)? {
+                            proposals.push((watch.clone(), attempt.clone(), proposal));
+                        }
+                    }
                     Err((category, message)) => lock(&self.registry)?.fail_attempt(
                         &attempt.id,
                         *category,
@@ -560,22 +638,45 @@ impl Runtime {
                     .block_watch(&watch.id, BlockedReason::OrphanContainmentUnproven)?;
             }
         }
+        if !proposals.is_empty() {
+            // Members of one observation always share a client. Keep their
+            // retention-generation reads off the owner, then stage the whole
+            // group before the scheduler can reserve any send.
+            let profile = &proposals[0]
+                .0
+                .registration
+                .as_ref()
+                .context("registration missing")?
+                .backend_profile;
+            let client = self.clients.get(profile).context("client missing")?;
+            self.preparations.spawn(async move {
+                let mut prepared = Vec::with_capacity(proposals.len());
+                for (watch, attempt, proposal) in proposals {
+                    let result =
+                        crate::staging::prepare(&client, &watch, &attempt, proposal, now_ms())
+                            .await;
+                    prepared.push((attempt, result));
+                }
+                prepared
+            });
+        }
         Ok(())
     }
 
-    async fn complete_attempt(
+    fn complete_attempt(
         &mut self,
         watch: &Watch,
         attempt: &Attempt,
         result: &protocol_v2::DetectorResult,
-    ) -> Result<()> {
+    ) -> Result<Option<EventProposal>> {
         if result.outcome == Outcome::Degraded {
-            return lock(&self.registry)?.fail_attempt(
+            lock(&self.registry)?.fail_attempt(
                 &attempt.id,
                 DiagnosticCategory::DetectorDegraded,
                 "detector returned degraded",
                 now_ms(),
-            );
+            )?;
+            return Ok(None);
         }
         let next_state = result.next_state.as_ref().unwrap_or(&watch.state).clone();
         let terminal = result.outcome == Outcome::Terminal;
@@ -589,66 +690,72 @@ impl Runtime {
                 .as_ref()
                 .is_none_or(|shared| shared.accepts(&event.kind))
         }) {
-            let client = self
-                .clients
-                .get(&registration.backend_profile)
-                .context("client missing")?;
-            let proposal = EventProposal {
+            return Ok(Some(EventProposal {
                 event: event.clone(),
                 next_state,
                 terminal,
-            };
-            let prepared =
-                crate::staging::prepare(&client, watch, attempt, proposal, now_ms()).await;
-            match prepared {
-                Ok(operation) => {
-                    lock(&self.registry)?.stage(&operation, now_ms())?;
-                    // Stage all subscribers before any send. The ordinary recovery
-                    // tick handles each staged operation independently.
-                    if attempt.observation_id.is_some() {
-                        Ok(())
-                    } else {
-                        self.recover(&operation.operation_id, false).await
-                    }
-                }
-                Err(error) => lock(&self.registry)?.fail_attempt(
+            }));
+        }
+        lock(&self.registry)?.finish_direct(&attempt.id, next_state, terminal, now_ms())?;
+        Ok(None)
+    }
+
+    fn finish_preparation(&self, prepared: Vec<(Attempt, Result<Operation>)>) -> Result<()> {
+        let mut registry = lock(&self.registry)?;
+        for (attempt, result) in prepared {
+            if self.stopping || !registry.attempt_is_current(&attempt)? {
+                registry.fail_attempt(
+                    &attempt.id,
+                    DiagnosticCategory::RuntimeInterrupted,
+                    "runtime stopped or registration changed during preparation",
+                    now_ms(),
+                )?;
+                continue;
+            }
+            match result {
+                Ok(operation) => registry.stage(&operation, now_ms())?,
+                Err(error) => registry.fail_attempt(
                     &attempt.id,
                     DiagnosticCategory::SendFailure,
                     &error.to_string(),
                     now_ms(),
-                ),
+                )?,
             }
-        } else {
-            lock(&self.registry)?.finish_direct(&attempt.id, next_state, terminal, now_ms())
         }
+        Ok(())
     }
 
-    async fn recover(&mut self, id: &str, manual: bool) -> Result<()> {
+    fn reserve_recovery(
+        &mut self,
+        id: &str,
+        manual: bool,
+    ) -> Result<Option<impl std::future::Future<Output = CompletedRecovery> + Send + 'static>> {
         if !manual && !lock(&self.registry)?.expire_recovery(id, now_ms())? {
-            return Ok(());
+            return Ok(None);
         }
         let operation = lock(&self.registry)?
             .operation(id)?
             .context("pending operation missing")?;
         if crate::staging::verify(&operation).is_err() {
             lock(&self.registry)?.block_operation(id, BlockedReason::OperationIdentityConflict)?;
-            return Ok(());
+            return Ok(None);
         }
         let profile = &operation.registration.backend_profile;
         let Some(client) = self.clients.get(profile) else {
-            return Ok(());
+            return Ok(None);
         };
         if client.logical_store_id() != &operation.recovery.logical_store_id
             || client.responsibility() != &operation.recovery.responsibility
         {
-            return lock(&self.registry)?.evidence(
+            lock(&self.registry)?.evidence(
                 id,
                 SendEvidence::Reconciliation(Err(ApplicationClientError::StoreBindingMismatch {
                     staged: operation.recovery.logical_store_id.clone(),
                     current: client.logical_store_id().clone(),
                 })),
                 now_ms(),
-            );
+            )?;
+            return Ok(None);
         }
         let send = !manual
             && matches!(
@@ -662,46 +769,61 @@ impl Runtime {
                 Some(&operation.recovery.logical_store_id.0),
             )
         {
-            return Ok(());
+            return Ok(None);
         }
         if !lock(&self.registry)?.reserve_recovery(id, send, manual, now_ms())? {
-            return Ok(());
+            return Ok(None);
         }
+        self.recovering.insert(operation.watch_id.clone());
         #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
-        if send
-            && self
-                .send_barrier
-                .as_ref()
-                .is_some_and(|barrier| barrier.event_sequence == operation.event_sequence)
-        {
-            // Hold the real send after readiness admission while the fixture induces its fault.
-            let barrier = self.send_barrier.take().expect("send barrier present");
-            barrier.reached.send(()).expect("send barrier observer");
-            barrier.resume.await.expect("send barrier release");
-        }
-        let evidence = if send {
-            let result = bounded(client.send(operation.envelope.clone())).await;
-            if let Err(error) = &result {
-                if matches!(
-                    error,
-                    ApplicationClientError::MembershipLost { .. }
-                        | ApplicationClientError::Collision(_)
-                        | ApplicationClientError::DaemonBootstrap(_)
-                        | ApplicationClientError::Unavailable(_)
-                        | ApplicationClientError::UnsupportedCapability(_)
-                        | ApplicationClientError::TransportUncertain(_)
-                        | ApplicationClientError::Indeterminate { .. }
-                ) {
-                    self.clients.invalidate(profile, error.clone());
-                }
+        let barrier = self
+            .send_barrier
+            .take_if(|b| send && b.event_sequence == operation.event_sequence);
+        Ok(Some(async move {
+            #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+            if let Some(barrier) = barrier {
+                barrier.reached.send(()).expect("send barrier observer");
+                barrier.resume.await.expect("send barrier release");
             }
-            SendEvidence::send(result)
-        } else {
-            SendEvidence::Reconciliation(
-                bounded(client.reconcile_operation(&operation.recovery)).await,
-            )
-        };
-        lock(&self.registry)?.evidence(id, evidence, now_ms())
+            let evidence = if send {
+                SendEvidence::send(bounded(client.send(operation.envelope)).await)
+            } else {
+                SendEvidence::Reconciliation(
+                    bounded(client.reconcile_operation(&operation.recovery)).await,
+                )
+            };
+            CompletedRecovery {
+                watch_id: operation.watch_id,
+                operation_id: operation.operation_id,
+                profile: operation.registration.backend_profile,
+                evidence,
+                manual: None,
+            }
+        }))
+    }
+
+    fn finish_recovery(&mut self, completed: CompletedRecovery) -> Result<()> {
+        self.recovering.remove(&completed.watch_id);
+        if let SendEvidence::Send(Err(error)) = &completed.evidence {
+            if matches!(
+                error,
+                ApplicationClientError::MembershipLost { .. }
+                    | ApplicationClientError::Collision(_)
+                    | ApplicationClientError::DaemonBootstrap(_)
+                    | ApplicationClientError::Unavailable(_)
+                    | ApplicationClientError::UnsupportedCapability(_)
+                    | ApplicationClientError::TransportUncertain(_)
+                    | ApplicationClientError::Indeterminate { .. }
+            ) {
+                self.clients.invalidate(&completed.profile, error.clone());
+            }
+        }
+        let mut registry = lock(&self.registry)?;
+        registry.evidence(&completed.operation_id, completed.evidence, now_ms())?;
+        if let Some((watch, reply)) = completed.manual {
+            let _ = reply.send(registry.recovery_result(&watch).map(Response::Mutation));
+        }
+        Ok(())
     }
 
     fn refresh_health(&self) -> Result<()> {
@@ -820,6 +942,66 @@ impl Runtime {
         ))
     }
 
+    async fn dispatch(&mut self, request: Request) {
+        // Losing a caller does not undo an admitted operation.
+        let Request { command, reply } = request;
+        if let Command::ReconcileNow { id } = command {
+            let mut reply = Some(reply);
+            let result = self.reconcile_now(&id, &mut reply);
+            if let Some(reply) = reply {
+                let _ = reply.send(result.and_then(|r| r.context("missing recovery response")));
+            }
+        } else {
+            let _ = reply.send(self.manage(command).await);
+        }
+    }
+
+    fn reconcile_now(&mut self, id: &str, reply: &mut Option<Reply>) -> Result<Option<Response>> {
+        let refuse = |reason, diagnostic| {
+            self.refuse(Some(id), "reconcile-now", reason, diagnostic)
+                .map(Some)
+        };
+        let watch = lock(&self.registry)?.get(id)?;
+        let Some(watch) = watch else {
+            return refuse(Refusal::NotFound, "watch not found");
+        };
+        let Some(operation) = watch.pending_operation_id.as_deref() else {
+            return refuse(
+                Refusal::NoPendingOperation,
+                "watch has no pending operation",
+            );
+        };
+        let profile = &watch
+            .registration
+            .as_ref()
+            .context("pending registration missing")?
+            .backend_profile;
+        if self.clients.get(profile).is_none() {
+            return refuse(
+                Refusal::RecoveryUnavailable,
+                "selected backend client is unavailable",
+            );
+        }
+        if self.recovering.contains(id) || self.recoveries.len() >= self.concurrency {
+            return refuse(
+                Refusal::RecoveryUnavailable,
+                "recovery already in progress or at capacity",
+            );
+        }
+        if let Some(task) = self.reserve_recovery(operation, true)? {
+            let reply = reply.take().context("missing recovery caller")?;
+            self.recoveries.spawn(async move {
+                let mut completed = task.await;
+                completed.manual = Some((watch, reply));
+                completed
+            });
+            return Ok(None);
+        }
+        Ok(Some(Response::Mutation(
+            lock(&self.registry)?.recovery_result(&watch)?,
+        )))
+    }
+
     async fn manage(&mut self, command: Command) -> Result<Response> {
         let allow_match = matches!(command, Command::RegisterOrMatch { .. });
         match command {
@@ -936,42 +1118,7 @@ impl Runtime {
             } => self.mutate(&id, Change::GrantSendRetry { attempts, seconds }),
             Command::CloseNotAccepted { id } => self.mutate(&id, Change::CloseNotAccepted),
             Command::Remove { id } => self.mutate(&id, Change::Remove),
-            Command::ReconcileNow { id } => {
-                let watch = lock(&self.registry)?.get(&id)?;
-                let Some(watch) = watch else {
-                    return self.refuse(
-                        Some(&id),
-                        "reconcile-now",
-                        Refusal::NotFound,
-                        "watch not found",
-                    );
-                };
-                let Some(operation) = watch.pending_operation_id.as_deref() else {
-                    return self.refuse(
-                        Some(&id),
-                        "reconcile-now",
-                        Refusal::NoPendingOperation,
-                        "watch has no pending operation",
-                    );
-                };
-                let profile = &watch
-                    .registration
-                    .as_ref()
-                    .context("pending registration missing")?
-                    .backend_profile;
-                if self.clients.get(profile).is_none() {
-                    return self.refuse(
-                        Some(&id),
-                        "reconcile-now",
-                        Refusal::RecoveryUnavailable,
-                        "selected backend client is unavailable",
-                    );
-                }
-                self.recover(operation, true).await?;
-                Ok(Response::Mutation(
-                    lock(&self.registry)?.recovery_result(&watch)?,
-                ))
-            }
+            Command::ReconcileNow { .. } => unreachable!("dispatched separately"),
             Command::Health => {
                 self.refresh_health()?;
                 Ok(Response::Health(
@@ -1056,13 +1203,13 @@ impl Runtime {
                 if let Some(grant) = &self.grant {
                     grant.verify_handoff()?;
                 }
-                if !self.attempts.is_empty() {
+                let in_flight =
+                    self.attempts.len() + self.preparations.len() + self.recoveries.len();
+                if in_flight != 0 {
                     // Completions still take the normal durable path. A lost
                     // controller must not leave scheduling paused indefinitely.
                     self.quiesce_until = Some(tokio::time::Instant::now() + Duration::from_secs(2));
-                    return Ok(Response::Draining {
-                        in_flight: self.attempts.len(),
-                    });
+                    return Ok(Response::Draining { in_flight });
                 }
                 self.stopping = true;
                 Ok(Response::Stopping)
@@ -1091,6 +1238,22 @@ impl Runtime {
     }
 
     fn mutate(&mut self, id: &str, change: Change) -> Result<Response> {
+        if self.recovering.contains(id) {
+            let action = match change {
+                Change::GrantReconciliation { .. } => Some("grant-reconciliation"),
+                Change::GrantSendRetry { .. } => Some("grant-send-retry"),
+                Change::CloseNotAccepted => Some("close-not-accepted"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return self.refuse(
+                    Some(id),
+                    action,
+                    Refusal::RecoveryUnavailable,
+                    "recovery in progress",
+                );
+            }
+        }
         let cancels = matches!(
             change,
             Change::Pause | Change::Remove | Change::Update { .. }

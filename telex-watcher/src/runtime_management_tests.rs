@@ -43,15 +43,20 @@ impl Fixture {
         (runtime, management)
     }
 
-    async fn register(&self, runtime: &mut Runtime) {
-        let result = runtime.manage(Command::Register {
-            json:serde_json::to_vec(&json!({
+    fn registration(&self) -> Command {
+        Command::Register {
+            json: serde_json::to_vec(&json!({
                 "schemaVersion":2,"id":"watch","command":["not-executed"],
                 "backendProfile":"fixture","sender":"service:required","target":"agent:recipient",
                 "intervalSeconds":1,"timeoutSeconds":1
-            })).unwrap(),
-            working_directory:self.root.clone(),
-        }).await.unwrap();
+            }))
+            .unwrap(),
+            working_directory: self.root.clone(),
+        }
+    }
+
+    async fn register(&self, runtime: &mut Runtime) {
+        let result = runtime.manage(self.registration()).await.unwrap();
         assert!(matches!(result, Response::Mutation(result) if result.refusal.is_none()));
     }
 }
@@ -72,6 +77,97 @@ async fn health(runtime: &mut Runtime) -> RuntimeHealth {
         Response::Health(health) => health,
         other => panic!("expected runtime health, got {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_membership_keeps_management_and_completions_live() {
+    use crate::transport;
+    let fixture = Fixture::new();
+    let (mut runtime, management) = fixture.open();
+    let path = fixture.root.join("registry.sqlite");
+    let registry = runtime.registry.clone();
+    let id = runtime.id.clone();
+    let (reached, observed) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    runtime.clients.reconcile_barrier = Some((reached, released));
+    let (complete, completed) = oneshot::channel();
+    runtime
+        .attempts
+        .spawn(async move { completed.await.unwrap() });
+    let server = tokio::spawn(
+        transport::Server::bind(&path, management.clone())
+            .unwrap()
+            .run(),
+    );
+    let owner = tokio::spawn(runtime.run());
+    observed.await.unwrap();
+    tokio::time::timeout(DURABLE_MANAGEMENT_HANG_GUARD, async {
+        let result = management.execute(fixture.registration()).await.unwrap();
+        assert!(matches!(result, Response::Mutation(result) if result.refusal.is_none()));
+        let members = vec![lock(&registry)
+            .unwrap()
+            .begin_attempt("watch", &id, now_ms())
+            .unwrap()];
+        assert!(complete
+            .send(CompletedObservation {
+                members,
+                output: Ok(ProcessOutput {
+                    stdout: br#"{"schemaVersion":2,"outcome":"terminal","nextState":42}"#.to_vec(),
+                    stderr: String::new(),
+                    stderr_excerpt: String::new(),
+                    exit_code: Some(0),
+                    containment: ContainmentIdentity::WindowsJob {
+                        name: String::new(),
+                        owner_pid: 0,
+                        owner_created: 0
+                    }
+                })
+            })
+            .is_ok());
+        let inspect = transport::execute(&path, Command::Inspect, None)
+            .await
+            .unwrap();
+        assert_eq!(inspect.result.unwrap().value["productionReady"], false);
+        let Response::Health(health) = management.execute(Command::Health).await.unwrap() else {
+            panic!("expected health");
+        };
+        assert_eq!(health.registry_revision, 1);
+        assert_eq!(health.reconciled_registry_revision, None);
+        assert!(!health.production_ready);
+        loop {
+            let value = management
+                .execute(Command::Show { id: "watch".into() })
+                .await
+                .unwrap();
+            if matches!(value, Response::Watch(Some(w)) if w.state == json!(42)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        management
+            .execute(Command::Remove { id: "watch".into() })
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+        loop {
+            let Response::Health(health) = management.execute(Command::Health).await.unwrap()
+            else {
+                panic!("expected health");
+            };
+            if health.production_ready {
+                assert_eq!(health.reconciled_registry_revision, Some(2));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("membership must not stall management or detector completion");
+    transport::execute(&path, Command::Shutdown, None)
+        .await
+        .unwrap();
+    server.await.unwrap().unwrap();
+    owner.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -198,10 +294,10 @@ async fn handoff_does_not_cancel_an_attempt_or_permanently_pause_an_abandoned_ow
     let response = runtime.manage(Command::Handoff(target)).await.unwrap();
     assert!(matches!(response, Response::Draining { in_flight: 1 }));
     assert!(!runtime.stopping);
-    runtime.launch_due().unwrap();
+    runtime.schedule(false).unwrap();
     assert!(runtime.quiesce_until.is_some());
     tokio::time::advance(Duration::from_secs(3)).await;
-    runtime.launch_due().unwrap();
+    runtime.schedule(false).unwrap();
     assert!(runtime.quiesce_until.is_none());
     assert_eq!(runtime.attempts.len(), 1);
 }

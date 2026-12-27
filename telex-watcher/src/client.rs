@@ -19,6 +19,11 @@ pub(crate) struct Clients {
     known: BTreeMap<String, BTreeSet<String>>,
     pub health: BTreeMap<String, SenderHealth>,
     pub reconciliation_needed: bool,
+    #[cfg(test)]
+    pub reconcile_barrier: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl Clients {
@@ -30,6 +35,8 @@ impl Clients {
             known: BTreeMap::new(),
             health: BTreeMap::new(),
             reconciliation_needed: true,
+            #[cfg(test)]
+            reconcile_barrier: None,
         }
     }
 
@@ -64,6 +71,18 @@ impl Clients {
         self.profiles.get(profile).cloned()
     }
 
+    /// Transfer lifecycle ownership to the single reconciliation task. Keep
+    /// handles for already running detectors' read-only preparation, not sends.
+    pub fn take_for_reconciliation(&mut self) -> Self {
+        let mut snapshot = Self::new(self.responsibility.clone(), self.bootstrap.clone());
+        snapshot.profiles.clone_from(&self.profiles);
+        snapshot.health = std::mem::take(&mut self.health);
+        for sender in snapshot.health.values_mut() {
+            sender.ready = false;
+        }
+        std::mem::replace(self, snapshot)
+    }
+
     pub fn ready(&self, profile: &str, sender: &str, store: Option<&str>) -> bool {
         self.health.get(profile).is_some_and(|health| {
             health.ready
@@ -85,6 +104,11 @@ impl Clients {
 
     pub async fn reconcile(&mut self, watches: &[Watch]) {
         self.reconciliation_needed = false;
+        #[cfg(test)]
+        if let Some((reached, resume)) = self.reconcile_barrier.take() {
+            reached.send(()).unwrap();
+            resume.await.unwrap();
+        }
         let mut desired: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for watch in watches {
             if let Some(registration) = &watch.registration {
