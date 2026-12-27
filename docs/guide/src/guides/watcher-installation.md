@@ -469,6 +469,10 @@ before daemon drain and publication. If preflight leaves a complete version
 staged, correct the reported condition and use `rollback --version TAG` to
 select it rather than installing over it.
 
+During a routine membership refresh, inspection reports the last verified
+readiness for up to 15 seconds. A registry change or known sender failure
+invalidates readiness immediately. Handoff waits for the check to finish and
+drains staged sends before stopping, even if inspection reported `healthy`.
 New attempts pause for two seconds per drain request. The stop
 request loop uses `--drain-timeout-ms` (default 10 seconds); the entire
 Watcher drain and ownership-release wait is capped at 60 seconds. A stale

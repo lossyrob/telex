@@ -140,11 +140,11 @@ async fn wait_for_sender(management: &LocalManagement, ready: bool) -> RuntimeHe
     let deadline = Instant::now() + DEADLINE;
     loop {
         let value = health(management).await;
-        if value
-            .senders
-            .iter()
-            .any(|sender| sender.backend_profile == PROFILE && sender.ready == ready)
-        {
+        if value.senders.iter().any(|sender| {
+            sender.backend_profile == PROFILE
+                && sender.ready == ready
+                && (ready || sender.error.is_some())
+        }) {
             assert_eq!(value.production_ready, ready, "{value:?}");
             if !ready {
                 assert!(value.senders[0].error.is_some(), "{value:?}");
@@ -476,6 +476,124 @@ async fn exercise(
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_watcher_slow_send() {
+    let _lock = isolation::ENV_LOCK.lock().await;
+    let iso = Isolation::new("wr-send");
+    let _restore = iso.apply_env();
+    let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
+    iso.write_config(&ConfigFile {
+        default: None,
+        backends: BTreeMap::from([(PROFILE.into(), profile)]),
+    });
+    let (mut runtime, management) = Runtime::open(RuntimeConfig::installed(
+        iso.root.join("registry.sqlite"),
+        iso.trusted_root(),
+    ))
+    .unwrap();
+    let (reached, observed) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    runtime.send_barrier = Some(SendBarrier {
+        event_sequence: 1,
+        reached,
+        resume: released,
+    });
+    let mut owner = OwnerTask(tokio::spawn(runtime.run()));
+    let detector = isolation::branch_binary()
+        .with_file_name(format!("fake_detector{}", std::env::consts::EXE_SUFFIX));
+    for id in ["peer", WATCH] {
+        let input = iso.root.join(format!("{id}.json"));
+        let mut output = json!({"schemaVersion":2,"outcome":"terminal","nextState":1});
+        if id == WATCH {
+            output["event"] = json!({"kind":"example","subject":"ready","body":"ready"});
+        }
+        std::fs::write(
+            &input,
+            serde_json::to_vec(&json!({
+                "stdout":output.to_string(),"waitForFile":iso.root.join(id)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = management
+            .execute(Command::Register {
+                json: serde_json::to_vec(&json!({
+                    "schemaVersion":2,"id":id,"command":[detector,input],"timeoutSeconds":60,
+                    "intervalSeconds":1,"backendProfile":PROFILE,"sender":"service:resilience",
+                    "target":TARGET,"initialState":0
+                }))
+                .unwrap(),
+                working_directory: iso.root.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(response,Response::Mutation(ref m) if m.refusal.is_none()),
+            "{response:?}"
+        );
+    }
+    wait_for_sender(&management, true).await;
+    std::fs::write(iso.root.join(WATCH), b"go").unwrap();
+    timeout(DEADLINE, observed).await.unwrap().unwrap();
+    std::fs::write(iso.root.join("peer"), b"go").unwrap();
+    health(&management).await;
+    let frozen = pending(&management).await.unwrap();
+    let start = Instant::now();
+    loop {
+        let Response::Watch(Some(w)) = management
+            .execute(Command::Show { id: "peer".into() })
+            .await
+            .unwrap()
+        else {
+            panic!("peer watch missing")
+        };
+        if w.state == json!(1) {
+            break;
+        }
+        assert!(start.elapsed() < DEADLINE);
+        sleep(Duration::from_millis(25)).await;
+    }
+    // Hold past the first automatic retry slot. Neither that tick nor a
+    // manual query may turn a still-running send into absence evidence.
+    sleep(Duration::from_millis(1400)).await;
+    let result = management
+        .execute(Command::ReconcileNow { id: WATCH.into() })
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Response::Mutation(m) if m.refusal == Some(crate::Refusal::RecoveryUnavailable))
+    );
+    let current = pending(&management).await.unwrap();
+    assert_eq!(current.operation_id, frozen.operation_id);
+    assert_eq!(current.send_budget.used, 1);
+    assert_eq!(current.reconciliation_budget.used, 0);
+    assert_eq!(watch(&management).await.state, json!(0));
+    let removed = management
+        .execute(Command::Remove { id: WATCH.into() })
+        .await
+        .unwrap();
+    assert!(matches!(removed, Response::Mutation(m) if m.refusal.is_none()));
+    management.execute(Command::Shutdown).await.unwrap();
+    resume.send(()).unwrap();
+    timeout(DEADLINE, &mut owner.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let registry =
+        crate::registry_v2::Registry::open(&iso.root.join("registry.sqlite"), 10000, 10_000_000)
+            .unwrap();
+    let tombstone = registry.get(WATCH).unwrap().unwrap();
+    assert_eq!(tombstone.lifecycle, Lifecycle::Removed);
+    assert_eq!(tombstone.state, json!(1));
+    assert_eq!(tombstone.last_committed_event_sequence, 1);
+    assert!(tombstone.pending_operation_id.is_none());
+    let evidence = registry.receipt_evidence(&frozen.operation_id, 10).unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert!(matches!(evidence[0].evidence, SendEvidence::Send(Ok(_))));
 }
 
 #[cfg(feature = "sqlite")]

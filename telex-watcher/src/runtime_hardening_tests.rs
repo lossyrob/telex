@@ -967,6 +967,16 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
     let mut owner = RuntimeProcess::spawn(iso, &path, retry.then_some(group));
     if retry {
         wait_for_file(&mut owner, &iso.root.join("shared-retry-send-intent")).await;
+        // The held send no longer serializes its sibling. Prove the first
+        // receipt committed while the second is still at durable intent.
+        wait_for(
+            &path,
+            || Command::Show {
+                id: "reviews".into(),
+            },
+            |watch| watch["lifecycle"] == "terminal",
+        )
+        .await;
         owner.kill();
         let frozen = {
             let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
