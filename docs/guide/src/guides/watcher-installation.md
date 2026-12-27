@@ -7,8 +7,8 @@ or universal App acceptance claim. This procedure
 creates a discoverable installation record. For a new installation the operator
 can authorize shared startup once; otherwise the operator runs the process.
 It requires **PowerShell 7.4 or newer**. It does not install a service or restart
-supervisor. On Windows x64 RC3, [separately enroll the stopped bundled
-Watcher](operating.md#rc2-to-rc3-and-watcher-opt-in) to run under the
+supervisor. On Windows x64 RC4, [separately enroll the stopped bundled
+Watcher](operating.md#rc3-to-rc4-and-watcher-opt-in) to run under the
 daemon's demand-only task. A v2 record alone does not grant supervision.
 
 An agent reads an operator-supplied absolute record path, or otherwise exactly
@@ -444,8 +444,8 @@ compatible even when operator policy pins the current Watcher.
 
 ## Upgrade or roll back a managed bundle
 
-If the Windows **service** also owns this registry, RC2 and RC3 require
-[disable, removal and offline selection](operating.md#rc2-to-rc3-and-watcher-opt-in).
+If the Windows **service** also owns this registry, RC2 through RC4 require
+[disable, removal and offline selection](operating.md#rc3-to-rc4-and-watcher-opt-in).
 Only handoff-capable validation builds use the
 [managed upgrade procedure](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
 Its result is `managed_handoff`, not `watcher_handoff`. Do not run a separate
@@ -549,7 +549,7 @@ runtime identity and launch environment. If no record exists, those are operator
 inputs; do not adopt the installation by guessing. Preserve its records and
 registry. Initial bootstrap deliberately refuses an existing registry.
 
-For a Windows x64 RC3 cutover with active external watches, follow
+For a Windows x64 RC4 cutover with active external watches, follow
 [Replace an active external Watcher](watcher-replacement.md). The procedure
 keeps the old registry paused and uses a new managed installation.
 

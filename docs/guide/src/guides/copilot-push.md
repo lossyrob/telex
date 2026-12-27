@@ -57,8 +57,8 @@ neither cached hooks nor a provisioned bridge.
 
 **Hook-free push:** only after upgrading the binary, daemon and session
 bridge to a release with authenticated host anchoring and idle retry, select
-that release's marketplace (`lossyrob/telex#v0.4.0-rc.3` for the published
-Windows x64 trial) and switch explicitly. Refresh authorized bridges
+that release's marketplace (`lossyrob/telex#v0.4.0-rc.4` once published
+for Windows x64) and switch explicitly. Refresh authorized bridges
 using the matching binary and reload the extension. Check for the new entry
 before removing the old one. Never enable both: they provide the same skill.
 
@@ -166,6 +166,21 @@ setup, queue a distinct message while the recipient is unloaded, then let the
 host resume the same session from disk. Require a separate pushed turn before
 the first prompt, without another `copilot resume`, manual reload or reattach.
 Delivery during setup is not evidence of [cold recovery](#compatibility).
+
+#### Warm replacement before guard startup
+
+Only if the new extension has already loaded in the **same running
+recipient** and the old producer is gone: if guard startup refuses the
+replaced producer before the authenticated banner, verify `copilot push-status`,
+the same daemon, session, store, address, live lease and epoch, and unchanged
+authorized intent. Confirm no other guard, withdrawal or transfer. With
+authority to resume, that recipient may run `copilot resume` **once** with
+all original options as above. Recheck live push, start one authorized
+`watch-bridge` and verify the banner and delivery. **Do not reload again.**
+
+Stop on missing proof or another refusal. A [cold startup refusal](#compatibility)
+or a timeout **after** `Watching authenticated push bridge PID ...` is not
+this case. For a timeout check daemon and member health; do not loop on resume.
 
 ### Keeping a Windows desktop push station attended
 
