@@ -129,7 +129,7 @@ fn write_config(dir: &std::path::Path, body: &str) {
 #[cfg(feature = "history-search")]
 async fn assert_subject_search(observer: &StoreObserver, backend: &dyn Backend, root: &MessageRow) {
     let needle = r"50%_\done";
-    let subject = format!("{}{needle}", "x".repeat(205));
+    let subject = format!("{}{needle}", "\u{00e9}".repeat(205));
     let hit = backend
         .insert_message(&message("desk:one", "agent:a", &subject, Some(root.id)))
         .await
@@ -164,7 +164,13 @@ async fn assert_subject_search(observer: &StoreObserver, backend: &dyn Backend, 
     let row = &found.hits[0];
     assert_eq!(row.id, hit.id);
     assert_eq!(row.match_position, 206);
-    assert_eq!(row.subject_preview.as_ref().unwrap().len(), 200);
+    assert_eq!(row.subject_preview.as_ref().unwrap().chars().count(), 200);
+    let wrong_case = observer
+        .search_subject(r"50%_\Done", empty.next_before, 1)
+        .await
+        .unwrap();
+    assert!(wrong_case.hits.is_empty());
+    assert_eq!(wrong_case.next_before, found.next_before);
     assert_eq!((row.thread_id, row.parent_id), (root.id, Some(root.id)));
     let thread = ids(observer, page(Some(row.thread_id))).await;
     assert_eq!(thread.first(), Some(&hit.id));
@@ -177,7 +183,12 @@ async fn assert_subject_search(observer: &StoreObserver, backend: &dyn Backend, 
         .unwrap();
     assert!(rest.hits.is_empty() && rest.next_before.is_none());
     assert_eq!(state().await, before);
-    for (value, cursor, window) in [(" ", None, 1), ("x", Some(0), 1), ("x", None, 101)] {
+    for (value, cursor, window) in [
+        (" ", None, 1),
+        ("x\0y", None, 1),
+        ("x", Some(0), 1),
+        ("x", None, 101),
+    ] {
         assert!(matches!(
             observer.search_subject(value, cursor, window).await,
             Err(ApplicationClientError::InvalidRequest(_))

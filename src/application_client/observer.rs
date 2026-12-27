@@ -41,6 +41,7 @@ pub struct MessageSummary {
     pub latest_disposition: Option<String>,
 }
 
+/// Experimental subject search result. This API may change.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
 pub struct SubjectHit {
@@ -55,6 +56,7 @@ pub struct SubjectHit {
     pub match_position: i64,
 }
 
+/// Experimental subject search page. This API may change.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
 pub struct SubjectPage {
@@ -156,9 +158,9 @@ impl StoreObserver {
             .await
             .map_err(|e| self.read_error(e))
     }
-    /// Look for a literal, case-sensitive substring in at most `window` recent
-    /// subjects. Continue with `next_before` until it is absent, not until
-    /// `hits` is empty.
+    /// Experimental API; may change. Search `window` recent subjects for a
+    /// literal, case-sensitive substring, reading one extra row for lookahead.
+    /// Continue until `next_before` is absent, not until `hits` is empty.
     #[cfg(feature = "history-search")]
     pub async fn search_subject(
         &self,

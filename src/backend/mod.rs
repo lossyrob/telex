@@ -544,7 +544,8 @@ pub trait Backend: Send + Sync {
     ) -> Result<Vec<MessageSummary>> {
         bail!("bounded store inspection unsupported by backend")
     }
-    /// Newest first, including nonmatches (position zero) for bounded progress.
+    /// Experimental API; may change. Newest first, including nonmatches
+    /// (position zero) for bounded progress.
     #[cfg(feature = "history-search")]
     async fn observer_subject_window(
         &self,
