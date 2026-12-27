@@ -805,6 +805,18 @@ async fn cli(
     result
 }
 
+async fn wait_for_cli_readiness(iso: &isolation::Isolation, registry: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let health = cli(iso, registry, &["status"], true).await;
+        if health["result"]["value"]["productionReady"] == true {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{health}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 async fn cli_recovery_battery(iso: &isolation::Isolation, registry: &std::path::Path) {
     use crate::management::Command;
     let (runtime, management) = Runtime::open(RuntimeConfig::installed(
@@ -816,15 +828,7 @@ async fn cli_recovery_battery(iso: &isolation::Isolation, registry: &std::path::
     let server = crate::transport::Server::bind(registry, management.clone()).unwrap();
     let server = tokio::spawn(server.run());
     let owner = tokio::spawn(runtime.run());
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let health = cli(iso, registry, &["status"], true).await;
-        if health["result"]["value"]["productionReady"] == true {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{health}");
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    wait_for_cli_readiness(iso, registry).await;
     let pending = cli(iso, registry, &["pending", "retained"], true).await;
     let operation = pending["result"]["value"]["operationId"].clone();
     let registration_file = iso.root.join("retained-registration.json");
@@ -877,7 +881,14 @@ async fn cli_recovery_battery(iso: &isolation::Isolation, registry: &std::path::
     )
     .await;
     cli(iso, registry, &["remove", "retained"], true).await;
-    cli(iso, registry, &["reconcile-now", "retained"], true).await;
+    // The grant can start a query before removal. The removal revision
+    // cannot become ready until that admitted recovery has drained.
+    wait_for_cli_readiness(iso, registry).await;
+    let query = cli(iso, registry, &["reconcile-now", "retained"], true).await;
+    assert_eq!(
+        query["result"]["value"]["recovery"]["result"]["status"],
+        "retention-boundary-crossed"
+    );
     let retained = cli(iso, registry, &["show", "retained"], true).await;
     assert_eq!(retained["result"]["value"]["lifecycle"], "removed");
     assert_eq!(retained["result"]["value"]["pendingOperationId"], operation);
