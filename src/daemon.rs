@@ -41,6 +41,7 @@ use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio::sync::Semaphore;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::{Id, JoinSet};
 #[cfg(feature = "postgres")]
 use tokio_postgres::AsyncMessage;
 
@@ -53,6 +54,7 @@ pub const BACKOFF_MAX: Duration = Duration::from_millis(500);
 pub const CRASHLOOP_MAX: usize = 3;
 pub const CRASHLOOP_WINDOW: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const HEARTBEAT_MAX_STORES_IN_FLIGHT: usize = 8;
 const RECENT_ERROR_LIMIT: usize = 32;
 const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const RECENT_DELIVERY_HEALTH_GRACE_MS: i64 = 2 * 60 * 1000;
@@ -481,6 +483,8 @@ struct StoreEntry {
     kind: String,
     backend: Arc<dyn Backend>,
     notify: Arc<Notify>,
+    #[cfg(test)]
+    heartbeat_gate: Option<Arc<(Notify, Notify)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -632,6 +636,8 @@ struct MemberRecord {
     on_deliver: Option<Vec<String>>,
     on_deliver_wake_on_cc: bool,
     on_deliver_cc_after_ms: Option<i64>,
+    /// Coalesce periodic sweeps without making lease renewal wait for a backlog read.
+    heartbeat_sweep: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -3448,6 +3454,8 @@ async fn open_store_entry(
                 kind: backend.kind().to_string(),
                 backend: Arc::new(backend),
                 notify: Arc::new(Notify::new()),
+                #[cfg(test)]
+                heartbeat_gate: None,
             });
         }
         #[cfg(not(feature = "sqlite"))]
@@ -3480,6 +3488,8 @@ async fn open_store_entry(
                 kind: backend.kind().to_string(),
                 backend: Arc::new(backend),
                 notify,
+                #[cfg(test)]
+                heartbeat_gate: None,
             });
         }
         #[cfg(not(feature = "postgres"))]
@@ -4093,7 +4103,7 @@ impl DaemonState {
         notification_lower_bound: Option<i64>,
     ) -> bool {
         let mut inflight = self.on_deliver.inflight.lock().unwrap();
-        if inflight.contains_key(&key) {
+        if self.is_draining() || inflight.contains_key(&key) {
             return false;
         }
         inflight.insert(
@@ -4503,6 +4513,9 @@ async fn on_deliver_sweep_member(
         Some(argv) if !argv.is_empty() => argv.clone(),
         _ => return,
     };
+    let member_key =
+        DaemonState::member_key(&member.store_key, &member.session_id, &member.address);
+    let generation = state.on_deliver_generation(&member_key);
     let candidates = match backend
         .fetch_wait_candidates(
             &member.address,
@@ -4525,11 +4538,23 @@ async fn on_deliver_sweep_member(
             return;
         }
     };
-    let member_key = MemberKey {
-        store_key: member.store_key.clone(),
-        session_id: member.session_id.clone(),
-        address: member.address.clone(),
-    };
+    // A read can finish after detach, demotion, or an in-place push-to-pull change.
+    if state.is_draining()
+        || state.on_deliver_generation(&member_key) != generation
+        || !state
+            .members
+            .lock()
+            .unwrap()
+            .get(&member_key)
+            .is_some_and(|current| {
+                !current.idle
+                    && current.lease_epoch == member.lease_epoch
+                    && current.owner_instance_id == member.owner_instance_id
+                    && current.on_deliver == member.on_deliver
+            })
+    {
+        return;
+    }
     let keep: BTreeSet<i64> = candidates
         .iter()
         .map(|candidate| candidate.message.id)
@@ -4556,8 +4581,7 @@ async fn on_deliver_sweep_member(
     }
 }
 
-/// Spawn a one-shot backlog sweep for a member (used on register/re-bind and per heartbeat
-/// tick), so it never blocks the registration response or the heartbeat cycle.
+/// Spawn a one-shot backlog sweep for a member on register/re-bind or deferred delivery.
 fn spawn_on_deliver_backlog(state: Arc<DaemonState>, member: MemberRecord) {
     tokio::spawn(async move {
         if let Ok(backend) = state.backend_for(&member.store_key).await {
@@ -4567,53 +4591,126 @@ fn spawn_on_deliver_backlog(state: Arc<DaemonState>, member: MemberRecord) {
 }
 
 async fn heartbeat_loop(state: Arc<DaemonState>) {
-    // One loop, two responsibilities. Reconciliation rides the existing heartbeat tick rather
-    // than adding a second timer, and it also wakes on an explicit trigger pulse (startup,
-    // upgrade/rollback, `ReconcileIntents`, tests) so callers can drive a pass without waiting
-    // out the interval. A pulse only *schedules* work: per-intent backoff, quarantine, and
-    // deferred cadences are still honored inside the pass.
-    //
-    // The heartbeat deadline is tracked explicitly rather than by recreating a sleep each
-    // iteration. Recreating it meant any trigger pulse restarted the elapsed heartbeat time, so a
-    // caller pulsing faster than `HEARTBEAT_INTERVAL` starved `heartbeat_members_once` — the one
-    // thing that renews every member's epoch lease — and let leases go stale inside
-    // `liveness_window_secs()`, inviting a successor to claim them.
-    let mut next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
-    loop {
-        let tick = tokio::time::sleep_until(next_heartbeat.into());
-        tokio::pin!(tick);
-        tokio::select! {
-            _ = &mut tick => {}
-            _ = state.intents.trigger.notified() => {}
-        }
-        if Instant::now() >= next_heartbeat {
-            heartbeat_members_once(state.clone()).await;
-            // Anchored to the deadline, not to "now", so a slow heartbeat or a long pass cannot
-            // make the effective interval drift outward tick after tick.
-            let now = Instant::now();
-            while next_heartbeat <= now {
-                next_heartbeat += HEARTBEAT_INTERVAL;
+    // One timer. Neither a stream of explicit pulses nor a reconcile pass can delay
+    // the next tick or the admission of a waiting store when a slot opens.
+    let renew = async {
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        );
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut passes = HeartbeatPasses::default();
+        loop {
+            tokio::select! {
+                // Reap finished passes before deciding which stores are busy at a tick.
+                biased;
+                _ = passes.finish_one(&state), if !passes.tasks.is_empty() => {}
+                _ = ticks.tick() => {
+                    passes.tick(&state);
+                    state.pulse_reconcile();
+                }
             }
         }
-        // The pass is bounded by `RECONCILE_PASS_DEADLINE < HEARTBEAT_INTERVAL`, so it cannot
-        // overrun the tick that started it.
-        reconcile::reconcile_once(state.clone(), None).await;
+    };
+    let reconcile = async {
+        loop {
+            state.intents.trigger.notified().await;
+            reconcile::reconcile_once(state.clone(), None).await;
+        }
+    };
+    tokio::join!(renew, reconcile);
+}
+
+/// One pass per store, retained across ticks. Never time out and resubmit a slow
+/// pass: dropping its future would not cancel a running SQLite blocking write.
+/// Dropping the scheduler on daemon shutdown aborts the owned async tasks.
+#[derive(Default)]
+struct HeartbeatPasses {
+    tasks: JoinSet<()>,
+    running: HashMap<Id, String>,
+    pending: VecDeque<String>,
+}
+
+impl HeartbeatPasses {
+    fn tick(&mut self, state: &Arc<DaemonState>) {
+        if state.is_draining() {
+            self.pending.clear();
+            return;
+        }
+        state.prune_dead_waiters();
+        let mut due: BTreeSet<_> = state
+            .members
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|key| key.store_key.clone())
+            .collect();
+        for store in self.running.values() {
+            due.remove(store);
+        }
+        // Preserve queue position across ticks, without retaining withdrawn stores
+        // or queuing catch-up passes for a store already in flight.
+        self.pending.retain(|store| due.remove(store));
+        self.pending.extend(due);
+        self.dispatch(state);
+    }
+
+    fn dispatch(&mut self, state: &Arc<DaemonState>) {
+        while self.tasks.len() < HEARTBEAT_MAX_STORES_IN_FLIGHT && !state.is_draining() {
+            let Some(store) = self.pending.pop_front() else {
+                break;
+            };
+            let task = self
+                .tasks
+                .spawn(heartbeat_store(state.clone(), store.clone()));
+            self.running.insert(task.id(), store);
+        }
+    }
+
+    async fn finish_one(&mut self, state: &Arc<DaemonState>) {
+        let Some(result) = self.tasks.join_next_with_id().await else {
+            return;
+        };
+        let id = match result {
+            Ok((id, ())) => id,
+            Err(error) => {
+                state.push_recent_error(
+                    "Heartbeat",
+                    format!("store heartbeat task failed: {error}"),
+                );
+                error.id()
+            }
+        };
+        self.running.remove(&id);
+        self.dispatch(state);
     }
 }
 
+#[cfg(feature = "sqlite")]
 async fn heartbeat_members_once(state: Arc<DaemonState>) {
-    if state.is_draining() {
-        return;
+    let mut passes = HeartbeatPasses::default();
+    passes.tick(&state);
+    while !passes.tasks.is_empty() {
+        passes.finish_one(&state).await;
     }
-    state.prune_dead_waiters();
-    let members = state.members_snapshot();
-    for member in members {
-        if state
-            .get_member(&member.store_key, &member.session_id, &member.address)
-            .is_none()
-        {
-            continue;
+}
+
+async fn heartbeat_store(state: Arc<DaemonState>, store: String) {
+    let keys: Vec<_> = state
+        .members
+        .lock()
+        .unwrap()
+        .range(DaemonState::member_key(&store, "", "")..)
+        .take_while(|(key, _)| key.store_key == store)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        if state.is_draining() {
+            return;
         }
+        let Some(member) = state.get_member(&store, &key.session_id, &key.address) else {
+            continue;
+        };
         if member.idle {
             continue;
         }
@@ -4657,6 +4754,17 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
                 continue;
             }
         };
+        #[cfg(test)]
+        {
+            let gate = state.stores.lock().unwrap()[&store].heartbeat_gate.clone();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
+        if state.is_draining() {
+            return;
+        }
         match backend
             .heartbeat_epoch(
                 &member.address,
@@ -4666,8 +4774,14 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             .await
         {
             Ok(true) => {
-                if member.on_deliver.is_some() {
-                    spawn_on_deliver_backlog(state.clone(), member.clone());
+                if member.on_deliver.is_some() && !state.is_draining() {
+                    if let Ok(guard) = member.heartbeat_sweep.clone().try_lock_owned() {
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            on_deliver_sweep_member(state, &backend, &member).await;
+                        });
+                    }
                 }
             }
             Ok(false) => {
@@ -4684,7 +4798,9 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             }
         }
     }
-    publish_station_attendance(&state, None).await;
+    if !state.is_draining() {
+        publish_station_attendance(&state, &store, None).await;
+    }
 }
 
 fn presence_ended_detail(kind: &str) -> String {
@@ -5655,7 +5771,7 @@ async fn register_member(
     if !matches!(response, Response::Error { .. }) {
         // Publish promptly so senders attached through other daemons see this attach
         // without waiting for the next heartbeat pass.
-        publish_station_attendance(&state, Some((&store_key, &address))).await;
+        publish_station_attendance(&state, &store_key, Some(&address)).await;
     }
     response
 }
@@ -6260,6 +6376,7 @@ async fn register_member_inner(
         on_deliver,
         on_deliver_wake_on_cc: effective_on_deliver_wake_on_cc,
         on_deliver_cc_after_ms,
+        heartbeat_sweep: Arc::default(),
     };
     state.check_session_id_reuse_tripwire(&record);
     let backlog = if record.on_deliver.is_some() {
@@ -7928,7 +8045,7 @@ async fn wait_for_message_with_idle_ttl(
                     Some("idle-ttl-reap".to_string()),
                     waiter_pid_for_status,
                 );
-                publish_station_attendance(&state, Some((&store_key, &address))).await;
+                publish_station_attendance(&state, &store_key, Some(&address)).await;
                 return Response::PresenceEnded;
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -7959,7 +8076,7 @@ async fn wait_for_message_with_idle_ttl(
                     Some("idle-ttl-reap".to_string()),
                     waiter_pid_for_status,
                 );
-                publish_station_attendance(&state, Some((&store_key, &address))).await;
+                publish_station_attendance(&state, &store_key, Some(&address)).await;
                 return Response::PresenceEnded;
             }
             let duration = match poll_mode.sleep_duration(
@@ -8580,14 +8697,19 @@ fn member_inbound(member: &MemberRecord) -> bool {
     !member.idle && member.capability == StationCapability::Bidirectional
 }
 
-/// Publish this daemon's inbound attendance for each address it attends, or only `only`.
+/// Publish inbound attendance for one store, optionally restricted to a single address.
 /// Writes happen when the observed (owner, epoch, inbound) changes and are fenced by the backend
 /// to the current lease owner/epoch.
-async fn publish_station_attendance(state: &Arc<DaemonState>, only: Option<(&str, &str)>) {
+async fn publish_station_attendance(state: &Arc<DaemonState>, store: &str, only: Option<&str>) {
     let mut observed: BTreeMap<AttendanceKey, PublishedAttendance> = BTreeMap::new();
-    for m in state.members.lock().unwrap().values() {
-        if only.is_some_and(|(store_key, address)| m.store_key != store_key || m.address != address)
-        {
+    for (_, m) in state
+        .members
+        .lock()
+        .unwrap()
+        .range(DaemonState::member_key(store, "", "")..)
+        .take_while(|(key, _)| key.store_key == store)
+    {
+        if only.is_some_and(|address| m.address != address) {
             continue;
         }
         let entry = observed
@@ -8611,13 +8733,14 @@ async fn publish_station_attendance(state: &Arc<DaemonState>, only: Option<(&str
             .record_station_attendance(&key.1, &value.0, value.1, value.2)
             .await
         {
-            Ok(_) => {
+            Ok(true) => {
                 state
                     .attendance_published
                     .lock()
                     .unwrap()
                     .insert(key, value);
             }
+            Ok(false) => {}
             Err(e) => state.push_recent_error(
                 "AttendancePublish",
                 format!(
@@ -13317,6 +13440,131 @@ mod p3_tests {
         }
     }
 
+    #[tokio::test]
+    async fn heartbeat_services_peer_on_successive_ticks_while_renewal_is_blocked() {
+        let state = test_state("heartbeat-isolation");
+        let slow = store_key("a-blocked");
+        let peer = store_key("b-healthy");
+        for (store, address) in [(&slow, "addr:a"), (&peer, "addr:a"), (&peer, "addr:idle")] {
+            let req = test_support::register_request(store, "s", address);
+            assert!(matches!(
+                request(state.clone(), req).await,
+                Response::Registered { .. }
+            ));
+        }
+        let gate = Arc::new((Notify::new(), Notify::new()));
+        state
+            .stores
+            .lock()
+            .unwrap()
+            .get_mut(&slow)
+            .unwrap()
+            .heartbeat_gate = Some(gate.clone());
+        let backend = state.backend_for(&peer).await.unwrap();
+        let lease = || backend.get_lease("addr:a");
+        let mut last = lease().await.unwrap().unwrap().heartbeat_at_ms;
+        let mut passes = HeartbeatPasses::default();
+        let key = mk(&peer, "s", "addr:a");
+        // Arm the handler after registration so only the heartbeat can sweep this row.
+        state
+            .members
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .on_deliver = Some(exit_zero_argv());
+        state
+            .mark_member_idle(&peer, "s", "addr:idle", "IdleTtlReap", "test")
+            .unwrap();
+        for inbound in [false, true] {
+            if inbound {
+                state
+                    .rearm_idle_member_if_allowed(&peer, "s", "addr:idle")
+                    .unwrap();
+            }
+            let id = insert_to(&state, &peer, "addr:a").await;
+            passes.tick(&state);
+            if !inbound {
+                tokio::time::timeout(Duration::from_secs(10), gate.0.notified())
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), passes.finish_one(&state))
+                .await
+                .unwrap();
+            assert_eq!(passes.tasks.len(), 1, "never stack blocked renewals");
+            assert_eq!(passes.running.values().next(), Some(&slow));
+            let current = lease().await.unwrap().unwrap().heartbeat_at_ms;
+            assert!(current > last);
+            last = current;
+            assert_eq!(
+                backend
+                    .station_attendance("addr:idle")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .inbound,
+                inbound
+            );
+            assert!(wait_for(|| state.on_deliver_should_skip(&key, id, Instant::now())).await);
+        }
+
+        // The delayed write must not take back a withdrawn address or demote its successor.
+        let detach = Request::Detach {
+            store_key: slow.clone(),
+            session_id: "s".into(),
+            address: "addr:a".into(),
+        };
+        assert!(matches!(
+            request(state.clone(), detach).await,
+            Response::Ack { .. }
+        ));
+        let old = state.backend_for(&slow).await.unwrap();
+        assert!(matches!(
+            old.claim_epoch_lease("addr:a", "successor", 15)
+                .await
+                .unwrap(),
+            EpochClaimResult::Claimed(_)
+        ));
+        let before = old.get_lease("addr:a").await.unwrap().unwrap();
+        gate.1.notify_one();
+        passes.finish_one(&state).await;
+        let after = old.get_lease("addr:a").await.unwrap().unwrap();
+        assert_eq!(after.owner_instance_id.as_deref(), Some("successor"));
+        assert_eq!(after.lease_epoch, before.lease_epoch);
+        assert_eq!(after.heartbeat_at_ms, before.heartbeat_at_ms);
+        assert!(state.get_member(&slow, "s", "addr:a").is_none());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_preserves_waiting_store_priority_and_suppresses_dispatch_on_drain() {
+        let state = test_state("heartbeat-queue");
+        let mut passes = HeartbeatPasses::default();
+        for i in 0..HEARTBEAT_MAX_STORES_IN_FLIGHT + 2 {
+            let store = store_key(&format!("queue-{i:02}"));
+            let req = test_support::register_request(&store, "s", "addr:a");
+            assert!(matches!(
+                request(state.clone(), req).await,
+                Response::Registered { .. }
+            ));
+        }
+        passes.tick(&state);
+        assert_eq!(passes.tasks.len(), HEARTBEAT_MAX_STORES_IN_FLIGHT);
+        let waiting = passes.pending.clone();
+        assert_eq!(waiting.len(), 2);
+        passes.finish_one(&state).await;
+        assert!(passes.running.values().any(|s| s == &waiting[0]));
+        passes.tick(&state);
+        assert_eq!(passes.pending.front(), waiting.back());
+        state.begin_draining();
+        while !passes.tasks.is_empty() {
+            passes.finish_one(&state).await;
+        }
+        assert_eq!(passes.pending.front(), waiting.back());
+        passes.tick(&state);
+        assert!(passes.tasks.is_empty() && passes.pending.is_empty());
+    }
+
     async fn insert_test_message(backend: &Arc<dyn Backend>, to: &str, cc: Option<&str>) -> i64 {
         backend
             .insert_message(&NewMessage {
@@ -16283,6 +16531,7 @@ pub mod test_support {
                 on_deliver: Some(vec!["cmd".to_string(), "--armed".to_string()]),
                 on_deliver_wake_on_cc: false,
                 on_deliver_cc_after_ms: None,
+                heartbeat_sweep: Arc::default(),
             });
         }
 
