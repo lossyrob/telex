@@ -18,6 +18,10 @@ exclude = ["spike"]
 name = "telex"
 path = "src/main.rs"
 
+[[example]]
+name = "history-search"
+required-features = ["history-search"]
+
 [lib]
 name = "telex"
 path = "src/lib.rs"
@@ -100,6 +104,8 @@ syn = { version = "2", default-features = false, features = ["extra-traits"], op
 # Batteries-included default. Build a leaner binary with e.g.
 #   cargo install telex --no-default-features --features sqlite
 default = ["sqlite", "postgres", "self-update"]
+# Experimental read-only example, not a command in the shipped binary.
+history-search = []
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:tokio-postgres", "dep:postgres-native-tls", "dep:native-tls", "dep:futures-util", "dep:openssl"]
 entra = ["postgres", "dep:azure_identity", "dep:azure_core", "dep:syn"]

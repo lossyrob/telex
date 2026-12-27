@@ -3351,6 +3351,38 @@ impl Backend for PgBackend {
             })
             .collect()
     }
+    #[cfg(feature = "history-search")]
+    async fn observer_subject_window(
+        &self,
+        expected_store: &str,
+        needle: &str,
+        start: i64,
+        limit: i64,
+    ) -> Result<Vec<super::SubjectHit>> {
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let rows = tx
+            .query(
+                &super::observer_sql::subject_window("strpos"),
+                &[&start, &limit, &needle],
+            )
+            .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(super::SubjectHit {
+                    id: r.try_get(0)?,
+                    thread_id: r.try_get(1)?,
+                    parent_id: r.try_get(2)?,
+                    from_addr: r.try_get(3)?,
+                    to_addr: r.try_get(4)?,
+                    created_at_ms: r.try_get(5)?,
+                    subject_preview: r.try_get(6)?,
+                    match_position: r.try_get(7)?,
+                })
+            })
+            .collect()
+    }
     async fn observer_threads(
         &self,
         expected_store: &str,

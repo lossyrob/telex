@@ -28,6 +28,17 @@ pub(super) fn messages(direction: Direction) -> String {
         ORDER BY m.id {order} LIMIT $5")
 }
 
+// Keep the match in the projection: a WHERE predicate could walk all history
+// to find a single rare subject. Only the preview crosses the connection.
+#[cfg(feature = "history-search")]
+pub(super) fn subject_window(position: &str) -> String {
+    format!(
+        "SELECT id,COALESCE(thread_id,id),parent_id,from_addr,to_addr,created_at_ms,
+                substr(subject,1,200),CAST(COALESCE({position}(subject,$3),0) AS BIGINT)
+         FROM messages WHERE id <= $1 ORDER BY id DESC LIMIT $2"
+    )
+}
+
 pub(super) fn threads() -> String {
     format!("SELECT t.tid,substr(r.subject,1,200),r.from_addr,r.to_addr,r.attention,t.n,
         (SELECT COUNT(*) FROM messages o WHERE COALESCE(o.thread_id,o.id)=t.tid AND o.requires_disposition

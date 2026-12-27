@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use std::fmt;
 use std::sync::Mutex;
 
+#[cfg(feature = "history-search")]
+use crate::application_client::observer::SubjectHit;
 use crate::application_client::observer::{
     DirectoryEntry, MessagePage, MessageSummary, ThreadSummary,
 };
@@ -541,6 +543,17 @@ pub trait Backend: Send + Sync {
         _query: &MessagePage,
     ) -> Result<Vec<MessageSummary>> {
         bail!("bounded store inspection unsupported by backend")
+    }
+    /// Newest first, including nonmatches (position zero) for bounded progress.
+    #[cfg(feature = "history-search")]
+    async fn observer_subject_window(
+        &self,
+        _expected_store: &str,
+        _needle: &str,
+        _start: i64,
+        _limit: i64,
+    ) -> Result<Vec<SubjectHit>> {
+        bail!("subject search unsupported by backend")
     }
     async fn observer_threads(
         &self,
