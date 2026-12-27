@@ -398,17 +398,20 @@ fn pause_switch_at(f: &Fixture, cut: &str) -> Host {
 }
 
 #[cfg(all(windows, debug_assertions))]
-fn await_recovery(f: &Fixture, committed: bool) {
-    // No recovery CLI, Watcher ensure, login or new client.
-    let iso = &f.isolation;
+fn enrollment_path(iso: &Isolation) -> PathBuf {
     let hash = telex::daemon::DaemonPaths::current()
         .unwrap()
         .singleton_hash;
-    let record = iso
-        .home
+    iso.home
         .join("managed-runtime")
         .join(hash)
-        .join("enrollment.json");
+        .join("enrollment.json")
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn await_recovery(f: &Fixture, committed: bool) {
+    // No recovery CLI, Watcher ensure, login or new client.
+    let record = enrollment_path(&f.isolation);
     let deadline = Instant::now() + Duration::from_secs(100);
     loop {
         let state: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -432,32 +435,40 @@ fn await_recovery(f: &Fixture, committed: bool) {
 }
 
 #[cfg(all(windows, debug_assertions))]
-fn activate_fixture(f: &Fixture) -> Host {
+fn supervisor_command(f: &Fixture) -> Command {
     let anchor = f
         .isolation
         .layout()
         .versions_dir
         .join("before")
         .join("telex.exe");
-    Host(
-        f.process(&anchor)
-            .args([
-                "--backend",
-                "fixture",
-                "daemon",
-                "supervise",
-                "--generation",
-                "1",
-            ])
-            .stderr(Stdio::inherit())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    )
+    let mut command = f.process(&anchor);
+    command
+        .args([
+            "--backend",
+            "fixture",
+            "daemon",
+            "supervise",
+            "--generation",
+            "1",
+        ])
+        .stderr(Stdio::inherit())
+        .stdout(Stdio::null());
+    command
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn activate_fixture(f: &Fixture) -> Host {
+    Host(supervisor_command(f).spawn().unwrap())
 }
 
 #[cfg(all(windows, debug_assertions))]
 async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
+    start_enrolled_with(f, bundle, supervisor_command(f)).await
+}
+
+#[cfg(all(windows, debug_assertions))]
+async fn start_enrolled_with(f: &Fixture, bundle: &Path, mut supervisor: Command) -> (Host, Value) {
     let iso = &f.isolation;
     let mut stage = f.process(&iso.current_binary());
     stage
@@ -479,7 +490,7 @@ async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
         f.management(&["inspect"])["result"]["value"]["state"],
         "unowned"
     );
-    let mut host = activate_fixture(f);
+    let mut host = Host(supervisor.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     let original = loop {
         let observed = f.management(&["inspect"]);
@@ -502,6 +513,146 @@ async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
         std::thread::sleep(Duration::from_millis(250));
     };
     (host, original)
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[tokio::test]
+async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() {
+    use telex::daemon::test_support::connect_fixture;
+    use telex::daemon_ipc::{Request, Response};
+    use telex::session_watch::{capture_process_start_time, ProcessExitWatch};
+
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let _env = iso.apply_env();
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    let record = enrollment_path(iso);
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    let launching = iso.root.join("launching");
+    let mut supervisor = supervisor_command(f);
+    supervisor
+        .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_DELAY_MS", "1500")
+        .env("TELEX_TEST_CHILD_BEFORE_ADMISSION_MARKER", &launching);
+    let (host, _) = start_enrolled_with(f, &bundle, supervisor).await;
+    std::fs::remove_file(&launching).unwrap();
+
+    let observe_child = || async {
+        let state = read();
+        assert!(state["permit"].is_null() && state["pending"].is_null());
+        assert_eq!(state["supervisor"][0], host.0.id());
+        let child = &state["child"];
+        let cap = telex::daemon::read_cap_file(&paths.cap_path).unwrap();
+        assert_eq!(child["pid"], cap.server_pid.unwrap());
+        assert_eq!(child["started"], cap.server_start_time.unwrap());
+        assert_eq!(child["instance"], cap.instance_id);
+        let watch = ProcessExitWatch::open(cap.server_pid.unwrap(), cap.server_start_time.unwrap())
+            .unwrap();
+        let mut connection = connect_fixture(&iso.install_root).await.unwrap();
+        let request = Request::Status {
+            store_key: None,
+            detail: false,
+            proof: Some(cap.admin_cap),
+        };
+        let response = tokio::time::timeout(Duration::from_secs(5), connection.request(&request))
+            .await
+            .expect("fixture status timed out")
+            .unwrap();
+        assert!(
+            matches!(response, Response::StatusReport { status } if status.instance_id == cap.instance_id)
+        );
+        assert!(!watch.wait_until(Instant::now()).unwrap());
+        (state, watch)
+    };
+    let (original, predecessor) = observe_child().await;
+    // This barrier follows the authenticated maintenance ACK and exact process exit.
+    // The controller still owns the switch lock, so recovery cannot publish a child.
+    let controller = paused_controller(f, true);
+    let drained = read();
+    assert!(predecessor.wait_until(Instant::now()).unwrap());
+    assert_eq!(drained["child"], original["child"]);
+    assert!(drained["permit"].is_null());
+    let pending = &drained["pending"];
+    assert!(pending["id"].is_string());
+    assert_eq!(pending["generation"], original["generation"]);
+    assert_eq!(pending["target"]["tag"], "after");
+    drop(controller);
+
+    // The debug delay only opens an observation window. Check the real permit
+    // and pin the process before either reader authenticates the published peer.
+    let observe_launch = || async {
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&launching)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let started = capture_process_start_time(pid).unwrap();
+        let watch = ProcessExitWatch::open(pid, started).unwrap();
+        let state = read();
+        assert_eq!(state["generation"], original["generation"]);
+        assert_eq!(state["selection"], pending["target"]);
+        assert_eq!(state["starts"], drained["starts"].as_u64().unwrap() + 1);
+        assert_eq!(state["last_switch"]["id"], pending["id"]);
+        assert_eq!(state["last_switch"]["committed"], true);
+        assert!(state["pending"].is_null() && state["child"].is_null());
+        assert!(state["permit"]["nonce"]
+            .as_str()
+            .is_some_and(|nonce| !nonce.is_empty()));
+        (state, watch, started)
+    };
+    let (left, right) = tokio::time::timeout(Duration::from_secs(100), async {
+        tokio::join!(observe_launch(), observe_launch())
+    })
+    .await
+    .unwrap();
+    assert!(left.0["permit"] == right.0["permit"]);
+    await_recovery(f, true);
+    let ((first, first_exit), (second, second_exit)) =
+        tokio::join!(observe_child(), observe_child());
+    for ((launch, process, started), admitted) in [(&left, &first), (&right, &second)] {
+        assert!(!process.wait_until(Instant::now()).unwrap());
+        assert_eq!(admitted["child"]["pid"], process.pid());
+        assert_eq!(admitted["child"]["started"], *started);
+        assert_eq!(admitted["last_switch"], launch["last_switch"]);
+        assert_eq!(admitted["generation"], launch["generation"]);
+    }
+    assert_eq!(first["child"], second["child"]);
+    assert_ne!(first["child"]["instance"], original["child"]["instance"]);
+
+    isolation::terminate_process(first_exit.pid());
+    assert!(first_exit
+        .wait_until(Instant::now() + Duration::from_secs(5))
+        .unwrap());
+    assert!(second_exit.wait_until(Instant::now()).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = read();
+        if state["supervisor"].is_array()
+            && state["child"].is_object()
+            && state["child"] != first["child"]
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no replacement after fixture loss"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A late reader can authenticate the current child, but v2 has consumed
+    // the permit. Neither the generation nor the outcome identifies the first child.
+    let (late, _) = observe_child().await;
+    assert_eq!(late["generation"], first["generation"]);
+    assert_eq!(late["last_switch"], first["last_switch"]);
+    assert_eq!(late["selection"], first["selection"]);
+    assert_ne!(late["child"]["instance"], first["child"]["instance"]);
+    fixture.stop();
+    iso.stop_daemon();
 }
 
 #[cfg(all(windows, debug_assertions))]
@@ -543,14 +694,7 @@ async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repai
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!stranded.0.wait().unwrap().success());
-    let hash = telex::daemon::DaemonPaths::current()
-        .unwrap()
-        .singleton_hash;
-    let record = iso
-        .home
-        .join("managed-runtime")
-        .join(hash)
-        .join("enrollment.json");
+    let record = enrollment_path(iso);
     let read = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
     assert_eq!(read()["pending"]["repair_required"], true);
     let (status, code) = telex::daemon::test_support::fixture_service_status()
