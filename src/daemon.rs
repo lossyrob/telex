@@ -636,7 +636,7 @@ struct MemberRecord {
     on_deliver: Option<Vec<String>>,
     on_deliver_wake_on_cc: bool,
     on_deliver_cc_after_ms: Option<i64>,
-    /// Coalesce periodic sweeps without making lease renewal wait for a backlog read.
+    /// Coalesce periodic sweeps without awaiting them in the renewal pass.
     heartbeat_sweep: Arc<AsyncMutex<()>>,
 }
 
@@ -4551,6 +4551,8 @@ async fn on_deliver_sweep_member(
                     && current.lease_epoch == member.lease_epoch
                     && current.owner_instance_id == member.owner_instance_id
                     && current.on_deliver == member.on_deliver
+                    && current.on_deliver_wake_on_cc == member.on_deliver_wake_on_cc
+                    && current.on_deliver_cc_after_ms == member.on_deliver_cc_after_ms
             })
     {
         return;
@@ -4591,8 +4593,8 @@ fn spawn_on_deliver_backlog(state: Arc<DaemonState>, member: MemberRecord) {
 }
 
 async fn heartbeat_loop(state: Arc<DaemonState>) {
-    // One timer. Neither a stream of explicit pulses nor a reconcile pass can delay
-    // the next tick or the admission of a waiting store when a slot opens.
+    // Explicit pulses do not reset the timer. Poll both halves so awaiting
+    // reconciliation does not hold up ticks or admission as slots open.
     let renew = async {
         let mut ticks = tokio::time::interval_at(
             tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -4627,8 +4629,13 @@ async fn heartbeat_loop(state: Arc<DaemonState>) {
 #[derive(Default)]
 struct HeartbeatPasses {
     tasks: JoinSet<()>,
-    running: HashMap<Id, String>,
+    running: HashMap<Id, RunningHeartbeat>,
     pending: VecDeque<String>,
+}
+
+struct RunningHeartbeat {
+    store: String,
+    warn_at: Option<tokio::time::Instant>,
 }
 
 impl HeartbeatPasses {
@@ -4645,8 +4652,19 @@ impl HeartbeatPasses {
             .keys()
             .map(|key| key.store_key.clone())
             .collect();
-        for store in self.running.values() {
-            due.remove(store);
+        let now = tokio::time::Instant::now();
+        for pass in self.running.values_mut() {
+            due.remove(&pass.store);
+            if pass.warn_at.is_some_and(|deadline| now >= deadline) {
+                pass.warn_at = None;
+                state.push_recent_error(
+                    "Heartbeat",
+                    format!(
+                        "heartbeat still in flight after one interval for {}",
+                        pass.store
+                    ),
+                );
+            }
         }
         // Preserve queue position across ticks, without retaining withdrawn stores
         // or queuing catch-up passes for a store already in flight.
@@ -4663,7 +4681,13 @@ impl HeartbeatPasses {
             let task = self
                 .tasks
                 .spawn(heartbeat_store(state.clone(), store.clone()));
-            self.running.insert(task.id(), store);
+            self.running.insert(
+                task.id(),
+                RunningHeartbeat {
+                    store,
+                    warn_at: Some(tokio::time::Instant::now() + HEARTBEAT_INTERVAL),
+                },
+            );
         }
     }
 
@@ -8733,14 +8757,15 @@ async fn publish_station_attendance(state: &Arc<DaemonState>, store: &str, only:
             .record_station_attendance(&key.1, &value.0, value.1, value.2)
             .await
         {
-            Ok(true) => {
+            // A zero-row fenced write is final for this tuple too. Released
+            // owners stay idle in memory, and a later claim advances the epoch.
+            Ok(_) => {
                 state
                     .attendance_published
                     .lock()
                     .unwrap()
                     .insert(key, value);
             }
-            Ok(false) => {}
             Err(e) => state.push_recent_error(
                 "AttendancePublish",
                 format!(
@@ -13493,7 +13518,7 @@ mod p3_tests {
                 .await
                 .unwrap();
             assert_eq!(passes.tasks.len(), 1, "never stack blocked renewals");
-            assert_eq!(passes.running.values().next(), Some(&slow));
+            assert_eq!(passes.running.values().next().unwrap().store, slow);
             let current = lease().await.unwrap().unwrap().heartbeat_at_ms;
             assert!(current > last);
             last = current;
@@ -13553,7 +13578,7 @@ mod p3_tests {
         let waiting = passes.pending.clone();
         assert_eq!(waiting.len(), 2);
         passes.finish_one(&state).await;
-        assert!(passes.running.values().any(|s| s == &waiting[0]));
+        assert!(passes.running.values().any(|pass| pass.store == waiting[0]));
         passes.tick(&state);
         assert_eq!(passes.pending.front(), waiting.back());
         state.begin_draining();
@@ -13563,6 +13588,94 @@ mod p3_tests {
         assert_eq!(passes.pending.front(), waiting.back());
         passes.tick(&state);
         assert!(passes.tasks.is_empty() && passes.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_timer_keeps_ticking_through_pulses_and_reports_a_stall_once() {
+        let state = test_state("heartbeat-loop");
+        let store = store_key("heartbeat-loop");
+        let req = test_support::register_request(&store, "s", "addr:a");
+        assert!(matches!(
+            request(state.clone(), req).await,
+            Response::Registered { .. }
+        ));
+        let gate = Arc::new((Notify::new(), Notify::new()));
+        state
+            .stores
+            .lock()
+            .unwrap()
+            .get_mut(&store)
+            .unwrap()
+            .heartbeat_gate = Some(gate.clone());
+        tokio::time::pause();
+        let task = tokio::spawn(heartbeat_loop(state.clone()));
+        tokio::task::yield_now().await;
+        for _ in 0..6 {
+            state.pulse_reconcile();
+            tokio::time::advance(HEARTBEAT_INTERVAL / 2).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state
+                .recent_errors()
+                .iter()
+                .filter(|error| error.kind == "Heartbeat")
+                .count(),
+            1
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_does_not_retry_released_attendance_or_skip_a_new_epoch() {
+        let state = test_state("heartbeat-ended");
+        let store = store_key("heartbeat-ended");
+        let req = || test_support::register_request(&store, "s", "addr:a");
+        let Response::Registered {
+            lease_epoch,
+            owner_instance_id,
+        } = request(state.clone(), req()).await
+        else {
+            panic!("registration failed");
+        };
+        let end = session_end_req(&state, &store, "s");
+        assert!(matches!(
+            request(state.clone(), end).await,
+            Response::Ack { .. }
+        ));
+        heartbeat_members_once(state.clone()).await;
+        let key = (store.clone(), "addr:a".to_string());
+        assert_eq!(
+            state.attendance_published.lock().unwrap().get(&key),
+            Some(&(owner_instance_id, lease_epoch, false)),
+            "a fenced zero-row result must settle the retired tuple"
+        );
+        heartbeat_members_once(state.clone()).await;
+        assert!(matches!(
+            request(state.clone(), req()).await,
+            Response::Registered { .. }
+        ));
+        let backend = state.backend_for(&store).await.unwrap();
+        let published = backend.station_attendance("addr:a").await.unwrap().unwrap();
+        assert!(published.inbound && published.lease_epoch > lease_epoch);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_stale_sweep_respects_cc_opt_out_with_unchanged_handler() {
+        let state = test_state("heartbeat-cc");
+        let store = store_key("heartbeat-cc");
+        registered_epoch(state.clone(), &store, "s", "addr:a").await;
+        let mut current = state.get_member(&store, "s", "addr:a").unwrap();
+        current.on_deliver = Some(exit_zero_argv());
+        let mut stale = current.clone();
+        stale.on_deliver_wake_on_cc = true;
+        state.insert_member(current);
+        insert_message_to(&state, &store, "addr:primary", Some("addr:a")).await;
+        let backend = state.backend_for(&store).await.unwrap();
+        on_deliver_sweep_member(state.clone(), &backend, &stale).await;
+        // Handlers take their inflight slot synchronously, before the spawned task runs.
+        assert!(state.on_deliver.inflight.lock().unwrap().is_empty());
     }
 
     async fn insert_test_message(backend: &Arc<dyn Backend>, to: &str, cc: Option<&str>) -> i64 {

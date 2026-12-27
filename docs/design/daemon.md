@@ -847,8 +847,10 @@ and a multi-store, populated-Postgres deployment needs a schema contract:
   heartbeat passes at once, one per store, each including that store's attendance updates.
   New ticks skip busy stores rather than duplicating their writes. Waiting stores keep their
   FIFO position and start as slots open, without waiting for the slowest pass. If all eight
-  slots stall, further stores must wait. Periodic backlog reads are single-flight per member
-  and do not block renewal. (`SPAWNING` still requires the *requested* store to be reachable for the
+  slots stall, further stores must wait. A pass still running after a full interval reports
+  once in recent errors. Periodic backlog reads are single-flight per member and run
+  separately, but SQLite still serializes operations on the same store connection.
+  (`SPAWNING` still requires the *requested* store to be reachable for the
   triggering client; other stores attach lazily.)
 - **Store schema-version — an *executable* barrier, not just a policy (M10).** Each store
   records a `telex_schema_version`. A daemon-aware binary, on open, gates closed a store
