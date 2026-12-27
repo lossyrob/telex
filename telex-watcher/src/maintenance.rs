@@ -181,11 +181,18 @@ impl Registry {
 
     pub fn compaction_stats(&self, watch_id: Option<&str>) -> Result<CompactionStats> {
         let mut total = CompactionStats::default();
-        let values: Vec<CompactionStats> = read_many(
-            &self.connection,
-            "SELECT data FROM watcher_v2_compaction WHERE ?1 IS NULL OR watch_id=?1",
-            [watch_id],
-        )?;
+        let values: Vec<CompactionStats> = match watch_id {
+            Some(id) => read_many(
+                &self.connection,
+                "SELECT data FROM watcher_v2_compaction WHERE watch_id=?1",
+                [id],
+            )?,
+            None => read_many(
+                &self.connection,
+                "SELECT data FROM watcher_v2_compaction",
+                [],
+            )?,
+        };
         for value in values {
             total.add(value)?;
         }
