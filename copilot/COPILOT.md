@@ -303,7 +303,8 @@ recovery; reinstalling is not a drop-in replacement for reload.
    authenticated bridge's restart recovery record to `Live` if needed, without
    waiting for a turn hook. `attended_push` alone does not prove recovery. If
    startup fails, report the error and verify the original binding and environment;
-   do not automatically reattach. The running watch monitors this binding.
+   do not automatically reattach. For a warm producer replacement only,
+   see the exception under `producer_exited` below. The running watch monitors this binding.
    It does not read the inbox, inject turns or consume messages.
    Keep its shell ID and continue the original task. Do not start a copy on
    each turn, run it from another session, or loop on completion. The default
@@ -340,7 +341,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `task_inspection_failed` or `task_disabled` to the operator. For
    `activation_unconfirmed`, inspect status again. Never loop on start
    or drop the guard if stopped or superseded.
-   Windows x64 RC2 and RC3 can supervise a separately enrolled Watcher on that
+   Windows x64 RC2 through RC4 can supervise a separately enrolled Watcher on that
    same task. On `watcher_owner_required`, use guarded recovery only if
    due. Check `managed.watcher.desired`, `verified`, `startup_confirmed`
    and `runtime_id` separately, then the original registry and receipts.
@@ -395,8 +396,15 @@ recovery; reinstalling is not a drop-in replacement for reload.
    without reload, attach or resume. Check readiness names the new PID and
    keep the new shell ID. Never override a stop, refusal, detach, handoff,
    superseded binding or time limit. If uncertain or startup fails, report
-   the gap and stop. Confirm delivery separately after idle from a new pushed
-   turn, then acknowledge it on the original backend.
+   the gap and stop, except for this **warm replacement** case: the new
+   extension is already loaded, the old producer is gone and guard startup
+   refuses the replaced producer before the authenticated banner. Only the
+   original recipient, with all checks above still satisfied, no other guard,
+   no withdrawal and explicit authority, may `copilot resume` once with all
+   original options. Recheck live push and start one guard. Do not reload
+   again. Stop on failure; this does not apply to cold refusals or timeouts
+   after the banner. Confirm delivery separately after idle from a new
+   pushed turn, then acknowledge it on the original backend.
 
    Stop the shell if coverage is no longer wanted, and use `copilot detach` when
    leaving the station. Respect denied shell permissions; do not start a detached

@@ -55,8 +55,8 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   Use the [RC3 checklist](#windows-x64-rc3) for RC3 only. No evidence
-   exception carries over to later releases.
+   Use the checklist for the exact tag ([RC4](#windows-x64-rc4) or
+   [RC3](#windows-x64-rc3)). No evidence exception carries over.
 2. Require `windows-signing` approval, timestamped CLI and Watcher signatures
    and all native Windows x64 proofs. Require Linux x64 native and PostgreSQL
    proofs in the same run and attempt. Keep the Linux archive as evidence
@@ -68,6 +68,35 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC4
+
+For **`v0.4.0-rc.4` only**, use this experimental Windows x64 plan instead
+of the full [pre-cut checklist](#pre-cut-checklist). This is a separate
+decision for RC4, not stable qualification or permission to activate services.
+
+1. Review the preparation PR against `ba63561e48711e5baa3f711bbe4caf38d035dcc0`
+   (Watcher retention and responsiveness, daemon heartbeat isolation). Check
+   both locks, CLI, primary plugin and marketplace, independent skill-only
+   version, proof default, unchanged compatibility axes and curated notes.
+   Require normal Windows CI on the candidate and again on the final merged
+   `main` SHA. Record focused disposable Windows evidence for the hardening
+   changes, trial consent, offline switch and backout with the original
+   stopped Watcher registry. Signed RC3-to-RC4 field maintenance is a
+   post-publication trial. Do not dispatch full CI or a separate rehearsal.
+2. Confirm the exact reviewed `main` SHA, no existing tag or release (including
+   drafts) and stable Latest `v0.3.2`. Obtain a separate publication decision
+   for that SHA. Require one real tag run with protected `windows-signing`
+   approval, timestamped CLI and Watcher signatures and native Windows x64
+   install, upgrade, bridge and Watcher proofs. Require native Linux x64
+   and PostgreSQL proofs for the **same SHA, run and attempt** as evidence
+   only. No Mac or Windows ARM64 jobs.
+3. Require attestation for `telex-v0.4.0-rc.4-x86_64-pc-windows-msvc.zip`.
+   Before finalization verify draft notes, source, run, attempt, proofs
+   and uploaded bytes for exactly that ZIP and its `.sha256` sidecar.
+   [Verify public downloads](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.4`, prerelease status and unchanged
+   Latest. On failure [stop and retain evidence](#failed-rc1-tag-run).
 
 ### Windows x64 RC3
 
@@ -434,6 +463,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.4` use the [RC4 checklist](#windows-x64-rc4) instead.
 For `v0.4.0-rc.3` use the [RC3 checklist](#windows-x64-rc3) instead.
 For `v0.4.0-rc.2` use the [RC2 checklist](#windows-x64-rc2) instead.
 For [later Windows x64 RCs](#windows-x64-release-candidates), confirm the
