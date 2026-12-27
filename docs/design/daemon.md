@@ -843,8 +843,15 @@ and a multi-store, populated-Postgres deployment needs a schema contract:
 
 - **Per-store loop isolation.** The `RECOVERING`/heartbeat/delivery loops are **per
   store**: a backend that is unreachable, slow, or in `RECOVERING` pauses **only its own**
-  store's heartbeat/delivery; other stores keep serving. One bad backend never freezes the
-  whole exchange. (`SPAWNING` still requires the *requested* store to be reachable for the
+  store's heartbeat/delivery; other stores keep serving. The daemon admits up to eight
+  heartbeat passes at once, one per store, each including that store's attendance updates.
+  New ticks skip busy stores rather than duplicating their writes. Waiting stores keep their
+  FIFO position and start as slots open, without waiting for the slowest pass. If all eight
+  slots stall, further stores must wait. A pass still running after a full interval reports
+  once in the daemon-wide recent errors list (not in store-scoped status).
+  Periodic backlog reads are single-flight per member and run
+  separately, but SQLite still serializes operations on the same store connection.
+  (`SPAWNING` still requires the *requested* store to be reachable for the
   triggering client; other stores attach lazily.)
 - **Store schema-version — an *executable* barrier, not just a policy (M10).** Each store
   records a `telex_schema_version`. A daemon-aware binary, on open, gates closed a store

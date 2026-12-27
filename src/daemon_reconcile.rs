@@ -82,7 +82,7 @@ impl TeardownScope {
 // Constants and published bounds
 // ---------------------------------------------------------------------------------------------
 
-/// Reconciliation rides the existing heartbeat tick rather than adding a second loop.
+/// Reconciliation rides the existing heartbeat tick rather than adding a second timer.
 /// `HEARTBEAT_INTERVAL` is deliberately **not** made env-overridable: it carries a documented,
 /// test-enforced invariant against `ON_DELIVER_DEFERRED_BACKSTOP`.
 pub const RECONCILE_INTERVAL: Duration = HEARTBEAT_INTERVAL;
@@ -1844,6 +1844,7 @@ async fn register_member_reconciled(
         // Preserved, not recomputed: recomputing the lower bound as "now" would make every CC
         // message committed during the restart gap permanently invisible.
         on_deliver_cc_after_ms: intent.cc_watermark_ms,
+        heartbeat_sweep: Arc::default(),
     };
     state.check_session_id_reuse_tripwire(&record);
     let published = record.clone();
@@ -2160,7 +2161,7 @@ pub async fn reconcile_once_until(
         ..Default::default()
     };
 
-    // Drain suppression, exactly as `heartbeat_members_once` does: a draining daemon must not arm
+    // Drain suppression, exactly as the heartbeat scheduler does: a draining daemon must not arm
     // new delivery. Reported as a *skipped* pass so a caller (upgrade's successor verification,
     // the turn-boundary hook) can tell "did not run" from "ran and found nothing" and retry,
     // rather than printing `restored 0` for a recovery that never started.
@@ -2460,8 +2461,7 @@ pub async fn reconcile_once_until(
                 //
                 // Guard *acquisition* is inside the timeout, not just the reconcile: `register_member`
                 // holds this same guard across backend work, so an unbounded wait here would let one
-                // slow station stall the wave — and, because the heartbeat loop awaits the pass
-                // inline, stall every member's epoch heartbeat with it.
+                // slow station stall the wave and consume the entire pass budget.
                 let outcome = match tokio::time::timeout(RECONCILE_PER_INTENT_TIMEOUT, async {
                     let admission = state
                         .delivery_admission(
