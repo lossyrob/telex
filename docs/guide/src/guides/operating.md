@@ -190,6 +190,7 @@ skip service removal. For a separately running portable Watcher, stop only
 its verified owner with the recorded Watcher executable and
 `--registry <original-file> shutdown`. With a record, confirm `unowned`
 and use the [stopped `handoff-status` check](#backout-and-later-rcs).
+Require both `summary.inFlight: 0` and `summary.pending: 0`.
 Reconcile the final revision and counts with the saved inventory. Stop
 on an in-flight operation, interrupted switch or unexplained difference.
 
@@ -500,8 +501,9 @@ paths. Confirm the stopped state:
 & $watcher --json --registry $registry --install-root $root handoff-status --record $record
 ```
 
-Require `runtimeId: null`, `summary.inFlight: 0`, the same registry ID and
-a reconciled inventory. Keep the database, sidecars and all history in place.
+Require `runtimeId: null`, `summary.inFlight: 0`, `summary.pending: 0`,
+the same registry ID and a reconciled inventory. Keep the database,
+sidecars and all history in place.
 
 **Only for a v0.3.x target:** freeze every launcher and confirm exclusive
 access to the stopped registry. For a default v2 record, move
@@ -647,7 +649,11 @@ stopped, detached, revoked, quarantined or transferred station. If the
 original watch is still healthy on the unchanged peer, retain it. After a
 drain, confirm the old watch ended; `attended_push` alone is insufficient.
 
-Before arming, verify the loaded bridge and live binding with `copilot push-status`.
+Before arming on v0.3.2 or later, verify the loaded bridge and live binding
+with `copilot push-status`. On v0.3.1, use the original backend and address
+with `$old --json status` as in step 2. Require the original member, live
+lease, `attended_push` and `push_registered: true`, then verify the guard's
+own authenticated banner.
 For an isolated [warm bridge replacement](copilot-push.md#warm-replacement-before-guard-startup)
 use that procedure instead of starting a second guard. A daemon change
 is not a warm replacement.

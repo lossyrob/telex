@@ -373,9 +373,10 @@ poll for a successor or change the binding. Report the gap if none is live.
    `daemon_members` entry, not just the address summary.
 2. Only if the original unlimited watch is still wanted and authorized, the
    binding is unchanged and no watch is running, start **one** new watch as
-   above. No reload, attach or resume is needed. Never override a stop, denial,
+   above without reload, attach or resume. Never override a stop, denial,
    detach, handoff, superseded binding or time limit. If any check is uncertain
-   or startup refuses, report the gap and stop.
+   or startup refuses, report the gap and stop. The only exception is a
+   verified [warm replacement before guard startup](#warm-replacement-before-guard-startup).
 3. Check the authenticated readiness line names the successor PID and retain
    the new shell handle. Verify delivery separately: after idle, send a new
    message from another station and acknowledge it on the original backend
