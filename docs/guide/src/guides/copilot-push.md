@@ -57,7 +57,7 @@ neither cached hooks nor a provisioned bridge.
 
 **Hook-free push:** only after upgrading the binary, daemon and session
 bridge to a release with authenticated host anchoring and idle retry, select
-that release's marketplace (`lossyrob/telex#v0.4.0-rc.5` once published
+that release's marketplace (`lossyrob/telex#v0.4.0-rc.5`
 for Windows x64) and switch explicitly. Refresh authorized bridges
 using the matching binary and reload the extension. Check for the new entry
 before removing the old one. Never enable both: they provide the same skill.

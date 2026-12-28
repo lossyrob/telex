@@ -55,8 +55,9 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   Use the checklist for the exact tag ([RC5](#windows-x64-rc5), [RC4](#windows-x64-rc4) or
-   [RC3](#windows-x64-rc3)). No evidence exception carries over.
+   Use the checklist for the exact tag: [RC6](#windows-x64-rc6),
+   [RC5](#windows-x64-rc5), [RC4](#windows-x64-rc4) or [RC3](#windows-x64-rc3).
+   No evidence exception carries over.
 2. Require `windows-signing` approval, timestamped CLI and Watcher signatures
    and all native Windows x64 proofs. Require Linux x64 native and PostgreSQL
    proofs in the same run and attempt. Keep the Linux archive as evidence
@@ -68,6 +69,48 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC6
+
+For **`v0.4.0-rc.6` only**, use this experimental Windows x64 checklist
+instead of the full [pre-cut checklist](#pre-cut-checklist). The goal is a
+signed successor for RC5. Do not dispatch full CI or a separate rehearsal.
+This does not qualify stable, authorize a pilot or prove a live switch.
+
+1. Review the preparation PR against published RC5
+   (`654399fa1e8df647b0ef899f32b21081ef2f6b55`). At the preparation base
+   `8ba8ad27aca3a3cbcd4bd6e73a06248902a11fef`, only history-search CI,
+   tests and contributor guidance changed since RC5. Recheck intervening
+   changes and the [notes](../releases/v0.4.0-rc.6.md) if `main` moves.
+   Verify [coupled versions](#tag-and-version-convention), both locks and
+   the independent skill-only plugin. Freeze RC5's four axes unchanged:
+   station-intent schema 1, IPC 1.7, bridge protocol 2 and minimum plugin
+   `0.1.0`. Require normal Windows CI on the PR and final merged `main` SHA.
+   **Before tagging**, compare the reviewed source and local Windows x64
+   release-mode builds with `entra` against RC5. Check the full
+   [managed contract](../guide/src/guides/operating.md#rc5-to-rc6-and-back),
+   including RC5's verifier accepting RC6 CLI metadata and matching Watcher
+   capabilities. The fixture alone cannot prove this. Stop on any mismatch.
+2. Confirm that reviewed SHA, no existing tag or release (including drafts)
+   and stable Latest `v0.3.2`. Obtain a separate publication decision for
+   that SHA. Use one real tag run with protected `windows-signing` approval
+   and timestamped CLI and Watcher signatures. Require native Windows x64
+   install, upgrade, bridge and Watcher proofs and native Linux x64 and
+   PostgreSQL proofs for the **same SHA, run and attempt**. Linux is
+   evidence only. No Mac or Windows ARM64 jobs.
+3. Require attestation of `telex-v0.4.0-rc.6-x86_64-pc-windows-msvc.zip`.
+   Before finalization verify the draft notes, source, run, attempt, proof
+   receipts and uploaded bytes for exactly that ZIP and its `.sha256` sidecar.
+   [Verify both public downloads](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.6`, prerelease status and unchanged
+   Latest. On failure [stop and retain evidence](#failed-rc1-tag-run).
+
+**After publication**, verify the signed public bundles separately from
+the source comparison. Only with operator approval, start in the isolated
+RC5 scope. [Stage RC6 with `--no-switch` and verify it](../guide/src/guides/operating.md#rc5-to-rc6-and-back)
+before any live switch. Record both legs before a separate Desktop pilot.
+Release proofs and timeout recovery with identical debug binaries do not
+establish continuity between signed builds.
 
 ### Windows x64 RC5
 
@@ -500,6 +543,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.6` use the [RC6 checklist](#windows-x64-rc6) instead.
 For `v0.4.0-rc.5` use the [RC5 checklist](#windows-x64-rc5) instead.
 For `v0.4.0-rc.4` use the [RC4 checklist](#windows-x64-rc4) instead.
 For `v0.4.0-rc.3` use the [RC3 checklist](#windows-x64-rc3) instead.

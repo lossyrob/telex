@@ -18,8 +18,13 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**v0.4.0-rc.5 targets Windows x64 only.** This guide can appear before
-publication. Wait for the public release and its ZIP and checksum. For managed testing,
+**RC5 and RC6 target Windows x64 only.** Without upgrade consent, stay on
+your current version and keep portable or demand-only operation unchanged.
+Do not select portable RC6 to prepare for the
+[managed trial](../guides/operating.md#windows-x64-rc-trial): that can
+replace the RC5 launcher. For the
+[RC5 to RC6 round trip](../guides/operating.md#rc5-to-rc6-and-back), wait
+for the public `v0.4.0-rc.6` ZIP and checksum. Start on verified RC5 and
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
 instead of installing or upgrading first. Already running RC4?
 Use the [RC5 offline update and Watcher opt-in](../guides/operating.md#rc4-to-rc5-and-watcher-opt-in).
@@ -161,7 +166,7 @@ admission `1`. Verify its raw manifest, `version.install.current_watcher`
 and an actual client attach. This sequence was checked on Windows x64;
 do not infer coverage on other platforms.
 
-**Portable Windows x64 RC5, once published:** if opting directly into the
+**Portable Windows x64 RC5:** if opting directly into the
 RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.5` on **both**
 launcher invocations. Expect the second to run RC5 and report `bundle_completed`.
 The [legacy manifest test](https://github.com/lossyrob/telex/blob/v0.4.0-rc.5/src/install.rs#L1046-L1071)
@@ -209,14 +214,15 @@ installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
 For a **portable-only** installation on a supported target, use
-`telex upgrade --version <tag>` (for example, `v0.4.0-rc.5` on Windows x64
-once published).
+`telex upgrade --version <tag>`.
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release
 instead of installing another platform's binary. For the RC5 service trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
 do not use this shortcut or the fresh-install commands. If you already
 selected RC5 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
+If already on portable RC6, stay portable. The RC5 recovery steps do not
+cover that starting point.
 For a fresh portable install, pin both the installer source and the
 requested version:
 
