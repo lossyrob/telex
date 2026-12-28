@@ -122,23 +122,44 @@ cargo build --locked --no-default-features --features sqlite,history-search --ex
 python -B tests/history_search.py
 ```
 
-### Returning to an earlier browse (experimental Rust API only)
+### Returning to an earlier browse (experimental example and Rust API)
 
-With `history-search`, call `StoreObserver::history_checkpoint()` **before**
-browsing. Save the whole cursor, then pass it to `history_changes(&cursor, 100)`
-on return. Each call examines 1-100 journal versions in one store-checked
-snapshot. Save `page.next` after processing the page, even if `changes` is
-empty. Continue while `next.after_version < next.current_version`.
+Run `--checkpoint` **before** browsing so you can catch changes made during
+the browse. Save the entire JSON object: `logical_store_id`, `after_version`
+and `current_version`. On return, pass it as one argument to `--changes`.
+Keep supplying `--store` from trusted configuration, never from the cursor.
+For example, in PowerShell 7.3+ with the example built as above:
+
+```powershell
+$example = '.\target\debug\examples\history-search.exe'
+$profileArgs = @('--backend', 'demo', '--store', 'STORE_ID')
+$cursor = & $example @profileArgs --checkpoint
+# Browse with --subject or --thread, then check for changes.
+& $example @profileArgs --changes $cursor --limit 10
+```
+
+Each `--changes` call returns `logical_store_id`, `changes` and `next` for
+one store-checked snapshot. `--limit` bounds journal versions examined
+(1-100, default 100), not hits. After processing a successful page, save
+the entire `next` object as the new cursor, even if unrelated writes left
+`changes` empty. Repeat while `next.after_version < next.current_version`.
+Keep the last cursor for next time. Do not skip ahead to `current_version`
+or use `--before`. In Rust, use `StoreObserver::history_checkpoint()` and
+`history_changes(&cursor, limit)` the same way.
 
 Each change names a message ID and a kind: `message`, `consumption` or
 `disposition`. IDs can repeat, CC consumption can precede the message entry,
-and an old ID can change. A disposition can be automated and does not prove
-human action. For example, when the daemon rejects an oversized delivery,
-`detail(id)` shows `daemon-quarantine` in the affected disposition's optional
-`origin` field (`dispositions[].origin`).
+and an old ID can change. These are references, not historical snapshots.
+Use `--detail MESSAGE_ID` explicitly to read the current body and delivery
+records. Neither consumption nor disposition proves human action. For
+example, when the daemon rejects an oversized delivery, `detail(id)` shows
+`daemon-quarantine` in the affected disposition's optional `origin` field
+(`dispositions[].origin`).
 
 The page covers journaled writes only, not legacy writes or backfills.
-On `ResyncRequired` (a gap or observed version regression), discard the
+The gated Rust example test uses backend writes; the Python walk-through's
+direct SQL inserts do not create journal entries. On `ResyncRequired`
+(`state resynchronization required`, a gap or observed version regression), discard the
 cursor, take a new checkpoint and rebuild the browse. **Do the same after
 a known restore or history replacement**, even if the logical store ID is
 unchanged. The store can reuse versions and catch up before the next read,
