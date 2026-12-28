@@ -12,20 +12,43 @@ pub(super) fn pattern(value: Option<&str>) -> String {
     )
 }
 
+fn summary_columns(recipient: &str) -> String {
+    format!("m.id,COALESCE(m.thread_id,m.id),m.parent_id,m.from_addr,m.to_addr,m.kind,m.attention,m.requires_disposition,
+        substr(m.subject,1,200),m.created_at_ms,
+        (SELECT state FROM dispositions WHERE message_id=m.id AND recipient={recipient} ORDER BY id DESC LIMIT 1)")
+}
+
 /// Exact thread membership: a reply id never selects its own thread.
 pub(super) fn messages(direction: Direction) -> String {
     let (cmp, order) = match direction {
         Direction::Older => ("<", "DESC"),
         Direction::Newer => (">", "ASC"),
     };
-    format!("SELECT m.id,COALESCE(m.thread_id,m.id),m.parent_id,m.from_addr,m.to_addr,m.kind,m.attention,m.requires_disposition,
-        substr(m.subject,1,200),m.created_at_ms,
-        (SELECT state FROM dispositions WHERE message_id=m.id AND recipient=COALESCE(CAST($4 AS TEXT),m.to_addr) ORDER BY id DESC LIMIT 1)
+    let columns = summary_columns("COALESCE(CAST($4 AS TEXT),m.to_addr)");
+    format!("SELECT {columns}
         FROM messages m WHERE m.id {cmp} $1
         AND (CAST($2 AS BIGINT) IS NULL OR COALESCE(m.thread_id,m.id)=$2)
         AND (lower(m.to_addr) LIKE $3 ESCAPE '\\' OR lower(m.from_addr) LIKE $3 ESCAPE '\\')
         AND (CAST($4 AS TEXT) IS NULL OR m.to_addr=$4 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.recipient=$4))
         ORDER BY m.id {order} LIMIT $5")
+}
+
+// Bound the (thread_id, id) range before merging the one possible legacy
+// root. Combining both predicates with OR can sort the entire thread.
+#[cfg(feature = "history-search")]
+pub(super) fn history_thread() -> String {
+    let columns = summary_columns("m.to_addr");
+    format!(
+        "WITH members AS (
+            SELECT {columns} FROM messages m
+            WHERE m.thread_id=$1 AND m.id<$2 ORDER BY m.id DESC LIMIT $3
+         )
+         SELECT * FROM members
+         UNION ALL
+         SELECT {columns} FROM messages m
+         WHERE m.id=$1 AND m.thread_id IS NULL AND m.id<$2
+         ORDER BY id DESC LIMIT $3"
+    )
 }
 
 // Keep the match in the projection: a WHERE predicate could walk all history

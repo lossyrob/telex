@@ -1693,6 +1693,22 @@ const MSG_COLS_M: &str = "m.id, m.thread_id, m.parent_id, m.from_addr, m.to_addr
     m.attention, m.requires_disposition, m.subject, m.body, m.metadata, m.sent_at_ms, \
     m.created_at_ms";
 
+fn map_summary(r: &rusqlite::Row) -> rusqlite::Result<super::MessageSummary> {
+    Ok(super::MessageSummary {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        parent_id: r.get(2)?,
+        from_addr: r.get(3)?,
+        to_addr: r.get(4)?,
+        kind: r.get(5)?,
+        attention: r.get(6)?,
+        requires_disposition: r.get(7)?,
+        subject: r.get(8)?,
+        created_at_ms: r.get(9)?,
+        latest_disposition: r.get(10)?,
+    })
+}
+
 fn map_message(r: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
     let id: i64 = r.get(0)?;
     let thread_id: Option<i64> = r.get(1)?;
@@ -3509,24 +3525,27 @@ impl Backend for SqliteBackend {
             let rows = stmt
                 .query_map(
                     rusqlite::named_params! {"$1":cursor,"$2":q.thread_id,"$3":filter,"$4":q.recipient,"$5":q.limit},
-                    |r| {
-                        Ok(super::MessageSummary {
-                            id: r.get(0)?,
-                            thread_id: r.get(1)?,
-                            parent_id: r.get(2)?,
-                            from_addr: r.get(3)?,
-                            to_addr: r.get(4)?,
-                            kind: r.get(5)?,
-                            attention: r.get(6)?,
-                            requires_disposition: r.get(7)?,
-                            subject: r.get(8)?,
-                            created_at_ms: r.get(9)?,
-                            latest_disposition: r.get(10)?,
-                        })
-                    },
+                    map_summary,
                 )?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
+        })
+        .await
+    }
+    #[cfg(feature = "history-search")]
+    async fn observer_history_thread(
+        &self,
+        expected_store: &str,
+        thread: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<super::MessageSummary>> {
+        let expected = expected_store.to_owned();
+        self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
+            let mut stmt = tx.prepare(&super::observer_sql::history_thread())?;
+            let rows = stmt.query_map(params![thread, before, limit], map_summary)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -4714,6 +4733,51 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn history_thread_work_stays_bounded_as_history_grows() {
+        let db = Connection::open_in_memory().unwrap();
+        init_schema_inner(&db).unwrap();
+        let page = |thread: i64, before: i64, expected: &[i64]| {
+            let mut stmt = db
+                .prepare(&super::super::observer_sql::history_thread())
+                .unwrap();
+            let ids = stmt
+                .query_map(params![thread, before, 5], |r| r.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(ids, expected);
+            stmt.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let mut baseline = None;
+        for end in [105, 10105] {
+            db.execute(
+                "WITH RECURSIVE ids(n) AS (
+                    SELECT COALESCE(MAX(id),0)+1 FROM messages UNION ALL SELECT n+1 FROM ids WHERE n<?1
+                 )
+                 INSERT INTO messages(id,thread_id,to_addr,body,sent_at_ms,created_at_ms)
+                 SELECT n,CASE WHEN n=1 THEN NULL WHEN n<=5 THEN 1 ELSE 6 END,'demo:b','',1,1 FROM ids",
+                [end],
+            ).unwrap();
+            let steps = [
+                page(1, i64::MAX, &[5, 4, 3, 2, 1]),
+                page(6, i64::MAX, &[end, end - 1, end - 2, end - 3, end - 4]),
+                page(6, 12, &[11, 10, 9, 8, 7]),
+                page(42, i64::MAX, &[]),
+            ];
+            if let Some(small) = baseline {
+                for (cost, original) in steps.into_iter().zip(small) {
+                    assert!(
+                        cost <= original * 2,
+                        "VM steps grew from {original} to {cost}"
+                    );
+                }
+            }
+            baseline = Some(steps);
+        }
+    }
 
     #[test]
     fn message_wake_query_uses_recipient_index() {

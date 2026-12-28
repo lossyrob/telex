@@ -202,6 +202,25 @@ impl StoreObserver {
             .await
             .map_err(|e| self.read_error(e))
     }
+
+    /// Experimental API; may change. Follow a history hit by exact thread ID,
+    /// newest first, excluding `before`. A missing root does not hide replies.
+    #[cfg(feature = "history-search")]
+    pub async fn history_thread(
+        &self,
+        thread: i64,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<MessageSummary>> {
+        if thread <= 0 || before.is_some_and(|id| id <= 0) || !(1..=100).contains(&limit) {
+            return Err(invalid("invalid history thread, cursor or page size"));
+        }
+        self.backend
+            .observer_history_thread(&self.expected.0, thread, before.unwrap_or(i64::MAX), limit)
+            .await
+            .map_err(|e| self.read_error(e))
+    }
+
     /// Experimental API; may change. Search `window` recent subjects for a
     /// literal, case-sensitive substring, reading one extra row for lookahead.
     /// Continue until `next_before` is absent, not until `hits` is empty.

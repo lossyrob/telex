@@ -72,16 +72,18 @@ Keep it with saved results: message and thread IDs can repeat across stores.
 An ID guards against selecting a different store; it does not grant access
 or authenticate a saved file.
 
-Search is literal and case-sensitive over full subjects, never bodies. Only
-`--subject` bounds the rows examined: `--limit` newest messages (1-100,
+Search is literal and case-sensitive over full subjects, never bodies.
+`--subject` examines the `--limit` newest messages (1-100,
 default 100) plus one lookahead. `match_position` counts characters from 1
 and can exceed the 200-character preview.
 
 Replace `--subject` with `--thread THREAD_ID` to follow a hit in the same
-store. Here `--limit` caps the summaries returned, not the rows examined.
-The existing Explorer query can scan older history. In Station Explorer,
-filter by sender or destination and browse to the thread manually; there is
-no thread ID input.
+store. The example can use the thread index to find up to `--limit` members.
+It also checks for a legacy root with a null thread ID, then returns at most
+`--limit` summaries, newest first. The query plan and disposition lookups
+still affect the work required. Ordinary Explorer reads can still scan older
+history. In Station Explorer, filter by sender or destination and browse to
+the thread manually; there is no thread ID input.
 
 Repeat with `--before NEXT_BEFORE` until `next_before` is null, even after
 zero search hits. A full thread page can have an empty next page. Each run
