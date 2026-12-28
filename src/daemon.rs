@@ -2130,6 +2130,16 @@ pub(crate) async fn connect_existing_with_selection(
     store_key: &str,
     selection: &crate::daemon_bootstrap::SelectionToken,
 ) -> Result<DaemonClient> {
+    let (client, _) = connect_selected_peer(store_key, selection).await?;
+    Ok(client)
+}
+
+// Return the exact capability used to authenticate this connection, not
+// a second read that may already refer to a replacement.
+async fn connect_selected_peer(
+    store_key: &str,
+    selection: &crate::daemon_bootstrap::SelectionToken,
+) -> Result<(DaemonClient, CapFile)> {
     ensure_bootstrap_mapped_identity_supported()?;
     let expected_exe = selection.target_exe.clone();
     let expected_identity = selection.file_identity;
@@ -2199,7 +2209,7 @@ pub(crate) async fn connect_existing_with_selection(
     let hello = proto::client_hello(store_key);
     let client = handshake_connected(conn, paths, &hello).await?;
     verify_helloack_against_selection(&client.ack, selection)?;
-    Ok(client)
+    Ok((client, cap))
 }
 
 async fn connect_existing_bootstrap_with_selection(
@@ -16280,6 +16290,9 @@ pub mod test_support {
         )
         .await
     }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub use managed::succession::{Pin as ManagedPin, Probe as ManagedProbe, VerifyError};
 
     #[cfg(all(windows, debug_assertions))]
     pub use managed::service::{

@@ -1,7 +1,7 @@
 //! A request owns a short selector transaction, never the successor. The
 //! elected supervisor recovers the committed side without executing a helper
 //! from the candidate to decide which version won.
-use super::{active, fs, read, save, service, transition, Enrollment};
+use super::{active, fs, read, save, service, succession, transition, Child, Enrollment};
 use crate::commands::watcher_handoff::switch::{self, Switch};
 use crate::daemon::{self, DaemonPaths};
 use crate::daemon_bootstrap::{self as bootstrap, SelectionToken, SelectorAdmission};
@@ -20,7 +20,7 @@ pub(crate) enum Intent {
     ExplicitRollback,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
     id: String,
@@ -42,6 +42,22 @@ pub(super) struct Outcome {
 }
 
 impl Pending {
+    pub(super) fn matches(
+        &self,
+        id: &str,
+        generation: u64,
+        before_digest: &str,
+        target: &SelectionToken,
+        after_digest: &str,
+    ) -> bool {
+        self.permits_drain(generation)
+            && !self.offline_rescue
+            && self.id == id
+            && self.before_digest == before_digest
+            && self.target == *target
+            && self.after_digest == after_digest
+    }
+
     pub(super) fn permits_drain(&self, generation: u64) -> bool {
         !self.repair_required && self.generation == generation
     }
@@ -57,6 +73,16 @@ impl Pending {
     pub(super) fn status(&self) -> Value {
         json!({"id":self.id,"target":self.target.tag,"generation":self.generation,
             "reason":self.reason(), "offline_rescue":self.offline_rescue})
+    }
+}
+
+impl Outcome {
+    pub(super) fn committed_to(&self, id: &str, tag: &str) -> bool {
+        self.committed && self.id == id && self.selected == tag
+    }
+
+    pub(super) fn aborted_on(&self, id: &str, tag: &str) -> bool {
+        !self.committed && self.id == id && self.selected == tag
     }
 }
 
@@ -159,7 +185,7 @@ pub(in crate::daemon) fn verify_drain(
 }
 
 pub(super) enum Drain<'a> {
-    Switch(&'a str),
+    Switch(&'a str, &'a Child),
     Withdrawn(u64),
 }
 
@@ -172,8 +198,14 @@ pub(super) async fn drain(
     let deadline = Instant::now() + timeout;
     tokio::time::timeout(timeout, async {
         let cap = daemon::read_cap_file(&paths.cap_path)?;
+        let (pid, started) = daemon::cap_required_peer_identity(&cap)?;
         let request = match intent {
-            Drain::Switch(id) => {
+            Drain::Switch(id, child) => {
+                ensure!(
+                    (pid, started) == (child.pid, child.started)
+                        && cap.instance_id == child.instance,
+                    "maintenance capability differs from the accepted predecessor"
+                );
                 verify_drain(paths, &cap.instance_id, id)?;
                 Request::ManagedHandoff {
                     proof: cap.admin_cap.clone(),
@@ -188,7 +220,6 @@ pub(super) async fn drain(
                 }
             }
         };
-        let (pid, started) = daemon::cap_required_peer_identity(&cap)?;
         let watch =
             session_watch::ProcessExitWatch::open(pid, started).map_err(anyhow::Error::msg)?;
         let mut client = daemon::connect_existing_with_selection("managed", pin).await?;
@@ -244,6 +275,7 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
             let mut current = read(paths)?;
             if let Some(operation) = current.pending.as_mut().filter(|p| p.id == pending.id) {
                 operation.repair_required = true;
+                current.succession = None;
                 save(paths, &current)?;
             }
             return Err(error.context("cannot prove selected bundle; operator repair required"));
@@ -266,10 +298,12 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     let _transition = transition(paths)?;
     let mut current = read(paths)?;
     ensure!(
-        current.pending.as_ref().is_some_and(|p| p.id == pending.id)
-            && current.selection == state.selection,
+        current.pending.as_ref().is_some_and(|p| p == &pending)
+            && current.selection == state.selection
+            && current.selected_digest == pending.before_digest,
         "managed operation superseded"
     );
+    current.succession = succession::settled(&current, committed);
     if committed {
         ensure!(
             current
@@ -529,6 +563,7 @@ fn repair(
         role.ready = false;
     }
     current.pending = None;
+    current.succession = None;
     current.last_switch = Some(Outcome {
         id: pending.id.clone(),
         selected: tag.to_owned(),
@@ -620,6 +655,7 @@ fn rescue_settled(
         "rescue superseded"
     );
     require_quiet(&current)?;
+    current.succession = None;
     let id = if let Some(pending) = state.pending.take() {
         ensure!(
             pending.offline_rescue
@@ -728,6 +764,10 @@ pub(crate) async fn execute(
         .context("managed switch refused before disruption: target not approved")?;
     let before_digest = approved_digest(&paths, &state, from)
         .context("managed switch refused before disruption: predecessor not approved")?;
+    ensure!(
+        before_digest == state.selected_digest,
+        "managed predecessor approval differs from enrollment"
+    );
     if state.registration.is_some() {
         service::verify_recovery_task(&paths, &state)
             .context("managed switch refused before disruption: activation cannot be verified")?;
@@ -794,6 +834,9 @@ pub(crate) async fn execute(
         let mut now = read(&paths)?;
         ensure!(
             now.selection == *from
+                && now.selected_digest == before_digest
+                && now.registration == state.registration
+                && now.anchor == state.anchor
                 && now.supervisor == state.supervisor
                 && now.child == state.child
                 && now
@@ -812,6 +855,11 @@ pub(crate) async fn execute(
                 && now.pending.is_none(),
             "owner changed before managed handoff"
         );
+        now.succession = if offline {
+            None
+        } else {
+            Some(succession::Link::plan(&now, &id, &target, &after_digest)?)
+        };
         now.pending = Some(Pending {
             id: id.clone(),
             generation: now.generation,
@@ -823,6 +871,10 @@ pub(crate) async fn execute(
             offline_rescue: false,
         });
         save(&paths, &now)?;
+    }
+    #[cfg(all(debug_assertions, feature = "sqlite"))]
+    if state.registration.is_none() {
+        super::test_barrier("TELEX_TEST_HANDOFF_BEFORE_DRAIN")?;
     }
     let watcher = if let Some(reservation) = reservation {
         let (exclusive, switch) = reservation
@@ -837,7 +889,7 @@ pub(crate) async fn execute(
         drain(
             &paths,
             from,
-            Drain::Switch(&id),
+            Drain::Switch(&id, state.child.as_ref().context("missing predecessor")?),
             Duration::from_millis(timeout_ms.clamp(1, 60_000)),
         )
         .await?;
@@ -859,6 +911,7 @@ pub(crate) async fn execute(
                 }),
             "cannot confirm the exact maintenance exit"
         );
+        succession::confirm_drain(&mut now, &id)?;
         now.starts = now.starts.saturating_sub(1);
         if let Some((role, previous)) = now.watcher.as_mut().zip(state.watcher.as_ref()) {
             if previous.desired && previous.ready && role.stopped() && previous.child == role.child

@@ -254,10 +254,14 @@ All agents share one guarded budget reset per unresolved crash loop.
 The same transition that advances the generation persists `agent_reset_used`.
 Another exhaustion refuses guarded start with `agent_recovery_exhausted`,
 even for a fresh observation. A verified stable run or explicit operator
-reset clears it. Contract v2 requires `journal: offline-rescue-v2` on
-enrollment, candidate metadata and managed receipts. Its pending record
-requires `offline_rescue` even when false. Earlier preview shapes are
-incompatible; use their original CLI for removal. An inaccessible task
+reset clears it. Contract v3 requires `journal: direct-succession-v3` on
+enrollment, candidate metadata and managed receipts. Enrollment requires
+`succession` even when null. The v2 `offline-rescue-v2` record and its strict
+readers are not upgraded in place. Disable, settle if applicable, and remove
+using the original CLI before offline replacement and fresh enrollment.
+Use the same offline procedure to return to a v2 entry. A reader from the
+other contract can report `conflicting_enrollment` / `unverified_record`;
+check the reader version before concluding the record is damaged. An inaccessible task
 (`task_inspection_failed`), a scheduler
 outage (`activation_unconfirmed`) and an externally disabled task
 (`task_disabled`) are not proof of a corrupt enrollment.
@@ -322,6 +326,32 @@ each exact owner, never previous failures. The Watcher has its own budget.
 The supervisor checks the runtime identity and process start time before
 reporting `startup_confirmed`; this is not evidence of current delivery.
 An unconfirmed exit earns no credit.
+
+**Direct daemon succession (not guard activation).** The private enrollment
+tracks one operation for at most 90 seconds from acceptance, measured by
+Windows uptime under the same live supervisor. `planned` allows suspension
+only. Only the requester can record `drained`, after the authenticated
+maintenance ACK and exact process exit. Expiry alone retires the link, not
+the switch. A competing service start must win the owner election before
+settling an abandoned operation. If the requester disappears, settlement of the
+old selector drops the link; settlement of the approved target can advance
+only a confirmed drain. Settlement, first launch permit and admitted child
+each update the link in the same atomic write as the corresponding enrollment
+change. A failed first launch, owner loss, withdrawal, repair or later restart
+cannot renew that authority. Online rollback needs a new operation.
+
+Independent readers must already have pinned the predecessor. They check
+scope, generation, both selection identities and manifest digests, operation,
+permit and the exact admitted instance, PID and start time. They wait for
+supervisor confirmation, authenticate the selected peer without launching,
+then recheck authority after asynchronous work. A pre-drain abort can return
+the same authenticated peer. Pending and transient retry results provide no
+coverage and do not extend the deadline. Use `Pin::probe` on every poll,
+including after a cancelled poll. Only a fresh `Current` observation clears
+a prior retry clock. Supplemental `connect` and `recheck` calls do not.
+An old pin can retry during a verified switch even after settlement clears
+`pending`; only `probe` returns a successor. This proves neither
+recipient attendance nor Watcher delivery. Release handoff remains gated.
 
 If recovery cannot verify the selected bundle, it persists `repair_required`
 instead of retrying indefinitely. Only explicit `rollback --version TAG`
