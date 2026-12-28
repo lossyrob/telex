@@ -1387,6 +1387,14 @@ impl Registry {
         let data_version = match tx.query_row("PRAGMA main.data_version", [], |row| row.get(0)) {
             Ok(version) => version,
             Err(error) => {
+                // A full scan needs the same lock. Don't spend another busy
+                // timeout under the registry mutex if SQLite couldn't get it.
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) {
+                    return Err(error.into());
+                }
                 let fresh = self.retention(None).with_context(|| {
                     format!("full retention scan after data_version failed: {error}")
                 })?;

@@ -2353,6 +2353,33 @@ fn tick_retention_pins_one_snapshot_during_an_external_commit() {
 }
 
 #[test]
+fn tick_retention_does_not_wait_twice_for_an_exclusive_writer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    registry.tick_retention().unwrap();
+    registry
+        .connection
+        .busy_handler(Some(|_| {
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            false
+        }))
+        .unwrap();
+    let writer = Connection::open(fixture.path()).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let error = registry.tick_retention().unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .unwrap()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    assert_eq!(WAITS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn tick_retention_rescans_when_the_external_version_is_unavailable() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let fixture = Fixture::new();
