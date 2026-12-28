@@ -229,7 +229,7 @@ companion, registry ID and file identity. Do not reuse a partial bootstrap.
 Managed registration requires the record's profile and sender: do not
 silently reroute exceptions.
 
-For supervised operation follow **Enroll** with the new `@pins` while the
+For supervised operation follow [Enroll](operating.md#enroll) with the new `@pins` while the
 registry is stopped; verify the role before registering. For authorized
 portable operation instead use `& $entry --json watcher --record $record ensure`.
 Confirm the intended owner and an empty `list --all`. Restore original

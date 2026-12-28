@@ -23,8 +23,9 @@ publication. Wait for the public release and its ZIP and checksum. For managed t
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
 instead of installing or upgrading first. Already running RC4?
 Use the [RC5 offline update and Watcher opt-in](../guides/operating.md#rc4-to-rc5-and-watcher-opt-in).
-Upgrade permission is separate: verify the anchor before downtime and
-request `--allow-upgrades` only for a future compatible signed release.
+Upgrade permission is separate: [check Watcher enrollment and verify the anchor](../guides/operating.md#managed-upgrade-and-recovery-gated-windows-preview)
+before downtime. Pass `--allow-upgrades` at RC5 enrollment to permit
+switching to a later compatible signed release.
 With `TELEX_VERSION` unset,
 the command below installs GitHub Latest (stable), not the RC.
 
@@ -162,8 +163,11 @@ do not infer coverage on other platforms.
 
 **Portable Windows x64 RC5, once published:** if opting directly into the
 RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.5` on **both**
-launcher invocations. The second runs RC5, reports `bundle_completed` and
-preserves the absent key. An unversioned command requests stable Latest.
+launcher invocations. Expect the second to run RC5 and report `bundle_completed`.
+The [legacy manifest test](https://github.com/lossyrob/telex/blob/v0.4.0-rc.5/src/install.rs#L1046-L1071)
+checks that completion preserves the absent key in a fixture. This is not
+proof of two upgrades against the published RC5 ZIP. Verify the raw manifest
+and selected bundle; stop on any discrepancy. An unversioned command requests stable Latest.
 The portable client can verify the exact executable on demand. This is
 **not** a [managed trial](../guides/operating.md#windows-x64-rc-trial)
 installation: its strict offline switch requires an explicit `1` on both

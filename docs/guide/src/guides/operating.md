@@ -140,8 +140,9 @@ This is **not a live managed upgrade**. Keep the original station intents,
 profiles, addresses, sessions and databases. Follow the inventory, launcher
 and credential checks in [Desktop steps 1-2](#existing-desktop-conversations)
 for the actual owner (expect a verified registration for supervised RC4).
-For managed upgrades, complete [anchor verification](#managed-upgrade-and-recovery-gated-windows-preview)
-**before downtime**. Otherwise leave upgrade permission off.
+For managed upgrades, [decide Watcher enrollment and verify the anchor](#managed-upgrade-and-recovery-gated-windows-preview)
+**before downtime**. A stopped but unenrolled default managed record bound
+to this root blocks managed switches even with `allow_upgrades: true`.
 Require explicit admission `1` in the predecessor's raw manifest. Save
 the approved RC4 and RC5 **CLI** SHA-256 values as `$oldHash` and `$rcHash`
 respectively, and the actual pre-staging launcher hash as `$beforeHash`.
@@ -246,13 +247,14 @@ Keep any retired registry in place. Use a new private registry path:
 $pins = @('--watcher-record', $record)
 ```
 
-**Enroll:** choose one mode. The commands below register a demand-only
+##### Enroll
+
+Choose one mode. The commands below register a demand-only
 service. For upgrade permission use the [upgrade-enabled preview and install](#managed-upgrade-and-recovery-gated-windows-preview)
-**instead**. In either mode, pass the record on the install line only for
-explicit Watcher consent. Omit `@pins` on that line for daemon-only operation, but keep it
-for both offline switches with a record. If monitoring was deliberately withdrawn,
-do not re-enroll it without renewed approval. Do not enable a previously
-stopped or disabled service without authorization.
+**instead**. Keep `@pins` for both offline switches with a record. For
+demand-only supervision, include it on the install line only with separate
+Watcher enrollment consent. Omit it there for daemon-only operation.
+Do not re-enroll a withdrawn role without renewed approval.
 
 ```powershell
 & $entry --json service preview --existing-user
@@ -260,8 +262,23 @@ stopped or disabled service without authorization.
 & $entry --json service status
 ```
 
-Require a disabled registration with the intended `allow_upgrades` value.
-Only with separate startup approval:
+##### Check the disabled registration
+
+Require `task: Disabled` and the intended `allow_upgrades` value.
+**Enrolling a Watcher sets its desired state to running.** If enrollment
+is authorized but monitoring must remain stopped, run the following
+**while the task is still disabled, before enabling it**:
+
+```powershell
+& $entry service watcher-stop
+& $entry --json service status
+```
+
+Require the task to remain disabled and, under `managed.watcher`,
+`verified: true`, `desired: false`, `startup_confirmed: false` and
+`runtime_id: null`. Stop on any mismatch. This withdraws startup permission
+without removing the role. Recheck those Watcher fields after daemon
+enablement and each switch. Only with separate daemon startup approval:
 
 ```powershell
 & $entry service enable
@@ -269,13 +286,13 @@ Only with separate startup approval:
 ```
 
 After authorized startup check `authenticated` and `managed.supervisor_pid`.
-For an enrolled Watcher check
+For a Watcher authorized to run, check
 `managed.watcher.verified`, `desired`, `startup_confirmed` and `runtime_id`.
 Confirm `watcher --record <path> inspect` shows the intended owner and
 registry. Compare the stopped inventory, accounting for new work since
 restart. Restore [original attendance](#restore-desktop-attendance) only
 for authorized stations. Leave withdrawn roles and paused watches alone.
-Verify independent receipts and inbox rows with two disposable watches
+Only for authorized monitoring, verify independent receipts and inbox rows with two disposable watches
 after both registering clients exit; remove one test watch and check the
 other still delivers. Leave existing watches intact. Check live turns
 and ACKs separately. `service watcher-stop` suspends just monitoring;
@@ -455,7 +472,7 @@ before downtime. The example in step 5 is demand-only.
    & $entry --json rollback --offline-from $prior --version $tag @pins
    ```
 
-   For monitoring or upgrade permission, continue at [Enroll](#rc4-to-rc5-and-watcher-opt-in)
+   For monitoring or upgrade permission, continue at [Enroll](#enroll)
    instead of the daemon-only example below. Require a successful preview
    before installing. Do not enable twice.
 
@@ -672,6 +689,14 @@ agent conversation staying alive. Before any change, record each binding's
 authorized watch or wait, original shell ID, PID/start time, image, parent
 launcher, backend and remaining timeout. Check every original session's own
 task list, not just `daemon status`: bridge watches are not pull waiters.
+
+**Operator Station can restart the daemon when it reconnects.** Before
+disabling or draining the owner, coordinate with everyone using Station
+in this scope. With their consent, choose **Quit Station (stop attending)**
+from the tray and confirm exit. Closing the window leaves Station attending
+in the tray. Keep it closed until the verified cutover (including any
+enrollment and authorized startup) or backout is complete and the barrier
+is released. If a full exit cannot be authorized or confirmed, defer.
 
 Arrange a quiet period across **every affected Desktop session**. Pause
 automations, scheduled prompts, new turns and hook-producing activity with
@@ -937,8 +962,8 @@ then `& $entry service remove --restore-portable`. Confirm the exact task
 is gone. If removal fails, preserve the scope and original CLI for recovery.
 Close the test shells; do not change machine or user PATH. Retire only
 the approved disposable addresses, test directory and test schema/role
-after verifying no remaining consumers or evidence dependencies. No managed
-upgrade or rollback is available for this trial.
+after verifying no remaining consumers or evidence dependencies. Demand-only
+enrollment does not support managed upgrade or rollback.
 
 **Agent recovery (gated Windows preview).** The task runs on demand only.
 After reboot, logging in does not start Telex. Normal `attach` can request
@@ -1016,12 +1041,29 @@ through its portable installation, then omit `--existing-user` throughout
 and skip step 2. Use the same non-elevated account, home, runtime,
 configuration and install root.
 
+**Before downtime, decide who will manage the Watcher.** Inventory the
+default and any explicit records for this install root. `allow_upgrades: true`
+records permission, not readiness. A managed switch refuses an unenrolled
+default managed record bound to this root, **even if stopped**.
+
+- **No bound record:** daemon-only upgrade enrollment is possible.
+- **One compatible record:** with separate consent, enroll that exact
+  stopped Watcher during RC5 install. To keep monitoring withdrawn, use
+  [the pre-enable `watcher-stop` checks](#check-the-disabled-registration). Enrollment is not
+  permission to restart monitoring.
+- **No consent to enroll a bound Watcher:** stay portable or choose
+  demand-only supervision without `--allow-upgrades`. Do not move, hide
+  or delete a record to get past a refusal. An omitted non-default record
+  will not follow a managed switch. Defer for multiple or uncertain owners.
+
 1. **Before downtime**, independently verify the published RC5 ZIP,
    checksum, release attestation and both signed programs as described in
    the [Windows trial](#windows-x64-rc-trial). Keep the extracted RC5
    directory as `$bundle` and the approved RC5 CLI digest as `$rcHash`.
-   With network access, no mirror overrides and an authenticated system
-   GitHub CLI in `%ProgramFiles%\GitHub CLI` with attestation access, run
+   Require network access, no mirror overrides and a system GitHub CLI in
+   `%ProgramFiles%\GitHub CLI` with **stored** authentication and attestation
+   access. The verifier passes `GH_CONFIG_DIR` if set, but does not pass
+   `GH_TOKEN` or `GITHUB_TOKEN` to `gh`. Run
    `& "$bundle\telex.exe" --json service verify-anchor --existing-user` from the
    extracted RC5 bundle. It caches approval under `run\verified-anchors`
    without changing the home ACL or starting or stopping either role.
@@ -1035,12 +1077,12 @@ configuration and install root.
    Use the [offline cutover](#rc4-to-rc5-and-watcher-opt-in) with
    `$prior = 'v0.4.0-rc.4'` and `$tag = 'v0.4.0-rc.5'` or the
    [eligible stable procedure](#existing-desktop-conversations) with
-   its actual predecessor. Stop at **Enroll**, before demand-only install.
+   its actual predecessor. Stop at [Enroll](#enroll), before demand-only install.
 3. From the **selected versioned RC5 entry**, run the following individually.
    Both preview and install recheck the bundle offline. Require the expected
    executable and `allow_upgrades: true` in preview before installing.
-   Append `--watcher-record $record` to **install only** for separate
-   consent to supervise that exact stopped Watcher.
+   The install line below is for **no bound record**. With a record and
+   consent, append `--watcher-record $record` to **install only**.
 
    ```powershell
    & $entry --json service preview --allow-upgrades --existing-user
@@ -1049,8 +1091,10 @@ configuration and install root.
    ```
 
    Require `allow_upgrades: true` and the expected disabled task. Retain
-   the original RC5 entry and launcher. Return to the cutover's separate
-   enablement and role, attendance and delivery checks. Do not install again.
+   the original RC5 entry and launcher. Continue with [the disabled-task
+   checks](#check-the-disabled-registration), including `watcher-stop` before enablement if monitoring
+   must stay withdrawn, then verify the authorized roles and attendance.
+   Do not install again.
 
 **Backout to RC4 is offline.** If already on RC6, first return to RC5
 under enrollment. Follow the [backout checks](#backout-and-later-rcs)
