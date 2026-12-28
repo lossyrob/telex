@@ -53,9 +53,12 @@ the operator to reconcile it. None authorizes a private launch.
 
 ### Windows x64 RC trial
 
-`v0.4.0-rc.5` targets **Windows x64 only**. Wait for the published ZIP and
-checksum. GitHub Latest stays `v0.3.2`. Windows ARM64, macOS and Linux have no
-RC5 bundle. **Getting to RC5 requires downtime.** RC5 is the first anchor
+RC5 and RC6 target **Windows x64 only**. GitHub Latest stays `v0.3.2`.
+Already enrolled on RC5 with `allow_upgrades: true`? Wait for the public
+signed RC6 release, then follow [RC5 to RC6 and back](#rc5-to-rc6-and-back).
+Do not repeat enrollment or replace the launcher.
+
+**Getting to RC5 requires downtime.** RC5 is the first anchor
 for [managed upgrades](#managed-upgrade-and-recovery-gated-windows-preview):
 an explicitly approved starting bundle for a later compatible signed release.
 It cannot demonstrate that handoff alone. The same on-demand task can supervise both the
@@ -67,7 +70,7 @@ trial machine [opt out explicitly](#windows-trial-hook-opt-out) before cutover.
 Numeric `rc.N` builds on Windows x64 require explicit consent. The version
 gate is not proof of origin. Stable releases remain portable by default.
 
-Use a non-elevated PowerShell outside an agent. After publication, download
+Use a non-elevated PowerShell outside an agent. For bootstrap, download
 [the RC5 ZIP](https://github.com/lossyrob/telex/releases/download/v0.4.0-rc.5/telex-v0.4.0-rc.5-x86_64-pc-windows-msvc.zip)
 and its [SHA-256 sidecar](https://github.com/lossyrob/telex/releases/download/v0.4.0-rc.5/telex-v0.4.0-rc.5-x86_64-pc-windows-msvc.zip.sha256)
 from the [RC5 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.5).
@@ -519,7 +522,7 @@ the selected bundle and launcher before comparing the launcher's
 Do not use the launcher hash or `previous` to infer the selection.
 
 If a compatible RC6 is selected, **keep enrollment**. First use the
-[managed rollback](#managed-upgrade-and-recovery-gated-windows-preview)
+[managed rollback](#rc5-to-rc6-and-back)
 to return to RC5: with healthy supervision and fresh guard and Watcher
 checks, run `& $launcher --json rollback --version v0.4.0-rc.5`.
 Require an authenticated result, RC5 selected, no pending switch, the
@@ -1127,38 +1130,100 @@ candidate is executed. Enrollment also refuses `password_env` in any profile,
 including unused profiles, because a desktop task cannot rely on a shell's
 environment. Keep those profiles in a separate portable home.
 
-**Compatible switches.** RC4 uses daemon IPC 1.6; RC5 uses **1.7**.
-RC6 is a separate planned release, not a tested destination. Require a
-published signed Windows x64 trial whose tag matches its package version
-and whose managed runtime 3, `direct-succession-v3` journal, schema range
-2-3, IPC **1.7**, required capability list, bootstrap admission 1, bridge
-protocol 2 and minimum plugin version `0.1.0` match RC5 exactly. A change
-requires separate offline migration. Name the exact published trial tag.
-For a new target choose **one**: `telex upgrade --version TAG --no-switch`
-to stage without changing the launcher or runtime, or `telex upgrade --version TAG`
-to stage and request a handoff. Before switching, verify every active recipient has an
-eligible unlimited guard, no pull waits remain, and the enrolled Watcher
-has no pending sends (including removed watches) or in-flight attempts.
-Ask owners of pull, mixed or unsupported Station clients to finish waits
-and withdraw their own bindings deliberately, or postpone the switch.
-Let attempts finish; reconcile uncertain sends with the original receipts.
-Do not reattach, re-register, resend or force a takeover to clear a refusal.
+#### RC5 to RC6 and back
 
-If you used `--no-switch` or a switch was refused **after staging**, inspect
-the current selection and service status. Resolve any refusal or pending
-operation first. If already selected, verify the result rather than retrying.
-Use `telex rollback --version TAG` to select the approved staged target,
-even when it is newer. `rollback: true` names the command, not the direction:
-verify `managed_handoff.selected`, `authenticated`, `current` and delivery.
-Do not repeat the download, overwrite the immutable
-directory or use `--force`.
-Only the original entry bundle or an authenticated managed release with a
-matching private receipt qualifies. A previous portable tag alone is not proof.
-GC remains disabled while enrolled; reserve disk space for retained versions.
+This is a separately authorized trial, not a verified field result. Start
+with [upgrade-enabled RC5](#managed-upgrade-and-recovery-gated-windows-preview).
+Wait for the [public RC6 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.6).
+[Verify each release](https://github.com/lossyrob/telex/blob/v0.4.0-rc.6/docs/developing/release-signing.md#verify-the-published-windows-rc)
+against its own approved SHA, ZIP, sidecar, attestation and timestamped CLI
+and Watcher signatures. Retain separate hashes for each version. Never add
+RC6 to the approved RC5 launcher hashes.
+
+Require exact tag/package agreement and compare `--json version` from
+the verified bundles. Both must report `managedRuntime.version` 3,
+`direct-succession-v3`, `explicitDrain`, `watcherGrant` and `guardHandoff`
+all true, schema range 2-3, IPC **1.7**, the identical ordered required
+capability list, bootstrap admission 1, bridge protocol 2 and minimum plugin
+`0.1.0`. Require `managed_handoff_v3` from the live peer. Check
+`watcherHandoff.version` 1 and each Watcher's `--json handoff-info`:
+its own release build ID, handoff version 1, matching management protocol,
+registration and registry schemas, and support for the required profiles
+and shared observations. RC4 uses IPC 1.6. Stop on any mismatch; a
+different contract requires separate offline migration.
+
+Use the original non-elevated scope. Keep `$entry` pinned to
+`versions\v0.4.0-rc.5\telex.exe` and `$launcher` to `bin\telex.exe` under
+the same root. Verify **both** against `$rcHash` before use on either leg.
+Keep the registered task, RC5 anchor approval, both immutable version
+directories and their private manifest backups. RC6 needs its own
+`managed-release.json` v2 receipt binding the tag, managed runtime, journal,
+archive and manifest digests. A portable install is not approval. Do not
+copy receipts, refresh the launcher, re-enroll or run GC.
+
+**Before each live switch:**
+
+- Read `current`, `& $launcher --json version` and `& $entry --json service status`.
+  Require the expected source tag, build and signed pair, verified enabled
+  task and entry, `allow_upgrades: true`, no pending switch, a live supervisor
+  and authenticated admitted daemon. Record the supervisor and daemon
+  identities, generation and current operation evidence.
+- Check each original receiving session's host, bridge, push binding, lease
+  epoch and [eligible unlimited guard](copilot-push.md#planned-windows-daemon-switch-gated-preview).
+  Defer for pull waits, mixed or unsupported recipients or missing coverage.
+  Do not replace a guard or reattach to make a check pass.
+- For an enrolled Watcher, recheck the exact record, registry identity, pins, cursors,
+  desired state and receipts. Require a confirmed owner if desired, otherwise
+  keep it stopped. Require **zero** pending sends (including removed watches)
+  and in-flight attempts. Resolve stale or uncertain operations on the original
+  owner using [receipt recovery](https://github.com/lossyrob/telex/blob/v0.4.0-rc.6/docs/watcher-runtime.md#recovery-decisions).
+  Never replay a send, rewind the registry or restart a withdrawn watch.
+
+**RC5 to RC6:** for a new target, run
+`& $launcher --json upgrade --version v0.4.0-rc.6` once. To stage only,
+append `--no-switch` instead; require `provenance_verified: true`,
+`runtime_changed: false` and RC5 still selected. For an approved staged
+RC6, repeat the preflight and use
+`& $launcher --json rollback --version v0.4.0-rc.6` to select it.
+`rollback: true` identifies the command, not the direction. Never download
+again over an existing version.
+
+**After each live switch**, save `managed_handoff.operation`, require
+`managed_handoff.authenticated: true` and check `managed_handoff.selected`
+against the requested tag, `current`, launcher-reported version and build,
+and the selected CLI and Watcher hashes. Recheck service status: same task,
+supervisor and generation, authenticated peer, no pending switch,
+`managed.last_switch.committed: true` and `managed.last_switch.id`
+matching this operation. A commit alone
+does not prove readiness.
+
+Require every **original** guard to resume on the same supervisor's first
+admitted child within the original 90-second window, with the same host,
+bridge and intent and the next lease epoch. Suspension is not attendance.
+Verify `copilot push-status`, a fresh idle push to each original Desktop
+conversation and its matching ACK. Check PostgreSQL delivery end to end.
+For authorized monitoring, verify the same registry, updated pins, fresh
+Watcher event and matching receipt without duplicate delivery. Confirm
+withdrawn roles stayed stopped. Record gaps rather than claiming continuity.
+
+**RC6 to RC5:** only after those checks, repeat the entire preflight from
+RC6. Run `& $launcher --json rollback --version v0.4.0-rc.5` under the same
+enrollment. Require a **new operation ID** and repeat every post-switch
+check for RC5. Only then consider [offline RC4 backout](#backout-and-later-rcs).
+
+#### Interrupted switch and offline recovery
+
+On refusal, timeout or lost output, inspect `current`, service status,
+`managed.pending_switch`, `managed.last_switch` and both version approvals
+before acting. Resolve pending work first. If already selected, verify the
+result rather than retrying. If staging alone completed, use the approved
+staged path above after resolving the cause. Do not force a switch.
 
 For an exhausted, stopped, disabled or otherwise ownerless scope, use the
 pinned enrollment CLI directly and name a known compatible version with
-`rollback --version TAG`. Do not use the `bin` launcher to reach a broken
+`rollback --version TAG`. For an approved offline return from RC6, use
+`& $entry --json rollback --version v0.4.0-rc.5`.
+Do not use the `bin` launcher to reach a broken
 selection. If necessary, withdraw only the Watcher with `service watcher-stop`.
 Recovery requires a vacant owner lock, proven child exits
 and an exclusive endpoint. A foreign listener, missing receipt or unverified

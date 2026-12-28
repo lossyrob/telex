@@ -34,7 +34,7 @@ session virtual environment.
 
 The scripts **are not in the executable bundle or plugin**. Reuse the operator's
 approved directory and interpreter. For first setup, obtain the matching Telex
-source tag containing this helper (`v0.4.0-rc.5` once published) or an approved
+source tag containing this helper (for example, `v0.4.0-rc.5`) or an approved
 full commit from [lossyrob/telex](https://github.com/lossyrob/telex). The RC2
 source tag predates the helper. From that clean, verified source root, copy
 the pair and instructions once into a new private versioned directory:
