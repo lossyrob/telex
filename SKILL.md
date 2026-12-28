@@ -264,7 +264,9 @@ restart a withdrawn role or perform the offline RC cutover. No managed
 For signed Windows x64 0.4 trials starting with RC5, handoff requires
 `allow_upgrades: true` in `service status`. Demand-only registrations stay
 on the original selection. Leave `service verify-anchor` and offline
-enrollment to the operator; use the pinned RC5 entry, never RC4, for backout.
+enrollment to the operator. For RC4 backout, first verify RC5 is selected
+under enrollment. Only the pinned RC5 entry should settle or remove that
+registration. Stop if the selection or launcher hash is uncertain.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
 guarded start once. Do not repeat the upgrade or loop on attach.

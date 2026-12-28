@@ -11,9 +11,10 @@ Set up the two protected environments below before cutting a release from this
 workflow. Every version tag requires both except the
 [0.4.0 Windows x64 RCs](releasing.md#windows-x64-release-candidates),
 which require `windows-signing` only. There is no unsigned fallback.
-The [RC4 checklist](releasing.md#windows-x64-rc4) requires the real tag
+The [RC5 checklist](releasing.md#windows-x64-rc5) requires the real tag
 run, not a separate signing rehearsal. See the separate
-[RC3 checklist](releasing.md#windows-x64-rc3) for that tag.
+[RC4](releasing.md#windows-x64-rc4) and [RC3](releasing.md#windows-x64-rc3)
+checklists for those tags.
 Configure a required maintainer reviewer, disable admin bypass and
 select just the branch `main` and the tag pattern `v*` in each environment.
 Limit tag creation and changes to trusted release maintainers.

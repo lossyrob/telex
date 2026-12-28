@@ -367,7 +367,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    offline migration to the operator. RC4 and older have no managed handoff.
    Signed Windows x64 0.4 trials from RC5 require `allow_upgrades: true`
    in `service status`; demand-only enrollment cannot switch. Leave healthy
-   bindings in place. Use the pinned RC5 entry, never RC4, for backout.
+   bindings in place. Before RC4 backout, have the operator return to
+   and verify RC5 under enrollment. Use the pinned RC5 entry for service
+   cleanup, never to switch directly from RC6 to RC4.
    On `switch_pending` with no supervisor, use the same guarded start once
    for an interrupted handoff only if still enabled and desired running.
    Do not loop on attach or repeat the upgrade.
