@@ -462,6 +462,15 @@ impl Runtime {
     }
 
     fn schedule(&mut self, periodic: bool) -> Result<()> {
+        // A periodic refresh drains admitted sends. The held-send fixture
+        // needs another detector admission to release its synthetic hold.
+        #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+        let periodic = periodic
+            && !matches!(
+                &self.detector_gate,
+                Some(crate::runtime_hardening_tests::DetectorGate::SplitLastRound(release))
+                    if self.send_barrier.is_none() && !release.is_file()
+            );
         let revision = lock(&self.registry)?.revision()?;
         let changed = Some(revision) != self.reconciled_registry_revision;
         if periodic

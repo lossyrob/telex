@@ -1,8 +1,8 @@
 //! Independent #245 evidence, retaining the #234/#239 outage battery unchanged.
 //!
-//! Idle and mid-attempt deaths use the ordinary CLI. The subprocess-only host
-//! uses the existing cfg(test) send barrier: the staged death is *after durable
-//! send intent, before polling send*, not an alleged after-acceptance crash.
+//! Idle and mid-attempt deaths use the ordinary CLI. The test host gates
+//! detector admission for capacity and shared rounds. Its send barrier holds
+//! after durable send intent, before polling send, not after acceptance.
 //! All transport acceptance, exact reconciliation and recipient multiplicity
 //! assertions use the public Application Client, on both live backend routes.
 
@@ -120,20 +120,20 @@ fn subprocess_test_name() -> &'static str {
     }
 }
 
-// Gate only detector admission, after the runtime has selected eligible watches.
-// Sends, membership, management and the actual grouping decision stay live.
+// Gate admission after eligibility selection, without choosing observation groups.
+// SplitLastRound also defers periodic refresh until its held send is released.
 pub(crate) enum DetectorGate {
     Capacity(PathBuf),
     CoDue,
-    SplitLastRound,
+    SplitLastRound(PathBuf),
 }
 
 impl DetectorGate {
     pub(crate) fn allows(&self, due: &[&Watch]) -> bool {
         match self {
             Self::Capacity(start) => start.is_file(),
-            Self::SplitLastRound if due.iter().any(|watch| watch.state == 2) => true,
-            Self::CoDue | Self::SplitLastRound => due.len() == 2 && due[0].state == due[1].state,
+            Self::SplitLastRound(_) if due.iter().any(|watch| watch.state == 2) => true,
+            Self::CoDue | Self::SplitLastRound(_) => due.len() == 2 && due[0].state == due[1].state,
         }
     }
 }
@@ -153,7 +153,9 @@ async fn subprocess_host() {
     runtime.detector_gate = match mode.as_str() {
         "capacity" => Some(DetectorGate::Capacity(root.join("capacity-start"))),
         "separate" | "shared" | "shared-retry" => Some(DetectorGate::CoDue),
-        "shared-held" => Some(DetectorGate::SplitLastRound),
+        "shared-held" => Some(DetectorGate::SplitLastRound(
+            root.join("shared-held-release"),
+        )),
         _ => None,
     };
     if matches!(mode.as_str(), "staged" | "shared-retry" | "shared-held") {
