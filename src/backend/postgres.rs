@@ -431,6 +431,22 @@ const MSG_COLS_M: &str = "m.id, m.thread_id, m.parent_id, m.from_addr, m.to_addr
     m.attention, m.requires_disposition, m.subject, m.body, m.metadata, m.sent_at_ms, \
     m.created_at_ms";
 
+fn map_summary(r: &Row) -> Result<super::MessageSummary> {
+    Ok(super::MessageSummary {
+        id: r.try_get(0)?,
+        thread_id: r.try_get(1)?,
+        parent_id: r.try_get(2)?,
+        from_addr: r.try_get(3)?,
+        to_addr: r.try_get(4)?,
+        kind: r.try_get(5)?,
+        attention: r.try_get(6)?,
+        requires_disposition: r.try_get(7)?,
+        subject: r.try_get(8)?,
+        created_at_ms: r.try_get(9)?,
+        latest_disposition: r.try_get(10)?,
+    })
+}
+
 fn map_message(r: &Row) -> MessageRow {
     let id: i64 = r.get("id");
     let thread_id: Option<i64> = r.get("thread_id");
@@ -3333,23 +3349,27 @@ impl Backend for PgBackend {
             )
             .await?;
         tx.commit().await?;
-        rows.iter()
-            .map(|r| {
-                Ok(super::MessageSummary {
-                    id: r.try_get(0)?,
-                    thread_id: r.try_get(1)?,
-                    parent_id: r.try_get(2)?,
-                    from_addr: r.try_get(3)?,
-                    to_addr: r.try_get(4)?,
-                    kind: r.try_get(5)?,
-                    attention: r.try_get(6)?,
-                    requires_disposition: r.try_get(7)?,
-                    subject: r.try_get(8)?,
-                    created_at_ms: r.try_get(9)?,
-                    latest_disposition: r.try_get(10)?,
-                })
-            })
-            .collect()
+        rows.iter().map(map_summary).collect()
+    }
+
+    #[cfg(feature = "history-search")]
+    async fn observer_history_thread(
+        &self,
+        expected_store: &str,
+        thread: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<super::MessageSummary>> {
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let rows = tx
+            .query(
+                &super::observer_sql::history_thread(),
+                &[&thread, &before, &limit],
+            )
+            .await?;
+        tx.commit().await?;
+        rows.iter().map(map_summary).collect()
     }
     #[cfg(feature = "history-search")]
     async fn observer_subject_window(

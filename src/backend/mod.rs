@@ -544,6 +544,17 @@ pub trait Backend: Send + Sync {
     ) -> Result<Vec<MessageSummary>> {
         bail!("bounded store inspection unsupported by backend")
     }
+    /// Experimental, unfiltered history summaries in the verified snapshot.
+    #[cfg(feature = "history-search")]
+    async fn observer_history_thread(
+        &self,
+        _expected_store: &str,
+        _thread: i64,
+        _before: i64,
+        _limit: i64,
+    ) -> Result<Vec<MessageSummary>> {
+        bail!("history thread lookup unsupported by backend")
+    }
     /// Experimental API; may change. Newest first, including nonmatches
     /// (position zero) for bounded progress.
     #[cfg(feature = "history-search")]

@@ -138,6 +138,10 @@ async fn assert_subject_search(observer: &StoreObserver, backend: &dyn Backend, 
         .insert_disposition(hit.id, "agent:a", "deferred", None, None)
         .await
         .unwrap();
+    backend
+        .insert_disposition(hit.id, "agent:copy", "handled", None, None)
+        .await
+        .unwrap();
     let mut other = message("agent:a", "desk:one", "50XXdone", None);
     other.body = needle.into();
     let miss = backend.insert_message(&other).await.unwrap();
@@ -172,6 +176,31 @@ async fn assert_subject_search(observer: &StoreObserver, backend: &dyn Backend, 
     assert!(wrong_case.hits.is_empty());
     assert_eq!(wrong_case.next_before, found.next_before);
     assert_eq!((row.thread_id, row.parent_id), (root.id, Some(root.id)));
+    let first = observer.history_thread(root.id, None, 1).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].id, hit.id);
+    assert_eq!(first[0].latest_disposition.as_deref(), Some("deferred"));
+    assert_eq!(first[0].subject.as_ref().unwrap().chars().count(), 200);
+    let older = observer
+        .history_thread(root.id, Some(hit.id), 10)
+        .await
+        .unwrap();
+    let explorer = observer
+        .messages(MessagePage {
+            cursor: Some(hit.id),
+            ..page(Some(root.id))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(older).unwrap(),
+        serde_json::to_value(explorer).unwrap()
+    );
+    assert!(observer
+        .history_thread(hit.id, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
     let thread = ids(observer, page(Some(row.thread_id))).await;
     assert_eq!(thread.first(), Some(&hit.id));
     assert_eq!(thread.last(), Some(&root.id));
@@ -277,8 +306,33 @@ async fn store_observer_pages_threads_and_refuses_mismatches() {
     #[cfg(feature = "history-search")]
     assert_subject_search(&observer, &backend, &first).await;
 
-    // The store behind an open observer changes: every read refuses it.
     let admin = rusqlite::Connection::open(&path).unwrap();
+    #[cfg(feature = "history-search")]
+    {
+        admin
+            .execute("UPDATE messages SET thread_id=NULL WHERE id=?1", [first.id])
+            .unwrap();
+        let root = observer
+            .history_thread(first.id, Some(reply.id), 1)
+            .await
+            .unwrap();
+        assert_eq!((root[0].id, root[0].thread_id), (first.id, first.id));
+        assert!(observer
+            .history_thread(first.id, Some(first.id), 1)
+            .await
+            .unwrap()
+            .is_empty());
+        admin
+            .execute("DELETE FROM messages WHERE id=?1", [first.id])
+            .unwrap();
+        let orphaned = observer
+            .history_thread(first.id, Some(reply.id + 1), 10)
+            .await
+            .unwrap();
+        assert_eq!(orphaned.len(), 1);
+        assert_eq!(orphaned[0].id, reply.id);
+    }
+    // The store behind an open observer changes: every read refuses it.
     admin
         .execute(
             "UPDATE application_store_identity SET logical_store_id='store-v1-swapped'",
@@ -288,6 +342,8 @@ async fn store_observer_pages_threads_and_refuses_mismatches() {
     for result in [
         #[cfg(feature = "history-search")]
         observer.search_subject("First", None, 5).await.map(|_| ()),
+        #[cfg(feature = "history-search")]
+        observer.history_thread(first.id, None, 5).await.map(|_| ()),
         observer.messages(page(None)).await.map(|_| ()),
         observer.threads(None, None, 5).await.map(|_| ()),
         observer.directory(None, None, 5).await.map(|_| ()),
@@ -404,6 +460,8 @@ async fn postgres_readonly_backend_cannot_release_and_reads_one_store() {
     for result in [
         #[cfg(feature = "history-search")]
         observer.search_subject("First", None, 5).await.map(|_| ()),
+        #[cfg(feature = "history-search")]
+        observer.history_thread(root.id, None, 5).await.map(|_| ()),
         observer.messages(page(None)).await.map(|_| ()),
         observer.threads(None, None, 5).await.map(|_| ()),
         observer.directory(None, None, 5).await.map(|_| ()),
