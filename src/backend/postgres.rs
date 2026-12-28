@@ -649,6 +649,9 @@ async fn pg_tx_append_state_delta(
     entity_id: &str,
     payload_json: &str,
 ) -> Result<StateDeltaRecord> {
+    // Message and disposition writers already hold the clock. Take the two
+    // singleton locks in that order even when this is the transaction's first tick.
+    let at_ms = pg_tx_advance_clock_hwm(tx).await?;
     let version: i64 = tx
         .query_one(
             "UPDATE application_state_version
@@ -659,7 +662,6 @@ async fn pg_tx_append_state_delta(
         )
         .await?
         .get("version");
-    let at_ms = pg_tx_advance_clock_hwm(tx).await?;
     tx.execute(
         "INSERT INTO application_state_deltas(version, axis, entity_id, payload_json, at_ms)
          VALUES ($1,$2,$3,$4,$5)",
@@ -3059,6 +3061,20 @@ impl Backend for PgBackend {
     ) -> Result<DispositionRow> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        // ACKs and application dispositions lock a pending delivery before the clock.
+        // A terminal disposition without a pending delivery still records its own delta.
+        let pending_delivery = if Disposition::is_terminal_str(state) {
+            materialize_pending_delivery_rows_for_recipient_tx(&tx, recipient).await?;
+            tx.query_opt(
+                "SELECT id FROM deliveries
+                 WHERE message_id=$1 AND recipient=$2 AND consumed_at_ms IS NULL FOR UPDATE",
+                &[&message_id, &recipient],
+            )
+            .await?
+            .map(|row| row.get::<_, i64>("id"))
+        } else {
+            None
+        };
         let now = pg_tx_advance_clock_hwm(&tx).await?;
         let quarantine = false;
         let id: i64 = tx
@@ -3069,39 +3085,26 @@ impl Backend for PgBackend {
             )
             .await?
             .get("id");
-        if Disposition::is_terminal_str(state) {
-            materialize_pending_delivery_rows_for_recipient_tx(&tx, recipient).await?;
-            let consumed = tx
-                .execute(
-                    "UPDATE deliveries SET consumed_at_ms=$1
-                 WHERE message_id=$2 AND recipient=$3 AND consumed_at_ms IS NULL",
-                    &[&now, &message_id, &recipient],
-                )
-                .await?;
-            if consumed > 0 {
-                let delivery_id: i64 = tx
-                    .query_one(
-                        "SELECT id FROM deliveries
-                         WHERE message_id=$1 AND recipient=$2",
-                        &[&message_id, &recipient],
-                    )
-                    .await?
-                    .get("id");
-                pg_tx_append_state_delta(
-                    &tx,
-                    "acknowledgment",
-                    &format!("delivery:{delivery_id}"),
-                    &serde_json::json!({
-                        "delivery_id": delivery_id,
-                        "message_id": message_id,
-                        "recipient": recipient,
-                        "by_principal": by,
-                        "evidence": quarantine.then_some("daemon-quarantine"),
-                    })
-                    .to_string(),
-                )
-                .await?;
-            }
+        if let Some(delivery_id) = pending_delivery {
+            tx.execute(
+                "UPDATE deliveries SET consumed_at_ms=$1 WHERE id=$2",
+                &[&now, &delivery_id],
+            )
+            .await?;
+            pg_tx_append_state_delta(
+                &tx,
+                "acknowledgment",
+                &format!("delivery:{delivery_id}"),
+                &serde_json::json!({
+                    "delivery_id": delivery_id,
+                    "message_id": message_id,
+                    "recipient": recipient,
+                    "by_principal": by,
+                    "evidence": quarantine.then_some("daemon-quarantine"),
+                })
+                .to_string(),
+            )
+            .await?;
         }
         pg_tx_append_state_delta(
             &tx,
