@@ -819,6 +819,17 @@ fn fail_first_then_record_argv(root: &std::path::Path) -> Vec<String> {
             &script,
             r#"
 param([string]$Root)
+$ErrorActionPreference = 'Stop'
+function Publish-Result([string]$Path, [string]$Text) {
+  # The reader uses existence as readiness. Close the sibling before publishing it.
+  $temp = "$Path.$PID.tmp"
+  [IO.File]::WriteAllText($temp, $Text, [Text.UTF8Encoding]::new($false))
+  if ([IO.File]::Exists($Path)) {
+    [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
+  } else {
+    [IO.File]::Move($temp, $Path)
+  }
+}
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 $inputText = [Console]::In.ReadToEnd()
 if ($inputText -match '"body":"first cc"') {
@@ -828,18 +839,17 @@ if ($inputText -match '"body":"first cc"') {
     $count = [int]((Get-Content -LiteralPath $countPath -Raw).Trim())
   }
   $count += 1
-  Set-Content -LiteralPath $countPath -Value $count -Encoding ascii
-  $attemptPath = Join-Path $Root "first-$count.json"
-  [IO.File]::WriteAllText($attemptPath, $inputText, [Text.UTF8Encoding]::new($false))
+  Publish-Result $countPath "$count"
+  Publish-Result (Join-Path $Root "first-$count.json") $inputText
   if ($count -eq 1) { exit 1 }
-  Copy-Item -LiteralPath $attemptPath -Destination (Join-Path $Root 'first-retry.json') -Force
+  Publish-Result (Join-Path $Root 'first-retry.json') $inputText
   exit 0
 }
 if ($inputText -match '"body":"second cc"') {
-  [IO.File]::WriteAllText((Join-Path $Root 'second.json'), $inputText, [Text.UTF8Encoding]::new($false))
+  Publish-Result (Join-Path $Root 'second.json') $inputText
   exit 0
 }
-[IO.File]::WriteAllText((Join-Path $Root 'unexpected.json'), $inputText, [Text.UTF8Encoding]::new($false))
+Publish-Result (Join-Path $Root 'unexpected.json') $inputText
 exit 0
 "#,
         )
@@ -1664,7 +1674,10 @@ async fn postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc() {
     let first_count = output_root.join("first.count");
     assert!(
         wait_for_count(&first_count, 1, Duration::from_secs(10)).await,
-        "first CC should be attempted once and fail transiently"
+        "first CC should be attempted once and fail transiently (count present: {}, first descriptor present: {}, unexpected descriptor present: {})",
+        first_count.exists(),
+        output_root.join("first-1.json").exists(),
+        output_root.join("unexpected.json").exists()
     );
     let mut rewound = false;
     for _ in 0..100 {
