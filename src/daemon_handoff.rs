@@ -5,8 +5,8 @@ use super::{active, fs, read, save, service, succession, transition, Child, Enro
 use crate::commands::watcher_handoff::switch::{self, Switch};
 use crate::daemon::{self, DaemonPaths};
 use crate::daemon_bootstrap::{self as bootstrap, SelectionToken, SelectorAdmission};
-use crate::daemon_ipc::{Request, Response};
-use crate::{bundle, install, session_watch};
+use crate::daemon_ipc::{Request, Response, StationCapability};
+use crate::{bundle, install, profiles, session_watch};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,6 +29,8 @@ pub(super) struct Pending {
     before_digest: String,
     after_digest: String,
     watcher_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings: Option<String>,
     pub(super) repair_required: bool,
     pub(super) offline_rescue: bool,
 }
@@ -42,6 +44,24 @@ pub(super) struct Outcome {
 }
 
 impl Pending {
+    pub(super) fn verify_scope(&self, state: &Enrollment) -> Result<()> {
+        ensure!(
+            !self.id.is_empty()
+                && self.generation > 0
+                && !self.repair_required
+                && !self.offline_rescue
+                && (self.generation == state.generation
+                    || (!state.running && self.generation < state.generation))
+                && self.before_digest == state.selected_digest
+                && self.target.trusted_root == state.selection.trusted_root
+                && self.target.root_identity == state.selection.root_identity
+                && self.target.tag != state.selection.tag
+                && self.watcher_after.is_some() == state.watcher.is_some(),
+            "conflicting pending operation; inspect service status"
+        );
+        service::require_trial_tag(&self.target.tag)
+    }
+
     pub(super) fn matches(
         &self,
         id: &str,
@@ -97,7 +117,7 @@ struct Receipt {
     manifest_sha256: String,
 }
 
-fn verify_bundle(pin: &SelectionToken, digest: &str) -> Result<()> {
+fn verified_manifest(pin: &SelectionToken, digest: &str) -> Result<install::VersionManifest> {
     let layout = install::layout_for_root(&pin.trusted_root);
     let directory = layout.versions_dir.join(&pin.tag);
     ensure!(
@@ -107,23 +127,36 @@ fn verify_bundle(pin: &SelectionToken, digest: &str) -> Result<()> {
     );
     let manifest = install::read_manifest(&layout, &pin.tag)?;
     install::validate_manifest_for_current(&manifest)?;
+    Ok(manifest)
+}
+
+fn verify_bundle(pin: &SelectionToken, digest: &str) -> Result<()> {
+    let manifest = verified_manifest(pin, digest)?;
+    let directory = pin
+        .target_exe
+        .parent()
+        .context("missing bundle directory")?;
     manifest
         .bundle
         .context("managed switch requires a complete bundle")?
-        .verify(&directory, &pin.build_id, true)
+        .verify(directory, &pin.build_id, true)
 }
 
 fn release_digest(paths: &DaemonPaths, state: &Enrollment, pin: &SelectionToken) -> Result<String> {
-    if let Some(initial) = service::check_handoff_entry(paths, state, pin)? {
-        return Ok(initial);
+    match service::check_handoff_entry(paths, state, pin)? {
+        Some(initial) => Ok(initial),
+        None => receipt_digest(pin),
     }
+}
+
+fn receipt_digest(pin: &SelectionToken) -> Result<String> {
     let directory = pin.trusted_root.join("versions").join(&pin.tag);
     let bytes = fs::read_owner_only_file(&directory.join("managed-release.json"), 4096)
         .context("no trusted managed release receipt for this version")?;
     let receipt: Receipt =
         serde_json::from_slice(&bytes).context("incompatible managed release receipt")?;
     ensure!(
-        receipt.version == 1
+        receipt.version == 2
             && receipt.managed_runtime == super::CONTRACT_VERSION
             && receipt.journal == super::JOURNAL
             && receipt.tag == pin.tag
@@ -135,6 +168,91 @@ fn release_digest(paths: &DaemonPaths, state: &Enrollment, pin: &SelectionToken)
         "invalid managed release receipt"
     );
     Ok(receipt.manifest_sha256)
+}
+
+pub(crate) fn compatible_release(manifest: &install::VersionManifest) -> Result<()> {
+    service::require_trial_tag(&manifest.tag)?;
+    let current = install::current_source_metadata();
+    ensure!(
+        manifest.tag.strip_prefix('v') == Some(manifest.package_version.as_str())
+            && manifest.schema_min == current.schema_min
+            && manifest.schema_max == current.schema_max
+            && manifest.protocol_major == current.protocol_major
+            && manifest.protocol_minor == current.protocol_minor
+            && manifest.required_capabilities == current.required_capabilities
+            && manifest.application_bootstrap_admission_version
+                == current.application_bootstrap_admission_version
+            && manifest.copilot_bridge_protocol == current.copilot_bridge_protocol
+            && manifest.min_compatible_plugin_version == current.min_compatible_plugin_version,
+        "incompatible trial release, storage, IPC, bootstrap or bridge contract"
+    );
+    Ok(())
+}
+
+// Demand must still work when the independently supervised Watcher is
+// damaged. Verify the CLI against the authenticated manifest, not its sibling.
+pub(super) fn verify_release_cli(pin: &SelectionToken, digest: &str) -> Result<()> {
+    service::require_trial_tag(&pin.tag)?;
+    let manifest = verified_manifest(pin, digest)?;
+    compatible_release(&manifest)?;
+    let bundle = manifest
+        .bundle
+        .context("missing authenticated trial bundle")?;
+    bundle.validate(&pin.build_id)?;
+    let cli = bundle
+        .members
+        .iter()
+        .find(|m| m.name == install::exe_name())
+        .context("missing approved CLI")?;
+    ensure!(
+        bundle::file_sha256(&pin.target_exe)? == cli.sha256,
+        "approved CLI changed"
+    );
+    Ok(())
+}
+
+pub(super) fn verify_successor(pin: &SelectionToken, digest: &str) -> Result<()> {
+    service::require_trial_tag(&pin.tag)?;
+    ensure!(
+        receipt_digest(pin)? == digest,
+        "successor receipt differs from enrollment"
+    );
+    verify_release_cli(pin, digest)
+}
+
+#[cfg(test)]
+#[test]
+fn managed_pending_settlement_preserves_withdrawal_and_refuses_unrelated_sides() {
+    let mut value = super::journal_fixture();
+    value["pending"]["target"]["tag"] = json!("v0.4.0-rc.6");
+    value["pending"]["repair_required"] = json!(false);
+    value["pending"]["offline_rescue"] = json!(false);
+    let mut state: Enrollment = serde_json::from_value(value).unwrap();
+    let pending = state.pending.take().unwrap();
+    pending.verify_scope(&state).unwrap();
+    state.generation += 1;
+    pending.verify_scope(&state).unwrap();
+    state.running = true;
+    assert!(pending.verify_scope(&state).is_err());
+    state.generation -= 1;
+    state.selected_digest = "other".into();
+    assert!(pending.verify_scope(&state).is_err());
+    state.selected_digest = pending.before_digest.clone();
+    state.watcher = None;
+    assert!(pending.verify_scope(&state).is_err());
+}
+
+pub(super) fn verify_approved_bundle(pin: &SelectionToken, digest: &str) -> Result<()> {
+    verify_bundle(pin, digest)?;
+    let layout = install::layout_for_root(&pin.trusted_root);
+    compatible_release(&install::read_manifest(&layout, &pin.tag)?)?;
+    let directory = layout.versions_dir.join(&pin.tag);
+    for name in bundle::member_names() {
+        bundle::verify_signature_offline(&bundle::BundleManifest::member_path(
+            &directory, name, true,
+        ))?;
+    }
+    Ok(())
 }
 
 fn approved_digest(
@@ -162,30 +280,280 @@ fn approved_digest(
         return Ok(digest);
     }
     let digest = release_digest(paths, state, pin)?;
-    verify_bundle(pin, &digest)?;
+    if cfg!(debug_assertions) {
+        verify_bundle(pin, &digest)?;
+    } else {
+        verify_approved_bundle(pin, &digest)?;
+    }
     Ok(digest)
 }
 
-pub(in crate::daemon) fn verify_drain(
+// Sender-only Watcher stations detach during quiescence. Only active
+// recipients have an epoch and guard that must survive the switch.
+#[derive(Serialize, PartialEq, Eq)]
+struct Binding {
+    store: String,
+    session: String,
+    address: String,
+    epoch: i64,
+    handler: Vec<String>,
+    wake_on_cc: bool,
+}
+
+fn bindings<'a>(
+    instance: &str,
+    members: impl Iterator<Item = &'a daemon::MemberRecord>,
+) -> Result<Vec<Binding>> {
+    let mut snapshot = Vec::new();
+    for member in members {
+        ensure!(
+            member.waiters == 0,
+            "active pull wait prevents managed handoff"
+        );
+        if member.idle || member.capability == StationCapability::SendOnly {
+            continue;
+        }
+        ensure!(
+            member.owner_instance_id == instance && member.lease_epoch > 0,
+            "unverified recipient epoch"
+        );
+        snapshot.push(Binding {
+            store: member.store_key.clone(),
+            session: member.session_id.clone(),
+            address: member.address.clone(),
+            epoch: member.lease_epoch,
+            handler: member
+                .on_deliver
+                .clone()
+                .filter(|args| !args.is_empty())
+                .context("active recipient has no compatible push handler")?,
+            wake_on_cc: member.on_deliver_wake_on_cc,
+        });
+    }
+    Ok(snapshot)
+}
+
+impl Binding {
+    fn guard(&self, instance: &str, operation: Option<&str>) -> Result<String> {
+        let verify = crate::handler_kinds::MANAGED_GUARD
+            .get()
+            .context("no managed guard verifier")?;
+        verify(
+            instance,
+            &self.store,
+            &self.session,
+            &self.address,
+            self.epoch,
+            operation,
+        )
+        .context("recipient lacks a verified unlimited managed guard")
+    }
+
+    async fn verify_lease(&self, instance: &str) -> Result<()> {
+        let selector = daemon::reconcile::store_selector_for_key(&self.store)
+            .map_err(|_| anyhow::anyhow!("cannot identify the recipient store"))?;
+        let argv = crate::handler_kinds::build_push_argv(
+            &daemon::canonical_current_exe()?,
+            &selector,
+            &self.session,
+            instance,
+        )?;
+        ensure!(
+            self.handler.len() == argv.len()
+                && bootstrap::same_path(Path::new(&self.handler[0]), Path::new(&argv[0]))
+                && self.handler[1..] == argv[1..],
+            "unrecognized push handler"
+        );
+        let db = selector.db.as_deref();
+        let profile = match selector.backend.as_deref() {
+            Some(name) => profiles::resolve(Some(name), None)?.1,
+            None => profiles::implicit_sqlite(db),
+        };
+        ensure!(
+            profiles::store_key(&profile, db) == self.store
+                && profiles::watch_binding_current(
+                    &profile,
+                    db,
+                    &self.session,
+                    &self.address,
+                    instance,
+                    self.epoch,
+                    daemon::liveness_window_secs()
+                )
+                .await?,
+            "recipient lease is stale or withdrawn"
+        );
+        Ok(())
+    }
+}
+
+fn binding_digest(
+    operation: &str,
+    instance: &str,
+    snapshot: &[Binding],
+    guards: &[String],
+) -> Result<String> {
+    Ok(fs::sha256_hex(&serde_json::to_vec(&(
+        operation, instance, snapshot, guards,
+    ))?))
+}
+
+#[test]
+fn managed_client_snapshot_fences_replacement_and_membership_drift() {
+    let mut member = Binding {
+        store: "store".into(),
+        session: "session".into(),
+        address: "addr".into(),
+        epoch: 1,
+        handler: vec!["cli".into()],
+        wake_on_cc: false,
+    };
+    let digest = |m: &Binding, guard: &str| {
+        binding_digest("switch", "peer", std::slice::from_ref(m), &[guard.into()]).unwrap()
+    };
+    let initial = digest(&member, "first");
+    assert_ne!(initial, digest(&member, "replacement"));
+    assert_ne!(initial, binding_digest("switch", "peer", &[], &[]).unwrap());
+    member.epoch += 1;
+    assert_ne!(initial, digest(&member, "first"));
+}
+
+pub(in crate::daemon) async fn verify_clients(
+    state: &daemon::DaemonState,
+    operation: &str,
+    drain: Option<&str>,
+    observe: bool,
+) -> Result<String> {
+    ensure!(!operation.is_empty(), "missing managed operation");
+    let instance = &state.instance_id;
+    let snapshot = bindings(instance, state.members.lock().unwrap().values())?;
+    let capture = || {
+        snapshot
+            .iter()
+            .map(|b| b.guard(instance, drain.map(|_| operation)))
+            .collect::<Result<Vec<_>>>()
+    };
+    // A poll blocked by staging can temporarily revoke readiness. Observe
+    // only before accepting a plan, while readers still have shared admission.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let initial = if observe {
+        loop {
+            match capture() {
+                Ok(guards) => break Some(guards),
+                Err(_) if Instant::now() < deadline - Duration::from_secs(1) => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    } else {
+        None
+    };
+    tokio::time::timeout_at(deadline.into(), async {
+        for binding in &snapshot {
+            binding
+                .verify_lease(instance)
+                .await
+                .context("cannot verify live recipient lease")?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("recipient lease verification timed out")??;
+    let guards = capture()?;
+    ensure!(
+        initial.is_none_or(|seen| seen == guards),
+        "recipient guard replaced during lease verification"
+    );
+    let digest = binding_digest(operation, instance, &snapshot, &guards)?;
+    let _transition = if let Some(expected) = drain {
+        ensure!(
+            digest == expected,
+            "recipient bindings or guards changed after preflight"
+        );
+        Some(verify_drain(&state.paths, instance, operation, expected)?)
+    } else {
+        None
+    };
+    // Close admission in the same critical section as the final comparison.
+    // A register/wait already past its initial draining check either holds a
+    // live admission here, or rechecks the flag after obtaining one.
+    let admissions = state.delivery_admissions.lock().unwrap();
+    ensure!(
+        admissions.values().all(|a| a.strong_count() == 0),
+        "recipient admission in progress"
+    );
+    let members = state.members.lock().unwrap();
+    ensure!(
+        state.waiters.lock().unwrap().is_empty()
+            && bindings(instance, members.values())? == snapshot,
+        "pull wait or recipient change during handoff"
+    );
+    ensure!(
+        if drain.is_some() {
+            state.begin_draining()
+        } else {
+            !state.is_draining()
+        },
+        "daemon is already draining"
+    );
+    Ok(digest)
+}
+
+async fn preflight_clients(
+    pin: &SelectionToken,
+    child: &Child,
+    operation: &str,
+    observe: bool,
+) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut client, cap) = daemon::connect_selected_peer("managed", pin).await?;
+        ensure!(
+            client.ack.supports_managed_handoff(),
+            "daemon lacks managed handoff v3"
+        );
+        ensure!(
+            daemon::cap_required_peer_identity(&cap)? == (child.pid, child.started)
+                && cap.instance_id == child.instance,
+            "predecessor changed before client preflight"
+        );
+        match client
+            .request(&Request::ManagedHandoffPreflight {
+                proof: cap.admin_cap,
+                operation: operation.into(),
+                observe,
+            })
+            .await?
+        {
+            Response::ManagedHandoffReady { bindings } => Ok(bindings),
+            Response::Error { message, .. } => bail!("managed client preflight refused: {message}"),
+            _ => bail!("managed client preflight unsupported"),
+        }
+    })
+    .await
+    .context("managed client preflight timed out")?
+}
+
+fn verify_drain(
     paths: &DaemonPaths,
     instance: &str,
     operation: &str,
-) -> Result<()> {
-    let _transition = transition(paths)?;
-    let state = read(paths)?;
-    let pending = state.pending.context("no accepted switch")?;
+    bindings: &str,
+) -> Result<fs::OwnerPrivateAdvisoryLock> {
+    let guard = transition(paths)?;
     ensure!(
-        state.running
-            && pending.id == operation
-            && pending.permits_drain(state.generation)
-            && state.child.as_ref().is_some_and(|c| c.instance == instance),
-        "stale managed handoff request"
+        read(paths)?
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.id == operation && p.bindings.as_deref() == Some(bindings)),
+        "client proof differs from accepted operation"
     );
-    Ok(())
+    succession::verify_guard_operation(paths, instance, operation)?;
+    Ok(guard)
 }
 
 pub(super) enum Drain<'a> {
-    Switch(&'a str, &'a Child),
+    Switch(&'a str, &'a Child, String),
     Withdrawn(u64),
 }
 
@@ -200,16 +568,17 @@ pub(super) async fn drain(
         let cap = daemon::read_cap_file(&paths.cap_path)?;
         let (pid, started) = daemon::cap_required_peer_identity(&cap)?;
         let request = match intent {
-            Drain::Switch(id, child) => {
+            Drain::Switch(id, child, bindings) => {
                 ensure!(
                     (pid, started) == (child.pid, child.started)
                         && cap.instance_id == child.instance,
                     "maintenance capability differs from the accepted predecessor"
                 );
-                verify_drain(paths, &cap.instance_id, id)?;
-                Request::ManagedHandoff {
+                verify_drain(paths, &cap.instance_id, id, &bindings)?;
+                Request::ManagedHandoffV3 {
                     proof: cap.admin_cap.clone(),
                     operation: id.to_owned(),
+                    bindings,
                 }
             }
             Drain::Withdrawn(generation) => {
@@ -223,7 +592,16 @@ pub(super) async fn drain(
         let watch =
             session_watch::ProcessExitWatch::open(pid, started).map_err(anyhow::Error::msg)?;
         let mut client = daemon::connect_existing_with_selection("managed", pin).await?;
+        if matches!(request, Request::ManagedHandoffV3 { .. }) {
+            ensure!(
+                client.ack.supports_managed_handoff(),
+                "daemon lacks managed handoff v3"
+            );
+        }
         let response = client.request(&request).await?;
+        if let Response::Error { message, .. } = &response {
+            bail!("managed drain refused: {message}");
+        }
         ensure!(
             matches!(response, Response::Ack { .. }),
             "managed drain refused"
@@ -243,7 +621,13 @@ pub(super) async fn drain(
 pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     let state = read(paths)?;
     let root = &state.selection.trusted_root;
-    let pending = state.pending.context("missing managed operation")?;
+    let pending = state
+        .pending
+        .as_ref()
+        .context("missing managed operation")?;
+    if !cfg!(debug_assertions) {
+        pending.verify_scope(&state)?;
+    }
     ensure!(
         !pending.repair_required,
         "operator repair required; use the verified pinned entry"
@@ -268,7 +652,17 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
             .is_some_and(|p| p.id == pending.id && !p.repair_required),
         "handoff already settled or superseded"
     );
-    let selected = match verified_side(root, &state.selection, &pending) {
+    let selected = match verified_side(root, &state.selection, pending).and_then(|selected| {
+        if !cfg!(debug_assertions) {
+            let digest = if selected == pending.target {
+                &pending.after_digest
+            } else {
+                &pending.before_digest
+            };
+            service::verify_settled_side(paths, &state, &selected, digest)?;
+        }
+        Ok(selected)
+    }) {
         Ok(selected) => selected,
         Err(error) => {
             let _transition = transition(paths)?;
@@ -298,7 +692,7 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     let _transition = transition(paths)?;
     let mut current = read(paths)?;
     ensure!(
-        current.pending.as_ref().is_some_and(|p| p == &pending)
+        current.pending.as_ref().is_some_and(|p| p == pending)
             && current.selection == state.selection
             && current.selected_digest == pending.before_digest,
         "managed operation superseded"
@@ -316,7 +710,10 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
     }
     if let Some(role) = &mut current.watcher {
         if committed {
-            role.fingerprint = pending.watcher_after.context("missing Watcher pin")?;
+            role.fingerprint = pending
+                .watcher_after
+                .clone()
+                .context("missing Watcher pin")?;
         }
         // A controller may have drained both roles even on the old side.
         // Neither outcome can inherit readiness from the old observation.
@@ -324,12 +721,12 @@ pub(super) async fn recover(paths: &DaemonPaths) -> Result<()> {
         role.permit = None;
     }
     current.last_switch = Some(Outcome {
-        id: pending.id,
+        id: pending.id.clone(),
         selected: selected.tag.clone(),
         committed,
     });
     if committed {
-        current.selected_digest = pending.after_digest;
+        current.selected_digest = pending.after_digest.clone();
     }
     current.pending = None;
     current.selection = selected;
@@ -674,6 +1071,7 @@ fn rescue_settled(
             before_digest: state.selected_digest,
             after_digest: digest.clone(),
             watcher_after: after.clone(),
+            bindings: None,
             repair_required: true,
             offline_rescue: true,
         });
@@ -746,6 +1144,9 @@ pub(crate) async fn execute(
         && (!state.running || state.exhausted || service::live_supervisor(&state).is_none());
     if !offline {
         active(&state, state.generation)?;
+        // Keep ordinary guard polls live through all expensive pre-plan work.
+        drop(selector);
+        selector = SelectorAdmission::shared_async(layout.root.clone()).await?;
     }
     let from = &state.selection;
     ensure!(
@@ -762,6 +1163,17 @@ pub(crate) async fn execute(
     );
     let after_digest = approved_digest(&paths, &state, &target)
         .context("managed switch refused before disruption: target not approved")?;
+    let _cli = bootstrap::open_windows_witness(&target.target_exe)?;
+    let _watcher = bootstrap::open_windows_witness(
+        &layout
+            .versions_dir
+            .join(tag)
+            .join(bundle::WATCHER_DIRECTORY)
+            .join(bundle::watcher_name()),
+    )?;
+    if state.registration.is_some() {
+        verify_bundle(&target, &after_digest)?;
+    }
     let before_digest = approved_digest(&paths, &state, from)
         .context("managed switch refused before disruption: predecessor not approved")?;
     ensure!(
@@ -771,6 +1183,9 @@ pub(crate) async fn execute(
     if state.registration.is_some() {
         service::verify_recovery_task(&paths, &state)
             .context("managed switch refused before disruption: activation cannot be verified")?;
+        if !offline && !cfg!(debug_assertions) {
+            service::verify_switch_consumers(&paths, &state)?;
+        }
     }
     // Only an explicitly named rollback can proceed with no service owner.
     // Keep both exclusions until reconciliation; do not touch a live peer.
@@ -792,14 +1207,21 @@ pub(crate) async fn execute(
         );
         None
     };
-    let _cli = bootstrap::open_windows_witness(&target.target_exe)?;
-    let _watcher = bootstrap::open_windows_witness(
-        &layout
-            .versions_dir
-            .join(tag)
-            .join(bundle::WATCHER_DIRECTORY)
-            .join(bundle::watcher_name()),
-    )?;
+    let id = daemon::random_token("switch")?;
+    let clients = if offline {
+        None
+    } else {
+        let child = state
+            .child
+            .as_ref()
+            .context("missing admitted predecessor")?;
+        Some((
+            child,
+            preflight_clients(from, child, &id, true)
+                .await
+                .context("initial client observation")?,
+        ))
+    };
     let path = state.watcher.as_ref().map(|r| r.path.as_path());
     if let Some(explicit) = explicit {
         ensure!(
@@ -811,6 +1233,8 @@ pub(crate) async fn execute(
     let watcher_after = match (&mut reservation, &state.watcher) {
         (None, None) => None,
         (Some(reserved), Some(role)) => {
+            role.installation()
+                .map_err(|part| anyhow::anyhow!("unverified enrolled Watcher {part}"))?;
             ensure!(
                 if role.desired && !offline {
                     role.confirmed()
@@ -824,11 +1248,44 @@ pub(crate) async fn execute(
                 .as_ref()
                 .filter(|_| role.desired && !offline)
                 .map(|c| c.instance.clone());
-            Some(reserved.bind_enrolled(&role.fingerprint, expected)?)
+            let fingerprint = reserved.bind_enrolled(&role.fingerprint, expected)?;
+            if !offline {
+                reserved.preflight_enrolled().await?;
+            }
+            Some(fingerprint)
         }
         _ => bail!("managed switch cannot stop an unenrolled Watcher"),
     };
-    let id = daemon::random_token("switch")?;
+    if let Some((child, snapshot)) = &clients {
+        drop(selector);
+        selector = SelectorAdmission::exclusive_async(layout.root.clone()).await?;
+        ensure!(
+            bootstrap::resolve_installed_current(&layout.root)? == *from
+                && bootstrap::managed_target(layout, tag)? == target
+                && bundle::file_sha256(&layout.versions_dir.join(&from.tag).join("manifest.json"))?
+                    == before_digest
+                && bundle::file_sha256(&layout.versions_dir.join(tag).join("manifest.json"))?
+                    == after_digest,
+            "managed selection changed during preflight"
+        );
+        Switch::recheck_enrolled(
+            layout,
+            state
+                .watcher
+                .as_ref()
+                .map(|r| (r.path.as_path(), r.fingerprint.as_str())),
+        )?;
+        if state.registration.is_some() {
+            service::verify_recovery_task(&paths, &state)?;
+        }
+        ensure!(
+            preflight_clients(from, child, &id, false)
+                .await
+                .context("under selector exclusion")?
+                == *snapshot,
+            "managed client eligibility changed during preflight"
+        );
+    }
     {
         let _transition = transition(&paths)?;
         let mut now = read(&paths)?;
@@ -839,14 +1296,19 @@ pub(crate) async fn execute(
                 && now.anchor == state.anchor
                 && now.supervisor == state.supervisor
                 && now.child == state.child
-                && now
-                    .watcher
-                    .as_ref()
-                    .map(|role| (role.desired, &role.child, &role.permit))
-                    == state
-                        .watcher
-                        .as_ref()
-                        .map(|role| (role.desired, &role.child, &role.permit))
+                && now.watcher.as_ref().map(|role| (
+                    &role.path,
+                    &role.fingerprint,
+                    role.desired,
+                    &role.child,
+                    &role.permit
+                )) == state.watcher.as_ref().map(|role| (
+                    &role.path,
+                    &role.fingerprint,
+                    role.desired,
+                    &role.child,
+                    &role.permit
+                ))
                 && now.permit.is_none()
                 && now.running == state.running
                 && now.enabled == state.enabled
@@ -867,6 +1329,7 @@ pub(crate) async fn execute(
             before_digest,
             after_digest: after_digest.clone(),
             watcher_after,
+            bindings: clients.as_ref().map(|(_, digest)| digest.clone()),
             repair_required: false,
             offline_rescue: false,
         });
@@ -885,11 +1348,11 @@ pub(crate) async fn execute(
     } else {
         None
     };
-    if !offline {
+    if let Some((child, bindings)) = clients {
         drain(
             &paths,
             from,
-            Drain::Switch(&id, state.child.as_ref().context("missing predecessor")?),
+            Drain::Switch(&id, child, bindings),
             Duration::from_millis(timeout_ms.clamp(1, 60_000)),
         )
         .await?;

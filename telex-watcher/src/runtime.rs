@@ -1268,6 +1268,10 @@ impl Runtime {
                     + self.recoveries.len()
                     + usize::from(reconciling || self.refreshing_since.is_some());
                 for watch in registry.list()? {
+                    #[cfg(windows)]
+                    if self.grant.is_some() && watch.pending_operation_id.is_some() {
+                        return Ok(Response::HandoffRefused);
+                    }
                     if let Some(id) = watch
                         .pending_operation_id
                         .filter(|_| watch.lifecycle == Lifecycle::Active)

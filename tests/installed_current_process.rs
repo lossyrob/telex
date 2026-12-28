@@ -95,7 +95,9 @@ async fn release_trial_preview_and_refusals_do_not_register() {
         assert_eq!(restart.code, Some(1), "{restart:?}");
         assert!(!restart.stderr.contains("validation build"), "{restart:?}");
         let repair = iso.run_cli(["service", "settle"], limit);
-        assert!(repair.stderr.contains("validation build"), "{repair:?}");
+        assert_eq!(repair.code, Some(1), "{repair:?}");
+        let manifest = iso.run_cli(["service", "repair-manifest", "--from", "not-used"], limit);
+        assert!(manifest.stderr.contains("validation build"), "{manifest:?}");
     } else {
         assert!(with_watcher.stderr.contains("requires"), "{with_watcher:?}");
     }
@@ -118,6 +120,17 @@ async fn release_trial_preview_and_refusals_do_not_register() {
     preview.assert_success("inspect without native registration");
     let action: serde_json::Value = serde_json::from_str(&preview.stdout).unwrap();
     assert_eq!(action["activation"], "on_demand");
+    assert_eq!(action["allow_upgrades"], false);
+    let unproved = iso.run_cli(
+        [
+            "service",
+            "install",
+            "--experimental-windows",
+            "--allow-upgrades",
+        ],
+        limit,
+    );
+    assert_eq!(unproved.code, Some(1), "{unproved:?}");
     assert_eq!(
         std::fs::canonicalize(action["executable"].as_str().unwrap()).unwrap(),
         iso.current_binary().canonicalize().unwrap()

@@ -53,6 +53,10 @@ the operator to reconcile it. None authorizes a private launch.
 
 ### Windows x64 RC trial
 
+The RC4 instructions below do not enable live upgrades. For an explicitly
+enrolled, signed RC5 or later 0.4 trial, see
+[managed upgrade and recovery](#managed-upgrade-and-recovery-gated-windows-preview).
+
 `v0.4.0-rc.4` targets **Windows x64 only**. Wait for the published ZIP and
 checksum. GitHub Latest stays stable. Windows ARM64, macOS and Linux have no
 RC4 bundle. The same demand-only Windows task can supervise both the
@@ -560,7 +564,7 @@ the barrier only once the original verified setup is ready. Complete
 [attendance recovery](#restore-desktop-attendance) on **every** exit path.
 Never roll back a database to undo a CLI switch. To try another RC, remove
 the current service first, then repeat the signed portable cutover. The
-trial does not qualify managed upgrade or rollback between releases.
+RC4 trial does not qualify managed upgrade or rollback between releases.
 
 #### Already selected a portable RC
 
@@ -936,7 +940,52 @@ available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
-This section is for validation builds only, not the Windows x64 RC trial.
+This procedure requires a published, signed Windows x64 `v0.4.0-rc.N`
+bundle with `N` at least 5 and explicit upgrade enrollment. RC4 and older
+need a coordinated offline migration. A demand-only trial cannot switch
+online. Do not try to enable upgrades by copying an approval or editing
+an existing registration.
+
+**RC4 to RC5 bootstrap.** These steps describe the default user layout.
+For an isolated trial omit `--existing-user` throughout. Use the same
+non-elevated account, home, runtime, configuration and install root.
+
+1. **Before downtime**, independently verify the published RC5 ZIP,
+   checksum, release attestation and both signed programs as described in
+   the [Windows trial](#windows-x64-rc-trial), using the RC5 artifacts.
+   With network access, no mirror overrides and an authenticated system
+   GitHub CLI in `%ProgramFiles%\GitHub CLI` with attestation access, run
+   `& "$bundle\telex.exe" service verify-anchor --existing-user` from the
+   extracted RC5 bundle. It caches approval under `run\verified-anchors`
+   without changing the home ACL or starting or stopping either role.
+   Complete enrollment within **24 hours**. Stop on missing, expired or
+   mismatched evidence; repeat verification before scheduling another cutover.
+2. Coordinate the [maintenance barrier](#desktop-maintenance-barrier).
+   Follow the [offline cutover sequence](#rc3-to-rc4-and-watcher-opt-in)
+   with RC4 as the predecessor and RC5 as the target. Preserve the exact
+   Watcher record and registry, saved hashes and role intent. Use the
+   RC4 entry to disable and remove its registration only after confirming
+   ownership. Confirm exit before removal. Stage the verified RC5 bundle
+   and launcher in portable mode. With the endpoint free, run the staged
+   RC5 entry's `rollback --offline-from v0.4.0-rc.4 --version v0.4.0-rc.5`
+   with `--watcher-record PATH` if moving the stopped bundled Watcher.
+   Do not drain a late owner.
+3. From the selected **versioned RC5 entry**, run
+   `service preview --allow-upgrades --existing-user` and then
+   `service install --experimental-windows --allow-upgrades --existing-user`.
+   Include `--watcher-record PATH` at install only for the exact stopped
+   Watcher being enrolled. Both commands check the installed bundle offline.
+   Confirm `allow_upgrades: true` in `telex --json service status`. Enrollment
+   leaves the task disabled. Retain the original entry and launcher. Enable
+   only with authorization and verify both role intent and attendance.
+
+**Backout to RC4 is offline.** RC4 cannot parse the new upgrade-enabled
+registration. Use the **pinned RC5 CLI**, not RC4, for `service disable`,
+exit confirmation, any required `service settle`, and
+`service remove --restore-portable`. Only after verified removal follow
+the [offline backout checks](#backout-and-later-rcs) with the saved RC4
+bundle, launcher hashes and original registry. Never point RC4 at a
+registry it cannot verify.
 
 Before replacing a validation build that registered automatic triggers
 or predates the `direct-succession-v3` journal (including `offline-rescue-v2`), use
@@ -964,9 +1013,25 @@ candidate is executed. Enrollment also refuses `password_env` in any profile,
 including unused profiles, because a desktop task cannot rely on a shell's
 environment. Keep those profiles in a separate portable home.
 
-`telex upgrade --no-switch` stages a verified bundle without changing the
-launcher or runtime. `telex upgrade` requests a handoff to a new release.
-Use `telex rollback --version TAG` for a compatible previously staged target.
+**Compatible switches.** Name the exact published trial tag. The target
+must match the anchor's v3 journal, schema range, IPC major and minor,
+required capabilities, bootstrap admission, bridge protocol and minimum
+plugin version. A change to any of these requires offline migration.
+`telex upgrade --version TAG --no-switch` stages a verified bundle without
+changing the launcher or runtime. Omit `--no-switch` to request a handoff
+to a new release. Before switching, verify every active recipient has an
+eligible unlimited guard, no pull waits remain, and the enrolled Watcher
+has no pending sends (including removed watches) or in-flight attempts.
+Ask owners of pull, mixed or unsupported Station clients to finish waits
+and withdraw their own bindings deliberately, or postpone the switch.
+Let attempts finish; reconcile uncertain sends with the original receipts.
+Do not reattach, re-register, resend or force a takeover to clear a refusal.
+
+If a switch was refused **after staging**, inspect the current selection
+and service status. Resolve the refusal and any pending operation first.
+Use `telex rollback --version TAG` to select the approved staged target,
+even when it is newer. Do not repeat the download, overwrite the immutable
+directory or use `--force`.
 Only the original entry bundle or an authenticated managed release with a
 matching private receipt qualifies. A previous portable tag alone is not proof.
 GC remains disabled while enrolled; reserve disk space for retained versions.
@@ -982,6 +1047,14 @@ An offline rollback reports `authenticated: false`. It preserves the
 registration, desired states and restart budget. `activation_required: true`
 applies only when still desired running. There is no automatic downgrade.
 
+If the first launch after commit fails, the original guards cannot follow
+a later child. Check `managed.last_failure` and `managed.last_switch` before
+attempting recovery. An authorized guarded start or compatible rollback
+can restore the runtime, not the lost attendance. Verify each original
+recipient and restore only still-authorized bindings using
+[Desktop attendance recovery](#restore-desktop-attendance). A live rollback
+requires its own fresh operation and guard checks.
+
 If a handoff was interrupted and the service is now stopped or disabled,
 run `telex --json service settle` from the trusted entry once both roles
 have exited. It follows the existing selector, verifies the corresponding
@@ -990,7 +1063,7 @@ does not start anything. Inspect the result before rollback or removal.
 After settlement, removal still requires `service disable` and
 `service remove --restore-portable`.
 
-If the **already settled** selection later loses its manifest, stop the
+**Validation builds only:** if the **already settled** selection later loses its manifest, stop the
 service and use the pinned entry's `service repair-manifest --from PATH`
 with the exact private backup for that version. This restores only the
 manifest after checking the recorded digest, independent approval, selected
@@ -1215,7 +1288,7 @@ upgrading those clients, and keep them on releases that support runtime roles
 
 Use the old daemon's owning binary for drain and let that process finish before
 starting the selected new image. A `draining` acknowledgement alone does not
-prove exit. Protocol 1.4 through 1.6 share a singleton major; avoid mixed explicit
+prove exit. Protocol 1.4 through 1.7 share a singleton major; avoid mixed explicit
 binary paths and do not treat `--skip-drain` as ordinary upgrade coordination.
 Reattach addresses still wanted after replacement; durable messages survive,
 but this does not promise automatic push-intent restoration.

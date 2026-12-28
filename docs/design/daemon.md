@@ -150,7 +150,7 @@ account layout additionally requires `--existing-user`. For migration,
 admission and the endpoint through publication without draining or launching
 a peer. Enrollment reacquires the endpoint; a late owner blocks registration.
 Starting with RC2 the same Windows x64 RC gate also permits explicit Watcher
-enrollment. Managed handoff and repair stay gated. After
+enrollment. RC4 and older require offline migration. After
 removal, offline selection with `--watcher-record` uses the existing
 portable handoff journal with an absent owner required on both sides.
 Upgrading Telex does not enroll a user, register a
@@ -300,16 +300,45 @@ the preview refuses GC, unverified sources and incompatible selector changes.
 Only the authenticated managed handoff may upgrade or roll back.
 
 **Selector handoff.** The enrollment version remains the fixed recovery
-entry, separate from the selected daemon. It must be retained. Changes to
+entry, separate from the selected daemon. Retain that entry and its launcher.
+Only signed Windows x64 `v0.4.0-rc.N` trials with N at least 5 can opt in.
+Before maintenance, run `service verify-anchor` from the independently
+verified, extracted release. It checks the public tag, archive checksum,
+workflow attestation and both signed programs without contacting the service.
+Its proof is valid for 24 hours in that scope. Per ADR 0025, the home
+identifies the user scope but keeps its inherited permissions. Evidence
+lives under `run/verified-anchors` on local storage. Both directories
+require protected owner-private ACLs, and the runtime path's ancestors
+must not allow another user to replace the directory. Use `--existing-user`
+consistently for the default layout. `service preview --allow-upgrades` and
+`service install --experimental-windows --allow-upgrades` check the installed
+bundle offline. Watcher enrollment is separate. Without `--allow-upgrades`
+the task serves only its original selection, even if a proof appears later.
+`service status` reports the recorded `allow_upgrades` choice.
+
+Changes to
 the enrollment record, launcher, managed IPC or Watcher grant contract
 require a new `managedRuntime.version`; a candidate must advertise the
 entry's exact contract and support both explicit drain and Watcher grants.
 The updater verifies the archive's GitHub release workflow, ref and digest
 before extraction, checks Windows trust on each held program, and binds
 the immutable installed manifest to its private receipt before switching.
+Managed staging holds shared selector admission so existing guards can poll.
+The switch requires IPC 1.7 with `managed_handoff_v3`. Ordinary clients need
+neither the new minor nor the optional capability.
+
+Before publishing a plan, the requester verifies the enrolled Watcher and
+refuses pending sends (including removed watches), active attempts, pull waits
+and unsupported recipients. The daemon checks each active recipient's exact
+push handler, live lease and unlimited guard. Send-only members need no guard.
+`ManagedHandoffPreflight` returns a digest bound to the operation, daemon
+instance, ordered bindings and guard identities. The requester rechecks it
+under selector exclusion. At drain the daemon checks the same digest again
+and closes admission before releasing leases. A guard suspended for that
+operation proves continuity only, not delivery.
 
 The requester durably publishes `pending_switch` before draining either role,
-under a single writer lock. `ManagedHandoff` is authenticated and addressed
+under a single writer lock. `ManagedHandoffV3` is authenticated and addressed
 to that operation and child, not a withdrawal. `current` is the commit point.
 On requester death the OS releases the writer lock. The foreground owner
 or the next explicit `service start` reconciles either the original selection
@@ -351,7 +380,7 @@ including after a cancelled poll. Only a fresh `Current` observation clears
 a prior retry clock. Supplemental `connect` and `recheck` calls do not.
 An old pin can retry during a verified switch even after settlement clears
 `pending`; only `probe` returns a successor. This proves neither
-recipient attendance nor Watcher delivery. Release handoff remains gated.
+recipient attendance nor Watcher delivery.
 
 If recovery cannot verify the selected bundle, it persists `repair_required`
 instead of retrying indefinitely. Only explicit `rollback --version TAG`

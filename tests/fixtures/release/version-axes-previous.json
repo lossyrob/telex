@@ -10,7 +10,7 @@
   "expected_movement": {
     "station_intent_schema_version": "unchanged",
     "copilot_bridge_protocol": "unchanged",
-    "protocol_minor": "unchanged",
+    "protocol_minor": "changed",
     "min_compatible_plugin_version": "unchanged"
   },
   "notes": {

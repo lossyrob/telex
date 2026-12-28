@@ -446,7 +446,7 @@ compatible even when operator policy pins the current Watcher.
 
 If the Windows **service** also owns this registry, RC2 through RC4 require
 [disable, removal and offline selection](operating.md#rc3-to-rc4-and-watcher-opt-in).
-Only handoff-capable validation builds use the
+For signed Windows x64 RC5 or later 0.4 trials enrolled with `--allow-upgrades`, use the
 [managed upgrade procedure](operating.md#managed-upgrade-and-recovery-gated-windows-preview).
 Its result is `managed_handoff`, not `watcher_handoff`. Do not run a separate
 `watcher recover` or launch a replacement. The procedure below covers the

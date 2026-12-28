@@ -9,7 +9,7 @@ use std::fmt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 6;
+pub const PROTOCOL_MINOR: u16 = 7;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTH_POLICY_VERSION: u16 = 1;
 pub const MAX_JSONL_FRAME_BYTES: usize = 1024 * 1024;
@@ -439,9 +439,16 @@ pub enum Request {
         generation: u64,
     },
     #[cfg(windows)]
-    ManagedHandoff {
+    ManagedHandoffPreflight {
         proof: String,
         operation: String,
+        observe: bool,
+    },
+    #[cfg(windows)]
+    ManagedHandoffV3 {
+        proof: String,
+        operation: String,
+        bindings: String,
     },
     /// Idle-drain trigger (issue #65): clear the deferred-push skip for the session's on-deliver
     /// members and re-sweep their backlog, so messages deferred while the bridge was busy are
@@ -726,6 +733,10 @@ pub struct DrainIntentReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    #[cfg(windows)]
+    ManagedHandoffReady {
+        bindings: String,
+    },
     PushMemberChecked {
         current: bool,
     },
@@ -1265,14 +1276,25 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
     caps.push(CAP_BINDING_LIFETIME.to_string());
     caps.push(CAP_CHECK_PUSH_MEMBER.to_string());
+    #[cfg(windows)]
+    caps.push(CAP_MANAGED_HANDOFF.to_string());
     caps
 }
 
 pub const CAP_BINDING_LIFETIME: &str = "binding_lifetime_watch_v1";
 pub const CAP_CHECK_PUSH_MEMBER: &str = "check_push_member_v1";
 pub const CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR: u16 = 6;
+#[cfg(windows)]
+pub const CAP_MANAGED_HANDOFF: &str = "managed_handoff_v3";
 
 impl HelloAck {
+    #[cfg(windows)]
+    pub fn supports_managed_handoff(&self) -> bool {
+        self.protocol_version.major == PROTOCOL_MAJOR
+            && self.protocol_version.minor >= 7
+            && self.capabilities.iter().any(|c| c == CAP_MANAGED_HANDOFF)
+    }
+
     pub fn supports_check_push_member(&self) -> bool {
         self.protocol_version.major == PROTOCOL_MAJOR
             && self.protocol_version.minor >= CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR
@@ -1664,6 +1686,23 @@ mod tests {
         assert_eq!(ack.protocol_version, current_protocol_version());
         assert_eq!(ack.required_capabilities, daemon_required_capabilities());
         assert_eq!(ack.build_id, crate::install::BUILD_ID);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn managed_handoff_requires_minor_seven_and_an_offer_without_excluding_legacy_clients() {
+        let mut legacy = client_hello("store");
+        legacy.protocol_version.minor = 6;
+        legacy.capabilities.retain(|c| c != CAP_MANAGED_HANDOFF);
+        let mut ack = evaluate_hello(&legacy);
+        assert!(ack.accepted && ack.supports_managed_handoff());
+        ack.protocol_version.minor = 6;
+        assert!(!ack.supports_managed_handoff());
+        assert!(ack.supports_check_push_member());
+        ack.protocol_version.minor = 7;
+        ack.capabilities.retain(|c| c != CAP_MANAGED_HANDOFF);
+        assert!(!ack.supports_managed_handoff());
+        assert!(ack.supports_check_push_member());
     }
 
     #[test]
