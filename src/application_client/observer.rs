@@ -99,6 +99,42 @@ pub struct MessageDetail {
     pub dispositions: Vec<DispositionRow>,
 }
 
+/// Experimental checkpoint for one logical store. Save the whole cursor:
+/// `current_version` detects regression even partway through a backlog.
+#[cfg(feature = "history-search")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryCursor {
+    pub logical_store_id: LogicalStoreId,
+    pub after_version: i64,
+    pub current_version: i64,
+}
+
+#[cfg(feature = "history-search")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryChangeKind {
+    Message,
+    /// Includes automatic CC consumption and terminal closure, not just explicit ACKs.
+    Consumption,
+    Disposition,
+}
+
+#[cfg(feature = "history-search")]
+#[derive(Debug, Serialize)]
+pub struct HistoryChange {
+    pub kind: HistoryChangeKind,
+    pub message_id: i64,
+}
+
+#[cfg(feature = "history-search")]
+#[derive(Debug, Serialize)]
+pub struct HistoryChangePage {
+    pub changes: Vec<HistoryChange>,
+    /// Last examined version, including unrelated rows. Keep even when caught up.
+    pub next: HistoryCursor,
+}
+
 pub struct StoreObserver {
     backend: Arc<dyn Backend>,
     expected: LogicalStoreId,
@@ -247,6 +283,92 @@ impl StoreObserver {
             message: detail.message,
             deliveries: detail.deliveries,
             dispositions: detail.dispositions,
+        })
+    }
+
+    /// Capture before browsing so changes during the browse are not missed.
+    #[cfg(feature = "history-search")]
+    pub async fn history_checkpoint(&self) -> Result<HistoryCursor> {
+        let journal = self
+            .backend
+            .observer_journal(&self.expected.0, None)
+            .await
+            .map_err(|e| self.read_error(e))?;
+        if journal.current_version < 0 {
+            return Err(ApplicationClientError::ResyncRequired {
+                expected_version: 0,
+                observed_version: journal.current_version,
+            });
+        }
+        Ok(HistoryCursor {
+            logical_store_id: self.expected.clone(),
+            after_version: journal.current_version,
+            current_version: journal.current_version,
+        })
+    }
+
+    /// Inspect 1..=100 journal versions, not message IDs. References can repeat
+    /// and consumption can precede creation. Continue while `next.after_version`
+    /// is below `next.current_version`, even when no changes matched.
+    #[cfg(feature = "history-search")]
+    pub async fn history_changes(
+        &self,
+        cursor: &HistoryCursor,
+        window: i64,
+    ) -> Result<HistoryChangePage> {
+        if cursor.logical_store_id != self.expected {
+            return Err(ApplicationClientError::StoreBindingMismatch {
+                staged: cursor.logical_store_id.clone(),
+                current: self.expected.clone(),
+            });
+        }
+        if !(1..=100).contains(&window)
+            || cursor.after_version < 0
+            || cursor.current_version < cursor.after_version
+        {
+            return Err(invalid("invalid history cursor or window size"));
+        }
+        let journal = self
+            .backend
+            .observer_journal(&self.expected.0, Some((cursor.after_version, window)))
+            .await
+            .map_err(|e| self.read_error(e))?;
+        if journal.current_version < cursor.current_version {
+            return Err(ApplicationClientError::ResyncRequired {
+                expected_version: cursor.current_version,
+                observed_version: journal.current_version,
+            });
+        }
+        let end = journal
+            .current_version
+            .min(cursor.after_version.saturating_add(window));
+        let mut after_version = cursor.after_version;
+        let mut changes = Vec::new();
+        for (version, change) in journal.entries {
+            if after_version.checked_add(1) != Some(version) || version > end {
+                return Err(ApplicationClientError::ResyncRequired {
+                    expected_version: after_version.saturating_add(1).min(end),
+                    observed_version: version,
+                });
+            }
+            after_version = version;
+            changes.extend(change);
+        }
+        // A missing suffix (including a fully pruned journal) has no next row
+        // on which to observe a gap.
+        if after_version != end {
+            return Err(ApplicationClientError::ResyncRequired {
+                expected_version: end,
+                observed_version: after_version,
+            });
+        }
+        Ok(HistoryChangePage {
+            changes,
+            next: HistoryCursor {
+                logical_store_id: self.expected.clone(),
+                after_version,
+                current_version: journal.current_version,
+            },
         })
     }
 

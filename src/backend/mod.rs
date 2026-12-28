@@ -39,6 +39,16 @@ pub struct ObserverDetail {
     pub dispositions: Vec<DispositionRow>,
 }
 
+/// One entry per examined version, including non-history versions.
+#[cfg(feature = "history-search")]
+pub struct ObserverJournal {
+    pub current_version: i64,
+    pub entries: Vec<(
+        i64,
+        Option<crate::application_client::observer::HistoryChange>,
+    )>,
+}
+
 #[derive(Debug)]
 pub enum HandoffRefusal {
     NotOwnerRole,
@@ -583,6 +593,16 @@ pub trait Backend: Send + Sync {
         _id: i64,
     ) -> Result<Option<ObserverDetail>> {
         bail!("bounded message inspection unsupported by backend")
+    }
+    /// Read the version and optional (exclusive start, limit) window in
+    /// the same store-checked snapshot. None captures just the version.
+    #[cfg(feature = "history-search")]
+    async fn observer_journal(
+        &self,
+        _expected_store: &str,
+        _window: Option<(i64, i64)>,
+    ) -> Result<ObserverJournal> {
+        bail!("history journal unsupported by backend")
     }
     /// Record that `message_id` was handed to a waiter for `recipient` (the served address), so no
     /// holder redelivers it. Durable: this is the per-recipient delivery fact that makes delivery

@@ -3505,6 +3505,29 @@ impl Backend for PgBackend {
             dispositions,
         }))
     }
+    #[cfg(feature = "history-search")]
+    async fn observer_journal(
+        &self,
+        expected_store: &str,
+        window: Option<(i64, i64)>,
+    ) -> Result<super::ObserverJournal> {
+        use super::observer_sql::{history_change, JOURNAL_VERSION, JOURNAL_WINDOW};
+        let mut client = self.client().await?;
+        let tx = pg_observer_snapshot(&mut client, expected_store).await?;
+        let current_version = tx.query_one(JOURNAL_VERSION, &[]).await?.get(0);
+        let mut entries = Vec::new();
+        if let Some((after, limit)) = window {
+            for row in tx.query(JOURNAL_WINDOW, &[&after, &limit]).await? {
+                let change = history_change(row.get(1), row.get(2))?;
+                entries.push((row.get(0), change));
+            }
+        }
+        tx.commit().await?;
+        Ok(super::ObserverJournal {
+            current_version,
+            entries,
+        })
+    }
     async fn max_message_id(&self) -> Result<i64> {
         let client = self.client.lock().await;
         let row = client

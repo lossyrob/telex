@@ -67,3 +67,37 @@ pub(super) fn directory(now: &str) -> String {
 
 pub(super) const STORE_IDENTITY: &str =
     "SELECT logical_store_id FROM application_store_identity WHERE singleton=1";
+
+#[cfg(feature = "history-search")]
+pub(super) const JOURNAL_VERSION: &str =
+    "SELECT version FROM application_state_version WHERE singleton=1";
+
+#[cfg(feature = "history-search")]
+pub(super) const JOURNAL_WINDOW: &str =
+    "SELECT version, axis,
+            CASE WHEN axis IN ('message','acknowledgment','disposition') THEN payload_json ELSE '' END
+     FROM application_state_deltas WHERE version > $1 ORDER BY version LIMIT $2";
+
+#[cfg(feature = "history-search")]
+pub(super) fn history_change(
+    axis: &str,
+    payload: &str,
+) -> anyhow::Result<Option<crate::application_client::observer::HistoryChange>> {
+    use crate::application_client::observer::{HistoryChange, HistoryChangeKind};
+    #[derive(serde::Deserialize)]
+    struct Reference {
+        message_id: i64,
+    }
+
+    let kind = match axis {
+        "message" => HistoryChangeKind::Message,
+        "acknowledgment" => HistoryChangeKind::Consumption,
+        "disposition" => HistoryChangeKind::Disposition,
+        _ => return Ok(None),
+    };
+    // Consumption entity IDs identify deliveries, not messages.
+    let Reference { message_id } = serde_json::from_str(payload)
+        .map_err(|_| anyhow::anyhow!("invalid history journal reference"))?;
+    anyhow::ensure!(message_id > 0, "invalid history journal message ID");
+    Ok(Some(HistoryChange { kind, message_id }))
+}

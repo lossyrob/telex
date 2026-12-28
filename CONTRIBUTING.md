@@ -113,6 +113,26 @@ cargo build --locked --features history-search --bin telex --example history-sea
 python -B tests/history_search.py
 ```
 
+### Returning to an earlier browse (experimental Rust API only)
+
+With `history-search`, call `StoreObserver::history_checkpoint()` **before**
+browsing. Save the whole cursor, then pass it to `history_changes(&cursor, 100)`
+on return. Each call examines 1-100 journal versions in one store-checked
+snapshot. Save `page.next` after processing the page, even if `changes` is
+empty. Continue while `next.after_version < next.current_version`.
+
+Each change names a message ID and a kind: `message`, `consumption` or
+`disposition`. IDs can repeat, CC consumption can precede the message entry,
+and an old ID can change. Read `detail(id)` separately for current context.
+This covers journaled writes only, not legacy writes or backfills. On
+`ResyncRequired` (a gap or version regression), checkpoint again and rebuild
+the browse. Never reuse the cursor with another store. A cursor is not a
+credential or proof that saved data is authentic.
+
+Run `cargo test --locked --features history-search --test history_changes`
+against synthetic writes. Set `TELEX_PG_URL` and `TELEX_PG_REQUIRE=1` to
+require the disposable PostgreSQL schema as well as SQLite.
+
 ## Station-intent boundary coverage
 
 The `station-intent-lock` CI job runs the complete station-intent and
