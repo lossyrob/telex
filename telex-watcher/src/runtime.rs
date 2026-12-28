@@ -64,6 +64,8 @@ pub struct Runtime {
     maintenance_deferred: bool,
     #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
     pub(crate) send_barrier: Option<crate::runtime_resilience_tests::SendBarrier>,
+    #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+    pub(crate) detector_gate: Option<crate::runtime_hardening_tests::DetectorGate>,
 }
 
 const MAX_OBSERVATION_MEMBERS: usize = 16;
@@ -212,6 +214,8 @@ impl Runtime {
                 maintenance_deferred: false,
                 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
                 send_barrier: None,
+                #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+                detector_gate: None,
             },
             management,
         ))
@@ -555,6 +559,14 @@ impl Runtime {
                     })
             })
             .collect();
+        #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+        if self
+            .detector_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.allows(&due))
+        {
+            return Ok(());
+        }
         while let Some(watch) = due.pop() {
             if self.attempts.len() + self.preparations.len() >= self.concurrency {
                 break;
