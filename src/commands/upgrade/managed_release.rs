@@ -21,6 +21,46 @@ pub(super) fn require_official_source(config: &release::FetchConfig) -> Result<(
     Ok(())
 }
 
+pub(super) fn require_public_trial(
+    release: &release::Release,
+    requested: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !release.draft && release.prerelease && requested == Some(&release.tag_name),
+        "managed trial requires the exact published prerelease"
+    );
+    crate::daemon::managed::service::require_trial_tag(&release.tag_name)
+}
+
+pub(crate) async fn authenticate_anchor(cache: &Path) -> Result<(String, bundle::BundleManifest)> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let directory = executable.parent().context("missing anchor directory")?;
+    ensure!(
+        executable.file_name() == Some(install::exe_name().as_ref()),
+        "run the extracted trial CLI"
+    );
+    let _image = bootstrap::open_windows_witness(&executable)?;
+    verify_signature(&executable)?;
+    let config = release::FetchConfig::from_repo(REPO);
+    require_official_source(&config)?;
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let published = release::discover_release(&config, Some(tag)).await?;
+    require_public_trial(&published, Some(tag))?;
+    let (target, kind) = release::current_target().context("unknown managed target")?;
+    let asset = release::select_asset(&published.asset_names(), tag, target, kind)?;
+    let bytes = super::download_verified(&config, tag, &asset).await?;
+    let staging = super::staging_dir(&install::layout_for_root(cache))?;
+    let proof = verify_archive(&staging.path, &bytes, tag, &asset.archive_name)
+        .await?
+        .bind(directory)?;
+    ensure!(
+        proof.archive.bundle.build_id == install::BUILD_ID
+            && bundle::BundleManifest::read(directory)? == proof.archive.bundle,
+        "extracted bundle differs from the published trial"
+    );
+    Ok((proof.archive.digest, proof.archive.bundle))
+}
+
 fn verifier() -> Result<PathBuf> {
     use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
     let mut raw = std::ptr::null_mut();
@@ -182,7 +222,7 @@ impl Authenticated {
             .bundle
             .verify(directory, &manifest.build_id, true)?;
         let receipt = serde_json::json!({
-            "version":1, "managed_runtime":crate::daemon::managed::CONTRACT_VERSION,
+            "version":2, "managed_runtime":crate::daemon::managed::CONTRACT_VERSION,
             "journal":crate::daemon::managed::JOURNAL,
             "tag":manifest.tag, "archive_sha256":self.archive.digest,
             "manifest_sha256":platform_fs::sha256_hex(&raw),
@@ -336,7 +376,7 @@ mod tests {
         assert_eq!(
             receipt,
             serde_json::json!({
-                "version": 1, "managed_runtime": crate::daemon::managed::CONTRACT_VERSION,
+                "version": 2, "managed_runtime": crate::daemon::managed::CONTRACT_VERSION,
                 "journal": crate::daemon::managed::JOURNAL, "tag": "candidate",
                 "archive_sha256": proof.archive.digest,
                 "manifest_sha256": bundle::file_sha256(&target.join("manifest.json"))?,
@@ -348,6 +388,39 @@ mod tests {
         assert_eq!(fs::read(path)?, raw);
         assert_eq!(snapshot(), before);
         Ok(())
+    }
+
+    #[test]
+    fn managed_trial_requires_an_explicit_public_numeric_tag() {
+        let mut release = release::Release {
+            tag_name: "v0.4.0-rc.5".into(),
+            prerelease: true,
+            draft: false,
+            assets: Vec::new(),
+        };
+        let check = |r: &release::Release| require_public_trial(r, Some(&r.tag_name));
+        assert!(check(&release).is_ok());
+        assert!(require_public_trial(&release, None).is_err());
+        assert!(require_public_trial(&release, Some("v0.4.0-rc.6")).is_err());
+        release.draft = true;
+        assert!(check(&release).is_err());
+        release.draft = false;
+        release.prerelease = false;
+        assert!(check(&release).is_err());
+        release.prerelease = true;
+        for tag in [
+            "v0.4.0",
+            "v0.4.0-rc.4",
+            "v0.4.0-rc.05",
+            "v0.4.0-rc.6+local.1",
+            "v0.4.0-rc.6.test",
+            "v0.5.0-rc.6",
+        ] {
+            release.tag_name = tag.into();
+            assert!(check(&release).is_err(), "{tag}");
+        }
+        release.tag_name = "v0.4.0-rc.10".into();
+        assert!(check(&release).is_ok());
     }
 
     #[test]

@@ -906,6 +906,20 @@ mod tests {
     }
 
     #[test]
+    fn rollback_needs_a_fresh_plan_and_the_exact_admitted_predecessor() {
+        let mut state = planned();
+        state.child.as_mut().unwrap().instance.push_str("-late");
+        assert!(confirm_drain(&mut state, "op").is_err());
+        let mut state = planned();
+        confirm_drain(&mut state, "op").unwrap();
+        let mut rollback = serde_json::to_value(state).unwrap();
+        rollback["pending"]["id"] = json!("back");
+        let mut rollback = serde_json::from_value(rollback).unwrap();
+        assert!(settled(&rollback, true).is_none());
+        assert!(confirm_drain(&mut rollback, "back").is_err());
+    }
+
+    #[test]
     fn settlement_requires_the_matching_drain_on_the_committed_side() {
         let mut state = planned();
         assert!(settled(&state, true).is_none());

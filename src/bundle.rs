@@ -14,6 +14,17 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 #[cfg(windows)]
 pub(crate) fn verify_signature(path: &Path) -> Result<()> {
+    verify_windows_signature(path, 0)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_signature_offline(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Security::WinTrust::WTD_CACHE_ONLY_URL_RETRIEVAL;
+    verify_windows_signature(path, WTD_CACHE_ONLY_URL_RETRIEVAL)
+}
+
+#[cfg(windows)]
+fn verify_windows_signature(path: &Path, flags: u32) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::WinTrust::*;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -33,7 +44,7 @@ pub(crate) fn verify_signature(path: &Path) -> Result<()> {
             dwUnionChoice: WTD_CHOICE_FILE,
             Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
             dwStateAction: WTD_STATEACTION_IGNORE,
-            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_DISABLE_MD2_MD4,
+            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_DISABLE_MD2_MD4 | flags,
             ..std::mem::zeroed()
         };
         let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;

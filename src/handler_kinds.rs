@@ -29,6 +29,13 @@ pub const COPILOT_PUSH_HANDLER_KIND: &str = "telex_copilot_push_v1";
 /// Root id for the Copilot bridge registry directory.
 pub const COPILOT_BRIDGE_ROOT_ID: &str = "copilot_bridge_root";
 
+/// Registered by the CLI composition root, not by the daemon or an IPC peer.
+/// The optional operation distinguishes Ready from exact drain continuity.
+#[cfg(windows)]
+type ManagedGuard = fn(&str, &str, &str, &str, i64, Option<&str>) -> anyhow::Result<String>;
+#[cfg(windows)]
+pub(crate) static MANAGED_GUARD: OnceLock<ManagedGuard> = OnceLock::new();
+
 #[derive(Debug)]
 pub enum RegistryError {
     UnknownHandlerKind(String),

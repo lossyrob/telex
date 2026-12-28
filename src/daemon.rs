@@ -5365,12 +5365,30 @@ async fn handle_request_with_capabilities(
             return drain_authenticated(state).await;
         }
         #[cfg(windows)]
-        Request::ManagedHandoff { proof, operation } => {
+        Request::ManagedHandoffPreflight {
+            proof,
+            operation,
+            observe,
+        } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            match managed::handoff::verify_clients(&state, &operation, None, observe).await {
+                Ok(bindings) => Response::ManagedHandoffReady { bindings },
+                Err(error) => proto::unsupported(error.to_string()),
+            }
+        }
+        #[cfg(windows)]
+        Request::ManagedHandoffV3 {
+            proof,
+            operation,
+            bindings,
+        } => {
             if let Err(response) = state.check_admin_cap(Some(&proof)) {
                 return (response, ClientAction::Continue);
             }
             if let Err(error) =
-                managed::handoff::verify_drain(&state.paths, &state.instance_id, &operation)
+                managed::handoff::verify_clients(&state, &operation, Some(&bindings), false).await
             {
                 return (
                     proto::unauthorized(error.to_string()),
@@ -5852,6 +5870,10 @@ async fn register_member_inner(
         )
         .await;
     let _delivery_admission_guard = delivery_admission.lock().await;
+    #[cfg(windows)]
+    if state.is_draining() {
+        return proto::error_response(proto::ERROR_NOT_RUNNING, "daemon is draining");
+    }
     let watch_pids = capture_watch_pids(watch_pids);
 
     // Does this register *owe* a durable armed proof?
@@ -7542,6 +7564,10 @@ async fn wait_for_message_with_idle_ttl(
         )
         .await;
     let delivery_admission_guard = delivery_admission.lock().await;
+    #[cfg(windows)]
+    if state.is_draining() {
+        return Response::PresenceEnded;
+    }
     // Repeat the member/mode checks after all async preflight work. The opposite-mode recheck and
     // waiter installation below share the same per-station admission guard.
     match state.get_member(&store_key, &session_id, &address) {
@@ -9141,6 +9167,105 @@ mod p3_tests {
         assert_eq!(status.members[0].delivery_mode, DeliveryMode::Pull);
         assert!(!status.members[0].push_registered);
         assert!(state.on_deliver_candidates(&store, "addr:a").is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn managed_handoff_preflight_rejects_uncovered_recipients_without_draining() {
+        let state = test_state("handoff-clients");
+        let store = store_key("handoff-clients");
+        let preflight = || {
+            request(
+                state.clone(),
+                Request::ManagedHandoffPreflight {
+                    proof: state.admin_cap.clone(),
+                    operation: "old".into(),
+                    observe: false,
+                },
+            )
+        };
+        let Response::ManagedHandoffReady { bindings } = preflight().await else {
+            panic!("empty daemon should be eligible")
+        };
+        let response = request(
+            state.clone(),
+            Request::ManagedHandoffV3 {
+                proof: state.admin_cap.clone(),
+                operation: "new".into(),
+                bindings: bindings.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(response, Response::Error { message, .. } if message.contains("changed")));
+        assert!(!state.is_draining());
+        let sender = Request::ApplicationRegister {
+            store_key: store.clone(),
+            address: "addr:sender".into(),
+            session_id: "watcher".into(),
+            application_responsibility: "application".into(),
+            occupant: "watcher".into(),
+            capability: StationCapability::SendOnly,
+            description: None,
+            scope: None,
+            tags: None,
+            watch_pids: Vec::new(),
+            recovery: false,
+        };
+        assert!(matches!(
+            request(state.clone(), sender).await,
+            Response::Registered { .. }
+        ));
+        assert!(
+            matches!(preflight().await, Response::ManagedHandoffReady { bindings: current } if current == bindings)
+        );
+        registered_epoch(state.clone(), &store, "recipient", "addr:receiver").await;
+        assert!(matches!(preflight().await, Response::Error { .. }));
+        let mut member = state
+            .get_member(&store, "recipient", "addr:receiver")
+            .unwrap();
+        member.on_deliver = Some(vec!["unverified".into()]);
+        member.waiters = 1;
+        state.insert_member(member.clone());
+        assert!(
+            matches!(preflight().await, Response::Error { message, .. } if message.contains("pull wait"))
+        );
+        member.waiters = 0;
+        member.on_deliver = Some(
+            crate::handler_kinds::build_push_argv(
+                &canonical_current_exe().unwrap(),
+                &reconcile::store_selector_for_key(&store).unwrap(),
+                &member.session_id,
+                &state.instance_id,
+            )
+            .unwrap(),
+        );
+        state.insert_member(member);
+        assert!(
+            matches!(preflight().await, Response::Error { message, .. } if message.contains("guard"))
+        );
+        let response = request(
+            state.clone(),
+            Request::ManagedHandoffV3 {
+                proof: state.admin_cap.clone(),
+                operation: "old".into(),
+                bindings,
+            },
+        )
+        .await;
+        assert!(matches!(response, Response::Error { .. }));
+        let backend = state.backend_for(&store).await.unwrap();
+        let member = state
+            .get_member(&store, "recipient", "addr:receiver")
+            .unwrap();
+        assert!(backend
+            .release_epoch_lease(&member.address, &state.instance_id, member.lease_epoch)
+            .await
+            .unwrap());
+        assert!(
+            matches!(preflight().await, Response::Error { message, .. } if message.contains("lease"))
+        );
+        assert!(!state.is_draining());
+        assert_eq!(state.members_snapshot().len(), 2);
     }
 
     #[tokio::test]

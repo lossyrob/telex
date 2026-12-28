@@ -450,11 +450,21 @@ pub struct ExportArgs {
 #[derive(Subcommand)]
 #[cfg(windows)]
 pub enum ServiceCmd {
+    /// From the signed, extracted Windows trial bundle, verify and cache its public release before maintenance.
+    #[cfg(all(windows, feature = "self-update"))]
+    VerifyAnchor {
+        /// Bind verification to this user's default installation instead of an isolated trial.
+        #[arg(long)]
+        existing_user: bool,
+    },
     /// Inspect the demand-only action without registering a task.
     Preview {
         /// Check the selected RC, launcher and consumers for the normal user scope.
         #[arg(long)]
         existing_user: bool,
+        /// Require a matching preverified Windows trial bundle for managed upgrades.
+        #[arg(long)]
+        allow_upgrades: bool,
     },
     /// Windows RC maintenance: replace only the idle launcher from an approved installed image.
     #[cfg(windows)]
@@ -475,6 +485,9 @@ pub enum ServiceCmd {
         /// Opt into the Windows x64 RC daemon (isolated installation by default).
         #[arg(long)]
         experimental_windows: bool,
+        /// Enroll for compatible Windows trial upgrades; requires prior service verify-anchor.
+        #[arg(long, requires = "experimental_windows")]
+        allow_upgrades: bool,
         /// Include this user's ordinary installation and all its stations in the trial.
         #[arg(long, requires = "experimental_windows")]
         existing_user: bool,
@@ -1130,6 +1143,16 @@ pub async fn run() -> i32 {
     // `daemon serve` — runs. The daemon core therefore only ever learns "kind K and root R are
     // registered"; it never gains a Copilot symbol, path, or filename.
     crate::commands::copilot::register_copilot_handler_kind();
+    #[cfg(windows)]
+    crate::handler_kinds::MANAGED_GUARD.get_or_init(|| {
+        |instance, store, session, address, epoch, operation| {
+            use crate::commands::copilot::{capture_managed_guard, verify_guard_continuity};
+            match operation {
+                Some(id) => verify_guard_continuity(instance, store, session, address, epoch, id),
+                None => capture_managed_guard(instance, store, session, address, epoch),
+            }
+        }
+    });
     let fmt = Format::resolve(cli.json, cli.text);
     let cfg = match Config::resolve(cli.backend, cli.db, cli.address.clone()) {
         Ok(c) => c,
@@ -1149,8 +1172,10 @@ pub async fn run() -> i32 {
         Command::Status => crate::commands::status::run(&ctx).await,
         Command::Version(a) => crate::commands::upgrade::version(&ctx, a).await,
         Command::Watcher(a) => crate::commands::watcher::run(&ctx, a).await,
-        Command::Upgrade(a) => crate::commands::upgrade::upgrade(&ctx, a).await,
-        Command::Rollback(a) => crate::commands::upgrade::rollback(&ctx, a).await,
+        // Keep large maintenance futures off the Windows main-thread stack
+        // shared by ordinary commands, including long-running bridge watches.
+        Command::Upgrade(a) => Box::pin(crate::commands::upgrade::upgrade(&ctx, a)).await,
+        Command::Rollback(a) => Box::pin(crate::commands::upgrade::rollback(&ctx, a)).await,
         Command::Gc(a) => crate::commands::upgrade::gc(&ctx, a).await,
         Command::Skill(a) => crate::commands::skill::run(&ctx, a).await,
         Command::Attach(a) => crate::commands::attach::run(&ctx, a).await,
@@ -1173,7 +1198,7 @@ pub async fn run() -> i32 {
         Command::Copilot(cmd) => crate::commands::copilot::run(&ctx, cmd).await,
         Command::Daemon(cmd) => crate::commands::daemon::run(&ctx, cmd).await,
         #[cfg(windows)]
-        Command::Service(cmd) => crate::daemon::managed::service::run(&ctx, cmd).await,
+        Command::Service(cmd) => Box::pin(crate::daemon::managed::service::run(&ctx, cmd)).await,
         Command::Export(a) => crate::commands::export::run(&ctx, a).await,
     };
 

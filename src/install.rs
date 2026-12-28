@@ -910,7 +910,7 @@ fn make_tree_writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_tag_file(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_tag_file(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(raw) => {
             let tag = raw.trim();

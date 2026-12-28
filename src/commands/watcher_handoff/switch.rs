@@ -30,10 +30,13 @@ pub(crate) struct Switch {
     installation: Installation,
     pending: Pending,
     _guard: platform_fs::OwnerPrivateAdvisoryLock,
+    enrolled: bool,
 }
 
 pub(crate) struct Reservation {
     installation: Installation,
+    enrolled: bool,
+    plan: Option<super::Plan>,
     from: String,
     to: String,
     guard: platform_fs::OwnerPrivateAdvisoryLock,
@@ -58,10 +61,25 @@ impl Reservation {
             "enrolled Watcher record changed"
         );
         self.expected_owner = Some(owner);
+        self.enrolled = true;
         Ok(platform_fs::sha256_hex(&replacement(
             &self.installation,
             &self.to,
         )?))
+    }
+
+    /// Check compatibility and unresolved sends before a live plan suspends
+    /// guards. Stop rechecks this exact owner, revision, manifest and record.
+    #[cfg(windows)]
+    pub(crate) async fn preflight_enrolled(&mut self) -> Result<()> {
+        let plan = preflight(&self.installation, &self.to).await?;
+        check_quiet_registry(&plan.state)?;
+        ensure!(
+            self.expected_owner.as_ref() == Some(&plan.state.runtime_id),
+            "Watcher is not the admitted owner"
+        );
+        self.plan = Some(plan);
+        Ok(())
     }
 
     /// Sender reconciliation, completion of in-flight sends and detach all
@@ -96,7 +114,13 @@ impl Reservation {
             .await
             .map_err(|_| anyhow::anyhow!("cannot acquire shared Watcher preflight admission"))?;
         verify()?;
-        let plan = preflight(&self.installation, &self.to).await?;
+        let plan = match self.plan {
+            Some(plan) => plan,
+            None => preflight(&self.installation, &self.to).await?,
+        };
+        if self.enrolled {
+            check_quiet_registry(&plan.state)?;
+        }
         #[cfg(windows)]
         if let Some(owner) = &self.expected_owner {
             ensure!(
@@ -124,6 +148,7 @@ impl Reservation {
             installation: self.installation,
             pending,
             _guard: self.guard,
+            enrolled: self.enrolled,
         };
         switch.stop(timeout_ms).await?;
         drop(shared);
@@ -138,6 +163,38 @@ impl Reservation {
             .await?;
         Ok((exclusive, switch))
     }
+}
+
+fn check_quiet_registry(state: &HandoffState) -> Result<()> {
+    ensure!(
+        state.summary.pending == 0 && state.summary.in_flight == 0,
+        "managed handoff requires no pending sends (including removed watches) or in-flight attempts"
+    );
+    Ok(())
+}
+
+#[test]
+fn enrolled_registry_must_be_quiet_even_without_active_watches() {
+    let mut state = HandoffState {
+        installation: "enrolled".into(),
+        runtime_id: None,
+        summary: crate::watcher_installation::RegistrySummary {
+            registry_id: "original".into(),
+            registry_revision: 1,
+            active: 0,
+            paused: 0,
+            pending: 1,
+            in_flight: 0,
+            profiles: Default::default(),
+            requires_shared_observations: false,
+        },
+    };
+    assert!(check_quiet_registry(&state).is_err());
+    state.summary.pending = 0;
+    state.summary.in_flight = 1;
+    assert!(check_quiet_registry(&state).is_err());
+    state.summary.in_flight = 0;
+    assert!(check_quiet_registry(&state).is_ok());
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -213,14 +270,10 @@ impl Switch {
         Ok(())
     }
 
-    /// Caller holds exclusive selector admission. An explicit record cannot
-    /// silently strand a different default managed registry on the same root.
-    pub(crate) fn reserve(
+    fn bound_path(
         layout: &install::InstallLayout,
-        tag: &str,
         explicit: Option<&Path>,
-        skip_drain: bool,
-    ) -> Result<Option<Reservation>> {
+    ) -> Result<Option<PathBuf>> {
         Self::check_pending(layout, explicit)?;
         let path = Installation::path(explicit)?;
         let default = Installation::path(None)?;
@@ -234,6 +287,35 @@ impl Switch {
             );
             return Ok(None);
         }
+        Ok(Some(path))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recheck_enrolled(
+        layout: &install::InstallLayout,
+        expected: Option<(&Path, &str)>,
+    ) -> Result<()> {
+        let path = Self::bound_path(layout, expected.map(|(p, _)| p))?;
+        match (expected, path) {
+            (None, None) => Ok(()),
+            (Some((_, digest)), Some(path)) if Installation::record_at(&path)?.1 == digest => {
+                Ok(())
+            }
+            _ => bail!("enrolled Watcher changed during preflight"),
+        }
+    }
+
+    /// Portable callers hold exclusive selector admission. A managed writer
+    /// reserves under shared admission and rechecks the binding under exclusion.
+    pub(crate) fn reserve(
+        layout: &install::InstallLayout,
+        tag: &str,
+        explicit: Option<&Path>,
+        skip_drain: bool,
+    ) -> Result<Option<Reservation>> {
+        let Some(path) = Self::bound_path(layout, explicit)? else {
+            return Ok(None);
+        };
         let from = selected_tag(layout)?;
         if from == tag {
             return Ok(None);
@@ -251,6 +333,8 @@ impl Switch {
                 .context("another Watcher switch is in progress or its lock is unavailable")?;
         Ok(Some(Reservation {
             installation,
+            enrolled: false,
+            plan: None,
             from,
             to: tag.into(),
             guard,
@@ -297,6 +381,9 @@ impl Switch {
     }
 
     fn check_revision(&self, observed: &HandoffState) -> Result<()> {
+        if self.enrolled {
+            check_quiet_registry(observed)?;
+        }
         ensure!(
             observed.summary.registry_id == self.pending.registry_id
                 && observed.summary.registry_revision == self.pending.revision,
@@ -511,6 +598,7 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
         installation,
         pending,
         _guard: guard,
+        enrolled: false,
     };
     let selected = selected_tag(&install::layout_for_root(root))?;
     if selected == switch.pending.to && switch.installation.fingerprint == switch.pending.before {
@@ -646,6 +734,7 @@ pub(crate) fn settle_enrolled(
         installation,
         pending,
         _guard: guard,
+        enrolled: true,
     };
     if selected == to && switch.installation.fingerprint == before {
         switch.publish()?;
