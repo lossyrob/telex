@@ -100,7 +100,10 @@ pub struct MessageDetail {
 }
 
 /// Experimental checkpoint for one logical store. Save the whole cursor:
-/// `current_version` detects regression even partway through a backlog.
+/// `current_version` detects an observed regression even partway through a backlog.
+/// After a restore or history replacement, discard saved cursors, take a new
+/// checkpoint and rebuild the browse. Reused versions can hide changes even
+/// when the logical store ID is unchanged.
 #[cfg(feature = "history-search")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +113,7 @@ pub struct HistoryCursor {
     pub current_version: i64,
 }
 
+/// Experimental journal classification. This API may change.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,9 +121,12 @@ pub enum HistoryChangeKind {
     Message,
     /// Includes automatic CC consumption and terminal closure, not just explicit ACKs.
     Consumption,
+    /// May be automated, not proof of human action. See the optional `origin`
+    /// on each disposition returned by [`StoreObserver::detail`].
     Disposition,
 }
 
+/// Experimental message reference, not a snapshot of the message. This API may change.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
 pub struct HistoryChange {
@@ -127,6 +134,7 @@ pub struct HistoryChange {
     pub message_id: i64,
 }
 
+/// Experimental page in journal order. This API may change.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
 pub struct HistoryChangePage {
@@ -310,6 +318,10 @@ impl StoreObserver {
     /// Inspect 1..=100 journal versions, not message IDs. References can repeat
     /// and consumption can precede creation. Continue while `next.after_version`
     /// is below `next.current_version`, even when no changes matched.
+    /// On [`ApplicationClientError::ResyncRequired`], take a new checkpoint and
+    /// rebuild the browse. See [`HistoryCursor`] for the limits after a restore.
+    /// A malformed journal reference returns [`ApplicationClientError::Unavailable`].
+    /// If confirmed, rebuild from a fresh checkpoint rather than retrying that row.
     #[cfg(feature = "history-search")]
     pub async fn history_changes(
         &self,
