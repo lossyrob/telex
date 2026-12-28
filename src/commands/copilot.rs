@@ -17,6 +17,8 @@ use crate::cli::{
     CopilotPushArgs, CopilotResumeArgs, CopilotSessionEndArgs, CopilotSkillArgs,
     CopilotTurnGuardArgs, Ctx, DetachArgs, WaitArgs,
 };
+#[cfg(windows)]
+use crate::daemon::managed::succession::{Pin as DaemonPin, Probe, VerifyError};
 use crate::daemon_ipc::{
     DaemonStatus, MemberStatus, Request, Response, WaiterOutcome, WatchPidSpec, DAEMON_VERSION,
 };
@@ -109,7 +111,9 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
         CopilotCmd::Resume(args) => resume(ctx, args).await,
         #[cfg(windows)]
         CopilotCmd::WatchBridge { for_secs } => {
-            watch_bridge(ctx, for_secs.map(Duration::from_secs)).await
+            // Keep the nested guard and succession futures off the Windows
+            // main stack, including in unoptimized builds.
+            Box::pin(watch_bridge(ctx, for_secs.map(Duration::from_secs))).await
         }
         #[cfg(windows)]
         CopilotCmd::PushStatus => push_status(ctx).await,
@@ -1819,6 +1823,8 @@ const WATCH_MEMBER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// watch ends. A definitive "not current" answer ends the watch immediately regardless.
 #[cfg(any(windows, test))]
 const WATCH_MEMBER_UNCONFIRMED_GRACE: Duration = Duration::from_secs(30);
+#[cfg(windows)]
+const WATCH_SUCCESSION_POLL: Duration = Duration::from_millis(500);
 
 #[cfg(any(windows, test))]
 fn parse_watch_backend_proof_timeout(value: Option<&str>) -> Result<Duration> {
@@ -1974,8 +1980,8 @@ where
 }
 
 #[cfg(windows)]
-async fn watch_member_check(member: &MemberStatus) -> Result<MemberCheck> {
-    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member)).await {
+async fn watch_member_check(member: &MemberStatus, pin: Option<&DaemonPin>) -> Result<MemberCheck> {
+    match tokio::time::timeout(WATCH_MEMBER_CHECK_TIMEOUT, check_push_member(member, pin)).await {
         Ok(check) => check,
         Err(_) => Ok(MemberCheck::Unconfirmed(anyhow!(
             "timed out after {}s",
@@ -1985,16 +1991,64 @@ async fn watch_member_check(member: &MemberStatus) -> Result<MemberCheck> {
 }
 
 #[cfg(windows)]
-struct WatchMember<'a> {
-    original: &'a MemberStatus,
+struct WatchMember {
+    current: MemberStatus,
+    pin: Option<DaemonPin>,
     confirmed_at: std::time::Instant,
 }
 
 #[cfg(windows)]
-impl WatchMember<'_> {
-    async fn still_current(&mut self) -> Result<bool> {
+impl WatchMember {
+    async fn poll(
+        &mut self,
+        binding: Option<&WatchBinding<'_>>,
+        armed: &StationIntentV1,
+        watch: Option<&crate::session_watch::ProcessExitWatch>,
+    ) -> Result<MemberCheck> {
+        let Some(previous) = &mut self.pin else {
+            return watch_member_check(&self.current, None).await;
+        };
+        let binding = binding.context("missing pinned bridge host")?;
+        binding.check_host()?;
+        let deadline = tokio::time::Instant::now() + WATCH_MEMBER_CHECK_TIMEOUT;
+        let planned = match tokio::time::timeout_at(
+            deadline,
+            previous.probe(&self.current.store_key),
+        )
+        .await
+        {
+            Ok(Ok(Probe::Current(client))) => {
+                return tokio::time::timeout_at(
+                    deadline,
+                    pinned_member_check(&self.current, previous, client),
+                )
+                .await
+                .unwrap_or_else(|error| Ok(MemberCheck::Unconfirmed(error.into())));
+            }
+            Ok(Ok(planned)) => planned,
+            Ok(Err(VerifyError::Ended(error))) => return Err(error),
+            Ok(Err(VerifyError::Retry(error))) => return Ok(MemberCheck::Unconfirmed(error)),
+            Err(error) => return Ok(MemberCheck::Unconfirmed(error.into())),
+        };
+        let watch = watch.context("daemon switch overlapped bridge rotation")?;
+        eprintln!(
+            "Bridge watch suspended for planned daemon succession for {}; attendance unverified",
+            self.current.address
+        );
+        // Bound even a slow backend. The pin enforces the earlier, non-renewable
+        // deadline measured from operation acceptance, including at final recheck.
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            Box::pin(binding.follow_daemon(previous, &mut self.current, armed, watch, planned)),
+        )
+        .await
+        .context("daemon succession timed out")??;
+        Ok(MemberCheck::Answered(true))
+    }
+
+    fn verdict(&mut self, check: MemberCheck) -> Result<bool> {
         member_check_verdict(
-            watch_member_check(self.original).await?,
+            check,
             std::time::Instant::now(),
             &mut self.confirmed_at,
             WATCH_MEMBER_UNCONFIRMED_GRACE,
@@ -2003,8 +2057,11 @@ impl WatchMember<'_> {
 }
 
 #[cfg(windows)]
-async fn original_watch_member_current(member: &MemberStatus) -> Result<bool> {
-    match watch_member_check(member).await? {
+async fn original_watch_member_current(
+    member: &MemberStatus,
+    pin: Option<&DaemonPin>,
+) -> Result<bool> {
+    match watch_member_check(member, pin).await? {
         MemberCheck::Answered(current) => Ok(current),
         MemberCheck::Unconfirmed(error) => {
             Err(error.context("cannot confirm the original push lease"))
@@ -2020,7 +2077,7 @@ async fn require_watch_ownership(
     timeout: Duration,
 ) -> Result<()> {
     anyhow::ensure!(
-        original_watch_member_current(member).await?,
+        original_watch_member_current(member, None).await?,
         "the original push lease is no longer current"
     );
     // A takeover changes the durable epoch before the old daemon's next heartbeat.
@@ -2046,6 +2103,257 @@ async fn require_watch_ownership(
     );
 
     Ok(())
+}
+
+#[cfg(windows)]
+struct WatchBinding<'a> {
+    ctx: &'a Ctx,
+    profile: &'a crate::profiles::BackendProfile,
+    store: &'a crate::station_intent::IntentStore,
+    host: &'a crate::session_watch::ProcessExitWatch,
+    timeout: Duration,
+}
+
+#[cfg(windows)]
+impl WatchBinding<'_> {
+    fn check_host(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .host
+                .wait_until(std::time::Instant::now())
+                .map_err(anyhow::Error::msg)?,
+            "the original bridge host exited"
+        );
+        Ok(())
+    }
+
+    async fn verify_lease(&self, member: &MemberStatus) -> Result<()> {
+        let current = tokio::time::timeout(
+            self.timeout,
+            crate::profiles::watch_binding_current(
+                self.profile,
+                self.ctx.cfg.db_override.as_deref(),
+                &member.session_id,
+                &member.address,
+                &member.owner_instance_id,
+                member.lease_epoch,
+                self.ctx.cfg.liveness_window_secs,
+            ),
+        )
+        .await
+        .context("timed out verifying the original lease and withdrawal state")??;
+        anyhow::ensure!(
+            current,
+            "the original lease expired, changed or was withdrawn"
+        );
+        Ok(())
+    }
+
+    async fn follow_daemon(
+        &self,
+        previous: &mut DaemonPin,
+        member: &mut MemberStatus,
+        armed: &StationIntentV1,
+        watch: &crate::session_watch::ProcessExitWatch,
+        first: Probe,
+    ) -> Result<()> {
+        let id = armed.id();
+        let session = &armed.session_id;
+        let verify = |current: &StationIntentV1| -> Result<()> {
+            self.check_host()?;
+            anyhow::ensure!(
+                !watch
+                    .wait_until(std::time::Instant::now())
+                    .map_err(anyhow::Error::msg)?
+                    && same_watch_binding(armed, current)
+                    && same_intent_authorization(armed, current),
+                "producer exited or push authorization changed during daemon succession"
+            );
+            Ok(())
+        };
+        let mut first = Some(first);
+        let mut aborted = false;
+        loop {
+            let probe = match first.take() {
+                Some(probe) => Ok(probe),
+                None => {
+                    tokio::time::sleep(WATCH_SUCCESSION_POLL).await;
+                    previous.probe(&member.store_key).await
+                }
+            };
+            verify(
+                &self
+                    .store
+                    .load_if_present(&id)?
+                    .context("push binding disappeared")?,
+            )?;
+            let (next, mut client) = match probe {
+                Ok(Probe::Pending | Probe::Successor(..)) if aborted => {
+                    anyhow::bail!(
+                        "another daemon switch began before the original binding was verified"
+                    )
+                }
+                Ok(Probe::Pending) | Err(VerifyError::Retry(_)) => continue,
+                Err(VerifyError::Ended(error)) => return Err(error),
+                Ok(Probe::Current(client)) => {
+                    aborted = true;
+                    (None, client)
+                }
+                Ok(Probe::Successor(pin, client)) => (Some(pin), client),
+            };
+            let peer = next.as_deref().unwrap_or(previous);
+            let status = tokio::time::timeout(
+                self.timeout,
+                pinned_watch_status(&mut client, peer, &member.store_key),
+            )
+            .await
+            .context("timed out checking daemon attendance")?
+            .map_err(anyhow::Error::msg)?;
+            let Some(attended) = successor_attendance(&status, member, armed.generation)? else {
+                continue;
+            };
+            let registry = read_bridge_registry(session)?.context("bridge registry disappeared")?;
+            let (producer, secret) = registered_producer_identity(registry)?;
+            anyhow::ensure!(
+                armed.producer.names_same_process(&producer)
+                    && armed.producer.protocol == producer.protocol,
+                "bridge changed during daemon succession"
+            );
+            authenticate_watch_producer(session, &producer, &secret).await?;
+            match watch_member_check(&attended, Some(peer)).await? {
+                MemberCheck::Answered(true) => (),
+                MemberCheck::Answered(false) => {
+                    anyhow::bail!("push member changed during daemon succession")
+                }
+                MemberCheck::Unconfirmed(_) => continue,
+            }
+            self.verify_lease(&attended).await?;
+            let authority = match &next {
+                Some(next) => previous.recheck_successor(next).await,
+                None => previous.recheck().await,
+            };
+            match authority {
+                Ok(()) => (),
+                Err(VerifyError::Retry(_)) => continue,
+                Err(VerifyError::Ended(error)) => return Err(error),
+            }
+            // Never wait holding the proofs. A concurrent writer requires a
+            // new probe and fresh ownership checks under the original deadline.
+            let committed = self.store.with_live_generation(
+                &id, armed.generation, IntentLockMode::AfterProof,
+                |current| -> Result<()> {
+                    verify_watch_registry(session, &producer, &secret, Some(self.host.pid()))?;
+                    verify(current)?;
+                    *member = attended;
+                    let daemon = if let Some(next) = next {
+                        *previous = *next;
+                        "successor"
+                    } else {
+                        "original"
+                    };
+                    eprintln!(
+                        "Continuing authenticated push bridge watch for {} on {daemon} daemon at lease epoch {}",
+                        member.address, member.lease_epoch
+                    );
+                    Ok(())
+                },
+            );
+            match committed {
+                Err(crate::station_intent::IntentError::ContendedAfterProof(_)) => continue,
+                result => {
+                    return result?.context("push binding changed during daemon succession")?
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn pinned_watch_status(
+    client: &mut crate::daemon::DaemonClient,
+    pin: &DaemonPin,
+    store_key: &str,
+) -> std::result::Result<DaemonStatus, String> {
+    let cap = crate::daemon::read_cap_file(&client.paths.cap_path).map_err(|e| e.to_string())?;
+    if cap.instance_id != pin.instance() {
+        return Err("pinned daemon capability changed".into());
+    }
+    let status = daemon_status(client, store_key, &cap.admin_cap).await?;
+    if status.instance_id != pin.instance() {
+        return Err("pinned daemon status changed".into());
+    }
+    Ok(status)
+}
+
+/// Admission can precede reconciliation. Wait only for the original intent to
+/// restore; a conflicting owner, epoch or delivery path is never a startup gap.
+#[cfg(windows)]
+fn successor_attendance(
+    status: &DaemonStatus,
+    previous: &MemberStatus,
+    generation: u64,
+) -> Result<Option<MemberStatus>> {
+    use crate::daemon_ipc::{DeliveryMode, IntentRecoveryState, StationCapability, StationHealth};
+    let original = status.instance_id == previous.owner_instance_id;
+    let epoch = if original {
+        Some(previous.lease_epoch)
+    } else {
+        previous.lease_epoch.checked_add(1)
+    };
+    let mut members = status
+        .members
+        .iter()
+        .filter(|m| m.store_key == previous.store_key && m.address == previous.address && !m.idle);
+    let member = members.next();
+    anyhow::ensure!(
+        !original || member.is_some(),
+        "original push member disappeared"
+    );
+    if let Some(m) = member {
+        anyhow::ensure!(
+            members.next().is_none()
+                && m.session_id == previous.session_id
+                && m.owner_instance_id == status.instance_id
+                && epoch == Some(m.lease_epoch)
+                && m.capability == StationCapability::Bidirectional
+                && m.delivery_mode == DeliveryMode::Push
+                && m.waiters == 0
+                && m.live_waiters_count == 0
+                && m.push_registered
+                && m.station_health == StationHealth::AttendedPush,
+            "successor does not have the exact next attended push member"
+        );
+    }
+    let mut intents = status.intents.iter().filter(|i| {
+        i.store_key == previous.store_key
+            && i.address == previous.address
+            && i.session_id == previous.session_id
+    });
+    let Some(intent) = intents.next() else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        intents.next().is_none()
+            && intent.generation == generation
+            && intent.delivery_mode == DeliveryMode::Push
+            && matches!(
+                intent.state,
+                IntentRecoveryState::Live
+                    | IntentRecoveryState::DeferredLease
+                    | IntentRecoveryState::Restored
+            ),
+        "successor push recovery conflicted or changed"
+    );
+    if intent.state != IntentRecoveryState::Restored
+        && !(original && intent.state == IntentRecoveryState::Live)
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        intent.has_member && member.is_some(),
+        "restored push member disappeared"
+    );
+    Ok(member.cloned())
 }
 
 #[cfg(windows)]
@@ -2221,28 +2529,16 @@ where
 /// registration gets one proof attempt, never a reload, resume or new watch.
 #[cfg(windows)]
 async fn follow_watch_successor(
-    ctx: &Ctx,
-    profile: &crate::profiles::BackendProfile,
-    store: &crate::station_intent::IntentStore,
+    binding: &WatchBinding<'_>,
     previous: &StationIntentV1,
-    membership: &mut WatchMember<'_>,
-    host: &crate::session_watch::ProcessExitWatch,
-    timeout: Duration,
+    membership: &mut WatchMember,
 ) -> Result<Option<(StationIntentV1, crate::session_watch::ProcessExitWatch)>> {
     use std::time::Instant;
-    let member = membership.original;
+    let member = membership.current.clone();
     let session = &member.session_id;
     let id = previous.id();
-    let db_override = ctx.cfg.db_override.as_deref();
-    let check_host = || -> Result<()> {
-        anyhow::ensure!(
-            !host
-                .wait_until(Instant::now())
-                .map_err(anyhow::Error::msg)?,
-            "the original bridge host exited"
-        );
-        Ok(())
-    };
+    let db_override = binding.ctx.cfg.db_override.as_deref();
+    let (store, host, timeout) = (binding.store, binding.host, binding.timeout);
     let deadline = Instant::now() + WATCH_SUCCESSOR_GRACE;
     eprintln!(
         "Waiting up to 30s for a replacement of bridge PID {} for {}",
@@ -2250,11 +2546,11 @@ async fn follow_watch_successor(
     );
     let mut check_at = Instant::now();
     let (registry, observed) = loop {
-        check_host()?;
+        binding.check_host()?;
         let Some(current) = store.load_if_present(&id)? else {
             await_withdrawal_proof(
                 crate::profiles::read_withdrawal_proof(
-                    profile,
+                    binding.profile,
                     db_override,
                     session,
                     &member.address,
@@ -2274,7 +2570,8 @@ async fn follow_watch_successor(
             return Ok(None);
         }
         if Instant::now() >= check_at {
-            if !membership.still_current().await? {
+            let check = membership.poll(Some(binding), previous, None).await?;
+            if !membership.verdict(check)? {
                 eprintln!(
                     "Bridge watch ended during rotation: original push member is no longer current"
                 );
@@ -2318,8 +2615,21 @@ async fn follow_watch_successor(
         "cannot prove a newer bridge on the original host"
     );
     let watch = authenticate_watch_producer(session, &producer, &secret).await?;
+    let pin = membership.pin.as_ref();
     let attended = verify_initial_attendance(
-        daemon_member_status(&member.store_key, session, &member.address),
+        async {
+            let Some(pin) = pin else {
+                return daemon_member_status(&member.store_key, session, &member.address).await;
+            };
+            let mut client = pin
+                .connect(&member.store_key)
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = pinned_watch_status(&mut client, pin, &member.store_key).await?;
+            Ok(active_session_members(&status, &member.store_key, session)
+                .into_iter()
+                .find(|m| m.address == member.address))
+        },
         timeout,
     )
     .await?;
@@ -2330,7 +2640,7 @@ async fn follow_watch_successor(
     );
     let verify = || -> Result<()> {
         verify_watch_registry(session, &producer, &secret, Some(host.pid()))?;
-        check_host()?;
+        binding.check_host()?;
         anyhow::ensure!(
             !watch
                 .wait_until(Instant::now())
@@ -2341,27 +2651,13 @@ async fn follow_watch_successor(
     };
     let prove_ownership = || async {
         anyhow::ensure!(
-            original_watch_member_current(member).await?,
+            original_watch_member_current(&member, pin).await?,
             "the original push lease is no longer current"
         );
-        let current = tokio::time::timeout(
-            timeout,
-            crate::profiles::watch_binding_current(
-                profile,
-                db_override,
-                session,
-                &member.address,
-                &member.owner_instance_id,
-                member.lease_epoch,
-                ctx.cfg.liveness_window_secs,
-            ),
-        )
-        .await
-        .context("timed out verifying the original lease and withdrawal state")??;
-        anyhow::ensure!(
-            current,
-            "the original lease expired, changed or was withdrawn"
-        );
+        binding.verify_lease(&member).await?;
+        if let Some(pin) = pin {
+            pin.recheck().await?;
+        }
         Ok::<_, anyhow::Error>(())
     };
 
@@ -2443,6 +2739,18 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     } else {
         None
     };
+    let binding = host.as_ref().map(|host| WatchBinding {
+        ctx,
+        profile: &profile,
+        store: &store,
+        host,
+        timeout: backend_proof_timeout,
+    });
+    let pin = if binding.is_some() && crate::daemon::managed::status(&paths)?.is_some() {
+        Some(DaemonPin::capture(&member.owner_instance_id, &key).await?)
+    } else {
+        None
+    };
 
     let pending = initial.state == Pending;
     anyhow::ensure!(
@@ -2475,6 +2783,10 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     } else {
         initial
     };
+    if let Some(pin) = &pin {
+        pin.recheck().await?;
+        verify_registry()?;
+    }
     drop(secret);
     let announced = store.with_live_generation(
         &id,
@@ -2511,7 +2823,8 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     let deadline = window.map(|duration| Instant::now() + duration);
     let mut armed = initial;
     let mut membership = WatchMember {
-        original: &member,
+        current: member,
+        pin,
         confirmed_at: Instant::now(),
     };
     let mut check_member_at = membership.confirmed_at + Duration::from_secs(5);
@@ -2563,23 +2876,27 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                 eprintln!("Bridge watch ended: producer descriptor changed before the original process exited");
                 break "binding_changed";
             }
-        } else if generation_changed {
-            if current.armed.is_none() {
-                break "binding_changed";
-            }
-            armed = current;
+        } else if generation_changed && current.armed.is_none() {
+            break "binding_changed";
         }
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            if !membership
-                .still_current()
+            let check = membership
+                .poll(binding.as_ref(), &armed, Some(&watch))
                 .await
-                .inspect_err(|_| report_gap())?
-            {
+                .inspect_err(|_| report_gap())?;
+            let confirmed = matches!(check, MemberCheck::Answered(true));
+            if !membership.verdict(check).inspect_err(|_| report_gap())? {
                 eprintln!("Bridge watch ended: original push member is no longer current");
                 report_gap();
                 break "binding_changed";
+            }
+            if generation_changed
+                && current.producer == armed.producer
+                && (membership.pin.is_none() || confirmed)
+            {
+                armed = current;
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
         }
@@ -2594,19 +2911,8 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         {
             // An exit during withdrawal proof or a limited window is not a renewal cue.
             if window.is_none() {
-                let rotation = match &host {
-                    Some(host) => {
-                        follow_watch_successor(
-                            ctx,
-                            &profile,
-                            &store,
-                            &armed,
-                            &mut membership,
-                            host,
-                            backend_proof_timeout,
-                        )
-                        .await
-                    }
+                let rotation = match &binding {
+                    Some(binding) => follow_watch_successor(binding, &armed, &mut membership).await,
                     None => Err(anyhow!(
                         "the original registry did not identify a bridge host"
                     )),
@@ -2631,7 +2937,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                      Do not automatically relaunch or reattach. If a new producer appears in this \
                      session, follow `telex copilot skill` for a one-time watch only after verifying \
                      continued authorization and the same push binding (daemon {}, lease epoch {}).",
-                    member.owner_instance_id, member.lease_epoch
+                    membership.current.owner_instance_id, membership.current.lease_epoch
                 );
             }
             break "producer_exited";
@@ -2904,7 +3210,14 @@ async fn record_ready_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
 
 /// Outer `Err` is fatal; see [`classify_member_check`] for which failures are only `Unconfirmed`.
 #[cfg(windows)]
-async fn check_push_member(member: &MemberStatus) -> Result<MemberCheck> {
+async fn check_push_member(member: &MemberStatus, pin: Option<&DaemonPin>) -> Result<MemberCheck> {
+    if let Some(pin) = pin {
+        return match pin.connect(&member.store_key).await {
+            Ok(client) => pinned_member_check(member, pin, client).await,
+            Err(VerifyError::Retry(error)) => Ok(MemberCheck::Unconfirmed(error)),
+            Err(VerifyError::Ended(error)) => Err(error),
+        };
+    }
     let connected = async {
         let paths = crate::daemon::DaemonPaths::current()?;
         let cap = crate::daemon::read_cap_file(&paths.cap_path)?;
@@ -2912,10 +3225,41 @@ async fn check_push_member(member: &MemberStatus) -> Result<MemberCheck> {
         Ok::<_, crate::daemon::DaemonError>((client, cap))
     }
     .await;
-    let (mut client, cap) = match connected {
+    let (client, cap) = match connected {
         Ok(connected) => connected,
         Err(error) => return classify_member_check(Err(error)),
     };
+    request_member_check(member, client, cap).await
+}
+
+#[cfg(windows)]
+async fn pinned_member_check(
+    member: &MemberStatus,
+    pin: &DaemonPin,
+    client: crate::daemon::DaemonClient,
+) -> Result<MemberCheck> {
+    // The selector can change after the pin returned this connection. Never
+    // send a different peer's proof; let the next probe classify the change.
+    let cap = match crate::daemon::read_cap_file(&client.paths.cap_path) {
+        Ok(cap) if cap.instance_id == member.owner_instance_id => cap,
+        Ok(_) | Err(crate::daemon::DaemonError::NotRunning(_)) => {
+            return match pin.recheck().await {
+                Err(VerifyError::Retry(error)) => Ok(MemberCheck::Unconfirmed(error)),
+                Err(VerifyError::Ended(error)) => Err(error),
+                Ok(()) => Err(anyhow!("pinned daemon capability changed")),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    request_member_check(member, client, cap).await
+}
+
+#[cfg(windows)]
+async fn request_member_check(
+    member: &MemberStatus,
+    mut client: crate::daemon::DaemonClient,
+    cap: crate::daemon::CapFile,
+) -> Result<MemberCheck> {
     anyhow::ensure!(
         client.ack.supports_check_push_member(),
         "watch-bridge requires daemon IPC 1.6 or later with check_push_member_v1"
@@ -6893,6 +7237,65 @@ mod tests {
         member.delivery_mode = DeliveryMode::Push;
         member.station_health = StationHealth::AttendedPush;
         member
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_aborted_switch_requires_unchanged_predecessor_epoch() {
+        let previous = attended_push_member();
+        let mut status = daemon_status_with_minor(6);
+        status.instance_id = previous.owner_instance_id.clone();
+        status.members.push(previous.clone());
+        let mut intent = unrestored_intent_status(&previous.address, IntentRecoveryState::Live);
+        intent.has_member = true;
+        status.intents.push(intent);
+        let check = |status: &DaemonStatus| successor_attendance(status, &previous, 1);
+        assert_eq!(check(&status).unwrap().as_ref(), Some(&previous));
+        status.members[0].lease_epoch += 1;
+        assert!(check(&status).is_err());
+        status.members.clear();
+        status.intents.clear();
+        assert!(check(&status).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_daemon_succession_requires_unique_restored_push_and_exact_next_epoch() {
+        let previous = attended_push_member();
+        let mut status = daemon_status_with_minor(6);
+        let check = |status: &DaemonStatus| successor_attendance(status, &previous, 1);
+        assert!(check(&status).unwrap().is_none());
+        let mut intent =
+            unrestored_intent_status(&previous.address, IntentRecoveryState::DeferredLease);
+        status.intents.push(intent.clone());
+        assert!(check(&status).unwrap().is_none());
+        let mut next = previous.clone();
+        next.owner_instance_id = status.instance_id.clone();
+        next.lease_epoch += 1;
+        intent.state = IntentRecoveryState::Restored;
+        intent.has_member = true;
+        status.intents[0] = intent;
+        status.members.push(next.clone());
+        assert_eq!(check(&status).unwrap(), Some(next));
+        for invalidate in [
+            (|s: &mut DaemonStatus| s.members[0].lease_epoch += 1) as fn(&mut DaemonStatus),
+            |s| s.members[0].lease_epoch -= 1,
+            |s| s.members[0].owner_instance_id = "other".into(),
+            |s| s.members[0].session_id = "other".into(),
+            |s| s.members[0].delivery_mode = DeliveryMode::Conflict,
+            |s| s.members[0].waiters = 1,
+            |s| s.members[0].push_registered = false,
+            |s| s.members.push(s.members[0].clone()),
+            |s| s.intents.push(s.intents[0].clone()),
+            |s| s.intents[0].generation += 1,
+            |s| s.intents[0].state = IntentRecoveryState::Tombstoned,
+            |s| s.intents[0].state = IntentRecoveryState::OwnershipConflict,
+            |s| s.intents[0].has_member = false,
+        ] {
+            let mut invalid = status.clone();
+            invalidate(&mut invalid);
+            assert!(check(&invalid).is_err());
+        }
     }
 
     #[test]

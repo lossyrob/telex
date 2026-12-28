@@ -1,0 +1,397 @@
+//! Real installed CLI guards and Node bridge pipes, with a local SDK callback
+//! instead of a Copilot session. No native turns or Desktop retention claimed.
+use super::*;
+use std::fs;
+use telex::backend::{sqlite::SqliteBackend, Backend};
+use telex::model::{now_ms, Attention, NewMessage};
+
+fn until(seconds: u64, reason: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{reason}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct Recipient<'a> {
+    fixture: &'a Fixture,
+    session: String,
+    address: String,
+    bridge: Host,
+    guard: Host,
+    log: PathBuf,
+    callbacks: PathBuf,
+}
+
+fn command(f: &Fixture, session: &str, address: &str) -> Command {
+    let mut cli = f.process(&f.isolation.current_binary());
+    cli.env("COPILOT_AGENT_SESSION_ID", session)
+        .env("TELEX_LIVENESS_WINDOW_SECS", "15")
+        .args(["--json", "--backend", "fixture", "--address", address]);
+    cli
+}
+
+impl<'a> Recipient<'a> {
+    fn start(f: &'a Fixture, address: &str) -> Self {
+        let session = uuid::Uuid::new_v4().to_string();
+        let log = f.isolation.root.join(format!("{session}.log"));
+        let callbacks = log.with_extension("callbacks");
+        let mut attach = command(f, &session, address);
+        attach.args([
+            "copilot",
+            "attach",
+            "--session",
+            &session,
+            "--copilot-bridge",
+        ]);
+        run_with_timeout(attach, Duration::from_secs(30)).assert_success("attach test push");
+        let home = f.user_home.join(".copilot");
+        let extension = home
+            .join("session-state")
+            .join(&session)
+            .join("extensions")
+            .join("telex-bridge");
+        let sdk = extension
+            .join("node_modules")
+            .join("@github")
+            .join("copilot-sdk");
+        fs::create_dir_all(&sdk).unwrap();
+        fs::write(
+            sdk.join("package.json"),
+            r#"{"exports":{"./extension":"./fixture.mjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sdk.join("fixture.mjs"),
+            r#"
+            import {appendFileSync} from "node:fs";
+            export async function joinSession() {
+                return {
+                    sessionId: process.env.COPILOT_AGENT_SESSION_ID, on() {}, log() {},
+                    async send({prompt}) {
+                        appendFileSync(process.env.TEST_CALLBACKS, JSON.stringify(prompt) + "\n");
+                    }
+                };
+            }
+        "#,
+        )
+        .unwrap();
+        // The registry is written before the extension's startup notification
+        // finishes. Wait for module initialization, not that intermediate file.
+        let loaded = log.with_extension("loaded");
+        let mut bridge = Host(
+            f.process(Path::new("node"))
+                .args([
+                    "--input-type=module",
+                    "--eval",
+                    r#"
+                    import {pathToFileURL} from "node:url";
+                    import {writeFileSync} from "node:fs";
+                    await import(pathToFileURL(process.argv[1]));
+                    writeFileSync(process.argv[2], "loaded");
+                "#,
+                ])
+                .arg(extension.join("extension.mjs"))
+                .arg(&loaded)
+                .env("COPILOT_AGENT_SESSION_ID", &session)
+                .env("TEST_CALLBACKS", &callbacks)
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        until(20, "bridge did not load", || {
+            assert!(bridge.0.try_wait().unwrap().is_none());
+            loaded.is_file()
+        });
+        let guard = Host(
+            command(f, &session, address)
+                .args(["copilot", "watch-bridge"])
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let mut recipient = Self {
+            fixture: f,
+            session,
+            address: address.into(),
+            bridge,
+            guard,
+            log,
+            callbacks,
+        };
+        recipient.expect("Watching authenticated push bridge");
+        recipient
+    }
+
+    fn expect(&mut self, message: &str) {
+        self.expect_count(message, 1);
+    }
+
+    fn expect_count(&mut self, message: &str, count: usize) {
+        until(65, message, || {
+            let text = fs::read_to_string(&self.log).unwrap();
+            assert!(self.bridge.0.try_wait().unwrap().is_none());
+            assert!(self.guard.0.try_wait().unwrap().is_none(), "{text}");
+            text.matches(message).count() >= count
+        });
+    }
+
+    fn assert_exclusive(&self) {
+        let mut other = command(self.fixture, &self.session, &self.address);
+        other.args(["copilot", "watch-bridge"]);
+        let result = run_with_timeout(other, Duration::from_secs(5));
+        assert!(
+            result
+                .stderr
+                .contains("cannot acquire exclusive bridge watch"),
+            "{result:?}"
+        );
+    }
+
+    async fn enqueue(&self, db: &SqliteBackend, nonce: &str) -> i64 {
+        db.insert_message(&NewMessage {
+            parent_id: None,
+            from_addr: Some("test:peer".into()),
+            to_addr: self.address.clone(),
+            cc: None,
+            kind: "note".into(),
+            attention: Attention::Interrupt,
+            requires_disposition: true,
+            subject: Some("guard fixture".into()),
+            body: nonce.into(),
+            metadata: None,
+            sent_at_ms: now_ms(),
+        })
+        .await
+        .unwrap()
+        .id
+    }
+
+    fn acknowledge(&self, id: i64, nonce: &str) {
+        until(45, "no SDK callback", || {
+            self.callbacks.exists() && fs::read_to_string(&self.callbacks).unwrap().contains(nonce)
+        });
+        let mut ack = command(self.fixture, &self.session, &self.address);
+        ack.args([
+            "ack",
+            "--session",
+            &self.session,
+            "--id",
+            &id.to_string(),
+            "--recipient",
+            &self.address,
+        ]);
+        let result = run_with_timeout(ack, Duration::from_secs(20));
+        result.assert_success("acknowledge callback");
+        let receipt: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(receipt["message_id"], id);
+        assert_eq!(receipt["recipient"], self.address);
+        assert_eq!(receipt["state"], "acknowledged");
+        let db = rusqlite::Connection::open_with_flags(
+            &self.fixture.isolation.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let consumed: bool = db.query_row(
+            "SELECT consumed_at_ms IS NOT NULL FROM deliveries WHERE message_id=?1 AND recipient=?2",
+            rusqlite::params![id, self.address],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(consumed);
+    }
+
+    fn expect_exit(&mut self, adoptions: usize) {
+        until(40, "original guard remained running", || {
+            self.guard.0.try_wait().unwrap().is_some()
+        });
+        assert!(self.bridge.0.try_wait().unwrap().is_none());
+        let text = fs::read_to_string(&self.log).unwrap();
+        assert_eq!(
+            text.matches("on successor daemon").count(),
+            adoptions,
+            "{text}"
+        );
+        assert!(text.contains("Do not automatically relaunch"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let _env = iso.apply_env();
+    let mut supervisor = supervisor_command(f);
+    supervisor.env("TELEX_LIVENESS_WINDOW_SECS", "15");
+    let (_host, _) = start_enrolled_with(f, &bundle, supervisor).await;
+    let db = SqliteBackend::open(iso.db_path.to_str().unwrap()).unwrap();
+    let mut recipients = [
+        Recipient::start(f, "test:left"),
+        Recipient::start(f, "test:right"),
+    ];
+    let (mut controller, marker) = switch_barrier(f, "TELEX_TEST_HANDOFF_BEFORE_COMMIT");
+    let mut pending = vec![];
+    for recipient in &mut recipients {
+        recipient.expect("Bridge watch suspended");
+        recipient.assert_exclusive();
+        let nonce = uuid::Uuid::new_v4().to_string();
+        pending.push((recipient.enqueue(&db, &nonce).await, nonce));
+    }
+    fs::remove_file(marker).unwrap();
+    until(105, "switch did not settle", || {
+        controller.0.try_wait().unwrap().is_some()
+    });
+    assert!(controller.0.wait().unwrap().success());
+    for (recipient, (id, nonce)) in recipients.iter_mut().zip(pending) {
+        recipient.expect("on successor daemon at lease epoch 2");
+        recipient.acknowledge(id, &nonce);
+    }
+    for epoch in [2, 3] {
+        if epoch == 3 {
+            telex::daemon::test_support::switch_managed_fixture(&iso.trusted_root(), "before")
+                .await
+                .unwrap();
+        }
+        for recipient in &mut recipients {
+            recipient.expect(&format!("on successor daemon at lease epoch {epoch}"));
+            let nonce = uuid::Uuid::new_v4().to_string();
+            recipient.acknowledge(recipient.enqueue(&db, &nonce).await, &nonce);
+        }
+        // Outlast the 30s unanswered grace plus a full poll/timeout cycle.
+        // A spent pipe or repeated old-image probes cannot pass just by retrying.
+        std::thread::sleep(Duration::from_secs(40));
+        for recipient in &mut recipients {
+            recipient.assert_exclusive();
+            assert!(recipient.guard.0.try_wait().unwrap().is_none());
+        }
+    }
+    let record = enrollment_path(iso);
+    let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
+    let first = read();
+    isolation::terminate_process(iso.daemon_pid().unwrap());
+    until(45, "unrelated restart did not publish", || {
+        let state = read();
+        state["supervisor"].is_array()
+            && state["child"].is_object()
+            && state["child"] != first["child"]
+    });
+    let later = read();
+    assert_eq!(first["generation"], later["generation"]);
+    assert_eq!(first["last_switch"], later["last_switch"]);
+    assert_eq!(pin_daemon().await.instance(), later["child"]["instance"]);
+    for recipient in &mut recipients {
+        recipient.expect_exit(2);
+        assert_eq!(
+            fs::read_to_string(&recipient.callbacks)
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+    fixture.stop();
+    iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let _env = f.isolation.apply_env();
+    let mut supervisor = supervisor_command(f);
+    supervisor.env("TELEX_LIVENESS_WINDOW_SECS", "15");
+    let (host, _) = start_enrolled_with(f, &bundle, supervisor).await;
+    let mut recipient = Recipient::start(f, "test:stop");
+    let predecessor = pin_daemon().await;
+    // Do not starve the supervisor's one-time startup credit write.
+    let record = enrollment_path(&f.isolation);
+    until(30, "startup credit did not settle", || {
+        let state: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        state["starts"] == 0 && state["watcher"]["starts"] == 0
+    });
+    let transition = telex::platform_fs::try_acquire_owner_private_advisory_lock(
+        &record.with_file_name("transition.lock"),
+    )
+    .unwrap();
+    recipient.expect("push member check unanswered");
+    drop(transition);
+    assert!(!fs::read_to_string(&recipient.log)
+        .unwrap()
+        .contains("Bridge watch suspended"));
+    let aborted = pause_switch_at(f, "TELEX_TEST_HANDOFF_BEFORE_DRAIN");
+    recipient.expect("Bridge watch suspended");
+    recipient.assert_exclusive();
+    drop(aborted);
+    await_recovery(f, false);
+    recipient.expect("on original daemon at lease epoch 1");
+    let resumed: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(resumed["supervisor"][0], host.0.id());
+    assert_eq!(resumed["child"]["instance"], predecessor.instance());
+    request_pinned(
+        predecessor.connect("managed").await.unwrap(),
+        predecessor.instance(),
+    )
+    .await;
+    let controller = paused_controller(f, false);
+    recipient.expect_count("Bridge watch suspended", 2);
+    let mut stop = f.process(&f.isolation.current_binary());
+    stop.args(["--json", "service", "stop"]);
+    run_with_timeout(stop, Duration::from_secs(20)).assert_success("stop while suspended");
+    drop(controller);
+    recipient.expect_exit(0);
+    assert!(!f.isolation.daemon_running());
+}
+
+#[tokio::test]
+async fn admitted_but_unconfirmed_child_cannot_pass_the_guard_to_a_replacement() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let _env = iso.apply_env();
+    let marker = iso.root.join("hello");
+    let mut supervisor = supervisor_command(f);
+    supervisor
+        .env("TELEX_TEST_HELLO_ACK_DELAY_MS", "300")
+        .env("TELEX_TEST_HELLO_ACK_DELAY_MARKER", &marker);
+    let (mut host, _) = start_enrolled_with(f, &bundle, supervisor).await;
+    let mut recipient = Recipient::start(f, "test:unconfirmed");
+    let controller = paused_controller(f, true);
+    recipient.expect("Bridge watch suspended");
+    fs::remove_file(&marker).unwrap();
+    drop(controller);
+    // The marker only identifies a delay in the first handshake. Use the
+    // actual publication, not the marker, to identify the child we interrupt.
+    until(45, "no successor handshake", || marker.is_file());
+    let record = enrollment_path(iso);
+    let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
+    let admitted = read();
+    assert_eq!(admitted["succession"]["step"]["phase"], "admitted");
+    assert!(admitted["supervisor"].is_null());
+    assert!(recipient.guard.0.try_wait().unwrap().is_none());
+    let pid = iso.daemon_pid().unwrap();
+    assert_eq!(admitted["child"]["pid"], pid);
+    isolation::terminate_process(pid);
+    until(15, "startup did not fail", || {
+        host.0.try_wait().unwrap().is_some()
+    });
+    assert!(!host.0.wait().unwrap().success());
+    let failed = read();
+    assert!(failed["succession"].is_null());
+    assert!(matches!(
+        failed["last_failure"].as_str(),
+        Some("startup_timeout" | "startup_unconfirmed")
+    ));
+    let _replacement = activate_fixture(f);
+    await_recovery(f, true);
+    let later = read();
+    assert_eq!(later["generation"], admitted["generation"]);
+    assert_eq!(later["last_switch"], admitted["last_switch"]);
+    assert_ne!(later["child"], admitted["child"]);
+    assert_eq!(pin_daemon().await.instance(), later["child"]["instance"]);
+    recipient.expect_exit(0);
+    fixture.stop();
+    iso.stop_daemon();
+}

@@ -6,6 +6,10 @@
 #[path = "../../tests/support/telex_isolation.rs"]
 mod isolation;
 
+#[cfg(all(windows, debug_assertions))]
+#[path = "installation/guards.rs"]
+mod guards;
+
 use isolation::{run_with_timeout, CliOutput, Isolation};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -376,6 +380,11 @@ fn paused_controller(f: &Fixture, committed: bool) -> Host {
 
 #[cfg(all(windows, debug_assertions))]
 fn pause_switch_at(f: &Fixture, cut: &str) -> Host {
+    switch_barrier(f, cut).0
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn switch_barrier(f: &Fixture, cut: &str) -> (Host, PathBuf) {
     let iso = &f.isolation;
     let marker = iso.root.join(format!("{cut}-{}", uuid::Uuid::new_v4()));
     let mut controller = Host(
@@ -401,7 +410,7 @@ fn pause_switch_at(f: &Fixture, cut: &str) -> Host {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    controller
+    (controller, marker)
 }
 
 #[cfg(all(windows, debug_assertions))]

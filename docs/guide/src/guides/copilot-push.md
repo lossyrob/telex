@@ -252,6 +252,30 @@ does not wake an already unloaded session. After an App restart, manually
 resume the original conversation, verify its binding and live push, and re-arm
 only if you still want it attended.
 
+#### Planned Windows daemon switch (gated preview)
+
+An unlimited guard started on a capable managed installation can keep its
+original process and exclusive lock across one verified switch at a time.
+This does **not** enable managed upgrades in a release or retrofit a running
+older guard. Portable and `--for-secs` watches do not follow daemon changes.
+
+`Bridge watch suspended` means the guard is still running but **attendance
+is unverified**. Do not start another watch. The guard waits within the
+original 90-second operation window for the same supervisor's first admitted
+child, not just a daemon running the selected version. It rechecks the host,
+live bridge, unchanged push intent, attended member, fresh next lease epoch
+and absence of withdrawal before reporting `on successor daemon`. It never
+starts the daemon, reattaches, rewrites the intent or claims a lease to
+complete the switch. If maintenance aborts before drain, only the original
+daemon with its unchanged epoch can resume the watch.
+
+Wait for every guard to confirm attendance before a compatible rollback:
+the reverse switch needs its own proof. Stop, withdrawal, an unrelated
+restart, an ambiguous handoff or expired proof ends continuity. Report the
+gap and verify `copilot push-status` from the original recipient before
+considering a newly authorized watch. A running guard alone does not prove
+that Desktop retained the conversation or delivered a turn.
+
 #### A new bridge PID without an App restart
 
 Keep the original task. When the pinned process exits, an unlimited watch
