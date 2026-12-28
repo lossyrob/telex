@@ -582,7 +582,9 @@ async fn dead_guard_refuses_before_planning_or_stopping_the_watcher() {
     let iso = &f.isolation;
     let mut env = iso.apply_env();
     env.set("USERPROFILE", &f.user_home);
-    let (_host, original) = start_enrolled(f, &bundle).await;
+    let mut supervisor = supervisor_command(f);
+    supervisor.env("TELEX_LIVENESS_WINDOW_SECS", "15");
+    let (_host, original) = start_enrolled_with(f, &bundle, supervisor).await;
     let survivor = Recipient::start(f, "test:survivor");
     let mut exiting = Recipient::start(f, "test:exiting");
     let pin = pin_daemon().await;
@@ -778,6 +780,7 @@ async fn admitted_but_unconfirmed_child_cannot_pass_the_guard_to_a_replacement()
     let marker = iso.root.join("hello");
     let mut supervisor = supervisor_command(f);
     supervisor
+        .env("TELEX_LIVENESS_WINDOW_SECS", "15")
         .env("TELEX_TEST_HELLO_ACK_DELAY_MS", "300")
         .env("TELEX_TEST_HELLO_ACK_DELAY_MARKER", &marker);
     let (mut host, _) = start_enrolled_with(f, &bundle, supervisor).await;
