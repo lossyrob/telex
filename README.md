@@ -160,9 +160,11 @@ retires only that watch.
 Complete Telex bundles include Watcher on Windows x64/ARM64, Linux x64 and
 macOS Apple Silicon/Intel. Unix detector execution requires the adjacent
 same-build `watcher_process_guard`. Installing files alone does not authorize
-startup or install a supervisor. On Windows x64, [RC4 opt-in](docs/guide/src/guides/operating.md#rc3-to-rc4-and-watcher-opt-in)
-lets one demand-only Windows task keep the daemon and Watcher running
-independently of the requesting agent or Desktop.
+startup or install a supervisor. On Windows x64, [RC5 opt-in](docs/guide/src/guides/operating.md#windows-x64-rc-trial)
+lets one on-demand task keep the daemon and Watcher running independently
+of the requesting agent or Desktop. The first switch is offline.
+[Managed upgrades](docs/guide/src/guides/operating.md#managed-upgrade-and-recovery-gated-windows-preview)
+require separate permission and a later compatible signed release.
 See [installation](docs/guide/src/guides/watcher-installation.md) and the
 [recovery, capacity and backup runbook](docs/watcher-runtime.md).
 

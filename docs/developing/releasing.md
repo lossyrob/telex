@@ -55,7 +55,7 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   Use the checklist for the exact tag ([RC4](#windows-x64-rc4) or
+   Use the checklist for the exact tag ([RC5](#windows-x64-rc5), [RC4](#windows-x64-rc4) or
    [RC3](#windows-x64-rc3)). No evidence exception carries over.
 2. Require `windows-signing` approval, timestamped CLI and Watcher signatures
    and all native Windows x64 proofs. Require Linux x64 native and PostgreSQL
@@ -68,6 +68,43 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC5
+
+For **`v0.4.0-rc.5` only**, use this experimental Windows x64 prerelease
+plan instead of the full [pre-cut checklist](#pre-cut-checklist). It
+qualifies the signed bootstrap, not stable, a Mac RC, service activation
+or a live switch to RC6. Do not dispatch full CI or a separate rehearsal.
+
+1. Review the preparation PR on merged `main` including the guarded
+   handoff and attested enrollment changes. Check the package, both locks,
+   primary plugin, marketplace, bootstrap, proof default and [notes](../releases/v0.4.0-rc.5.md).
+   Keep the skill-only plugin independent. Compare against RC4: daemon IPC
+   moves from 1.6 to 1.7; station-intent schema 1, bridge protocol 2 and
+   minimum plugin `0.1.0` stay fixed. Require normal Windows CI on the PR
+   and final merged `main` SHA. Review focused evidence for consent, anchor
+   verification, guard and Watcher refusals, offline selection and recovery.
+2. Confirm that exact reviewed SHA, no existing tag or release (including
+   drafts) and stable Latest `v0.3.2`. Obtain a separate publication
+   decision for that SHA. Use one real tag run with protected
+   `windows-signing` approval, timestamped CLI and Watcher signatures and
+   native Windows x64 install, upgrade, bridge and Watcher proofs. Require
+   native Linux x64 and PostgreSQL proofs for the **same SHA, run and
+   attempt** as evidence only. No Mac or Windows ARM64 jobs.
+3. Require attestation of `telex-v0.4.0-rc.5-x86_64-pc-windows-msvc.zip`.
+   Verify draft notes, source, run, attempt, proof receipts and uploaded
+   bytes for exactly that ZIP and its `.sha256` sidecar before finalization.
+   [Verify public downloads](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.5`, prerelease status and unchanged
+   Latest. On failure [stop and retain evidence](#failed-rc1-tag-run).
+
+After publication, separately authorize and record the signed RC4-to-RC5
+offline cutover, anchor verification in the real profile, enrollment and
+backout. A live round trip requires a **separate**, compatible signed RC6:
+check the [exact compatibility axes and guard conditions](../guide/src/guides/operating.md#managed-upgrade-and-recovery-gated-windows-preview),
+registered task, first launch, Desktop guard continuity, idle push and ACK,
+Watcher receipts and PostgreSQL delivery in both directions. Do not infer
+field results from release proofs or treat this checklist as RC6 approval.
 
 ### Windows x64 RC4
 
@@ -463,6 +500,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.5` use the [RC5 checklist](#windows-x64-rc5) instead.
 For `v0.4.0-rc.4` use the [RC4 checklist](#windows-x64-rc4) instead.
 For `v0.4.0-rc.3` use the [RC3 checklist](#windows-x64-rc3) instead.
 For `v0.4.0-rc.2` use the [RC2 checklist](#windows-x64-rc2) instead.

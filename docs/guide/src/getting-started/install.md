@@ -18,11 +18,13 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**v0.4.0-rc.4 targets Windows x64 only.** This guide can appear before
+**v0.4.0-rc.5 targets Windows x64 only.** This guide can appear before
 publication. Wait for the public release and its ZIP and checksum. For managed testing,
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
-instead of installing or upgrading first. Already running RC3?
-Use the [RC4 offline update and Watcher opt-in](../guides/operating.md#rc3-to-rc4-and-watcher-opt-in).
+instead of installing or upgrading first. Already running RC4?
+Use the [RC5 offline update and Watcher opt-in](../guides/operating.md#rc4-to-rc5-and-watcher-opt-in).
+Upgrade permission is separate: verify the anchor before downtime and
+request `--allow-upgrades` only for a future compatible signed release.
 With `TELEX_VERSION` unset,
 the command below installs GitHub Latest (stable), not the RC.
 
@@ -104,7 +106,7 @@ wanted addresses after ordered daemon replacement.
 
 ### Upgrade from v0.3.0 or v0.3.1
 
-For the Windows x64 RC4 trial, use the [offline cutover](../guides/operating.md#existing-desktop-conversations)
+For the Windows x64 RC5 trial, use the [offline cutover](../guides/operating.md#existing-desktop-conversations)
 instead of the ordinary portable upgrade below.
 
 Coordinate the daemon drain with other sessions. Once the target release is
@@ -158,9 +160,9 @@ admission `1`. Verify its raw manifest, `version.install.current_watcher`
 and an actual client attach. This sequence was checked on Windows x64;
 do not infer coverage on other platforms.
 
-**Portable Windows x64 RC4, once published:** if opting directly into the
-RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.4` on **both**
-launcher invocations. The second runs RC4, reports `bundle_completed` and
+**Portable Windows x64 RC5, once published:** if opting directly into the
+RC from v0.2.1, use `telex upgrade --version v0.4.0-rc.5` on **both**
+launcher invocations. The second runs RC5, reports `bundle_completed` and
 preserves the absent key. An unversioned command requests stable Latest.
 The portable client can verify the exact executable on demand. This is
 **not** a [managed trial](../guides/operating.md#windows-x64-rc-trial)
@@ -203,14 +205,14 @@ installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
 For a **portable-only** installation on a supported target, use
-`telex upgrade --version <tag>` (for example, `v0.4.0-rc.4` on Windows x64
+`telex upgrade --version <tag>` (for example, `v0.4.0-rc.5` on Windows x64
 once published).
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release
-instead of installing another platform's binary. For the RC4 trial,
+instead of installing another platform's binary. For the RC5 service trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
 do not use this shortcut or the fresh-install commands. If you already
-selected RC4 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
+selected RC5 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
 For a fresh portable install, pin both the installer source and the
 requested version:
 
