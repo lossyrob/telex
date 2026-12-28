@@ -56,7 +56,8 @@ fn parse_cursor(input: &str) -> Result<HistoryCursor, &'static str> {
     if !input.trim_start().starts_with('{') {
         return Err("expected a checkpoint or next JSON object");
     }
-    serde_json::from_str(input).map_err(|_| "expected a complete history cursor")
+    serde_json::from_str(input)
+        .map_err(|_| "pass the complete checkpoint or next object, not a page")
 }
 
 #[tokio::main]
@@ -144,6 +145,10 @@ mod tests {
             &[
                 "--changes",
                 r#"{"logical_store_id":"store","after_version":0}"#,
+            ],
+            &[
+                "--changes",
+                r#"{"logical_store_id":"store","after_version":0,"current_version":1,"extra":1}"#,
             ],
         ] {
             assert!(parse(args).is_err(), "accepted {args:?}");
