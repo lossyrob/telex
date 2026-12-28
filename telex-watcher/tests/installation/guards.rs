@@ -428,15 +428,61 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
         }
     }
     drop(selector);
-    // Park the exact authenticated, unused Current pipe in the gap before
-    // CheckPushMember. Resume it only after the real controller has drained
-    // the old child and settled. It must not send on the stale pipe.
+    // Park authenticated Current pipes just before CheckPushMember. Compare
+    // the bounded check with an unfenced read on the same drained predecessor.
     let member = recipients[0].member();
     let mut delayed = pin_daemon().await;
     let ManagedProbe::Current(pipe) = delayed.probe(&key).await.unwrap() else {
         panic!("expected predecessor before the switch");
     };
+    let mut control = delayed.connect(&key).await.unwrap();
+    let missed = peer.connect(&key).await.unwrap();
+    let cap = telex::daemon::read_cap_file(&pipe.paths.cap_path).unwrap();
+    let exit = telex::session_watch::ProcessExitWatch::open(
+        cap.server_pid.unwrap(),
+        cap.server_start_time.unwrap(),
+    )
+    .unwrap();
+    let selected = iso.current_binary();
     let (mut controller, marker) = switch_barrier(f, "TELEX_TEST_HANDOFF_BEFORE_COMMIT");
+    assert!(exit.wait_until(Instant::now()).unwrap());
+    assert_eq!(iso.current_binary(), selected);
+    let prior = telex::daemon::read_cap_file(&pipe.paths.cap_path).unwrap();
+    assert_eq!(prior.instance_id, member.owner_instance_id);
+    assert_eq!(prior.server_pid, cap.server_pid);
+    assert_eq!(prior.server_start_time, cap.server_start_time);
+    assert!(prior.admin_cap == cap.admin_cap);
+    let plan: Value = serde_json::from_slice(&fs::read(enrollment_path(iso)).unwrap()).unwrap();
+    let operation = plan["pending"]["id"].as_str().unwrap();
+    assert_eq!(plan["succession"]["step"]["phase"], "drained");
+
+    // The old instance check alone would send here and finish before the
+    // poll deadline. The fenced path must instead wait on selector admission.
+    let request = telex::daemon_ipc::Request::CheckPushMember {
+        store_key: member.store_key.clone(),
+        session_id: member.session_id.clone(),
+        address: member.address.clone(),
+        owner_instance_id: member.owner_instance_id.clone(),
+        lease_epoch: member.lease_epoch,
+        proof: prior.admin_cap,
+    };
+    let poll = Duration::from_secs(3);
+    let (unfenced, fenced) = tokio::join!(
+        tokio::time::timeout(poll, control.request(&request)),
+        tokio::time::timeout(poll, fixture_ordinary_member_check(&delayed, &member, pipe)),
+    );
+    assert!(unfenced
+        .expect("unfenced control did not discriminate")
+        .is_err());
+    assert!(
+        fenced.is_err(),
+        "member check did not wait for selector admission"
+    );
+    assert!(marker.is_file());
+    assert!(matches!(
+        delayed.probe(&key).await,
+        Ok(ManagedProbe::Pending)
+    ));
     let mut pending = vec![];
     for recipient in &mut recipients {
         recipient.expect("Bridge watch suspended");
@@ -451,13 +497,14 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
     });
     assert!(controller.0.wait().unwrap().success());
     assert!(matches!(
-        fixture_ordinary_member_check(&delayed, &member, pipe).await,
+        fixture_ordinary_member_check(&peer, &member, missed).await,
         Err(VerifyError::Retry(_))
     ));
-    assert!(matches!(
-        delayed.probe(&key).await,
-        Ok(ManagedProbe::Successor(..))
-    ));
+    let settled: Value = serde_json::from_slice(&fs::read(enrollment_path(iso)).unwrap()).unwrap();
+    assert_eq!(settled["last_switch"]["id"], operation);
+    assert_eq!(settled["last_switch"]["committed"], true);
+    let next = verified_successor(delayed.probe(&key).await.unwrap()).await;
+    delayed.recheck_successor(&next).await.unwrap();
     for (recipient, (id, nonce)) in recipients.iter_mut().zip(pending) {
         recipient.expect("on successor daemon at lease epoch 2");
         recipient.acknowledge(id, &nonce);
@@ -521,6 +568,74 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
             3
         );
     }
+    fixture.stop();
+    iso.stop_daemon();
+}
+
+#[tokio::test]
+async fn dead_guard_refuses_before_planning_or_stopping_the_watcher() {
+    use telex::daemon_ipc::{Request, Response};
+
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (fixture, bundle) = ManagedFixture::bundled(false);
+    let f = &fixture.0;
+    let iso = &f.isolation;
+    let mut env = iso.apply_env();
+    env.set("USERPROFILE", &f.user_home);
+    let (_host, original) = start_enrolled(f, &bundle).await;
+    let survivor = Recipient::start(f, "test:survivor");
+    let mut exiting = Recipient::start(f, "test:exiting");
+    let pin = pin_daemon().await;
+    let fingerprint = survivor.identity(pin.instance(), None).unwrap();
+    assert!(exiting.eligible(pin.instance(), 1));
+    let selector = fs::read(iso.layout().current_path).unwrap();
+    let record = fs::read(f.record_path()).unwrap();
+
+    exiting.guard.0.kill().unwrap();
+    exiting.guard.0.wait().unwrap();
+    assert!(!exiting.eligible(pin.instance(), 1));
+    let error = telex::daemon::test_support::switch_managed_fixture(&iso.trusted_root(), "after")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("recipient lacks a verified unlimited managed guard"),
+        "{error:#}"
+    );
+    let state: Value = serde_json::from_slice(&fs::read(enrollment_path(iso)).unwrap()).unwrap();
+    assert!(state["pending"].is_null() && state["last_switch"].is_null());
+    assert!(state["succession"].is_null());
+    assert_eq!(fs::read(iso.layout().current_path).unwrap(), selector);
+    assert_eq!(fs::read(f.record_path()).unwrap(), record);
+    let observed = f.management(&["inspect"]);
+    let owner = &observed["result"]["value"]["owner"];
+    assert_eq!(owner["productionReady"], true);
+    for field in ["runtimeId", "registryId", "registryRevision"] {
+        assert!(!original[field].is_null());
+        assert_eq!(owner[field], original[field]);
+    }
+
+    // The guard died, not the binding. Query the same daemon without launching.
+    let mut client = pin.connect("managed").await.unwrap();
+    let cap = telex::daemon::read_cap_file(&client.paths.cap_path).unwrap();
+    let response = client
+        .request(&Request::CheckPushMember {
+            proof: cap.admin_cap,
+            store_key: format!("sqlite:{}", iso.db_path.display()),
+            session_id: exiting.session.clone(),
+            address: exiting.address.clone(),
+            owner_instance_id: pin.instance().into(),
+            lease_epoch: 1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        Response::PushMemberChecked { current: true }
+    ));
+    assert_eq!(
+        survivor.identity(pin.instance(), None).unwrap(),
+        fingerprint
+    );
     fixture.stop();
     iso.stop_daemon();
 }
