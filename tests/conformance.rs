@@ -1534,6 +1534,47 @@ mod postgres_fixture {
         Ok(row?)
     }
 
+    #[tokio::test]
+    async fn postgres_repairs_missing_deliveries_in_message_order() -> anyhow::Result<()> {
+        let Some(cfg) = pg_test_config("legacy delivery lock order") else {
+            return Ok(());
+        };
+        let schema = sanitize_ident(&format!("telex_repair_order_{}", unique_suffix()))?;
+        let store = make_store(cfg.clone(), schema.clone()).await;
+        let backend = store.connect().await;
+        // Legacy messages without delivery rows, physically stored out of ID order.
+        admin_exec(
+            &cfg,
+            &format!(
+                "INSERT INTO {schema}.messages(id, to_addr, cc, body, sent_at_ms, created_at_ms)
+                 VALUES (3, 'primary', 'copy', 'three', 3, 3),
+                        (1, 'primary', 'copy', 'one', 1, 1),
+                        (2, 'primary', 'copy', 'two', 2, 2)"
+            ),
+        )
+        .await?;
+        backend
+            .insert_disposition(2, "primary", "handled", None, None)
+            .await?;
+        let copies = backend.fetch_undelivered("copy").await?;
+        let rows = admin_row(
+            &cfg,
+            &format!(
+                "SELECT array_agg(message_id ORDER BY id) FILTER (WHERE recipient='primary'),
+                        array_agg(message_id ORDER BY id) FILTER (WHERE recipient='copy'),
+                        array_agg(message_id ORDER BY id) FILTER (WHERE consumed_at_ms IS NULL)
+                 FROM {schema}.deliveries"
+            ),
+        )
+        .await?;
+        admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE")).await?;
+        assert_eq!(rows.get::<_, Vec<i64>>(0), [1, 2, 3]);
+        assert_eq!(rows.get::<_, Vec<i64>>(1), [1, 2, 3]);
+        assert_eq!(rows.get::<_, Vec<i64>>(2), [1, 3]);
+        assert!(copies.is_empty());
+        Ok(())
+    }
+
     async fn wait_for_blocked_writer(
         control: &tokio_postgres::Transaction<'_>,
         blocker: i32,
