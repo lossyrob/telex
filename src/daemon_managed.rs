@@ -11,14 +11,16 @@ pub(crate) mod handoff;
 mod scheduler;
 #[path = "daemon_service.rs"]
 pub(crate) mod service;
+#[path = "daemon_succession.rs"]
+pub(crate) mod succession;
 #[path = "daemon_watcher.rs"]
 pub(crate) mod watcher;
 
 const PERMIT: &str = "TELEX_MANAGED_LAUNCH";
 const RECORD: &str = "enrollment.json";
 // Bump for incompatible enrollment, launcher, Watcher grant or drain changes.
-pub(crate) const CONTRACT_VERSION: u32 = 2;
-pub(crate) const JOURNAL: &str = "offline-rescue-v2";
+pub(crate) const CONTRACT_VERSION: u32 = 3;
+pub(crate) const JOURNAL: &str = "direct-succession-v3";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -52,15 +54,16 @@ impl Permit {
         if state.permit.as_ref() == Some(self) {
             state.permit = None;
             state.latch_if_spent();
-        } else if state.child.is_none() {
+        } else if state.child.is_none() && state.succession.is_none() {
             return Ok(());
         }
+        state.succession = None;
         state.last_failure = Some(failure);
         save(paths, &state)
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Child {
     pid: u32,
@@ -104,6 +107,8 @@ struct Enrollment {
     anchor: PathBuf,
     pending: Option<handoff::Pending>,
     last_switch: Option<handoff::Outcome>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    succession: Option<succession::Link>,
 }
 
 impl Enrollment {
@@ -221,10 +226,11 @@ fn read_record(paths: &DaemonPaths) -> Result<Enrollment> {
 }
 
 fn save(paths: &DaemonPaths, state: &Enrollment) -> Result<()> {
-    fs::replace_owner_only_file_atomic(
-        &directory(paths).join(RECORD),
-        &serde_json::to_vec(state)?,
-    )?;
+    let bytes = serde_json::to_vec(state)?;
+    if bytes.len() > 64 * 1024 {
+        return Err(refuse("enrollment exceeds the read limit"));
+    }
+    fs::replace_owner_only_file_atomic(&directory(paths).join(RECORD), &bytes)?;
     Ok(())
 }
 
@@ -480,6 +486,7 @@ fn revoke_launch(paths: &DaemonPaths, state: &mut Enrollment) -> Result<()> {
         .checked_add(1)
         .ok_or_else(|| refuse("generation overflow"))?;
     state.running = false;
+    state.succession = None;
     state.permit = None;
     state.supervisor = None;
     if let Some(role) = &mut state.watcher {
@@ -560,17 +567,21 @@ impl Publication {
     ) -> Result<OwnerPrivateAdvisoryLock> {
         // A child can be suspended after bind while holding the transition
         // lock. The deadline must also be enforced here, not just by its owner.
-        self.state
+        let permit = self
+            .state
             .permit
-            .take()
-            .ok_or_else(|| refuse("missing permit"))?
-            .check()?;
+            .as_ref()
+            .ok_or_else(|| refuse("missing permit"))?;
+        permit.check()?;
         let (pid, started) = cap_required_peer_identity(cap)?;
-        self.state.child = Some(Child {
+        let child = Child {
             pid,
             started,
             instance: cap.instance_id.clone(),
-        });
+        };
+        self.state.succession = succession::admitted(&self.state, &child);
+        self.state.permit = None;
+        self.state.child = Some(child);
         save(paths, &self.state)?;
         Ok(self._lock)
     }
@@ -619,11 +630,13 @@ fn launch(
     }
     if state.starts >= CRASHLOOP_MAX {
         state.latch_if_spent();
+        state.succession = None;
         state.permit = None;
         save(paths, &state)?;
         return Err(refusal("restart_exhausted", "restart budget exhausted"));
     }
     permit.check()?;
+    state.succession = succession::launching(&state, permit);
     state.starts += 1;
     state.child = None;
     state.supervisor = None;
@@ -829,6 +842,7 @@ pub(crate) async fn supervise(
                 continue;
             }
             state.last_failure = Some(Failure::ObservedExit);
+            state.succession = None;
             state.latch_if_spent();
             save(&paths, &state)?;
         }
@@ -861,6 +875,7 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
         selection,
         pending: None,
         last_switch: None,
+        succession: None,
         generation: 1,
         running: true,
         starts: 0,
@@ -878,8 +893,8 @@ pub(super) fn enroll_fixture(root: &Path, watcher: Option<watcher::Role>) -> Res
     Ok(())
 }
 
-#[test]
-fn managed_v2_journal_round_trips_and_rejects_earlier_preview_shapes() {
+#[cfg(test)]
+fn journal_fixture() -> serde_json::Value {
     use serde_json::json;
     let pin = |tag: &str| {
         json!({
@@ -891,8 +906,8 @@ fn managed_v2_journal_round_trips_and_rejects_earlier_preview_shapes() {
             "file_identity":{"kind":"windows-volume-file-id","high":1,"low":3}
         })
     };
-    let mut fixture = json!({
-        "version":2,"journal":"offline-rescue-v2","host":"test","scope":"fixture",
+    json!({
+        "version":3,"journal":"direct-succession-v3","host":"test","scope":"fixture","succession":null,
         "run_dir":"C:\\run","config":"C:\\config.toml","selection":pin("old"),
         "selected_digest":"before","generation":7,"running":false,"starts":3,"exhausted":true,
         "agent_reset_used":true,"last_failure":"observed_exit","permit":null,"child":null,
@@ -903,11 +918,22 @@ fn managed_v2_journal_round_trips_and_rejects_earlier_preview_shapes() {
         "pending":{"id":"op","generation":7,"target":pin("new"),"before_digest":"before",
             "after_digest":"after","watcher_after":"new","repair_required":true,"offline_rescue":true},
         "last_switch":{"id":"prior","selected":"old","committed":true}
-    });
+    })
+}
+
+#[test]
+fn managed_journal_round_trips_and_rejects_earlier_preview_shapes() {
+    use serde_json::json;
+    let mut fixture = journal_fixture();
     let record: Enrollment = serde_json::from_value(fixture.clone()).unwrap();
     assert_eq!(record.version, CONTRACT_VERSION);
     assert_eq!(record.journal, JOURNAL);
     assert_eq!(serde_json::to_value(record).unwrap(), fixture);
+    let mut legacy = fixture.clone();
+    legacy["version"] = json!(2);
+    legacy["journal"] = json!("offline-rescue-v2");
+    legacy.as_object_mut().unwrap().remove("succession");
+    assert!(serde_json::from_value::<Enrollment>(legacy).is_err());
     fixture["pending"]
         .as_object_mut()
         .unwrap()

@@ -939,7 +939,7 @@ available in this preview.
 This section is for validation builds only, not the Windows x64 RC trial.
 
 Before replacing a validation build that registered automatic triggers
-or predates the `offline-rescue-v2` journal (even if it reports v2), use
+or predates the `direct-succession-v3` journal (including `offline-rescue-v2`), use
 its original trusted CLI and scope to run `service disable` and then
 `service remove --restore-portable`. Confirm removal before replacing it.
 Do not upgrade an older debug registration in place.

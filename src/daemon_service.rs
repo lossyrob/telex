@@ -792,6 +792,7 @@ fn register(
         anchor: entry.entry.target_exe.clone(),
         pending: None,
         last_switch: None,
+        succession: None,
         running: false,
         enabled: false,
         exhausted: false,
@@ -875,6 +876,7 @@ fn change_intent(
         .context("generation overflow")?;
     state.enabled = enabled;
     state.running = enabled;
+    state.succession = None;
     state.permit = None;
     state.supervisor = None;
     if let Some(role) = &mut state.watcher {

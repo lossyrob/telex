@@ -16282,6 +16282,9 @@ pub mod test_support {
     }
 
     #[cfg(all(windows, debug_assertions))]
+    pub use managed::succession::Pin as ManagedPin;
+
+    #[cfg(all(windows, debug_assertions))]
     pub use managed::service::{
         fixture_service_status, guarded_fixture_start, register_disabled_fixture,
         remove_disabled_fixture, set_fixture_intent, wait_fixture_ready,
