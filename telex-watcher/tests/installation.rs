@@ -205,6 +205,25 @@ impl Fixture {
         .unwrap();
         root
     }
+
+    fn bundled() -> (Self, PathBuf) {
+        let mut fixture = Self::new();
+        let bundle = fixture.bundle();
+        let mut command = fixture.process(&fixture.isolation.current_binary());
+        command
+            .args(["--json", "--backend", "fixture", "upgrade", "--from"])
+            .arg(&bundle)
+            .args(["--version", "before"]);
+        run_with_timeout(command, Duration::from_secs(180)).assert_success("select initial bundle");
+        fixture.watcher = fixture
+            .isolation
+            .current_binary()
+            .parent()
+            .unwrap()
+            .join(telex::bundle::WATCHER_DIRECTORY)
+            .join(telex::bundle::watcher_name());
+        (fixture, bundle)
+    }
 }
 
 #[test]
@@ -263,21 +282,7 @@ impl ManagedFixture {
     }
 
     fn bundled(pin: bool) -> (Self, PathBuf) {
-        let mut fixture = Fixture::new();
-        let bundle = fixture.bundle();
-        let mut command = fixture.process(&fixture.isolation.current_binary());
-        command
-            .args(["--json", "--backend", "fixture", "upgrade", "--from"])
-            .arg(&bundle)
-            .args(["--version", "before"]);
-        run_with_timeout(command, Duration::from_secs(180)).assert_success("select initial bundle");
-        fixture.watcher = fixture
-            .isolation
-            .current_binary()
-            .parent()
-            .unwrap()
-            .join(telex::bundle::WATCHER_DIRECTORY)
-            .join(telex::bundle::watcher_name());
+        let (fixture, bundle) = Fixture::bundled();
         (Self::prepare(fixture, pin), bundle)
     }
 
@@ -470,7 +475,7 @@ async fn start_enrolled(f: &Fixture, bundle: &Path) -> (Host, Value) {
 }
 
 #[cfg(all(windows, debug_assertions))]
-async fn start_enrolled_with(f: &Fixture, bundle: &Path, mut supervisor: Command) -> (Host, Value) {
+fn stage_after(f: &Fixture, bundle: &Path) {
     let iso = &f.isolation;
     let mut stage = f.process(&iso.current_binary());
     stage
@@ -478,6 +483,12 @@ async fn start_enrolled_with(f: &Fixture, bundle: &Path, mut supervisor: Command
         .arg(bundle)
         .args(["--version", "after", "--no-switch"]);
     run_with_timeout(stage, Duration::from_secs(120)).assert_success("stage same-build fixture");
+}
+
+#[cfg(all(windows, debug_assertions))]
+async fn start_enrolled_with(f: &Fixture, bundle: &Path, mut supervisor: Command) -> (Host, Value) {
+    let iso = &f.isolation;
+    stage_after(f, bundle);
     telex::daemon::test_support::enroll_managed_watcher_fixture(
         &iso.trusted_root(),
         f.record_path(),
@@ -554,6 +565,66 @@ async fn verified_successor(probe: ManagedProbe) -> ManagedPin {
 }
 
 #[cfg(all(windows, debug_assertions))]
+#[test]
+fn enrolled_switch_daemon_only_probe_crosses_selector_settlement() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(daemon_only_selector_race());
+}
+
+#[cfg(all(windows, debug_assertions))]
+async fn daemon_only_selector_race() {
+    use telex::daemon::test_support::{
+        enroll_managed_fixture, switch_managed_fixture, wait_fixture_ready,
+    };
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (f, bundle) = Fixture::bundled();
+    let iso = &f.isolation;
+    let _env = iso.apply_env();
+    stage_after(&f, &bundle);
+    enroll_managed_fixture(&iso.trusted_root()).unwrap();
+    let _owner = activate_fixture(&f);
+    wait_fixture_ready(1, || Ok(())).await.unwrap();
+    let mut pin = pin_daemon().await;
+
+    // Park an actual poll after it read the old enrollment but before
+    // shared selector admission. Do not poll it again until settlement.
+    {
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(iso.trusted_root().join(".telex-selector.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&writer).unwrap();
+        // Queue the first selector attempt on the only blocking worker.
+        // A sentinel behind it proves WouldBlock was observed before unlock.
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || wait.recv().unwrap());
+        let poll = pin.probe("managed");
+        tokio::pin!(poll);
+        assert!(futures_util::poll!(&mut poll).is_pending());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert!(futures_util::poll!(&mut poll).is_pending());
+        drop(writer);
+        let result = switch_managed_fixture(&iso.trusted_root(), "after")
+            .await
+            .unwrap();
+        assert_eq!(result["authenticated"], true);
+        // A selector lock timeout alone is not evidence of observing the link.
+        assert!(matches!(poll.await, Err(VerifyError::Retry(e))
+            if matches!(e.downcast_ref::<telex::daemon::DaemonError>(), Some(telex::daemon::DaemonError::Timeout(_)))));
+    }
+    let next = verified_successor(pin.probe("managed").await.unwrap()).await;
+    pin.recheck_successor(&next).await.unwrap();
+    iso.stop_daemon();
+}
+
+#[cfg(all(windows, debug_assertions))]
 #[tokio::test]
 async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() {
     use telex::daemon::test_support::connect_fixture;
@@ -594,14 +665,29 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
     let (original, predecessor) = observe_child().await;
     let (mut early, mut missed_launch, mut late_reader) =
         (pin_daemon().await, pin_daemon().await, pin_daemon().await);
+    let lock_transition = || {
+        telex::platform_fs::try_acquire_owner_private_advisory_lock(
+            &record.with_file_name("transition.lock"),
+        )
+        .unwrap()
+    };
     let aborted = pause_switch_at(f, "TELEX_TEST_HANDOFF_BEFORE_DRAIN");
+    let transition = lock_transition();
     assert!(matches!(
         early.probe("managed").await,
         Ok(ManagedProbe::Pending)
     ));
+    drop(transition);
     drop(aborted);
     await_recovery(f, false);
+    let resumed = read();
+    assert_eq!(resumed["child"], original["child"]);
+    assert_eq!(resumed["supervisor"], original["supervisor"]);
+    assert!(resumed["permit"].is_null() && resumed["succession"].is_null());
     assert!(!predecessor.wait_until(Instant::now()).unwrap());
+    let transition = lock_transition();
+    assert!(matches!(early.recheck().await, Err(VerifyError::Retry(_))));
+    drop(transition);
     let ManagedProbe::Current(current) = early.probe("managed").await.unwrap() else {
         panic!("aborted operation must preserve the exact predecessor");
     };
@@ -617,19 +703,12 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
     assert!(pending["id"].is_string());
     assert_eq!(pending["generation"], original["generation"]);
     assert_eq!(pending["target"]["tag"], "after");
-    let transition = telex::platform_fs::try_acquire_owner_private_advisory_lock(
-        &record.with_file_name("transition.lock"),
-    )
-    .unwrap();
-    assert!(matches!(
-        early.probe("managed").await,
-        Err(VerifyError::Retry(_))
-    ));
-    drop(transition);
+    let transition = lock_transition();
     assert!(matches!(
         early.probe("managed").await,
         Ok(ManagedProbe::Pending)
     ));
+    drop(transition);
     let competing = telex::daemon::test_support::guarded_fixture_start(1, || {
         panic!("start must not dispatch a second owner")
     });
@@ -678,7 +757,13 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
     .await
     .unwrap();
     assert!(left.0["permit"] == right.0["permit"]);
+    assert!(matches!(
+        early.connect("managed").await,
+        Err(VerifyError::Retry(_))
+    ));
+    assert!(matches!(early.recheck().await, Err(VerifyError::Retry(_))));
     await_recovery(f, true);
+    assert!(matches!(early.recheck().await, Err(VerifyError::Retry(_))));
     let (a, b) = tokio::join!(early.probe("managed"), missed_launch.probe("managed"));
     let next = verified_successor(a.unwrap()).await;
     let other = verified_successor(b.unwrap()).await;

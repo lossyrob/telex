@@ -343,7 +343,8 @@ impl Pin {
     }
 
     /// Authenticate only this pinned image and process, even if the caller
-    /// itself is an older image. Never request demand or acquire a lease.
+    /// itself is an older image. Use `probe` for each ordinary poll; this
+    /// supplemental connection does not advance or reset observation state.
     pub async fn connect(&self, store_key: &str) -> Result<DaemonClient, VerifyError> {
         self.connect_current(store_key).await.map_err(Into::into)
     }
@@ -399,14 +400,39 @@ impl Pin {
 
     fn check_current(&self, state: &Enrollment) -> Result<()> {
         let child = &self.peer.child;
-        if state.pending.is_some() && self.link(state).is_ok() {
+        // Settlement clears pending before the first launch. A poll that
+        // waited on selector admission may have missed the entire drain.
+        if state
+            .succession
+            .as_ref()
+            .is_some_and(|link| link.from == self.peer)
+        {
+            self.link(state)?;
+            self.check_window(Permit::ticks())?;
             return Err(DaemonError::Timeout("planned switch in progress".into()).into());
         }
         ensure!(
             state.pending.is_none()
-                && self.peer.matches(state)
+                && self.peer.same_child(state)
                 && capture_process_start_time(child.pid) == Some(child.started),
             "managed peer withdrawn or superseded"
+        );
+        if let Some(plan) = &self.observed {
+            ensure!(
+                state
+                    .last_switch
+                    .as_ref()
+                    .is_some_and(|s| s.aborted_on(&plan.id, &self.peer.selection.tag)),
+                "managed operation superseded"
+            );
+        }
+        if state.supervisor.is_none() {
+            self.check_window(Permit::ticks())?;
+            return Err(DaemonError::Timeout("awaiting supervisor confirmation".into()).into());
+        }
+        ensure!(
+            state.supervisor == Some(self.peer.supervisor),
+            "managed supervisor replaced"
         );
         Ok(())
     }
@@ -438,44 +464,32 @@ impl Pin {
         Ok(())
     }
 
-    /// Pending and Retry mean no verified coverage. Reuse the same pin;
-    /// neither the first transient failure nor a plan's opening time moves.
+    /// Use for every poll, including after Retry or cancellation. Pending and
+    /// Retry mean no verified coverage. Only a freshly authenticated Current
+    /// clears an earlier retry clock; a switch never extends either window.
     pub async fn probe(&mut self, store_key: &str) -> Result<Probe, VerifyError> {
         self.retry_from.get_or_insert_with(Permit::ticks);
-        self.check_window(Permit::ticks())?;
         let result = self.observe(store_key).await;
-        self.check_window(Permit::ticks())?;
         if matches!(result, Ok(Probe::Current(_))) {
             self.observed = None;
             self.retry_from = None;
+        } else {
+            self.check_window(Permit::ticks())?;
         }
         result.map_err(Into::into)
     }
 
     async fn observe(&mut self, store_key: &str) -> Result<Probe> {
         let paths = DaemonPaths::current()?;
-        let state = {
-            let _lock = transition(&paths)?;
-            read(&paths)?
-        };
+        // A snapshot can suspend, never authorize. Do not compete with drain,
+        // settlement or supervisor reconfirmation while recipients are waiting.
+        // Both successful paths re-read under transition.lock after I/O.
+        let state = read(&paths)?;
         if state.pending.is_none() && self.peer.same_child(&state) {
-            if let Some(plan) = &self.observed {
-                ensure!(
-                    state
-                        .last_switch
-                        .as_ref()
-                        .is_some_and(|s| s.aborted_on(&plan.id, &self.peer.selection.tag)),
-                    "managed operation superseded"
-                );
-            }
-            let child = &self.peer.child;
-            if state.supervisor.is_none()
-                && capture_process_start_time(child.pid) == Some(child.started)
-            {
-                return Err(DaemonError::Timeout("awaiting supervisor confirmation".into()).into());
-            }
+            self.check_current(&state)?;
             return self.connect_current(store_key).await.map(Probe::Current);
         }
+        self.check_window(Permit::ticks())?;
         let link = self.link(&state)?;
         self.observed = Some(link.plan.clone());
         if !matches!(link.step, Step::Admitted { .. }) || state.supervisor.is_none() {
@@ -505,6 +519,9 @@ impl Pin {
         let _selector =
             SelectorAdmission::shared_async(self.peer.selection.trusted_root.clone()).await?;
         let state = read(&paths)?;
+        if let Some(previous) = predecessor {
+            previous.link(&state)?;
+        }
         self.check_current(&state)?;
         if state.registration.is_some() {
             service::verify_recovery_task(&paths, &state)?;
@@ -546,6 +563,37 @@ mod tests {
         state.succession = Some(Link::plan(&state, "op", &target, "after").unwrap());
         state.pending = Some(serde_json::from_value(pending).unwrap());
         state
+    }
+
+    #[test]
+    fn reconfirmation_gap_requires_the_same_live_predecessor_and_unexpired_retry() {
+        let mut state = planned();
+        let link = state.succession.take().unwrap();
+        state.pending = None;
+        let pid = std::process::id();
+        let child = state.child.as_mut().unwrap();
+        child.pid = pid;
+        child.started = capture_process_start_time(pid).unwrap();
+        let mut pin = Pin::new(&state).unwrap();
+        pin.observed = Some(link.plan);
+        state.last_switch = Some(
+            serde_json::from_value(json!({
+                "id":"op","selected":"old","committed":false
+            }))
+            .unwrap(),
+        );
+        state.supervisor = None;
+        let classify = |pin: &Pin, state: &Enrollment| {
+            VerifyError::from(pin.check_current(state).unwrap_err())
+        };
+        assert!(matches!(classify(&pin, &state), VerifyError::Retry(_)));
+        state.child.as_mut().unwrap().instance.push_str("-other");
+        assert!(matches!(classify(&pin, &state), VerifyError::Ended(_)));
+        state.child = Some(pin.peer.child.clone());
+        pin.retry_from = Some(Permit::ticks().wrapping_sub(WINDOW_MS));
+        assert!(matches!(classify(&pin, &state), VerifyError::Ended(_)));
+        state.supervisor = Some(pin.peer.supervisor);
+        pin.check_current(&state).unwrap();
     }
 
     #[test]

@@ -346,8 +346,11 @@ permit and the exact admitted instance, PID and start time. They wait for
 supervisor confirmation, authenticate the selected peer without launching,
 then recheck authority after asynchronous work. A pre-drain abort can return
 the same authenticated peer. Pending and transient retry results provide no
-coverage and do not extend the deadline. Later polls can authenticate
-that same peer without extending the switch window. This proves neither
+coverage and do not extend the deadline. Use `Pin::probe` on every poll,
+including after a cancelled poll. Only a fresh `Current` observation clears
+a prior retry clock. Supplemental `connect` and `recheck` calls do not.
+An old pin can retry during a verified switch even after settlement clears
+`pending`; only `probe` returns a successor. This proves neither
 recipient attendance nor Watcher delivery. Release handoff remains gated.
 
 If recovery cannot verify the selected bundle, it persists `repair_required`
