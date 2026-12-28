@@ -106,6 +106,10 @@ impl<'a> Recipient<'a> {
     }
 
     fn start(f: &'a Fixture, address: &str) -> Self {
+        Self::start_with(f, address, |_| {})
+    }
+
+    fn start_with(f: &'a Fixture, address: &str, before_watch: impl FnOnce(&str)) -> Self {
         let session = uuid::Uuid::new_v4().to_string();
         let log = f.isolation.root.join(format!("{session}.log"));
         let callbacks = log.with_extension("callbacks");
@@ -119,6 +123,7 @@ impl<'a> Recipient<'a> {
         ]);
         run_with_timeout(attach, Duration::from_secs(30)).assert_success("attach test push");
         let bridge = Self::load_bridge(f, &session, &callbacks);
+        before_watch(&session);
         let guard = Host(
             command(f, &session, address)
                 .args(["copilot", "watch-bridge"])
@@ -138,6 +143,76 @@ impl<'a> Recipient<'a> {
         recipient.expect("Watching authenticated push bridge");
         recipient
     }
+}
+
+#[tokio::test]
+async fn eligibility_loss_preserves_only_the_original_verified_daemon() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (f, bundle) = Fixture::bundled();
+    let iso = &f.isolation;
+    let mut env = iso.apply_env();
+    env.set("USERPROFILE", &f.user_home);
+    stage_after(&f, &bundle);
+    telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
+    let activate = || {
+        Host(
+            supervisor_command(&f)
+                .env("TELEX_LIVENESS_WINDOW_SECS", "15")
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let host = activate();
+    telex::daemon::test_support::wait_fixture_ready(1, || Ok(()))
+        .await
+        .unwrap();
+    let pin = pin_daemon().await;
+    let paths = telex::daemon::DaemonPaths::current().unwrap();
+    let obstruct = |session: &str, address: &str| {
+        let key = format!("sqlite:{}", iso.db_path.display());
+        let id = telex::station_intent::IntentId::derive(&key, session, address);
+        let path = iso
+            .run_dir
+            .join(format!("guard-v3-{}-{id}.ready", paths.singleton_hash));
+        until(10, "old locator not retired", || !path.exists());
+        fs::create_dir(&path).unwrap();
+    };
+    let mut startup = Recipient::start_with(&f, "test:startup", |s| obstruct(s, "test:startup"));
+    startup.expect("Managed switch ineligible");
+    assert!(!startup.eligible(pin.instance(), 1));
+
+    let mut rotating = Recipient::start(&f, "test:runtime");
+    assert!(rotating.eligible(pin.instance(), 1));
+    rotating.bridge.0.kill().unwrap();
+    rotating.bridge.0.wait().unwrap();
+    obstruct(&rotating.session, &rotating.address);
+    rotating.bridge = Recipient::load_bridge(&f, &rotating.session, &rotating.callbacks);
+    rotating.expect("Continuing authenticated push bridge watch from PID");
+    rotating.expect("Managed switch ineligible");
+    assert!(!rotating.eligible(pin.instance(), 1));
+
+    let mut stable = Recipient::start(&f, "test:supervisor");
+    assert!(stable.eligible(pin.instance(), 1));
+    drop(host);
+    let _replacement = activate();
+    stable.expect("supervisor lost or replaced");
+    assert_eq!(pin_daemon().await.instance(), pin.instance());
+    let mut guards = [startup, rotating, stable];
+    std::thread::sleep(Duration::from_secs(9));
+    for recipient in &mut guards {
+        recipient.assert_exclusive();
+        assert!(recipient.guard.0.try_wait().unwrap().is_none());
+        assert!(!recipient.eligible(pin.instance(), 1));
+    }
+    isolation::terminate_process(iso.daemon_pid().unwrap());
+    until(30, "daemon not replaced", || {
+        iso.cap_json()
+            .is_some_and(|c| c["instance_id"] != pin.instance())
+    });
+    for recipient in &mut guards {
+        recipient.expect_exit(0);
+    }
+    iso.stop_daemon();
 }
 
 #[tokio::test]
@@ -408,7 +483,7 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     let (host, _) = start_enrolled_with(f, &bundle, supervisor).await;
     let mut recipient = Recipient::start(f, "test:stop");
     let predecessor = pin_daemon().await;
-    assert!(recipient.eligible(predecessor.instance(), 1));
+    let original_guard = recipient.identity(predecessor.instance(), None).unwrap();
     // Do not starve the supervisor's one-time startup credit write.
     let record = enrollment_path(&f.isolation);
     until(30, "startup credit did not settle", || {
@@ -420,7 +495,13 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     )
     .unwrap();
     recipient.expect("push member check unanswered");
-    assert!(!recipient.eligible(predecessor.instance(), 1));
+    let unavailable = recipient
+        .identity(predecessor.instance(), None)
+        .unwrap_err();
+    assert!(
+        unavailable.to_string().contains("ready=Reset"),
+        "{unavailable}"
+    );
     drop(transition);
     assert!(!fs::read_to_string(&recipient.log)
         .unwrap()
@@ -431,6 +512,7 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     let mut exiting = Recipient::start(f, "test:exit");
     let exiting_id = exiting.identity(predecessor.instance(), None).unwrap();
     let captured = recipient.identity(predecessor.instance(), None).unwrap();
+    assert_eq!(captured, original_guard);
     let aborted = pause_switch_at(f, "TELEX_TEST_HANDOFF_BEFORE_DRAIN");
     let planned: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     let op = planned["pending"]["id"].as_str().unwrap();

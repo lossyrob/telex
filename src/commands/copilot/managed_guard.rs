@@ -14,7 +14,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenEventW, ResetEvent, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +23,7 @@ use windows_sys::Win32::System::Threading::{
 struct Locator {
     guard: (u32, u64),
     host: (u32, u64),
+    supervisor: (u32, u64),
     scope: String,
     nonce: [u8; 16],
 }
@@ -45,13 +47,15 @@ impl Locator {
             intent.is_armed()
                 && intent.state == crate::daemon_ipc::IntentRecoveryState::Live
                 && intent.singleton_hash == self.scope
-                && identity(self.host.0)? == self.host,
+                && identity(self.host.0)? == self.host
+                && identity(self.supervisor.0)? == self.supervisor,
             "guard host or authorization changed"
         );
         // Bind only authorization, not mutable reconciliation evidence or CC watermarks.
         let input = serde_json::to_vec(&(
             self.guard,
             self.host,
+            self.supervisor,
             &self.scope,
             instance,
             epoch,
@@ -88,7 +92,8 @@ fn event_name(key: &str, operation: Option<&str>) -> Vec<u16> {
 pub(super) struct Witness {
     path: PathBuf,
     key: String,
-    event: Option<Signal>,
+    ready: Signal,
+    suspended: Option<Signal>,
 }
 
 impl Witness {
@@ -98,7 +103,7 @@ impl Witness {
         intent: &StationIntentV1,
         host: u32,
         credential: &str,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         ensure!(
             pin.instance() == member.owner_instance_id
                 && member.store_key == intent.store_key
@@ -113,29 +118,49 @@ impl Witness {
         let locator = Locator {
             guard: identity(std::process::id())?,
             host: identity(host)?,
+            supervisor: pin.guard_supervisor(),
             scope: intent.singleton_hash.clone(),
             nonce,
         };
         let fingerprint = locator.fingerprint(intent, pin.instance(), member.lease_epoch)?;
         let key = locator.event_key(&fingerprint, credential)?;
-        let event = Signal::create(&key, None)?;
-        fs::write_owner_only_file_atomic(&path, &serde_json::to_vec(&locator)?)?;
-        Ok(Self {
+        let bytes = serde_json::to_vec(&locator)?;
+        let event = match Signal::create(&key, None) {
+            Ok(event) => event,
+            Err(error) => {
+                eprintln!("Cannot publish guard readiness event: {error}");
+                return Ok(None);
+            }
+        };
+        if let Err(error) = observe(&key, None) {
+            eprintln!("Cannot inspect guard readiness event: {error}");
+            return Ok(None);
+        }
+        if let Err(error) = fs::write_owner_only_file_atomic(&path, &bytes) {
+            eprintln!("Cannot publish private guard locator: {error}");
+            return Ok(None);
+        }
+        Ok(Some(Self {
             path,
             key,
-            event: Some(event),
-        })
+            ready: event,
+            suspended: None,
+        }))
     }
 
-    pub(super) fn unconfirmed(&mut self) {
-        // Preserve only the locator and original identity, not eligibility.
-        // A later matching plan can establish suspension, never readiness.
-        self.event = None;
+    pub(super) fn unconfirmed(&self) -> Result<()> {
+        // A delayed verifier may retain the event. Reset it rather than
+        // close and recreate the name while another handle is outstanding.
+        self.ready.reset()?;
+        #[cfg(all(debug_assertions, feature = "sqlite"))]
+        eprintln!("Guard witness: Ready reset after unanswered poll");
+        Ok(())
     }
 
-    pub(super) fn confirm(&mut self) -> Result<()> {
-        if self.event.is_none() {
-            self.event = Some(Signal::create(&self.key, None)?);
+    pub(super) fn confirm(&self) -> Result<()> {
+        ensure!(self.suspended.is_none(), "guard still suspended");
+        if unsafe { SetEvent(self.ready.0.as_raw_handle() as _) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
         Ok(())
     }
@@ -143,14 +168,21 @@ impl Witness {
     pub(super) fn suspend(&mut self, operation: &str) -> Result<()> {
         // Publish before revoking Ready. Final checks look for Ready first
         // and then this exact operation, so there is no gap between signals.
-        self.event = Some(Signal::create(&self.key, Some(operation))?);
-        Ok(())
+        self.suspended = Some(Signal::create(&self.key, Some(operation))?);
+        self.ready.reset()
     }
 }
 
 struct Signal(OwnedHandle);
 
 impl Signal {
+    fn reset(&self) -> Result<()> {
+        if unsafe { ResetEvent(self.0.as_raw_handle() as _) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
     fn create(key: &str, operation: Option<&str>) -> Result<Self> {
         let name = event_name(key, operation);
         // SAFETY: NUL-terminated name, non-inheritable handle, default token DACL.
@@ -169,20 +201,18 @@ impl Signal {
 
 impl Drop for Signal {
     fn drop(&mut self) {
-        // A verifier may still hold a reference to this event. Revoke it
-        // before deleting its locator or releasing the binding's watch lock.
-        if unsafe { ResetEvent(self.0.as_raw_handle() as _) } == 0 {
-            eprintln!(
-                "Cannot reset guard readiness: {}",
-                std::io::Error::last_os_error()
-            );
+        if let Err(error) = self.reset() {
+            eprintln!("Cannot reset guard signal: {error}");
         }
     }
 }
 
 impl Drop for Witness {
     fn drop(&mut self) {
-        self.event = None;
+        self.suspended = None;
+        if let Err(error) = self.ready.reset() {
+            eprintln!("Cannot revoke guard readiness: {error}");
+        }
         if let Err(error) = std::fs::remove_file(&self.path) {
             eprintln!("Cannot remove guard readiness locator: {error}");
         }
@@ -284,28 +314,89 @@ fn check(
         verify_guard_operation(&paths, instance, operation)?;
     }
     ensure!(
-        (signalled(&key, None)? || (operation.is_some() && signalled(&key, operation)?))
-            && identity(locator.guard.0)? == locator.guard,
-        "no matching live managed guard"
+        identity(locator.guard.0)? == locator.guard,
+        "managed guard process changed"
+    );
+    let ready = observe(&key, None)?;
+    if ready != Observation::Signalled {
+        let suspended = operation.map(|op| observe(&key, Some(op))).transpose()?;
+        if suspended != Some(Observation::Signalled) {
+            #[cfg(all(debug_assertions, feature = "sqlite"))]
+            anyhow::bail!(
+                "no matching live managed guard: ready={ready:?}, suspension={suspended:?}"
+            );
+            #[cfg(not(all(debug_assertions, feature = "sqlite")))]
+            anyhow::bail!("no matching live managed guard");
+        }
+    }
+    ensure!(
+        identity(locator.guard.0)? == locator.guard,
+        "managed guard exited during verification"
     );
     Ok(fingerprint)
 }
 
-fn signalled(key: &str, operation: Option<&str>) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum Observation {
+    Absent,
+    Reset,
+    Signalled,
+}
+
+fn observe(key: &str, operation: Option<&str>) -> Result<Observation> {
     let name = event_name(key, operation);
     // SAFETY: open only an existing manual-reset event with wait-only access.
     let raw = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
     if raw == 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(false);
+            return Ok(Observation::Absent);
         }
-        return Err(error.into());
+        return Err(error).context("cannot open guard event for observation");
     }
     let event = unsafe { OwnedHandle::from_raw_handle(raw as _) };
     match unsafe { WaitForSingleObject(event.as_raw_handle() as _, 0) } {
-        WAIT_OBJECT_0 => Ok(true),
-        windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(false),
+        WAIT_OBJECT_0 => Ok(Observation::Signalled),
+        windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(Observation::Reset),
         _ => Err(std::io::Error::last_os_error().into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_reader_tracks_retry_and_cannot_keep_a_retired_witness_ready() {
+        let key = format!("retained-reader-{}", std::process::id());
+        let path = std::env::temp_dir().join(format!("{key}.ready"));
+        fs::write_owner_only_file_exact(&path, b"fixture").unwrap();
+        let mut witness = Witness {
+            ready: Signal::create(&key, None).unwrap(),
+            suspended: None,
+            path,
+            key: key.clone(),
+        };
+        let name = event_name(&key, None);
+        let raw = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        assert_ne!(raw, 0);
+        let reader = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        let ready =
+            || unsafe { WaitForSingleObject(reader.as_raw_handle() as _, 0) == WAIT_OBJECT_0 };
+        assert!(ready());
+        witness.unconfirmed().unwrap();
+        assert!(!ready());
+        witness.confirm().unwrap();
+        assert!(ready());
+        witness.suspend("planned").unwrap();
+        assert!(!ready());
+        assert!(witness.confirm().is_err());
+        assert_eq!(
+            observe(&key, Some("planned")).unwrap(),
+            Observation::Signalled
+        );
+        drop(witness);
+        assert!(!ready());
+        assert_eq!(observe(&key, Some("planned")).unwrap(), Observation::Absent);
     }
 }
