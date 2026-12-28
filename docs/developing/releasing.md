@@ -83,11 +83,14 @@ This does not qualify stable, authorize a pilot or prove a live switch.
    tests and contributor guidance changed since RC5. Recheck intervening
    changes and the [notes](../releases/v0.4.0-rc.6.md) if `main` moves.
    Verify [coupled versions](#tag-and-version-convention), both locks and
-   the independent skill-only plugin. Freeze RC5 with all axes unchanged,
-   including station-intent schema 1 and IPC 1.7. Check the RC5 verifier
-   against the actual RC6 release build's [managed contract](../guide/src/guides/operating.md#rc5-to-rc6-and-back).
-   Stop on any incompatibility. Require normal Windows CI on the PR and
-   again on the exact final merged `main` SHA.
+   the independent skill-only plugin. Freeze RC5's four axes unchanged:
+   station-intent schema 1, IPC 1.7, bridge protocol 2 and minimum plugin
+   `0.1.0`. Require normal Windows CI on the PR and final merged `main` SHA.
+   **Before tagging**, compare the reviewed source and local Windows x64
+   release-mode builds with `entra` against RC5. Check the full
+   [managed contract](../guide/src/guides/operating.md#rc5-to-rc6-and-back),
+   including RC5's verifier accepting RC6 CLI metadata and matching Watcher
+   capabilities. The fixture alone cannot prove this. Stop on any mismatch.
 2. Confirm that reviewed SHA, no existing tag or release (including drafts)
    and stable Latest `v0.3.2`. Obtain a separate publication decision for
    that SHA. Use one real tag run with protected `windows-signing` approval
@@ -102,8 +105,10 @@ This does not qualify stable, authorize a pilot or prove a live switch.
    against `draft-verification-v0.4.0-rc.6`, prerelease status and unchanged
    Latest. On failure [stop and retain evidence](#failed-rc1-tag-run).
 
-Only after publication and separate operator approval, record the
-[signed round trip](../guide/src/guides/operating.md#rc5-to-rc6-and-back).
+**After publication**, verify the signed public bundles separately from
+the source comparison. Only with operator approval, start in the isolated
+RC5 scope. [Stage RC6 with `--no-switch` and verify it](../guide/src/guides/operating.md#rc5-to-rc6-and-back)
+before any live switch. Record both legs before a separate Desktop pilot.
 Release proofs and timeout recovery with identical debug binaries do not
 establish continuity between signed builds.
 

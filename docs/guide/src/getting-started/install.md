@@ -18,7 +18,11 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**RC5 and RC6 target Windows x64 only.** For the
+**RC5 and RC6 target Windows x64 only.** Without upgrade consent, stay on
+your current version and keep portable or demand-only operation unchanged.
+Do not select portable RC6 to prepare for the
+[managed trial](../guides/operating.md#windows-x64-rc-trial): that can
+replace the RC5 launcher. For the
 [RC5 to RC6 round trip](../guides/operating.md#rc5-to-rc6-and-back), wait
 for the public `v0.4.0-rc.6` ZIP and checksum. Start on verified RC5 and
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
@@ -210,14 +214,15 @@ installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
 For a **portable-only** installation on a supported target, use
-`telex upgrade --version <tag>` (for example, `v0.4.0-rc.6` on Windows x64
-once published).
+`telex upgrade --version <tag>`.
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release
 instead of installing another platform's binary. For the RC5 service trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
 do not use this shortcut or the fresh-install commands. If you already
 selected RC5 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
+If already on portable RC6, stay portable. The RC5 recovery steps do not
+cover that starting point.
 For a fresh portable install, pin both the installer source and the
 requested version:
 

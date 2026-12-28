@@ -57,6 +57,10 @@ RC5 and RC6 target **Windows x64 only**. GitHub Latest stays `v0.3.2`.
 Already enrolled on RC5 with `allow_upgrades: true`? Wait for the public
 signed RC6 release, then follow [RC5 to RC6 and back](#rc5-to-rc6-and-back).
 Do not repeat enrollment or replace the launcher.
+Without upgrade consent, stay on your current version and keep your
+portable or demand-only setup. The code can verify other eligible anchors,
+but this trial starts only from RC5. Do not install portable RC6 or enroll
+RC6 as the anchor for this procedure.
 
 **Getting to RC5 requires downtime.** RC5 is the first anchor
 for [managed upgrades](#managed-upgrade-and-recovery-gated-windows-preview):
@@ -740,8 +744,10 @@ On success, backout **and pre-drain failure**, return to the original
 sessions on the verified selection. No new conversations. Recheck saved
 authority and intent before any action. Do not resurrect an intentionally
 stopped, detached, revoked, quarantined or transferred station. If the
-original watch is still healthy on the unchanged peer, retain it. After a
-drain, confirm the old watch ended; `attended_push` alone is insufficient.
+original watch is healthy, retain it, including after verified managed
+succession. A suspended guard is not a stopped guard. Confirm the original
+watch has ended before replacing it; `attended_push` alone is insufficient.
+Manual recovery restores attendance but fails the continuity criterion.
 
 Before arming on v0.3.2 or later, verify the loaded bridge and live binding
 with `copilot push-status`. On v0.3.1, use the original backend and address
@@ -754,11 +760,19 @@ is not a warm replacement.
 For each authorized push binding whose watch ended, have the **recipient
 session** start exactly one replacement
 [unlimited bridge watch](copilot-push.md#keeping-a-windows-desktop-push-station-attended)
-with its own approved detached PowerShell task. In the original host use
-`$selectedExe = $entry` after successful RC activation, or
-`$selectedExe = $old` after verified backout (including pre-drain recovery).
-Resolve those paths from the inventory, not a stale host variable. Verify
-`telex --json version` reports that exact selected executable and build.
+with its own approved detached PowerShell task. In the original host,
+verify `current`, the selected manifest and executable against that
+version's approved hashes. Set `$selectedExe` to the verified
+`version.install.current_binary` from `telex --json version`. Require
+that exact versioned path and build to match the healthy authenticated
+daemon; stop on any mismatch. A new guard authenticates its own image.
+
+- With RC6 selected, use `versions\v0.4.0-rc.6\telex.exe` under the
+  verified root, **not** `$entry`. Keep the RC5 `$entry` for service
+  recovery and leave the RC5 launcher unchanged.
+- With RC5 selected, use the verified RC5 `$entry`. After offline backout
+  or pre-drain recovery on the original predecessor, use the verified `$old`.
+
 The launcher remains first on PATH for hooks and normal commands. For the
 long-running watch only, invoke the identical selected version directly
 so a waiting launcher parent does not keep `bin\telex.exe` mapped:
@@ -1133,7 +1147,12 @@ environment. Keep those profiles in a separate portable home.
 #### RC5 to RC6 and back
 
 This is a separately authorized trial, not a verified field result. Start
-with [upgrade-enabled RC5](#managed-upgrade-and-recovery-gated-windows-preview).
+with [upgrade-enabled RC5](#managed-upgrade-and-recovery-gated-windows-preview)
+in the [isolated scope](#isolated-test-scope). Record the full round trip
+there before requesting approval to repeat it in a normal Desktop scope.
+Keep the compatible RC5 plugin pin and `TELEX_COPILOT_HOOKS` setting
+unchanged in each scope. Reserve disk space for both versions, staging
+and backups; GC is disabled while enrolled.
 Wait for the [public RC6 release](https://github.com/lossyrob/telex/releases/tag/v0.4.0-rc.6).
 [Verify each release](https://github.com/lossyrob/telex/blob/v0.4.0-rc.6/docs/developing/release-signing.md#verify-the-published-windows-rc)
 against its own approved SHA, ZIP, sidecar, attestation and timestamped CLI
@@ -1155,14 +1174,37 @@ different contract requires separate offline migration.
 Use the original non-elevated scope. Keep `$entry` pinned to
 `versions\v0.4.0-rc.5\telex.exe` and `$launcher` to `bin\telex.exe` under
 the same root. Verify **both** against `$rcHash` before use on either leg.
-Keep the registered task, RC5 anchor approval, both immutable version
-directories and their private manifest backups. RC6 needs its own
-`managed-release.json` v2 receipt binding the tag, managed runtime, journal,
-archive and manifest digests. A portable install is not approval. Do not
-copy receipts, refresh the launcher, re-enroll or run GC.
+Keep the registered task and RC5 anchor approval. The 24-hour limit
+applies to enrollment, not later switches. RC5 uses its enrolled manifest
+digest, not a successor receipt. Do not copy receipts, refresh the launcher
+or re-enroll.
+
+**Stage first in each authorized scope.** Check `current` and
+`& $entry --json service status` for healthy, authenticated RC5 with
+`allow_upgrades: true` and no pending switch. If RC6 is absent, run
+`& $launcher --json upgrade --version v0.4.0-rc.6 --no-switch` once.
+Require `provenance_verified: true`, `runtime_changed: false` and RC5
+still selected. If RC6 is already staged, skip the download. If already
+selected or a switch is pending, [inspect the outcome](#interrupted-switch-and-offline-recovery)
+instead of staging or switching again.
+
+For both new and existing staged RC6, check the private
+`versions\v0.4.0-rc.6\managed-release.json` v2 receipt: require the exact
+RC6 tag, managed runtime 3, `direct-succession-v3`, `archive_sha256` equal
+to the approved RC6 ZIP digest and `manifest_sha256` equal to the hash
+of the installed `manifest.json` bytes. Compare the installed CLI and
+Watcher hashes and build ID to the independently verified RC6 release.
+Keep both immutable directories and private manifest backups. Stop on
+missing or mismatched evidence. A portable copy is not approval.
 
 **Before each live switch:**
 
+- As the same user, verify **both** bundles online, including both
+  programs' signatures and revocation status for each version. Recheck
+  the installed hashes, manifests and separate approvals. Switch and
+  rollback use cached revocation data. If trust verification fails, stop,
+  restore online verification for both versions and repeat preflight.
+  Never bypass a refusal or assume offline recovery will succeed.
 - Read `current`, `& $launcher --json version` and `& $entry --json service status`.
   Require the expected source tag, build and signed pair, verified enabled
   task and entry, `allow_upgrades: true`, no pending switch, a live supervisor
@@ -1179,14 +1221,10 @@ copy receipts, refresh the launcher, re-enroll or run GC.
   owner using [receipt recovery](https://github.com/lossyrob/telex/blob/v0.4.0-rc.6/docs/watcher-runtime.md#recovery-decisions).
   Never replay a send, rewind the registry or restart a withdrawn watch.
 
-**RC5 to RC6:** for a new target, run
-`& $launcher --json upgrade --version v0.4.0-rc.6` once. To stage only,
-append `--no-switch` instead; require `provenance_verified: true`,
-`runtime_changed: false` and RC5 still selected. For an approved staged
-RC6, repeat the preflight and use
-`& $launcher --json rollback --version v0.4.0-rc.6` to select it.
-`rollback: true` identifies the command, not the direction. Never download
-again over an existing version.
+**RC5 to RC6:** only after staging, verification and preflight, run
+`& $launcher --json rollback --version v0.4.0-rc.6` to select the approved
+RC6. `rollback: true` identifies the command, not the direction. The CLI
+also supports a one-step upgrade, but it skips this pilot's checkpoint.
 
 **After each live switch**, save `managed_handoff.operation`, require
 `managed_handoff.authenticated: true` and check `managed_handoff.selected`
@@ -1194,8 +1232,7 @@ against the requested tag, `current`, launcher-reported version and build,
 and the selected CLI and Watcher hashes. Recheck service status: same task,
 supervisor and generation, authenticated peer, no pending switch,
 `managed.last_switch.committed: true` and `managed.last_switch.id`
-matching this operation. A commit alone
-does not prove readiness.
+matching this operation. A commit alone does not prove readiness.
 
 Require every **original** guard to resume on the same supervisor's first
 admitted child within the original 90-second window, with the same host,
