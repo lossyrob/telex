@@ -305,7 +305,11 @@ Only signed Windows x64 `v0.4.0-rc.N` trials with N at least 5 can opt in.
 Before maintenance, run `service verify-anchor` from the independently
 verified, extracted release. It checks the public tag, archive checksum,
 workflow attestation and both signed programs without contacting the service.
-Its private proof is valid for 24 hours in that scope. Use `--existing-user`
+Its proof is valid for 24 hours in that scope. Per ADR 0025, the home
+identifies the user scope but keeps its inherited permissions. Evidence
+lives under `run/verified-anchors` on local storage. Both directories
+require protected owner-private ACLs, and the runtime path's ancestors
+must not allow another user to replace the directory. Use `--existing-user`
 consistently for the default layout. `service preview --allow-upgrades` and
 `service install --experimental-windows --allow-upgrades` check the installed
 bundle offline. Watcher enrollment is separate. Without `--allow-upgrades`

@@ -354,7 +354,8 @@ async fn perform_upgrade(
             proof.check_source(&plan.source, &plan.tag)?;
             anyhow::ensure!(
                 !layout.versions_dir.join(&plan.tag).try_exists()?,
-                "managed targets are immutable"
+                "managed targets are immutable; after resolving any refusal, use `telex rollback --version {}` to select an approved staged bundle",
+                plan.tag
             );
         }
     }
@@ -381,7 +382,10 @@ async fn perform_upgrade(
         }
     }
     if layout.versions_dir.join(&plan.tag).exists() {
-        anyhow::ensure!(!managed, "managed targets are immutable");
+        anyhow::ensure!(
+            !managed,
+            "managed target appeared during staging; inspect the installation before retrying"
+        );
         if (args.force || plan.release.is_some()) && source_metadata.bundle.is_some() {
             crate::daemon_bootstrap::validate_installed_target_for_switch(layout, &plan.tag)
                 .map_err(|error| anyhow!("unsafe bundle completion target: {error}"))?;

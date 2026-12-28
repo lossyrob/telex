@@ -56,6 +56,37 @@ impl AnchorApproval {
     }
 }
 
+// ADR 0025: the home identifies the scope; only the local runtime directory
+// holds authority. Check the ancestor chain as well as both private DACLs.
+fn anchor_cache(run: &Path, create: bool) -> Result<PathBuf> {
+    let open = if create {
+        fs::open_or_create_owner_private_dir
+    } else {
+        fs::open_owner_private_dir
+    };
+    let canonical = open(run)?;
+    ensure!(
+        bootstrap::same_path(run, &canonical)
+            && bootstrap::validate_install_root_for_switch(run)? == canonical,
+        "redirected trial runtime directory"
+    );
+    let cache = canonical.join(ANCHOR_CACHE);
+    let verified = open(&cache)?;
+    ensure!(verified == cache, "redirected anchor evidence directory");
+    Ok(verified)
+}
+
+#[cfg(any(feature = "self-update", test))]
+fn prepare_anchor_storage(home: &Path, run: &Path) -> Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(home)?;
+    let canonical = home.canonicalize()?;
+    ensure!(
+        bootstrap::same_path(home, &canonical),
+        "redirected trial home"
+    );
+    Ok((canonical, anchor_cache(run, true)?))
+}
+
 #[cfg(feature = "self-update")]
 async fn verify_anchor(existing: bool) -> Result<String> {
     handoff_build()?;
@@ -67,8 +98,7 @@ async fn verify_anchor(existing: bool) -> Result<String> {
     trial_scope(existing, &root, &home, &run_dir, &config)?;
     // No service lookup, selector admission or task dispatch: the old v2
     // installation may still be serving this home throughout preflight.
-    let home = fs::open_or_create_owner_private_dir(&home)?;
-    let cache = fs::open_or_create_owner_private_dir(&home.join(ANCHOR_CACHE))?;
+    let (home, cache) = prepare_anchor_storage(&home, &run_dir)?;
     let (archive_sha256, bundle) = crate::commands::upgrade::authenticate_anchor(&cache).await?;
     let approval = AnchorApproval {
         tag: concat!("v", env!("CARGO_PKG_VERSION")).into(),
@@ -95,7 +125,7 @@ fn approve_anchor(entry: &Entry) -> Result<String> {
     handoff_build()?;
     verify_trial_entry(entry)?;
     let pin = &entry.entry;
-    let cache = fs::open_owner_private_dir(&entry.home.join(ANCHOR_CACHE))
+    let cache = anchor_cache(&entry.run_dir, false)
         .context("run service verify-anchor from the extracted release before enrollment")?;
     let proof: AnchorApproval = serde_json::from_slice(&fs::read_owner_only_file(
         &cache.join(format!("{}.json", pin.tag)),
@@ -2082,6 +2112,67 @@ mod tests {
         );
         state.selection.tag = "different".into();
         assert!(verify_demand_scope(&entry, &state).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn anchor_evidence_preserves_inherited_home_acl() -> Result<()> {
+        let temp = std::env::temp_dir().join(random_token("telex-anchor-home")?);
+        let profile = fs::ensure_owner_private_dir(&temp)?;
+        let sid = &fs::windows_self_owner_sid_strings()?[0];
+        let acl = std::process::Command::new("icacls")
+            .arg(&temp)
+            .arg("/grant")
+            .arg(format!("*{sid}:(OI)(CI)(F)"))
+            .output()?;
+        ensure!(acl.status.success(), "cannot prepare inherited profile ACL");
+        let home = profile.join(".telex");
+        std::fs::create_dir(&home)?;
+        let local = fs::ensure_owner_private_dir(&profile.join("local"))?;
+        let root = fs::ensure_owner_private_dir(&local.join("telex"))?;
+        let run = fs::ensure_owner_private_dir(&root.join("run"))?;
+        existing_scope(
+            &root,
+            &home,
+            &run,
+            &home.join("config.toml"),
+            &profile,
+            &local,
+        )?;
+        assert!(fs::open_owner_private_dir(&home).is_err());
+        let home_acl = || {
+            std::process::Command::new("icacls")
+                .arg(temp.join(".telex"))
+                .output()
+        };
+        let before = home_acl()?;
+        assert!(before.status.success());
+        let (identity, cache) = prepare_anchor_storage(&home, &run)?;
+        assert_eq!(identity, home.canonicalize()?);
+        assert_eq!(home_acl()?.stdout, before.stdout);
+        assert!(!home.join(ANCHOR_CACHE).exists());
+        assert_eq!(cache, anchor_cache(&run, false)?);
+        let path = cache.join("approval.json");
+        fs::replace_owner_only_file_atomic(&path, b"private")?;
+        assert_eq!(fs::read_owner_only_file(&path, 65536)?, b"private");
+        std::fs::remove_file(&path)?;
+        std::fs::remove_dir(&cache)?;
+        std::fs::create_dir(&cache)?;
+        assert!(prepare_anchor_storage(&home, &run).is_err());
+        assert!(anchor_cache(&run, false).is_err());
+        assert!(fs::open_owner_private_dir(&cache).is_err());
+        std::fs::remove_dir(&cache)?;
+        // A private child is not sufficient if another user can replace its parent.
+        let grant = std::process::Command::new("icacls")
+            .arg(temp.join("local").join("telex"))
+            .args(["/grant", "*S-1-1-0:(DC)"])
+            .output()?;
+        ensure!(grant.status.success(), "cannot prepare unsafe ancestor ACL");
+        assert!(fs::open_owner_private_dir(&run).is_ok());
+        assert!(prepare_anchor_storage(&home, &run).is_err());
+        assert!(!cache.exists());
+        assert!(!root.join(INDEX).exists());
         std::fs::remove_dir_all(temp)?;
         Ok(())
     }

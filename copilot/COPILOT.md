@@ -358,15 +358,16 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `task_inspection_failed` or `task_disabled` to the operator. For
    `activation_unconfirmed`, inspect status again. Never loop on start
    or drop the guard if stopped or superseded.
-   Windows x64 RC2 through RC4 can supervise a separately enrolled Watcher on that
+   Windows x64 trials starting with RC2 can supervise a separately enrolled Watcher on that
    same task. On `watcher_owner_required`, use guarded recovery only if
    due. Check `managed.watcher.desired`, `verified`, `startup_confirmed`
    and `runtime_id` separately, then the original registry and receipts.
    Never start a private replacement, reverse `watcher_stopped` or reset
    an exhausted Watcher. Leave enrollment, `service watcher-start` and
-   offline migration to the operator. No managed upgrade, rollback, repair
-   or settlement is available. Leave healthy bindings in place. The following
-   handoff guidance is for handoff-capable builds only.
+   offline migration to the operator. RC4 and older have no managed handoff.
+   Signed Windows x64 0.4 trials from RC5 require `allow_upgrades: true`
+   in `service status`; demand-only enrollment cannot switch. Leave healthy
+   bindings in place. Use the pinned RC5 entry, never RC4, for backout.
    On `switch_pending` with no supervisor, use the same guarded start once
    for an interrupted handoff only if still enabled and desired running.
    Do not loop on attach or repeat the upgrade.
@@ -387,8 +388,12 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `copilot push-status` on each original binding. Resume only a missing,
    still-owned binding with its original backend, address and options.
    Do not undo stop, disable or Watcher withdrawal.
-   For authorized managed upgrades use `telex upgrade`, inspect
-   `managed_handoff`, then repeat the readiness and attendance checks. Never
+   For authorized managed upgrades use `telex upgrade --version TAG` for
+   a new compatible public trial or `telex rollback --version TAG` for an
+   approved staged target. Pull waits, recipients without eligible unlimited
+   guards and unresolved Watcher sends block a switch. Do not force a retry.
+   Check `managed_handoff`, then repeat the readiness and attendance checks.
+   A failed first launch ends guard continuity even after rollback. Never
    escalate a refused `daemon stop --drain` to `service stop` during session
    cleanup. Stop only your station, or use `copilot detach` for deliberate
    push withdrawal. In portable mode a matching enabled turn-stop hook can recover

@@ -252,7 +252,7 @@ Report `activation_host_ineligible`, `activation_profile_unavailable`,
 `task_inspection_failed` or `task_disabled` without changing the task.
 On `activation_unconfirmed`, inspect status again; do not loop on start.
 If superseded or stopped, inspect again; never retry without the guard.
-On Windows x64 RC2 through RC4 the same task can own a separately enrolled Watcher.
+Starting with Windows x64 RC2 the same task can own a separately enrolled Watcher.
 On `watcher_owner_required`, inspect service status and use the guarded
 daemon recovery above only if due. Check `managed.watcher.desired`,
 `verified`, `startup_confirmed` and `runtime_id` separately; confirm the
@@ -261,7 +261,10 @@ original registry and receipts. Do not start a private owner or reverse
 can reset the budget and undo withdrawal. Only the operator may enroll,
 restart a withdrawn role or perform the offline RC cutover. No managed
 `upgrade`, `rollback`, `service settle` or repair is available in RC2 through RC4.
-The handoff instructions below apply only to handoff-capable builds.
+For signed Windows x64 0.4 trials starting with RC5, handoff requires
+`allow_upgrades: true` in `service status`. Demand-only registrations stay
+on the original selection. Leave `service verify-anchor` and offline
+enrollment to the operator; use the pinned RC5 entry, never RC4, for backout.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
 guarded start once. Do not repeat the upgrade or loop on attach.
@@ -285,10 +288,14 @@ the original address on its backend, check the inbox and re-arm the wait.
 Respect stop, disable and separate Watcher withdrawal. Never substitute
 `service stop` for a refused drain. If mode is unknown, verify ownership first.
 
-For authorized managed maintenance, verify supervision first, then use
-`telex upgrade` or `telex rollback
---version TAG` with a verified compatible release. Inspect `managed_handoff`
-and service status before resuming work. Never manually replace the binary.
+For authorized managed maintenance, verify supervision first. Pull waits,
+active recipients without an eligible unlimited push guard, and unresolved
+Watcher sends block online switching. Defer rather than force a transition.
+Use `telex upgrade --version TAG` for a new compatible public trial or
+`telex rollback --version TAG` for an already approved staged target,
+including after a resolved preflight refusal. Inspect `managed_handoff`
+and service status before resuming work. A failed first launch ends guard
+continuity. Verify attendance separately. Never manually replace the binary.
 
 For an operator-authorized **portable** local binary upgrade on Windows,
 coordinate with every user of that daemon, then use this order:

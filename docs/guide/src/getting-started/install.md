@@ -32,7 +32,7 @@ irm https://raw.githubusercontent.com/lossyrob/telex/main/install.ps1 | iex
 
 Check `telex --json version` before attaching. If Windows cannot load the
 program, see [missing DLLs](../guides/troubleshooting.md#windows-cannot-load-a-required-dll).
-For an enrolled validation installation, use the
+For a Windows trial enrolled with `--allow-upgrades`, use the
 [managed upgrade procedure](../guides/operating.md#managed-upgrade-and-recovery-gated-windows-preview)
 instead. Reinstalling an old binary can bypass newer ownership checks.
 
