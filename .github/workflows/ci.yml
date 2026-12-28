@@ -450,6 +450,13 @@ jobs:
         # credential rules, the probe transports, or the scan cursor at all.
         run: &fallback-reconcile cargo test --no-default-features --features sqlite --test daemon_process_sqlite --test station_intent station_intent_
 
+      - name: Test opt-in history search against disposable SQLite stores
+        # Reuse the SQLite CLI built by the integration tests above for init.
+        run: |
+          cargo test --locked --no-default-features --features sqlite,history-search --example history-search &&
+          cargo build --locked --no-default-features --features sqlite,history-search --example history-search &&
+          python -B tests/history_search.py
+
   macos-short-proofs:
     name: Native macOS short proofs
     needs: coverage
