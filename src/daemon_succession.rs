@@ -544,16 +544,30 @@ impl Pin {
         self.connect_current(store_key).await.map_err(Into::into)
     }
 
-    async fn connect_current(&self, store_key: &str) -> Result<DaemonClient> {
-        let paths = DaemonPaths::current()?;
-        let _selector =
+    async fn admit_current(&self, paths: &DaemonPaths) -> Result<SelectorAdmission> {
+        let selector =
             SelectorAdmission::shared_async(self.peer.selection.trusted_root.clone()).await?;
-        let state = read(&paths)?;
+        let state = read(paths)?;
         self.check_current(&state)?;
         if state.registration.is_some() {
-            service::verify_index(&paths, &state)?;
+            service::verify_index(paths, &state)?;
         }
         service::verify_selection(&state)?;
+        Ok(selector)
+    }
+
+    /// A Current connection does not retain admission. A planned drain can
+    /// clear members on another pipe before this caller sends its first RPC.
+    pub(crate) async fn admit_member_check(
+        &self,
+        paths: &DaemonPaths,
+    ) -> Result<SelectorAdmission, VerifyError> {
+        self.admit_current(paths).await.map_err(Into::into)
+    }
+
+    async fn connect_current(&self, store_key: &str) -> Result<DaemonClient> {
+        let paths = DaemonPaths::current()?;
+        let _selector = self.admit_current(&paths).await?;
         let client = tokio::time::timeout(daemon::READINESS_TIMEOUT, self.authenticate(store_key))
             .await
             .context("pinned daemon handshake timed out")??;

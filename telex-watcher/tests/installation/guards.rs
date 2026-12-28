@@ -3,7 +3,9 @@
 use super::*;
 use std::fs;
 use telex::backend::{sqlite::SqliteBackend, Backend};
-use telex::commands::copilot::{fixture_guard_identity, verify_fixture_guard};
+use telex::commands::copilot::{
+    fixture_guard_identity, fixture_ordinary_member_check, verify_fixture_guard,
+};
 use telex::model::{now_ms, Attention, NewMessage};
 
 fn until(seconds: u64, reason: &str, mut ready: impl FnMut() -> bool) {
@@ -268,6 +270,18 @@ async fn guard_witness_is_read_only_and_requires_live_unlimited_host_and_produce
 }
 
 impl Recipient<'_> {
+    fn member(&self) -> telex::daemon_ipc::MemberStatus {
+        let mut status = command(self.fixture, &self.session, &self.address);
+        status.arg("status");
+        let result = run_with_timeout(status, Duration::from_secs(20));
+        result.assert_success("inspect current member");
+        let mut report: Value = serde_json::from_str(&result.stdout).unwrap();
+        let member: telex::daemon_ipc::MemberStatus =
+            serde_json::from_value(report["daemon_members"][0].take()).unwrap();
+        assert_eq!(member.session_id, self.session);
+        member
+    }
+
     fn expect(&mut self, message: &str) {
         self.expect_count(message, 1);
     }
@@ -414,6 +428,14 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
         }
     }
     drop(selector);
+    // Park the exact authenticated, unused Current pipe in the gap before
+    // CheckPushMember. Resume it only after the real controller has drained
+    // the old child and settled. It must not send on the stale pipe.
+    let member = recipients[0].member();
+    let mut delayed = pin_daemon().await;
+    let ManagedProbe::Current(pipe) = delayed.probe(&key).await.unwrap() else {
+        panic!("expected predecessor before the switch");
+    };
     let (mut controller, marker) = switch_barrier(f, "TELEX_TEST_HANDOFF_BEFORE_COMMIT");
     let mut pending = vec![];
     for recipient in &mut recipients {
@@ -428,6 +450,14 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
         controller.0.try_wait().unwrap().is_some()
     });
     assert!(controller.0.wait().unwrap().success());
+    assert!(matches!(
+        fixture_ordinary_member_check(&delayed, &member, pipe).await,
+        Err(VerifyError::Retry(_))
+    ));
+    assert!(matches!(
+        delayed.probe(&key).await,
+        Ok(ManagedProbe::Successor(..))
+    ));
     for (recipient, (id, nonce)) in recipients.iter_mut().zip(pending) {
         recipient.expect("on successor daemon at lease epoch 2");
         recipient.acknowledge(id, &nonce);
@@ -461,6 +491,10 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
     let record = enrollment_path(iso);
     let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
     let first = read();
+    let member = recipients[0].member();
+    let ManagedProbe::Current(pipe) = peer.probe(&key).await.unwrap() else {
+        panic!("expected the rollback child");
+    };
     isolation::terminate_process(iso.daemon_pid().unwrap());
     until(45, "unrelated restart did not publish", || {
         let state = read();
@@ -469,6 +503,10 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
             && state["child"] != first["child"]
     });
     let later = read();
+    assert!(matches!(
+        fixture_ordinary_member_check(&peer, &member, pipe).await,
+        Err(VerifyError::Ended(_))
+    ));
     assert_eq!(first["generation"], later["generation"]);
     assert_eq!(first["last_switch"], later["last_switch"]);
     assert_eq!(pin_daemon().await.instance(), later["child"]["instance"]);

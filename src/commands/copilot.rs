@@ -2049,6 +2049,53 @@ struct WatchMember {
 }
 
 #[cfg(windows)]
+enum GuardPoll {
+    Answered(bool),
+    Planned(Box<Probe>),
+}
+
+#[cfg(windows)]
+async fn poll_managed_member(
+    pin: &mut DaemonPin,
+    member: &MemberStatus,
+) -> std::result::Result<GuardPoll, VerifyError> {
+    match pin.probe(&member.store_key).await? {
+        Probe::Current(client) => ordinary_member_check(pin, member, client)
+            .await
+            .map(GuardPoll::Answered),
+        planned => Ok(GuardPoll::Planned(Box::new(planned))),
+    }
+}
+
+#[cfg(windows)]
+async fn ordinary_member_check(
+    pin: &DaemonPin,
+    member: &MemberStatus,
+    client: crate::daemon::DaemonClient,
+) -> std::result::Result<bool, VerifyError> {
+    // Keep the selector only over this bounded request. Never call recheck
+    // (which reacquires admission) or do backend I/O while it is held.
+    let _selector = pin.admit_member_check(&client.paths).await?;
+    let cap = crate::daemon::read_cap_file(&client.paths.cap_path).map_err(anyhow::Error::from)?;
+    if cap.instance_id != pin.instance() || pin.instance() != member.owner_instance_id {
+        return Err(VerifyError::Ended(anyhow!(
+            "pinned daemon capability changed"
+        )));
+    }
+    pinned_member_response(request_member_check(member, client, cap).await)
+}
+
+#[cfg(all(windows, debug_assertions, feature = "sqlite"))]
+#[doc(hidden)]
+pub async fn fixture_ordinary_member_check(
+    pin: &DaemonPin,
+    member: &MemberStatus,
+    client: crate::daemon::DaemonClient,
+) -> std::result::Result<bool, VerifyError> {
+    ordinary_member_check(pin, member, client).await
+}
+
+#[cfg(windows)]
 impl WatchMember {
     fn publish(
         &mut self,
@@ -2105,21 +2152,12 @@ impl WatchMember {
         let deadline = tokio::time::Instant::now() + WATCH_MEMBER_CHECK_TIMEOUT;
         let planned = match tokio::time::timeout_at(
             deadline,
-            Box::pin(previous.probe(&self.current.store_key)),
+            Box::pin(poll_managed_member(previous, &self.current)),
         )
         .await
         {
-            Ok(Ok(Probe::Current(client))) => {
-                let check = tokio::time::timeout_at(
-                    deadline,
-                    pinned_member_check(&self.current, previous, client),
-                )
-                .await
-                .unwrap_or_else(|error| Ok(MemberCheck::Unconfirmed(error.into())))?;
-                if self.needs_ordinary_proof
-                    && matches!(check, MemberCheck::Answered(true))
-                    && watch.is_some()
-                {
+            Ok(Ok(GuardPoll::Answered(current))) => {
+                if self.needs_ordinary_proof && current && watch.is_some() {
                     let remaining =
                         WATCH_MEMBER_UNCONFIRMED_GRACE.saturating_sub(self.confirmed_at.elapsed());
                     let proof = tokio::time::timeout(
@@ -2141,9 +2179,9 @@ impl WatchMember {
                     }
                     self.needs_ordinary_proof = false;
                 }
-                return Ok(check);
+                return Ok(MemberCheck::Answered(current));
             }
-            Ok(Ok(planned)) => planned,
+            Ok(Ok(GuardPoll::Planned(planned))) => *planned,
             Ok(Err(VerifyError::Ended(error))) => {
                 previous.recover_supervisor_loss(error)?;
                 self.witness = None;
@@ -3560,15 +3598,22 @@ async fn pinned_member_check(
         }
         Err(error) => return Err(error.into()),
     };
-    match request_member_check(member, client, cap).await {
-        Ok(Response::PushMemberChecked { current }) => Ok(MemberCheck::Answered(current)),
-        Ok(_) => Err(anyhow!(
+    match pinned_member_response(request_member_check(member, client, cap).await) {
+        Ok(current) => Ok(MemberCheck::Answered(current)),
+        Err(VerifyError::Retry(error)) => Ok(MemberCheck::Unconfirmed(error)),
+        Err(VerifyError::Ended(error)) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn pinned_member_response(
+    response: std::result::Result<Response, crate::daemon::DaemonError>,
+) -> std::result::Result<bool, VerifyError> {
+    match response.map_err(anyhow::Error::from)? {
+        Response::PushMemberChecked { current } => Ok(current),
+        _ => Err(VerifyError::Ended(anyhow!(
             "pinned daemon rejected the member check or broke the protocol"
-        )),
-        Err(error) => match VerifyError::from(anyhow::Error::from(error)) {
-            VerifyError::Retry(error) => Ok(MemberCheck::Unconfirmed(error)),
-            VerifyError::Ended(error) => Err(error),
-        },
+        ))),
     }
 }
 
@@ -7583,6 +7628,24 @@ mod tests {
         status.members.clear();
         status.intents.clear();
         assert!(check(&status).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_fenced_member_rpc_keeps_negative_answers_and_protocol_loss_terminal() {
+        use crate::daemon::DaemonError;
+        assert!(
+            !pinned_member_response(Ok(Response::PushMemberChecked { current: false })).unwrap()
+        );
+        for error in [
+            DaemonError::NotRunning("missing".into()),
+            DaemonError::Protocol("EOF".into()),
+        ] {
+            assert!(matches!(
+                pinned_member_response(Err(error)),
+                Err(VerifyError::Ended(_))
+            ));
+        }
     }
 
     #[cfg(windows)]
