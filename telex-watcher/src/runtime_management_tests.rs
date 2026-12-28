@@ -528,6 +528,59 @@ async fn startup_health_waits_for_the_first_membership_reconciliation() {
 }
 
 #[tokio::test]
+async fn tick_retention_warning_tracks_audit_only_writes_and_external_deletion() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("registry.sqlite");
+    let mut config = RuntimeConfig::installed(path.clone(), fixture.root.clone());
+    config.retention_warning_rows = 2;
+    let (mut runtime, _management) = Runtime::open(config).unwrap();
+    lock(&runtime.registry)
+        .unwrap()
+        .start_runtime(&runtime.id, now_ms(), |_| true)
+        .unwrap();
+    runtime.reconciled_registry_revision = Some(0);
+    runtime.clients.reconciliation_needed = false;
+    let tick = |runtime: &Runtime| {
+        let expected = lock(&runtime.registry).unwrap().retention(None).unwrap();
+        runtime
+            .refresh_health(HealthRefresh::SchedulerTick)
+            .unwrap();
+        let saved = lock(&runtime.registry)
+            .unwrap()
+            .runtime(&runtime.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (saved.retention.rows, saved.retention.bytes),
+            (expected.rows, expected.bytes)
+        );
+        assert_eq!(saved.registry_revision, 0);
+        assert_eq!(
+            saved
+                .diagnostics
+                .contains(&RuntimeDiagnostic::RetentionWarning),
+            expected.warning
+        );
+        assert_eq!(saved.production_ready, !expected.warning);
+        saved
+    };
+    assert!(tick(&runtime).production_ready);
+    lock(&runtime.registry)
+        .unwrap()
+        .change("missing", Change::Pause, now_ms())
+        .unwrap();
+    let warned = tick(&runtime);
+    assert!(!warned.production_ready);
+    assert_ne!(tick(&runtime).retention.bytes, warned.retention.bytes);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM watcher_v2_audits", [])
+        .unwrap();
+    assert!(tick(&runtime).production_ready);
+    assert!(health(&mut runtime).await.production_ready);
+}
+
+#[tokio::test]
 async fn registration_before_the_next_tick_invalidates_previously_ready_health() {
     let fixture = Fixture::new();
     let (mut runtime, _management) = fixture.owner();

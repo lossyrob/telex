@@ -755,6 +755,10 @@ This policy bounds disposable history, **not total registry size indefinitely**.
 Default warnings are **100,000 rows or 256 MiB of live serialized JSON bytes**.
 `retention.bytes` counts live JSON BLOB content, not SQLite pages, indexes,
 free pages or sidecars. Warnings are observations, not hard admission limits.
+Only scheduler ticks can reuse non-runtime row and byte totals, and only
+while SQLite reports no changes other than the owner's single-row runtime
+saves. Each tick still counts runtime JSON before saving health and reads
+current compaction statistics. Requests and heartbeats always scan afresh.
 Deleting rows does not shrink the physical file: it can exceed the live-byte
 count until an operator-approved offline SQLite `VACUUM`. Stop the owner,
 retain a verified backup and allow enough spare disk before that separate

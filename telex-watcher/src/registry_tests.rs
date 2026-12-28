@@ -142,8 +142,13 @@ fn maintenance_compaction_is_bounded_counted_and_keeps_proof_and_failure_referen
         .unwrap();
     let before = serde_json::to_value(registry.list().unwrap()).unwrap();
     let revision = registry.revision().unwrap();
+    registry.tick_retention().unwrap();
     let first = registry.compact().unwrap();
     assert_eq!(first.attempts_deleted, 256);
+    let retained = registry.tick_retention().unwrap();
+    let fresh = registry.retention(None).unwrap();
+    assert_eq!((retained.rows, retained.bytes), (fresh.rows, fresh.bytes));
+    assert_eq!(retained.compaction.unwrap().attempts, 256);
     let second = registry.compact().unwrap();
     assert_eq!(second.attempts_deleted, 25);
     assert_eq!(second.totals.attempts, 281);
@@ -2241,6 +2246,148 @@ fn retention_counts_scoped_bytes_and_global_history() {
     assert_eq!((all.rows, all.bytes, all.warning), (12, total_bytes, true));
     let stats = all.compaction.unwrap();
     assert_eq!((stats.attempts, stats.runtimes), (5, 4));
+}
+
+#[test]
+fn tick_retention_skips_only_unchanged_history_and_recounts_runtime_bytes() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    let mut health = registry.start_runtime("runtime", 1000, |_| true).unwrap();
+    registry
+        .connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+             INSERT INTO watcher_v2_audits SELECT n,NULL,n,'test','{}' FROM seq;",
+        )
+        .unwrap();
+    let before = registry.tick_retention().unwrap();
+    health.diagnostics.push(RuntimeDiagnostic::RetentionWarning);
+    registry.save_runtime(&health).unwrap();
+    let bytes = 4096 * 2 + serde_json::to_vec(&health).unwrap().len() as u64;
+    assert!(before.bytes < bytes);
+    registry.warning_bytes = bytes;
+
+    // A full history scan exceeds this VM budget; a tick hit must not.
+    registry.connection.progress_handler(4096, Some(|| true));
+    let hit = registry.tick_retention().unwrap();
+    assert_eq!((hit.rows, hit.bytes, hit.warning), (4097, bytes, true));
+    assert!(registry.retention(None).is_err());
+
+    // A same-size edit still invalidates, even across a successful runtime save.
+    registry
+        .connection
+        .execute("UPDATE watcher_v2_audits SET data='[]' WHERE id=1", [])
+        .unwrap();
+    registry.save_runtime(&health).unwrap();
+    assert!(registry.tick_retention().is_err());
+    registry
+        .connection
+        .progress_handler(0, None::<fn() -> bool>);
+    assert_eq!(registry.tick_retention().unwrap().bytes, bytes);
+    let other = Connection::open(fixture.path()).unwrap();
+    other
+        .execute("UPDATE watcher_v2_audits SET data='{}' WHERE id=1", [])
+        .unwrap();
+    registry.connection.progress_handler(4096, Some(|| true));
+    assert!(registry.tick_retention().is_err());
+}
+
+#[test]
+fn tick_retention_never_publishes_uncommitted_or_replaced_history() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    assert_eq!(registry.tick_retention().unwrap().rows, 0);
+    registry.connection.execute_batch("BEGIN").unwrap();
+    audit(&registry.connection, None, "test", &json!({})).unwrap();
+    assert_eq!(registry.tick_retention().unwrap().rows, 1);
+    registry.connection.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(registry.tick_retention().unwrap().rows, 0);
+
+    registry
+        .connection
+        .execute_batch("BEGIN; INSERT INTO watcher_v2_audits VALUES(1,NULL,1,'test','{}'); COMMIT;")
+        .unwrap();
+    assert_eq!(registry.tick_retention().unwrap().rows, 1);
+    drop(registry);
+    std::fs::rename(fixture.path(), fixture.root.join("old.sqlite")).unwrap();
+    assert_eq!(fixture.open().tick_retention().unwrap().rows, 0);
+}
+
+#[test]
+fn tick_retention_pins_one_snapshot_during_an_external_commit() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    registry
+        .connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             INSERT INTO watcher_v2_watches VALUES('old','{}');
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+             INSERT INTO watcher_v2_attempts SELECT n,'old',n,'{}' FROM seq;",
+        )
+        .unwrap();
+    let mut writer = Some(Connection::open(fixture.path()).unwrap());
+    // Commit between the watches and audits scans. A mixed snapshot would
+    // count both the removed watch and its replacement audit.
+    registry.connection.progress_handler(
+        4096,
+        Some(move || {
+            if let Some(writer) = writer.take() {
+                writer
+                    .execute_batch(
+                        "BEGIN; DELETE FROM watcher_v2_watches;
+                         INSERT INTO watcher_v2_audits VALUES(1,NULL,1,'test','[1]'); COMMIT;",
+                    )
+                    .unwrap();
+            }
+            false
+        }),
+    );
+    let first = registry.tick_retention().unwrap();
+    registry
+        .connection
+        .progress_handler(0, None::<fn() -> bool>);
+    let next = registry.tick_retention().unwrap();
+    assert_eq!((first.rows, first.bytes), (4097, 8194));
+    assert_eq!((next.rows, next.bytes), (4097, 8195));
+}
+
+#[test]
+fn tick_retention_rescans_when_the_external_version_is_unavailable() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    assert_eq!(registry.tick_retention().unwrap().rows, 0);
+    registry.connection.authorizer(Some(|ctx: AuthContext<'_>| {
+        if matches!(ctx.action, AuthAction::Pragma { .. }) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let writer = Connection::open(fixture.path()).unwrap();
+    for rows in 1..=2 {
+        audit(&writer, None, "test", &json!({})).unwrap();
+        assert_eq!(registry.tick_retention().unwrap().rows, rows);
+    }
+}
+
+#[test]
+fn tick_retention_does_not_exempt_trigger_writes_from_runtime_saves() {
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    let health = registry.start_runtime("runtime", 1000, |_| true).unwrap();
+    registry
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER runtime_audit AFTER UPDATE ON watcher_v2_runtimes BEGIN
+               INSERT INTO watcher_v2_audits VALUES(NULL,NULL,1,'test','{}');
+             END;",
+        )
+        .unwrap();
+    assert_eq!(registry.tick_retention().unwrap().rows, 1);
+    registry.save_runtime(&health).unwrap();
+    assert_eq!(registry.tick_retention().unwrap().rows, 2);
 }
 
 #[test]
