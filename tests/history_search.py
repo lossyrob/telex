@@ -25,6 +25,9 @@ def exercise(root, decision, other_store=None):
     subprocess.run([DEBUG / ("telex" + EXE), "init"], env=env, check=True, stdout=subprocess.DEVNULL)
     with closing(sqlite3.connect(env["TELEX_DB"])) as db:
         store = db.execute("SELECT logical_store_id FROM application_store_identity").fetchone()[0]
+        checkpoint = subprocess.check_output(
+            [EXAMPLE, "--backend", "default", "--store", store, "--checkpoint"], env=env, text=True
+        ).strip()
         db.executemany(
             "INSERT INTO messages(id,thread_id,parent_id,to_addr,subject,body,sent_at_ms,created_at_ms) "
             "VALUES(?,1,?,'demo:b',?,?,1,1)",
@@ -54,6 +57,14 @@ def exercise(root, decision, other_store=None):
             return page
 
         before = list(db.iterdump())
+        # Pass real stdout back through argv. Direct SQL inserts bypass the journal.
+        cursor = json.loads(checkpoint)
+        assert cursor["logical_store_id"] == store
+        assert cursor["after_version"] == cursor["current_version"]
+        changes = read("--changes", checkpoint, "--limit", "1")
+        assert changes == {"changes": [], "next": cursor}
+        assert read("--changes", json.dumps(changes["next"])) == changes
+        read("--changes", json.dumps(changes), error=b"not a page")
         first = read("--subject", "violet", "--limit", "2")
         assert first == {"hits": [], "next_before": 4}
         second = read("--subject", "violet", "--limit", "2", "--before", str(first["next_before"]))
