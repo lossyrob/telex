@@ -585,6 +585,26 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
         predecessor.instance(),
     )
     .await;
+    // The exit control deliberately left a live member without its guard.
+    // Withdraw only that recipient before testing a second planned switch.
+    let mut retire = command(f, &exiting.session, &exiting.address);
+    retire.args(["station", "stop", "--session", &exiting.session]);
+    let stopped = run_with_timeout(retire, Duration::from_secs(20));
+    stopped.assert_success("retire the guard-exit control");
+    let stopped: Value = serde_json::from_str(&stopped.stdout).unwrap();
+    assert_eq!(stopped["detached"], true);
+    assert_eq!(stopped["session_id"], exiting.session);
+    assert_eq!(stopped["address"], exiting.address);
+    let mut status = command(f, &exiting.session, &exiting.address);
+    status.arg("status");
+    let status = run_with_timeout(status, Duration::from_secs(20));
+    status.assert_success("inspect retired guard-exit control");
+    let status: Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(status["daemon_member_present"], false);
+    assert_eq!(
+        recipient.identity(predecessor.instance(), None).unwrap(),
+        original_guard
+    );
     let controller = paused_controller(f, false);
     recipient.expect_count("Bridge watch suspended", 2);
     let mut stop = f.process(&f.isolation.current_binary());

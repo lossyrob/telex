@@ -330,12 +330,14 @@ recovery; reinstalling is not a drop-in replacement for reload.
    the switch aborted before drain and the original binding was rechecked.
    Wait for every guard before a separate compatible rollback. An unanswered
    check or a retrying bridge is not readiness and cannot extend the plan.
-   `Managed switch ineligible` means the watch can only verify the unchanged
-   daemon; report it before another switch. Loss of the supervisor alone,
+   `Managed switch ineligible` applies for the rest of this watch: it can
+   only verify the unchanged daemon. Report it before another switch.
+   Readiness is not a continuous task check. Loss of the supervisor alone,
    unavailable readiness publication or temporary task inspection failure
    can cause this. Respect any explicit stop or disable. On
    `attendance_unverified` or any error, report the gap and verify the
-   original binding below. Never infer permission to start a replacement.
+   original binding below. Check the outcome: exit code 1 alone does not
+   distinguish this from `producer_exited` or permit a replacement.
 
    **Daemon missing or replaced on Windows:** a different session can lose
    the shared daemon while your bridge stays alive. For **each** original

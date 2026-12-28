@@ -137,20 +137,24 @@ pub const COPILOT_BRIDGE_PROTOCOL: u32 = 2;
 /// Oldest telex plugin whose bootstrap is compatible with this binary's Copilot path.
 pub const MIN_COMPATIBLE_PLUGIN_VERSION: &str = "0.1.0";
 
-pub fn run(
-    ctx: &Ctx,
-    cmd: CopilotCmd,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32>> + '_>> {
+pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
     // Defensive: `cli::run` is the composition root, but `copilot` verbs are also reachable from
     // tests that call this function directly. Registration is idempotent.
     register_copilot_handler_kind();
-    // Choose the future before polling. In Windows debug builds even a
-    // boxed guard can overflow under the full Copilot dispatcher's poll frame.
     #[cfg(windows)]
-    if let CopilotCmd::WatchBridge { for_secs } = cmd {
-        return Box::pin(watch_bridge(ctx, for_secs.map(Duration::from_secs)));
+    {
+        // Construct the large futures outside this poll frame. Otherwise
+        // debug builds can overflow the Windows main stack on an idle poll.
+        fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+            Box::pin(make())
+        }
+        if let CopilotCmd::WatchBridge { for_secs } = cmd {
+            return boxed(|| watch_bridge(ctx, for_secs.map(Duration::from_secs))).await;
+        }
+        boxed(|| run_command(ctx, cmd)).await
     }
-    Box::pin(run_command(ctx, cmd))
+    #[cfg(not(windows))]
+    run_command(ctx, cmd).await
 }
 
 async fn run_command(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
@@ -916,7 +920,7 @@ async fn probe_local_bridge(
         crate::station_intent::BRIDGE_PROBE_TIMEOUT,
     )
     .await
-    .map_err(|e| anyhow!("probing the local bridge: {e}"))?;
+    .context("probing the local bridge")?;
     let parsed: serde_json::Value = serde_json::from_str(response.trim())
         .map_err(|e| anyhow!("malformed probe response from the bridge: {e}"))?;
     if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -2056,25 +2060,33 @@ impl WatchMember {
                 return Ok(());
             }
             binding.check_host()?;
-            let Some(ready) = managed_guard::Witness::publish(
+            let publication = managed_guard::Witness::publish(
                 pin,
                 &self.current,
                 armed,
                 binding.host.pid(),
                 &self.credential,
-            )?
-            else {
-                pin.attendance_only("readiness publication unavailable");
-                return Ok(());
-            };
-            verify_managed_guard(
-                pin.instance(),
-                &self.current.store_key,
-                &self.current.session_id,
-                &self.current.address,
-                self.current.lease_epoch,
-            )?;
-            self.witness = Some(ready);
+            )
+            .and_then(|witness| {
+                if witness.is_some() {
+                    verify_managed_guard(
+                        pin.instance(),
+                        &self.current.store_key,
+                        &self.current.session_id,
+                        &self.current.address,
+                        self.current.lease_epoch,
+                    )?;
+                }
+                Ok(witness)
+            });
+            match publication {
+                Ok(Some(ready)) => self.witness = Some(ready),
+                Ok(None) => pin.attendance_only("readiness publication unavailable"),
+                Err(error) => {
+                    pin.recover_supervisor_loss(error)?;
+                    self.needs_ordinary_proof = true;
+                }
+            }
         }
         Ok(())
     }
@@ -2090,12 +2102,6 @@ impl WatchMember {
         };
         let binding = binding.context("missing pinned bridge host")?;
         binding.check_host()?;
-        let was_eligible = previous.eligible();
-        previous.check_guard_supervisor()?;
-        if !previous.eligible() {
-            self.witness = None;
-            self.needs_ordinary_proof |= was_eligible;
-        }
         let deadline = tokio::time::Instant::now() + WATCH_MEMBER_CHECK_TIMEOUT;
         let planned = match tokio::time::timeout_at(
             deadline,
@@ -2114,15 +2120,38 @@ impl WatchMember {
                     && matches!(check, MemberCheck::Answered(true))
                     && watch.is_some()
                 {
-                    Box::pin(binding.verify_ordinary(&self.current, armed, &self.credential))
-                        .await?;
-                    previous.recheck_guard().await?;
+                    let remaining =
+                        WATCH_MEMBER_UNCONFIRMED_GRACE.saturating_sub(self.confirmed_at.elapsed());
+                    let proof = tokio::time::timeout(
+                        remaining,
+                        Box::pin(async {
+                            binding
+                                .verify_ordinary(&self.current, armed, &self.credential)
+                                .await?;
+                            previous.recheck_guard().await
+                        }),
+                    )
+                    .await
+                    .context("ordinary guard proof timed out")
+                    .and_then(|result| result);
+                    if proof_answer(proof)?.is_none() {
+                        return Ok(MemberCheck::Unconfirmed(anyhow!(
+                            "ordinary guard proof unanswered"
+                        )));
+                    }
                     self.needs_ordinary_proof = false;
                 }
                 return Ok(check);
             }
             Ok(Ok(planned)) => planned,
-            Ok(Err(VerifyError::Ended(error))) => return Err(error),
+            Ok(Err(VerifyError::Ended(error))) => {
+                previous.recover_supervisor_loss(error)?;
+                self.witness = None;
+                self.needs_ordinary_proof = true;
+                return Ok(MemberCheck::Unconfirmed(anyhow!(
+                    "verifying unchanged child after supervisor loss"
+                )));
+            }
             Ok(Err(VerifyError::Retry(_))) | Err(_) if previous.observe_pending()? => {
                 Probe::Pending
             }
@@ -2174,6 +2203,49 @@ async fn bounded_succession(attempt: impl std::future::Future<Output = Result<()
     tokio::time::timeout(Duration::from_secs(90), attempt)
         .await
         .context("daemon succession timed out")?
+}
+
+/// Only an unanswered transport is retryable. The next iteration starts
+/// again at Pin::probe, never with the partial proofs from this attempt.
+#[cfg(windows)]
+fn proof_answer<T>(result: Result<T>) -> Result<Option<T>> {
+    use crate::daemon::verified_peer::ExchangeError;
+    let error = match result {
+        Ok(answer) => return Ok(Some(answer)),
+        Err(error) => error,
+    };
+    let unanswered = match error.downcast_ref::<ExchangeError>() {
+        Some(ExchangeError::ConnectTimeout | ExchangeError::ExchangeTimeout) => true,
+        Some(
+            ExchangeError::Io(source)
+            | ExchangeError::Connect(crate::daemon::DaemonError::Io { source, .. }),
+        ) => VerifyError::transport_unanswered(source),
+        Some(ExchangeError::Connect(crate::daemon::DaemonError::Timeout(_))) => true,
+        Some(_) => false,
+        None => VerifyError::unanswered(&error),
+    };
+    if unanswered {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+fn lease_proof(answer: Result<bool>) -> Result<()> {
+    #[cfg(feature = "postgres")]
+    if let Err(error) = &answer {
+        if crate::backend::postgres::is_transient_connection_error(error) {
+            return Err(
+                crate::daemon::DaemonError::Timeout("lease connection interrupted".into()).into(),
+            );
+        }
+    }
+    anyhow::ensure!(
+        answer?,
+        "the original lease expired, changed or was withdrawn"
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -2294,12 +2366,8 @@ impl WatchBinding<'_> {
             ),
         )
         .await
-        .context("timed out verifying the original lease and withdrawal state")??;
-        anyhow::ensure!(
-            current,
-            "the original lease expired, changed or was withdrawn"
-        );
-        Ok(())
+        .context("timed out verifying the original lease and withdrawal state")?;
+        lease_proof(current)
     }
 
     async fn follow_daemon(
@@ -2360,8 +2428,11 @@ impl WatchBinding<'_> {
                 pinned_watch_status(&mut client, peer, &member.store_key),
             )
             .await
-            .context("timed out checking daemon attendance")?
-            .map_err(anyhow::Error::msg)?;
+            .context("timed out checking daemon attendance")
+            .and_then(|answer| answer);
+            let Some(status) = proof_answer(status)? else {
+                continue;
+            };
             let Some(attended) = successor_attendance(&status, member, armed.generation)? else {
                 continue;
             };
@@ -2372,7 +2443,11 @@ impl WatchBinding<'_> {
                     && armed.producer.protocol == producer.protocol,
                 "bridge changed during daemon succession"
             );
-            authenticate_watch_producer(session, &producer, &secret).await?;
+            if proof_answer(authenticate_watch_producer(session, &producer, &secret).await)?
+                .is_none()
+            {
+                continue;
+            }
             match watch_member_check(&attended, Some(peer)).await? {
                 MemberCheck::Answered(true) => (),
                 MemberCheck::Answered(false) => {
@@ -2380,7 +2455,9 @@ impl WatchBinding<'_> {
                 }
                 MemberCheck::Unconfirmed(_) => continue,
             }
-            self.verify_lease(&attended).await?;
+            if proof_answer(self.verify_lease(&attended).await)?.is_none() {
+                continue;
+            }
             let authority = match &next {
                 Some(next) => previous.recheck_successor(next).await,
                 None => previous.recheck().await,
@@ -2428,15 +2505,17 @@ async fn pinned_watch_status(
     client: &mut crate::daemon::DaemonClient,
     pin: &DaemonPin,
     store_key: &str,
-) -> std::result::Result<DaemonStatus, String> {
-    let cap = crate::daemon::read_cap_file(&client.paths.cap_path).map_err(|e| e.to_string())?;
-    if cap.instance_id != pin.instance() {
-        return Err("pinned daemon capability changed".into());
-    }
-    let status = daemon_status(client, store_key, &cap.admin_cap).await?;
-    if status.instance_id != pin.instance() {
-        return Err("pinned daemon status changed".into());
-    }
+) -> Result<DaemonStatus> {
+    let cap = crate::daemon::read_cap_file(&client.paths.cap_path)?;
+    anyhow::ensure!(
+        cap.instance_id == pin.instance(),
+        "pinned daemon capability changed"
+    );
+    let status = request_daemon_status(client, store_key, &cap.admin_cap).await?;
+    anyhow::ensure!(
+        status.instance_id == pin.instance(),
+        "pinned daemon status changed"
+    );
     Ok(status)
 }
 
@@ -2795,7 +2874,9 @@ async fn follow_watch_successor(
                 .connect(&member.store_key)
                 .await
                 .map_err(|e| e.to_string())?;
-            let status = pinned_watch_status(&mut client, pin, &member.store_key).await?;
+            let status = pinned_watch_status(&mut client, pin, &member.store_key)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(active_session_members(&status, &member.store_key, session)
                 .into_iter()
                 .find(|m| m.address == member.address))
@@ -3457,7 +3538,7 @@ async fn check_push_member(member: &MemberStatus, pin: Option<&DaemonPin>) -> Re
         Ok(connected) => connected,
         Err(error) => return classify_member_check(Err(error)),
     };
-    request_member_check(member, client, cap).await
+    classify_member_check(request_member_check(member, client, cap).await)
 }
 
 #[cfg(windows)]
@@ -3479,7 +3560,16 @@ async fn pinned_member_check(
         }
         Err(error) => return Err(error.into()),
     };
-    request_member_check(member, client, cap).await
+    match request_member_check(member, client, cap).await {
+        Ok(Response::PushMemberChecked { current }) => Ok(MemberCheck::Answered(current)),
+        Ok(_) => Err(anyhow!(
+            "pinned daemon rejected the member check or broke the protocol"
+        )),
+        Err(error) => match VerifyError::from(anyhow::Error::from(error)) {
+            VerifyError::Retry(error) => Ok(MemberCheck::Unconfirmed(error)),
+            VerifyError::Ended(error) => Err(error),
+        },
+    }
 }
 
 #[cfg(windows)]
@@ -3487,12 +3577,13 @@ async fn request_member_check(
     member: &MemberStatus,
     mut client: crate::daemon::DaemonClient,
     cap: crate::daemon::CapFile,
-) -> Result<MemberCheck> {
-    anyhow::ensure!(
-        client.ack.supports_check_push_member(),
-        "watch-bridge requires daemon IPC 1.6 or later with check_push_member_v1"
-    );
-    let response = client
+) -> std::result::Result<Response, crate::daemon::DaemonError> {
+    if !client.ack.supports_check_push_member() {
+        return Err(crate::daemon::DaemonError::Incompatible(
+            "watch-bridge requires daemon IPC 1.6 or later with check_push_member_v1".into(),
+        ));
+    }
+    client
         .request(&Request::CheckPushMember {
             store_key: member.store_key.clone(),
             session_id: member.session_id.clone(),
@@ -3501,8 +3592,7 @@ async fn request_member_check(
             lease_epoch: member.lease_epoch,
             proof: cap.admin_cap,
         })
-        .await;
-    classify_member_check(response)
+        .await
 }
 
 /// A diagnostic, never a watch readiness proof. In particular, an absent member
@@ -4303,7 +4393,7 @@ async fn bridge_roundtrip(
         },
     )
     .await
-    .map_err(|e| anyhow!("{e}"))
+    .map_err(anyhow::Error::msg)
 }
 
 async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
@@ -5629,18 +5719,27 @@ async fn daemon_status(
     store_key: &str,
     admin_cap: &str,
 ) -> std::result::Result<DaemonStatus, String> {
+    request_daemon_status(client, store_key, admin_cap)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn request_daemon_status(
+    client: &mut crate::daemon::DaemonClient,
+    store_key: &str,
+    admin_cap: &str,
+) -> Result<DaemonStatus> {
     match client
         .request(&Request::Status {
             store_key: Some(store_key.to_string()),
             detail: true,
             proof: Some(admin_cap.to_string()),
         })
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
     {
         Response::StatusReport { status } => Ok(status),
-        Response::Error { code, message, .. } => Err(format!("{code}: {message}")),
-        other => Err(format!("unexpected status response: {other:?}")),
+        Response::Error { code, message, .. } => Err(anyhow!("{code}: {message}")),
+        other => Err(anyhow!("unexpected status response: {other:?}")),
     }
 }
 
@@ -7484,6 +7583,70 @@ mod tests {
         status.members.clear();
         status.intents.clear();
         assert!(check(&status).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_proofs_retry_only_no_answer_under_one_deadline() {
+        use crate::daemon::{verified_peer::ExchangeError, DaemonError};
+        let scheduler = |reason| DaemonError::Managed {
+            reason,
+            message: "inspect".into(),
+        };
+        let elapsed = || async {
+            tokio::time::timeout(Duration::from_millis(1), std::future::pending::<()>())
+                .await
+                .unwrap_err()
+        };
+        for missing in [
+            anyhow::Error::from(scheduler("activation_unconfirmed")),
+            anyhow::Error::msg(ExchangeError::ExchangeTimeout).context("probing the local bridge"),
+            anyhow::Error::msg(ExchangeError::ConnectTimeout),
+            anyhow::Error::from(DaemonError::Io {
+                action: "reading status",
+                source: std::io::ErrorKind::BrokenPipe.into(),
+            }),
+            anyhow::Error::from(elapsed().await).context("checking pinned status"),
+            anyhow::Error::from(elapsed().await).context("checking lease"),
+        ] {
+            let mut answers = [Err(missing), Ok(())].into_iter();
+            bounded_succession(async {
+                while proof_answer(answers.next().unwrap())?.is_none() {
+                    tokio::time::sleep(WATCH_SUCCESSION_POLL).await;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(answers.next().is_none());
+        }
+        for rejection in [
+            lease_proof(Ok(false)).unwrap_err(),
+            scheduler("task_inspection_failed").into(),
+            scheduler("task_missing").into(),
+            scheduler("desired_stopped").into(),
+            DaemonError::Unauthorized("wrong process".into()).into(),
+            DaemonError::Protocol("unexpected reply".into()).into(),
+            anyhow::Error::msg(ExchangeError::PeerUnverified(DaemonError::Timeout(
+                "no peer proof".into(),
+            ))),
+            anyhow::Error::msg(ExchangeError::ResponseTooLarge),
+        ] {
+            assert!(proof_answer::<()>(Err(rejection)).is_err());
+        }
+        let start = tokio::time::Instant::now();
+        let result = bounded_succession(async {
+            loop {
+                let timeout = anyhow::Error::msg(ExchangeError::ExchangeTimeout);
+                if proof_answer::<()>(Err(timeout))?.is_some() {
+                    return Ok(());
+                }
+                tokio::time::sleep(WATCH_SUCCESSION_POLL).await;
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(90));
     }
 
     #[cfg(windows)]

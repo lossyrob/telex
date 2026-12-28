@@ -148,7 +148,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn is_transient_connection_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_transient_connection_error(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         if let Some(error) = source.downcast_ref::<tokio_postgres::Error>() {
             return error.is_closed()

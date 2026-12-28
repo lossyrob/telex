@@ -279,6 +279,15 @@ pub struct Pin {
     attendance_only: bool,
 }
 
+pub(crate) fn verify_guard_supervisor(supervisor: (u32, u64)) -> Result<()> {
+    if capture_process_start_time(supervisor.0) != Some(supervisor.1) {
+        return Err(
+            super::refusal("guard_supervisor_lost", "original supervisor unavailable").into(),
+        );
+    }
+    Ok(())
+}
+
 /// Guard admission is observational, including when the installation is absent.
 /// `DaemonPaths::current` would create directories and repair their ACLs.
 pub(crate) fn guard_paths() -> Result<DaemonPaths> {
@@ -338,22 +347,47 @@ impl std::fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-impl From<anyhow::Error> for VerifyError {
-    fn from(error: anyhow::Error) -> Self {
-        let transient = match error.downcast_ref::<DaemonError>() {
-            Some(DaemonError::Io { source, .. }) => matches!(
-                source.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-            ),
-            Some(DaemonError::Timeout(_) | DaemonError::PeerCapabilityPending(_)) => true,
-            _ => {
+impl VerifyError {
+    pub(crate) fn transport_unanswered(source: &std::io::Error) -> bool {
+        matches!(
+            source.kind(),
+            ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::UnexpectedEof
+        )
+    }
+
+    pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
+        match error.downcast_ref::<DaemonError>() {
+            Some(DaemonError::Io { source, .. }) => Self::transport_unanswered(source),
+            Some(
+                DaemonError::Timeout(_)
+                | DaemonError::PeerCapabilityPending(_)
+                | DaemonError::Managed {
+                    reason: "activation_unconfirmed",
+                    ..
+                },
+            ) => true,
+            Some(_) => false,
+            None => {
                 matches!(
                     error.downcast_ref::<DaemonBootstrapFailure>(),
                     Some(DaemonBootstrapFailure::SelectionUnstable)
                 ) || error.is::<tokio::time::error::Elapsed>()
             }
-        };
-        if transient {
+        }
+    }
+}
+
+impl From<anyhow::Error> for VerifyError {
+    fn from(error: anyhow::Error) -> Self {
+        if Self::unanswered(&error) {
             Self::Retry(error)
         } else {
             Self::Ended(error)
@@ -405,7 +439,10 @@ impl Pin {
         if service::live_supervisor(&state).is_none() {
             pin.attendance_only("supervisor unavailable");
         }
-        pin.connect(store_key).await?;
+        if let Err(error) = pin.connect_current(store_key).await {
+            pin.recover_supervisor_loss(error)?;
+            pin.connect_current(store_key).await?;
+        }
         Ok(pin)
     }
 
@@ -424,33 +461,53 @@ impl Pin {
         self.peer.supervisor
     }
 
-    pub(crate) fn check_guard_supervisor(&mut self) -> Result<()> {
-        if self.attendance_only || self.observed.is_some() {
-            return Ok(());
+    /// A guard may lose its supervisor between observing enrollment and
+    /// finishing I/O. Re-read only for this typed failure, never for a lost
+    /// child, ambiguous identity, or failure during planned succession.
+    pub(crate) fn recover_supervisor_loss(&mut self, error: anyhow::Error) -> Result<()> {
+        if self.attendance_only
+            || self.observed.is_some()
+            || !matches!(
+                error.downcast_ref::<DaemonError>(),
+                Some(DaemonError::Managed {
+                    reason: "guard_supervisor_lost",
+                    ..
+                })
+            )
+        {
+            return Err(error);
         }
         let state = read(&guard_paths()?)?;
-        if state.pending.is_none()
-            && self.peer.same_scope(&state)
-            && self.peer.same_image_and_child(&state)
-            && service::live_supervisor(&state) != Some(self.peer.supervisor)
-            && (state.supervisor.is_some()
-                || capture_process_start_time(self.peer.supervisor.0)
-                    != Some(self.peer.supervisor.1))
-        {
-            self.attendance_only("supervisor lost or replaced");
-        }
+        self.degrade_on_same_child(&state)
+    }
+
+    fn degrade_on_same_child(&mut self, state: &Enrollment) -> Result<()> {
+        ensure!(
+            state.pending.is_none()
+                && self.peer.same_scope(state)
+                && self.peer.same_image_and_child(state)
+                && capture_process_start_time(self.peer.child.pid) == Some(self.peer.child.started)
+                && service::live_supervisor(state) != Some(self.peer.supervisor),
+            "cannot isolate supervisor loss from a change of authority"
+        );
+        self.attendance_only("supervisor lost or replaced");
         Ok(())
     }
 
     pub(crate) async fn recheck_guard(&mut self) -> Result<()> {
-        self.check_guard_supervisor()?;
         let paths = guard_paths()?;
         let state = read(&paths)?;
-        self.check_current(&state)?;
+        if let Err(error) = self.check_current(&state) {
+            self.recover_supervisor_loss(error)?;
+        }
         if state.registration.is_some() && !service::guard_task_ready(&paths, &state)? {
             self.attendance_only("recovery task disabled or temporarily unavailable");
         }
-        self.recheck_attendance().await
+        if let Err(error) = self.recheck_attendance().await {
+            self.recover_supervisor_loss(error)?;
+            self.recheck_attendance().await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn recheck_attendance(&self) -> Result<()> {
@@ -561,7 +618,8 @@ impl Pin {
         }
         ensure!(
             state.pending.is_none()
-                && self.peer.same_child(state)
+                && self.peer.same_scope(state)
+                && self.peer.same_image_and_child(state)
                 && capture_process_start_time(child.pid) == Some(child.started),
             "managed peer withdrawn or superseded"
         );
@@ -574,14 +632,16 @@ impl Pin {
                 "managed operation superseded"
             );
         }
+        verify_guard_supervisor(self.peer.supervisor)?;
         if state.supervisor.is_none() {
             self.check_window(Permit::ticks())?;
             return Err(DaemonError::Timeout("awaiting supervisor confirmation".into()).into());
         }
-        ensure!(
-            state.supervisor == Some(self.peer.supervisor),
-            "managed supervisor replaced"
-        );
+        if state.supervisor != Some(self.peer.supervisor) {
+            return Err(
+                super::refusal("guard_supervisor_lost", "managed supervisor replaced").into(),
+            );
+        }
         Ok(())
     }
 
@@ -640,7 +700,7 @@ impl Pin {
         // settlement or supervisor reconfirmation while recipients are waiting.
         // Both successful paths re-read under transition.lock after I/O.
         let state = read(&paths)?;
-        if state.pending.is_none() && self.peer.same_child(&state) {
+        if state.pending.is_none() && self.peer.same_image_and_child(&state) {
             self.check_current(&state)?;
             return self.connect_current(store_key).await.map(Probe::Current);
         }
@@ -720,6 +780,55 @@ mod tests {
         state.succession = Some(Link::plan(&state, "op", &target, "after").unwrap());
         state.pending = Some(serde_json::from_value(pending).unwrap());
         state
+    }
+
+    #[test]
+    fn guard_supervisor_race_degrades_only_an_unchanged_live_child() {
+        let mut state = planned();
+        let plan = state.succession.take().unwrap().plan;
+        state.pending = None;
+        let (pid, started) = state.supervisor.unwrap();
+        let child = state.child.as_mut().unwrap();
+        child.pid = pid;
+        child.started = started;
+        let mut pin = Pin::new(&state).unwrap();
+        pin.check_current(&state).unwrap();
+        // Supervisor changed after the initial read. Stop and identity
+        // conflicts in the second snapshot cannot be excused by that race.
+        state.supervisor = Some((pid, started + 1));
+        let error = pin.check_current(&state).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DaemonError>(),
+            Some(DaemonError::Managed {
+                reason: "guard_supervisor_lost",
+                ..
+            })
+        ));
+        pin.observed = Some(plan);
+        assert!(pin.recover_supervisor_loss(error).is_err());
+        pin.observed = None;
+        assert!(pin
+            .recover_supervisor_loss(DaemonError::Unauthorized("wrong peer".into()).into())
+            .is_err());
+        for invalidate in [
+            (|s: &mut Enrollment| s.running = false) as fn(&mut Enrollment),
+            |s| s.enabled = false,
+            |s| s.generation += 1,
+            |s| s.child.as_mut().unwrap().instance.push_str("-changed"),
+            |s| s.child.as_mut().unwrap().started += 1,
+            |s| s.selected_digest.push_str("-changed"),
+        ] {
+            let mut changed =
+                serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+            invalidate(&mut changed);
+            assert!(pin.degrade_on_same_child(&changed).is_err());
+            assert!(pin.eligible());
+        }
+        pin.degrade_on_same_child(&state).unwrap();
+        assert!(!pin.eligible());
+        pin.check_current(&state).unwrap();
+        state.child.as_mut().unwrap().instance.push_str("-later");
+        assert!(pin.check_current(&state).is_err());
     }
 
     #[test]

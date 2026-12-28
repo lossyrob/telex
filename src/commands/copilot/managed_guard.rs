@@ -3,7 +3,9 @@
 use super::{
     capture_producer_peer, read_bridge_registry, DaemonPin, MemberStatus, StationIntentV1,
 };
-use crate::daemon::managed::succession::{guard_paths, verify_guard_operation};
+use crate::daemon::managed::succession::{
+    guard_paths, verify_guard_operation, verify_guard_supervisor,
+};
 use crate::daemon::DaemonPaths;
 use crate::platform_fs as fs;
 use crate::session_watch::capture_process_start_time;
@@ -47,10 +49,10 @@ impl Locator {
             intent.is_armed()
                 && intent.state == crate::daemon_ipc::IntentRecoveryState::Live
                 && intent.singleton_hash == self.scope
-                && identity(self.host.0)? == self.host
-                && identity(self.supervisor.0)? == self.supervisor,
+                && identity(self.host.0)? == self.host,
             "guard host or authorization changed"
         );
+        verify_guard_supervisor(self.supervisor)?;
         // Bind only authorization, not mutable reconciliation evidence or CC watermarks.
         let input = serde_json::to_vec(&(
             self.guard,

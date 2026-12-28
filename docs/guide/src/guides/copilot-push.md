@@ -271,13 +271,16 @@ while suspended for that exact unexpired plan. This does not count as
 attendance or qualify a new switch. An unanswered poll alone proves
 neither. Inaccessible evidence means ineligible; do not relax permissions.
 
-`Managed switch ineligible` means the existing watch can verify only the
-same daemon. If the supervisor exits or is replaced, the recovery task is
-externally disabled or temporarily unavailable, or the guard cannot publish
-its readiness, the watch can continue only with the original verified
-child, host, producer, binding and lease. It will not follow another daemon.
-Report this before a switch. An explicit Telex stop or disable, a conflicting
-registration or a changed image is not an eligibility-only failure.
+`Managed switch ineligible` means this watch can verify only the same
+daemon for the rest of its lifetime. The guard checks the recovery task at
+startup and when revalidating a changed producer or supervisor, not on
+every poll. The controller must check the task independently before a switch.
+If inspection finds an externally disabled task or a temporary scheduler
+outage, the supervisor exits or is replaced, or readiness publication fails,
+the watch can continue only with the same verified child, host, live producer,
+binding and lease. An explicit Telex stop or disable, conflicting registration
+or changed image is not an eligibility-only failure. Report the refusal;
+do not replace a running watch to regain eligibility without authorization.
 
 `Bridge watch suspended` means the guard is still running but **attendance
 is unverified**. Do not start another watch. The guard waits within the
@@ -285,8 +288,9 @@ original 90-second operation window for the same supervisor's first admitted
 child, not just a daemon running the selected version. It rechecks the host,
 live bridge, unchanged push intent, attended member, fresh next lease epoch
 and absence of withdrawal before reporting `Bridge watch resumed ... on
-successor daemon`. A retryable reconciliation or failed first delivery
-keeps the guard suspended, without extending the deadline. It never
+successor daemon`. A retryable reconciliation, failed first delivery or
+unanswered proof keeps the guard suspended, without extending the deadline.
+An explicit rejection or identity mismatch ends it. The guard never
 starts the daemon, reattaches, rewrites the intent or claims a lease to
 complete the switch. If maintenance aborts before drain, only the original
 daemon with its unchanged epoch can resume the watch (`on original daemon`).
@@ -297,7 +301,9 @@ restart, an ambiguous handoff or expired proof ends continuity. On
 `attendance_unverified`, `binding_changed` or any error, report the
 gap and verify `copilot push-status` from the original recipient before
 considering a newly authorized watch. A running guard alone does not prove
-that Desktop retained the conversation or delivered a turn.
+that Desktop retained the conversation or delivered a turn. Check the
+outcome, not just exit code 1: `attendance_unverified` is not
+`producer_exited` and does not authorize warm replacement.
 
 #### A new bridge PID without an App restart
 
