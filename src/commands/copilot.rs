@@ -26,8 +26,24 @@ use crate::model::{now_ms, subject_without_reply_prefixes, Attention};
 use crate::output::emit;
 use crate::station_intent::{IntentLockMode, ProducerIdentity, StationIntentV1};
 
+#[cfg(windows)]
+mod managed_guard;
 pub mod session_state;
 pub mod stall_detect;
+#[cfg(windows)]
+pub(crate) use managed_guard::verify_managed_guard;
+
+#[cfg(all(windows, debug_assertions, feature = "sqlite"))]
+#[doc(hidden)]
+pub fn verify_fixture_guard(
+    instance: &str,
+    store_key: &str,
+    session: &str,
+    address: &str,
+    epoch: i64,
+) -> Result<()> {
+    verify_managed_guard(instance, store_key, session, address, epoch)
+}
 
 const DEFAULT_TURN_GUARD_MAX_NUDGES: u32 = 3;
 const PUSH_BRIDGE_RECOVERY_GUIDANCE: &str = "Bridge files and push registration do not prove the bridge loaded. \
@@ -1994,11 +2010,33 @@ async fn watch_member_check(member: &MemberStatus, pin: Option<&DaemonPin>) -> R
 struct WatchMember {
     current: MemberStatus,
     pin: Option<DaemonPin>,
+    ready: Option<managed_guard::Ready>,
     confirmed_at: std::time::Instant,
 }
 
 #[cfg(windows)]
 impl WatchMember {
+    fn publish(
+        &mut self,
+        binding: Option<&WatchBinding<'_>>,
+        armed: &StationIntentV1,
+    ) -> Result<()> {
+        if let (Some(pin), Some(binding)) = (&self.pin, binding) {
+            binding.check_host()?;
+            let ready =
+                managed_guard::Ready::publish(pin, &self.current, armed, binding.host.pid())?;
+            verify_managed_guard(
+                pin.instance(),
+                &self.current.store_key,
+                &self.current.session_id,
+                &self.current.address,
+                self.current.lease_epoch,
+            )?;
+            self.ready = Some(ready);
+        }
+        Ok(())
+    }
+
     async fn poll(
         &mut self,
         binding: Option<&WatchBinding<'_>>,
@@ -2030,6 +2068,7 @@ impl WatchMember {
             Ok(Err(VerifyError::Retry(error))) => return Ok(MemberCheck::Unconfirmed(error)),
             Err(error) => return Ok(MemberCheck::Unconfirmed(error.into())),
         };
+        self.ready = None;
         let watch = watch.context("daemon switch overlapped bridge rotation")?;
         eprintln!(
             "Bridge watch suspended for planned daemon succession for {}; attendance unverified",
@@ -2787,7 +2826,12 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         pin.recheck().await?;
         verify_registry()?;
     }
-    drop(secret);
+    let mut membership = WatchMember {
+        current: member,
+        pin,
+        ready: None,
+        confirmed_at: Instant::now(),
+    };
     let announced = store.with_live_generation(
         &id,
         initial.generation,
@@ -2805,6 +2849,10 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                     .map_err(anyhow::Error::msg)?,
                 "the authenticated bridge exited before watch readiness"
             );
+            if membership.pin.is_some() {
+                verify_registry()?;
+                membership.publish(binding.as_ref(), current)?;
+            }
             eprintln!(
                 "Watching authenticated push bridge PID {} for {address} ({})",
                 producer.pid,
@@ -2819,14 +2867,11 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
     announced.context(
         "push recovery is no longer live at the verified generation; check the original binding",
     )??;
+    drop(secret);
 
     let deadline = window.map(|duration| Instant::now() + duration);
     let mut armed = initial;
-    let mut membership = WatchMember {
-        current: member,
-        pin,
-        confirmed_at: Instant::now(),
-    };
+    membership.confirmed_at = Instant::now();
     let mut check_member_at = membership.confirmed_at + Duration::from_secs(5);
     let report_gap = || {
         eprintln!(
@@ -2840,6 +2885,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Check the binding, not the mailbox. Detach or handoff must end this
         // watch even if another station keeps the same bridge process alive.
         let Some(current) = store.load_if_present(&id)? else {
+            membership.ready = None;
             // A missing file by itself is not evidence that the binding was withdrawn.
             break await_withdrawal_proof(
                 crate::profiles::read_withdrawal_proof(&profile, db_override, &session, address),
@@ -2862,6 +2908,9 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
             break "binding_changed";
         }
         let generation_changed = current.generation != armed.generation;
+        if generation_changed {
+            membership.ready = None;
+        }
         if current.producer != armed.producer {
             // Never follow a changed descriptor alone. Only the original
             // pinned process's exit can initiate independent authentication.
@@ -2887,6 +2936,9 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                 .await
                 .inspect_err(|_| report_gap())?;
             let confirmed = matches!(check, MemberCheck::Answered(true));
+            if !confirmed {
+                membership.ready = None;
+            }
             if !membership.verdict(check).inspect_err(|_| report_gap())? {
                 eprintln!("Bridge watch ended: original push member is no longer current");
                 report_gap();
@@ -2897,6 +2949,9 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                 && (membership.pin.is_none() || confirmed)
             {
                 armed = current;
+            }
+            if confirmed && membership.ready.is_none() && armed.producer.pid == watch.pid() {
+                membership.publish(binding.as_ref(), &armed)?;
             }
             check_member_at = Instant::now() + Duration::from_secs(5);
         }
@@ -2910,6 +2965,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
             .map_err(|e| anyhow!("cannot observe the verified producer: {e}"))?
         {
             // An exit during withdrawal proof or a limited window is not a renewal cue.
+            membership.ready = None;
             if window.is_none() {
                 let rotation = match &binding {
                     Some(binding) => follow_watch_successor(binding, &armed, &mut membership).await,
@@ -2921,6 +2977,7 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
                     Ok(Some((live, successor))) => {
                         armed = live;
                         watch = successor;
+                        membership.publish(binding.as_ref(), &armed)?;
                         membership.confirmed_at = Instant::now();
                         check_member_at = membership.confirmed_at + Duration::from_secs(5);
                         continue;

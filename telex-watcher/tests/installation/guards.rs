@@ -3,6 +3,7 @@
 use super::*;
 use std::fs;
 use telex::backend::{sqlite::SqliteBackend, Backend};
+use telex::commands::copilot::verify_fixture_guard;
 use telex::model::{now_ms, Attention, NewMessage};
 
 fn until(seconds: u64, reason: &str, mut ready: impl FnMut() -> bool) {
@@ -32,6 +33,11 @@ fn command(f: &Fixture, session: &str, address: &str) -> Command {
 }
 
 impl<'a> Recipient<'a> {
+    fn eligible(&self, instance: &str, epoch: i64) -> bool {
+        let key = format!("sqlite:{}", self.fixture.isolation.db_path.display());
+        verify_fixture_guard(instance, &key, &self.session, &self.address, epoch).is_ok()
+    }
+
     fn start(f: &'a Fixture, address: &str) -> Self {
         let session = uuid::Uuid::new_v4().to_string();
         let log = f.isolation.root.join(format!("{session}.log"));
@@ -221,7 +227,8 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
     let iso = &f.isolation;
-    let _env = iso.apply_env();
+    let mut env = iso.apply_env();
+    env.set("USERPROFILE", &f.user_home);
     let mut supervisor = supervisor_command(f);
     supervisor.env("TELEX_LIVENESS_WINDOW_SECS", "15");
     let (_host, _) = start_enrolled_with(f, &bundle, supervisor).await;
@@ -230,10 +237,33 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
         Recipient::start(f, "test:left"),
         Recipient::start(f, "test:right"),
     ];
+    let mut peer = pin_daemon().await;
+    let key = format!("sqlite:{}", iso.db_path.display());
+    for recipient in &recipients {
+        assert!(recipient.eligible(peer.instance(), 1));
+        assert!(!recipient.eligible("other", 1));
+        assert!(!recipient.eligible(peer.instance(), 2));
+        assert!(
+            verify_fixture_guard(peer.instance(), &key, &recipient.session, "test:wrong", 1)
+                .is_err()
+        );
+        assert!(verify_fixture_guard(
+            peer.instance(),
+            "other",
+            &recipient.session,
+            &recipient.address,
+            1
+        )
+        .is_err());
+        assert!(
+            verify_fixture_guard(peer.instance(), &key, "other", &recipient.address, 1).is_err()
+        );
+    }
     let (mut controller, marker) = switch_barrier(f, "TELEX_TEST_HANDOFF_BEFORE_COMMIT");
     let mut pending = vec![];
     for recipient in &mut recipients {
         recipient.expect("Bridge watch suspended");
+        assert!(!recipient.eligible(peer.instance(), 1));
         recipient.assert_exclusive();
         let nonce = uuid::Uuid::new_v4().to_string();
         pending.push((recipient.enqueue(&db, &nonce).await, nonce));
@@ -253,11 +283,18 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
                 .await
                 .unwrap();
         }
+        let next = pin_daemon().await;
         for recipient in &mut recipients {
             recipient.expect(&format!("on successor daemon at lease epoch {epoch}"));
+            until(5, "no witness after re-pin", || {
+                recipient.eligible(next.instance(), epoch)
+            });
+            assert!(!recipient.eligible(peer.instance(), epoch - 1));
+            assert!(!recipient.eligible(next.instance(), epoch - 1));
             let nonce = uuid::Uuid::new_v4().to_string();
             recipient.acknowledge(recipient.enqueue(&db, &nonce).await, &nonce);
         }
+        peer = next;
         // Outlast the 30s unanswered grace plus a full poll/timeout cycle.
         // A spent pipe or repeated old-image probes cannot pass just by retrying.
         std::thread::sleep(Duration::from_secs(40));
@@ -282,6 +319,7 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
     assert_eq!(pin_daemon().await.instance(), later["child"]["instance"]);
     for recipient in &mut recipients {
         recipient.expect_exit(2);
+        assert!(!recipient.eligible(peer.instance(), 3));
         assert_eq!(
             fs::read_to_string(&recipient.callbacks)
                 .unwrap()
@@ -299,12 +337,14 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     let _guard = isolation::ENV_LOCK.lock().await;
     let (fixture, bundle) = ManagedFixture::bundled(false);
     let f = &fixture.0;
-    let _env = f.isolation.apply_env();
+    let mut env = f.isolation.apply_env();
+    env.set("USERPROFILE", &f.user_home);
     let mut supervisor = supervisor_command(f);
     supervisor.env("TELEX_LIVENESS_WINDOW_SECS", "15");
     let (host, _) = start_enrolled_with(f, &bundle, supervisor).await;
     let mut recipient = Recipient::start(f, "test:stop");
     let predecessor = pin_daemon().await;
+    assert!(recipient.eligible(predecessor.instance(), 1));
     // Do not starve the supervisor's one-time startup credit write.
     let record = enrollment_path(&f.isolation);
     until(30, "startup credit did not settle", || {
@@ -316,6 +356,7 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     )
     .unwrap();
     recipient.expect("push member check unanswered");
+    assert!(!recipient.eligible(predecessor.instance(), 1));
     drop(transition);
     assert!(!fs::read_to_string(&recipient.log)
         .unwrap()
@@ -326,6 +367,11 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     drop(aborted);
     await_recovery(f, false);
     recipient.expect("on original daemon at lease epoch 1");
+    until(
+        5,
+        "aborted switch did not restore the guard witness",
+        || recipient.eligible(predecessor.instance(), 1),
+    );
     let resumed: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(resumed["supervisor"][0], host.0.id());
     assert_eq!(resumed["child"]["instance"], predecessor.instance());
