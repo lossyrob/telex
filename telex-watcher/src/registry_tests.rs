@@ -964,7 +964,13 @@ fn shared_attempts_start_atomically_and_restart_with_the_same_containment_proof(
         .begin_observation(&["first", "second"], "old", 1000, Some("read"))
         .unwrap();
     assert_eq!(members[0].0.next_due_ms, members[1].0.next_due_ms);
-    let late = members[0].0.next_due_ms + 900;
+    let slot = members[0].0.next_due_ms;
+    assert_eq!(
+        next_poll_ms(&members[0].0, slot),
+        next_poll_ms(&members[1].0, slot + crate::runtime::SCHEDULER_TICK_MS),
+        "siblings starting one scheduler tick apart must realign at the next source slot"
+    );
+    let late = slot + 900;
     assert!(next_poll_ms(&members[0].0, late) >= late + 1000);
     let ids: Vec<_> = members.iter().map(|(_, a)| a.id.clone()).collect();
     let proof = json!({"fixture":"shared-child"});

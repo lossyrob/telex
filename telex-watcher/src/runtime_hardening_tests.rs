@@ -1,8 +1,8 @@
 //! Independent #245 evidence, retaining the #234/#239 outage battery unchanged.
 //!
-//! Idle and mid-attempt deaths use the ordinary CLI. The subprocess-only host
-//! uses the existing cfg(test) send barrier: the staged death is *after durable
-//! send intent, before polling send*, not an alleged after-acceptance crash.
+//! Idle and mid-attempt deaths use the ordinary CLI. The test host gates
+//! detector admission for capacity and shared rounds. Its send barrier holds
+//! after durable send intent, before polling send, not after acceptance.
 //! All transport acceptance, exact reconciliation and recipient multiplicity
 //! assertions use the public Application Client, on both live backend routes.
 
@@ -120,6 +120,24 @@ fn subprocess_test_name() -> &'static str {
     }
 }
 
+// Gate admission after eligibility selection, without choosing observation groups.
+// SplitLastRound also defers periodic refresh until its held send is released.
+pub(crate) enum DetectorGate {
+    Capacity(PathBuf),
+    CoDue,
+    SplitLastRound(PathBuf),
+}
+
+impl DetectorGate {
+    pub(crate) fn allows(&self, due: &[&Watch]) -> bool {
+        match self {
+            Self::Capacity(start) => start.is_file(),
+            Self::SplitLastRound(_) if due.iter().any(|watch| watch.state == 2) => true,
+            Self::CoDue | Self::SplitLastRound(_) => due.len() == 2 && due[0].state == due[1].state,
+        }
+    }
+}
+
 async fn subprocess_host() {
     let registry = PathBuf::from(std::env::var_os("TELEX_HARDENING_HOST_REGISTRY").unwrap());
     let root = PathBuf::from(std::env::var_os("TELEX_HARDENING_HOST_ROOT").unwrap());
@@ -132,11 +150,19 @@ async fn subprocess_host() {
     }
     let (mut runtime, management) = Runtime::open(config).unwrap();
     let ownership = runtime.retain_registry_ownership();
-    if mode == "staged" || mode == "shared-retry" {
+    runtime.detector_gate = match mode.as_str() {
+        "capacity" => Some(DetectorGate::Capacity(root.join("capacity-start"))),
+        "separate" | "shared" | "shared-retry" => Some(DetectorGate::CoDue),
+        "shared-held" => Some(DetectorGate::SplitLastRound(
+            root.join("shared-held-release"),
+        )),
+        _ => None,
+    };
+    if matches!(mode.as_str(), "staged" | "shared-retry" | "shared-held") {
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (mut resume, resume_rx) = tokio::sync::oneshot::channel();
         runtime.send_barrier = Some(crate::runtime_resilience_tests::SendBarrier {
-            event_sequence: if mode == "shared-retry" { 2 } else { 1 },
+            event_sequence: if mode == "staged" { 1 } else { 2 },
             reached,
             resume: resume_rx,
         });
@@ -147,7 +173,12 @@ async fn subprocess_host() {
                 b"before-send-poll",
             )
             .unwrap();
-            resume.closed().await;
+            if mode == "shared-held" {
+                wait_for_marker(&root.join("shared-held-release"), || {}).await;
+                resume.send(()).expect("held send still waiting");
+            } else {
+                resume.closed().await;
+            }
         });
     }
     let mut server = tokio::spawn(
@@ -281,9 +312,13 @@ fn started(root: &Path) -> Vec<Value> {
 }
 
 async fn wait_for_file(process: &mut RuntimeProcess, file: &Path) {
+    wait_for_marker(file, || process.assert_alive()).await;
+}
+
+async fn wait_for_marker(file: &Path, mut check: impl FnMut()) {
     let deadline = Instant::now() + DEADLINE;
     while !file.is_file() {
-        process.assert_alive();
+        check();
         assert!(Instant::now() < deadline, "barrier not reached: {file:?}");
         sleep(Duration::from_millis(20)).await;
     }
@@ -757,64 +792,78 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
         include_removed: false,
         include_unsupported: false,
     };
-    let first = wait_for(&path, list_command, |rows| {
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row["runningAttemptId"].is_string())
-            .count()
-            == 4
-    })
-    .await;
+    let registered = request(&path, list_command()).await;
+    let registered = registered.as_array().unwrap();
     assert_eq!(
-        first.as_array().unwrap().len(),
+        registered.len(),
         100,
         "operating target is not a registry cap"
     );
-    let initial: BTreeSet<_> = first
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|row| row["runningAttemptId"].as_str().map(str::to_owned))
-        .collect();
-    for attempt in &initial {
-        wait_for_file(
-            &mut process,
-            &iso.root.join("capacity").join(format!("started-{attempt}")),
-        )
-        .await;
-    }
-    let coalesced = wait_for(&path, list_command, |rows| {
+    assert!(registered.iter().all(|row| row["lastAttemptId"].is_null()));
+    let root = iso.root.join("capacity");
+    assert!(started(&root).is_empty());
+    std::fs::write(iso.root.join("capacity-start"), b"admit").unwrap();
+
+    let running = |rows: &Value| -> BTreeSet<String> {
         rows.as_array()
             .unwrap()
             .iter()
-            .filter(|row| row["runningAttemptId"].is_string())
-            .all(|row| {
-                row["coalescedDue"] == true && row["suppressedDueCount"].as_u64().unwrap() >= 2
-            })
+            .filter_map(|row| row["runningAttemptId"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let first = wait_for(&path, list_command, |rows| running(rows).len() >= 4).await;
+    let initial = running(&first);
+    assert_eq!(initial.len(), 4, "first active attempts: {initial:?}");
+    assert!(
+        first
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "capacity-000" && row["runningAttemptId"].is_string()),
+        "coalescing watch was not in the first wave"
+    );
+    for attempt in &initial {
+        wait_for_file(&mut process, &root.join(format!("started-{attempt}"))).await;
+    }
+    let coalesced = wait_for(&path, list_command, |rows| {
+        running(rows) != initial
+            || rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["runningAttemptId"].is_string())
+                .all(|row| {
+                    row["coalescedDue"] == true && row["suppressedDueCount"].as_u64().unwrap() >= 2
+                })
     })
     .await;
-    let held: BTreeSet<_> = coalesced
-        .as_array()
-        .unwrap()
+    let held = running(&coalesced);
+    let starts = started(&root);
+    let launched: BTreeSet<_> = starts
         .iter()
-        .filter_map(|row| row["runningAttemptId"].as_str().map(str::to_owned))
+        .map(|call| &call["request"]["attempt"])
+        .map(|attempt| attempt["id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        held, initial,
-        "single-flight attempt IDs changed while held"
-    );
-    assert_eq!(
-        started(&iso.root.join("capacity")).len(),
-        4,
-        "global concurrency exceeded four"
-    );
+    println!("capacity: first={initial:?} held={held:?} starts={launched:?}");
     for watch in coalesced
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| row["runningAttemptId"].is_string())
+        .filter(|row| row["runningAttemptId"].is_string() || row["latestFailure"].is_object())
     {
+        println!(
+            "capacity: {} last={} running={} suppressed={} failure={}",
+            watch["id"],
+            watch["lastAttemptId"],
+            watch["runningAttemptId"],
+            watch["suppressedDueCount"],
+            watch["latestFailure"]
+        );
+        assert!(
+            watch["latestFailure"].is_null(),
+            "first wave failed: {}",
+            watch["latestFailure"]
+        );
         let attempts = request(
             &path,
             Command::Attempts {
@@ -828,9 +877,17 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
             1,
             "overlap created a second attempt"
         );
+        assert_eq!(attempts[0]["id"], watch["runningAttemptId"]);
+        assert_eq!(attempts[0]["outcome"], "running", "{attempts}");
     }
+    assert_eq!(
+        held, initial,
+        "single-flight attempt IDs changed while held"
+    );
+    assert_eq!(launched, initial, "lost the original detector wave");
+    assert_eq!(starts.len(), 4);
 
-    std::fs::write(iso.root.join("capacity").join("release-all"), b"finish-all").unwrap();
+    std::fs::write(root.join("release-all"), b"finish-all").unwrap();
     let followup = wait_for(
         &path,
         || Command::Show {
@@ -844,13 +901,7 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
     .await;
     let followup_id = followup["runningAttemptId"].as_str().unwrap();
     assert!(!initial.contains(followup_id));
-    wait_for_file(
-        &mut process,
-        &iso.root
-            .join("capacity")
-            .join(format!("started-{followup_id}")),
-    )
-    .await;
+    wait_for_file(&mut process, &root.join(format!("started-{followup_id}"))).await;
     let attempts = request(
         &path,
         Command::Attempts {
@@ -864,11 +915,7 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
         2,
         "multiple missed ticks must produce one single-flight follow-up"
     );
-    std::fs::write(
-        iso.root.join("capacity").join("release-followup"),
-        b"finish-followup",
-    )
-    .unwrap();
+    std::fs::write(root.join("release-followup"), b"finish-followup").unwrap();
     let deadline = Instant::now() + DEADLINE;
     loop {
         let watches = request(&path, list_command()).await;
@@ -903,7 +950,40 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
         .contains(&json!("retention-warning")));
     process.stop(&path).await;
     let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
-    let records = started(&iso.root.join("capacity"));
+    let records = started(&root);
+    let mut changes = BTreeMap::<i64, i32>::new();
+    for watch in registry.list().unwrap() {
+        let expected = if watch.id == "capacity-000" { 2 } else { 1 };
+        let attempts = registry.attempts(&watch.id, 100).unwrap();
+        for attempt in &attempts {
+            let end = attempt
+                .finished_at_ms
+                .expect("terminal watch has unfinished attempt");
+            assert!(
+                end >= attempt.started_at_ms && attempt.state_committed,
+                "{}: {} {:?} {:?} {}..{end}",
+                watch.id,
+                attempt.id,
+                attempt.outcome,
+                attempt.diagnostic_category,
+                attempt.started_at_ms
+            );
+            *changes.entry(attempt.started_at_ms).or_default() += 1;
+            *changes.entry(end).or_default() -= 1;
+        }
+        assert_eq!(watch.state, json!(expected), "{}", watch.id);
+        assert_eq!(attempts.len(), expected, "{}", watch.id);
+        assert!(registry.events(&watch.id, 100).unwrap().is_empty());
+    }
+    // Sum simultaneous finishes and starts together: intervals are [start, end).
+    let mut active = 0;
+    let mut peak = 0;
+    for delta in changes.values() {
+        active += delta;
+        peak = peak.max(active);
+    }
+    println!("capacity: {} starts, peak overlap {peak}", records.len());
+    assert_eq!(peak, 4, "global detector concurrency");
     assert_eq!(records.len(), 101, "more than one coalesced follow-up ran");
     let watches: BTreeSet<_> = records
         .iter()
@@ -914,12 +994,6 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
         100,
         "not every registered watch actually executed"
     );
-    for watch in registry.list().unwrap() {
-        let expected = if watch.id == "capacity-000" { 2 } else { 1 };
-        assert_eq!(watch.state, json!(expected));
-        assert_eq!(registry.attempts(&watch.id, 100).unwrap().len(), expected);
-        assert!(registry.events(&watch.id, 100).unwrap().is_empty());
-    }
     assert_eq!(recipient_history(receiver).await.len(), before);
 }
 
@@ -943,11 +1017,15 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
     }
     let path = seed(iso, group, vec![reviews, all]);
     let retry = group == "shared-retry";
-    let kinds: &[&str] = if retry {
-        &["check", "review"]
-    } else {
-        &["check", "review", "check"]
+    let held = group == "shared-held";
+    let expected_reads: &[usize] = match group {
+        "separate" => &[2, 2, 2],
+        "shared" => &[1, 1, 1],
+        "shared-retry" => &[1, 1],
+        "shared-held" => &[1, 1, 2],
+        _ => panic!("unknown round fixture: {group}"),
     };
+    let kinds = &["check", "review", "check"][..expected_reads.len()];
     for (cursor, kind) in kinds.iter().enumerate() {
         let outcome = if cursor + 1 == kinds.len() {
             "terminal"
@@ -964,12 +1042,13 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
         )
         .unwrap();
     }
-    let mut owner = RuntimeProcess::spawn(iso, &path, retry.then_some(group));
-    if retry {
-        wait_for_file(&mut owner, &iso.root.join("shared-retry-send-intent")).await;
-        // The held send no longer serializes its sibling. Prove the first
-        // receipt committed while the second is still at durable intent.
-        wait_for(
+    let mut owner = RuntimeProcess::spawn(iso, &path, Some(group));
+    let mut held_operation = None;
+    if retry || held {
+        // Only updates sends twice. Hold its review at durable intent while
+        // reviews commits that round and, in shared-held, reads the next one.
+        wait_for_file(&mut owner, &iso.root.join(format!("{group}-send-intent"))).await;
+        let reviews = wait_for(
             &path,
             || Command::Show {
                 id: "reviews".into(),
@@ -977,6 +1056,32 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
             |watch| watch["lifecycle"] == "terminal",
         )
         .await;
+        let updates = request(
+            &path,
+            Command::Show {
+                id: "updates".into(),
+            },
+        )
+        .await;
+        println!("{group}: reviews committed={} updates committed={} pending={} nextDueMs={} eligibility={}",
+            reviews["lastCommittedEventSequence"], updates["lastCommittedEventSequence"],
+            updates["pendingOperationId"], updates["nextDueMs"], updates["eligibility"]);
+        assert_eq!(reviews["lastCommittedEventSequence"], 1);
+        assert_eq!(
+            reviews["stateHash"],
+            protocol_v2::hash_value(&json!(kinds.len())).unwrap()
+        );
+        assert_eq!(updates["lastCommittedEventSequence"], 1);
+        assert_eq!(updates["lastAllocatedEventSequence"], 2);
+        assert!(updates["runningAttemptId"].is_null());
+        assert_eq!(updates["eligibility"], "reconciliation-pending");
+        assert_eq!(
+            updates["stateHash"],
+            protocol_v2::hash_value(&json!(1)).unwrap()
+        );
+        held_operation = Some(updates["pendingOperationId"].as_str().unwrap().to_owned());
+    }
+    if retry {
         owner.kill();
         let frozen = {
             let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
@@ -1016,6 +1121,8 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
             .unwrap()
             .iter()
             .any(|row| row["evidence"]["result"]["status"] == "not-recorded"));
+    } else if held {
+        std::fs::write(iso.root.join("shared-held-release"), b"send").unwrap();
     } else {
         ready(&mut owner, &path).await;
     }
@@ -1029,51 +1136,82 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
     }
     owner.stop(&path).await;
     let calls = started(&root);
-    let expected = if group == "separate" { 2 } else { 1 };
-    for cursor in 0..kinds.len() {
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|c| c["request"]["state"] == cursor)
-                .count(),
-            expected
+    let mut observations = BTreeMap::new();
+    let mut starts = vec![0usize; kinds.len()];
+    for call in &calls {
+        let request = &call["request"];
+        let observation = request["attempt"]["id"].as_str().unwrap();
+        let cursor = request["state"].as_u64().unwrap() as usize;
+        println!(
+            "{group}: cursor={cursor} observation={observation} at={}",
+            request["attempt"]["now"]
         );
+        assert_eq!(request["watch"]["id"], "source");
+        assert_eq!(request["watch"]["activatedAt"], request["attempt"]["now"]);
+        assert!(request["watch"]["lastSuccessAt"].is_null());
+        starts[cursor] += 1;
+        assert!(observations.insert(observation, cursor).is_none());
     }
-    assert_eq!(calls.len(), kinds.len() * expected);
-    let observations: BTreeSet<_> = calls
-        .iter()
-        .map(|call| {
-            let request = &call["request"];
-            assert_eq!(request["watch"]["id"], "source");
-            assert_eq!(request["watch"]["activatedAt"], request["attempt"]["now"]);
-            assert!(request["watch"]["lastSuccessAt"].is_null());
-            request["attempt"]["id"].as_str().unwrap()
-        })
-        .collect();
     let registry = Registry::open(&path, 100_000, 256 * 1024 * 1024).unwrap();
     let mut attempts = BTreeSet::new();
     let mut receipts = BTreeSet::new();
+    let mut observations_by_cursor = vec![BTreeSet::new(); kinds.len()];
     for id in ["reviews", "updates"] {
         let watch = registry.get(id).unwrap().unwrap();
-        assert_eq!(watch.state, kinds.len());
         let records = registry.attempts(id, 10).unwrap();
-        assert_eq!(records.len(), kinds.len());
-        for attempt in records {
-            assert!(attempts.insert(attempt.id));
-            assert!(observations.contains(attempt.observation_id.as_deref().unwrap()));
-            assert!(attempt.containment.is_some() && attempt.state_committed);
-        }
         let target = format!("agent:{group}-{id}");
         let history = receiver
             .history(Some(target.clone()), false, None, None, None, 10)
             .await
             .unwrap();
         let events = registry.events(id, 10).unwrap();
+        println!(
+            "{group}/{id}: state={} pending={:?} attempts={} sends={} receipts={} history={}",
+            watch.state,
+            watch.pending_operation_id,
+            records.len(),
+            events
+                .iter()
+                .map(|event| event.send_budget.used)
+                .sum::<u32>(),
+            events
+                .iter()
+                .filter(|event| event.receipt.is_some())
+                .count(),
+            history.len()
+        );
+        for attempt in &records {
+            println!(
+                "{group}/{id}: {} observation={:?} outcome={:?} diagnostic={:?} committed={}",
+                attempt.id,
+                attempt.observation_id,
+                attempt.outcome,
+                attempt.diagnostic_category,
+                attempt.state_committed
+            );
+        }
+        assert_eq!(watch.state, kinds.len());
+        assert!(watch.pending_operation_id.is_none());
+        assert_eq!(records.len(), kinds.len());
+        let mut by_cursor = BTreeMap::new();
+        for attempt in records {
+            let observation = attempt.observation_id.as_deref().unwrap();
+            let cursor = observations[observation];
+            assert_eq!(
+                attempt.prior_state_hash,
+                protocol_v2::hash_value(&json!(cursor)).unwrap()
+            );
+            assert!(attempt.containment.is_some() && attempt.state_committed);
+            assert!(attempts.insert(attempt.id.clone()));
+            assert!(by_cursor.insert(cursor, attempt.id).is_none());
+            observations_by_cursor[cursor].insert(observation.to_owned());
+        }
         let count = if id == "reviews" { 1 } else { kinds.len() };
         assert_eq!(history.len(), count);
         assert_eq!(events.len(), count);
         assert_eq!(watch.last_committed_event_sequence, count as u64);
         for event in events {
+            assert_eq!(event.status, OperationStatus::Accepted);
             let receipt = event.receipt.unwrap();
             assert!(receipts.insert(receipt.message_id));
             assert_eq!(receipt.recipient, target);
@@ -1086,6 +1224,13 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
             } else {
                 event.event_sequence as usize - 1
             };
+            assert_eq!(event.attempt_id, by_cursor[&cursor]);
+            if (retry || held) && id == "updates" && cursor == 1 {
+                assert_eq!(held_operation.as_ref(), Some(&event.operation_id));
+            }
+            let metadata: EventMetadata =
+                serde_json::from_str(record.message.metadata.as_deref().unwrap()).unwrap();
+            assert_eq!(metadata.watcher.operation_id, event.operation_id);
             assert_eq!(record.message.kind, kinds[cursor]);
             assert_eq!(record.message.body, cursor.to_string());
             assert_eq!(
@@ -1100,6 +1245,12 @@ async fn shared_rounds(iso: &Isolation, receiver: &ApplicationClient, group: &st
     }
     println!("{group}: {} source reads, {} distinct attempts, {} distinct receipts (reviews: 1, updates: {})",
         calls.len(), attempts.len(), receipts.len(), kinds.len());
+    assert_eq!(starts, expected_reads, "{group}: detector starts by cursor");
+    let distinct: Vec<_> = observations_by_cursor.iter().map(BTreeSet::len).collect();
+    assert_eq!(
+        distinct, expected_reads,
+        "{group}: member observations by cursor"
+    );
 }
 
 async fn shared_cancellation(iso: &Isolation, receiver: &ApplicationClient) {
@@ -1204,11 +1355,13 @@ async fn shared_battery(iso: &Isolation) {
         "agent:shared-updates",
         "agent:shared-retry-reviews",
         "agent:shared-retry-updates",
+        "agent:shared-held-reviews",
+        "agent:shared-held-updates",
         "agent:cancel-alice",
         "agent:cancel-bob",
     ];
     let receiver = receiver(iso, &targets).await;
-    for group in ["separate", "shared", "shared-retry"] {
+    for group in ["separate", "shared", "shared-retry", "shared-held"] {
         shared_rounds(iso, &receiver, group).await;
     }
     shared_cancellation(iso, &receiver).await;
