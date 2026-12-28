@@ -259,6 +259,17 @@ original process and exclusive lock across one verified switch at a time.
 This does **not** enable managed upgrades in a release or retrofit a running
 older guard. Portable and `--for-secs` watches do not follow daemon changes.
 
+The guard publishes a Windows readiness event only after it verifies its
+binding. The controller can check that event across logon sessions of the
+same user, using a private locator in the existing runtime directory. The
+locator alone proves nothing: the guard, host and bridge must still be live
+and the daemon instance, lease epoch and intent must match. An unanswered
+check, suspension or bridge replacement withdraws readiness until verified
+again. For the final drain check only, the same guard can prove continuity
+while suspended for that exact unexpired plan. This does not count as
+attendance or qualify a new switch. An unanswered poll alone proves
+neither. Inaccessible evidence means ineligible; do not relax permissions.
+
 `Bridge watch suspended` means the guard is still running but **attendance
 is unverified**. Do not start another watch. The guard waits within the
 original 90-second operation window for the same supervisor's first admitted

@@ -3,6 +3,8 @@
 use super::{
     capture_producer_peer, read_bridge_registry, DaemonPin, MemberStatus, StationIntentV1,
 };
+use crate::daemon::managed::succession::{guard_paths, verify_guard_operation};
+use crate::daemon::DaemonPaths;
 use crate::platform_fs as fs;
 use crate::session_watch::capture_process_start_time;
 use crate::station_intent::{IntentId, STATION_INTENT_MAX_BYTES};
@@ -31,16 +33,14 @@ fn identity(pid: u32) -> Result<(u32, u64)> {
     ))
 }
 
-fn locator_path(id: &IntentId) -> Result<PathBuf> {
-    // DaemonPaths::current and IntentStore::open can create or repair directories.
-    let home = std::fs::canonicalize(crate::config::telex_home()?)?;
-    let run = fs::open_owner_private_dir(&crate::daemon::resolved_runtime_dir()?)?;
-    let scope = fs::sha256_hex(&serde_json::to_vec(&home)?);
-    Ok(run.join(format!("guard-v3-{}-{id}.ready", &scope[..16])))
+fn locator_path(paths: &DaemonPaths, id: &IntentId) -> PathBuf {
+    paths
+        .run_dir
+        .join(format!("guard-v3-{}-{id}.ready", paths.singleton_hash))
 }
 
 impl Locator {
-    fn event_name(&self, intent: &StationIntentV1, instance: &str, epoch: i64) -> Result<Vec<u16>> {
+    fn fingerprint(&self, intent: &StationIntentV1, instance: &str, epoch: i64) -> Result<String> {
         ensure!(
             intent.is_armed()
                 && intent.state == crate::daemon_ipc::IntentRecoveryState::Live
@@ -48,20 +48,11 @@ impl Locator {
                 && identity(self.host.0)? == self.host,
             "guard host or authorization changed"
         );
-        let registry =
-            read_bridge_registry(&intent.session_id)?.context("guard bridge not registered")?;
-        let producer = &intent.producer;
-        ensure!(
-            registry.lifecycle_pid == Some(self.host.0)
-                && registry.pid == Some(producer.pid)
-                && registry.protocol == Some(producer.protocol.max)
-                && capture_producer_peer(producer.pid)?
-                    == (producer.start_time, producer.exe_path.clone()),
-            "guard bridge changed"
-        );
         // Bind only authorization, not mutable reconciliation evidence or CC watermarks.
         let input = serde_json::to_vec(&(
-            self,
+            self.guard,
+            self.host,
+            &self.scope,
             instance,
             epoch,
             &intent.store_key,
@@ -71,30 +62,42 @@ impl Locator {
             intent.generation,
             &intent.armed,
             &intent.handler,
-            producer,
+            &intent.producer,
             &intent.daemon_compat,
             &intent.delivery_mode,
-            registry.secret.context("bridge credential missing")?,
         ))?;
-        Ok(
-            format!("Global\\TelexGuard-v3-{}\0", fs::sha256_hex(&input))
-                .encode_utf16()
-                .collect(),
-        )
+        Ok(fs::sha256_hex(&input))
+    }
+
+    fn event_key(&self, fingerprint: &str, credential: &str) -> Result<String> {
+        Ok(fs::sha256_hex(&serde_json::to_vec(&(
+            self.nonce,
+            fingerprint,
+            credential,
+        ))?))
     }
 }
 
-pub(super) struct Ready {
-    path: PathBuf,
-    event: OwnedHandle,
+fn event_name(key: &str, operation: Option<&str>) -> Vec<u16> {
+    let phase = operation.map_or_else(|| "ready".to_string(), |op| fs::sha256_hex(op.as_bytes()));
+    format!("Global\\TelexGuard-v3-{key}-{phase}\0")
+        .encode_utf16()
+        .collect()
 }
 
-impl Ready {
+pub(super) struct Witness {
+    path: PathBuf,
+    key: String,
+    event: Option<Signal>,
+}
+
+impl Witness {
     pub(super) fn publish(
         pin: &DaemonPin,
         member: &MemberStatus,
         intent: &StationIntentV1,
         host: u32,
+        credential: &str,
     ) -> Result<Self> {
         ensure!(
             pin.instance() == member.owner_instance_id
@@ -103,7 +106,7 @@ impl Ready {
                 && member.address == intent.address,
             "guard member changed"
         );
-        let path = locator_path(&intent.id())?;
+        let path = locator_path(&guard_paths()?, &intent.id());
         let mut nonce = [0; 16];
         getrandom::getrandom(&mut nonce)
             .map_err(|e| anyhow::anyhow!("guard witness nonce: {e}"))?;
@@ -113,7 +116,43 @@ impl Ready {
             scope: intent.singleton_hash.clone(),
             nonce,
         };
-        let name = locator.event_name(intent, pin.instance(), member.lease_epoch)?;
+        let fingerprint = locator.fingerprint(intent, pin.instance(), member.lease_epoch)?;
+        let key = locator.event_key(&fingerprint, credential)?;
+        let event = Signal::create(&key, None)?;
+        fs::write_owner_only_file_atomic(&path, &serde_json::to_vec(&locator)?)?;
+        Ok(Self {
+            path,
+            key,
+            event: Some(event),
+        })
+    }
+
+    pub(super) fn unconfirmed(&mut self) {
+        // Preserve only the locator and original identity, not eligibility.
+        // A later matching plan can establish suspension, never readiness.
+        self.event = None;
+    }
+
+    pub(super) fn confirm(&mut self) -> Result<()> {
+        if self.event.is_none() {
+            self.event = Some(Signal::create(&self.key, None)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn suspend(&mut self, operation: &str) -> Result<()> {
+        // Publish before revoking Ready. Final checks look for Ready first
+        // and then this exact operation, so there is no gap between signals.
+        self.event = Some(Signal::create(&self.key, Some(operation))?);
+        Ok(())
+    }
+}
+
+struct Signal(OwnedHandle);
+
+impl Signal {
+    fn create(key: &str, operation: Option<&str>) -> Result<Self> {
+        let name = event_name(key, operation);
         // SAFETY: NUL-terminated name, non-inheritable handle, default token DACL.
         // The Global namespace spans the user's interactive and task logons.
         let raw = unsafe { CreateEventW(std::ptr::null(), 1, 1, name.as_ptr()) };
@@ -124,21 +163,26 @@ impl Ready {
         let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let event = unsafe { OwnedHandle::from_raw_handle(raw as _) };
         ensure!(!existing, "guard event already exists");
-        fs::write_owner_only_file_atomic(&path, &serde_json::to_vec(&locator)?)?;
-        Ok(Self { path, event })
+        Ok(Self(event))
     }
 }
 
-impl Drop for Ready {
+impl Drop for Signal {
     fn drop(&mut self) {
         // A verifier may still hold a reference to this event. Revoke it
         // before deleting its locator or releasing the binding's watch lock.
-        if unsafe { ResetEvent(self.event.as_raw_handle() as _) } == 0 {
+        if unsafe { ResetEvent(self.0.as_raw_handle() as _) } == 0 {
             eprintln!(
                 "Cannot reset guard readiness: {}",
                 std::io::Error::last_os_error()
             );
         }
+    }
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.event = None;
         if let Err(error) = std::fs::remove_file(&self.path) {
             eprintln!("Cannot remove guard readiness locator: {error}");
         }
@@ -154,13 +198,51 @@ pub(crate) fn verify_managed_guard(
     address: &str,
     lease_epoch: i64,
 ) -> Result<()> {
+    capture_managed_guard(instance, store_key, session, address, lease_epoch).map(drop)
+}
+
+pub(crate) fn capture_managed_guard(
+    instance: &str,
+    store_key: &str,
+    session: &str,
+    address: &str,
+    lease_epoch: i64,
+) -> Result<String> {
+    check(instance, store_key, session, address, lease_epoch, None)
+}
+
+#[allow(dead_code)] // The separately gated drain consumer lands next.
+pub(crate) fn verify_guard_continuity(
+    instance: &str,
+    store_key: &str,
+    session: &str,
+    address: &str,
+    lease_epoch: i64,
+    operation: &str,
+) -> Result<String> {
+    check(
+        instance,
+        store_key,
+        session,
+        address,
+        lease_epoch,
+        Some(operation),
+    )
+}
+
+fn check(
+    instance: &str,
+    store_key: &str,
+    session: &str,
+    address: &str,
+    lease_epoch: i64,
+    operation: Option<&str>,
+) -> Result<String> {
     let id = IntentId::derive(store_key, session, address);
-    let path = locator_path(&id)?;
+    let paths = guard_paths()?;
+    let path = locator_path(&paths, &id);
     let locator: Locator = serde_json::from_slice(&fs::read_owner_only_file(&path, 1024)?)?;
-    ensure!(
-        locator.scope.len() == 12 && locator.scope.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid guard scope"
-    );
+    ensure!(locator.scope == paths.singleton_hash, "invalid guard scope");
     let root = fs::open_owner_private_dir(&path.with_file_name("intents").join(&locator.scope))?;
     let intent: StationIntentV1 = serde_json::from_slice(&fs::read_owner_only_file(
         &root.join(id.file_name()),
@@ -171,17 +253,59 @@ pub(crate) fn verify_managed_guard(
         intent.store_key == store_key && intent.session_id == session && intent.address == address,
         "different guard binding"
     );
-    let name = locator.event_name(&intent, instance, lease_epoch)?;
+    let cap: crate::daemon::CapFile =
+        serde_json::from_slice(&fs::read_owner_only_file(&paths.cap_path, 4096)?)?;
+    let pid = cap.server_pid.context("missing daemon process")?;
+    ensure!(
+        cap.singleton_hash == locator.scope
+            && cap.instance_id == instance
+            && Some(identity(pid)?.1) == cap.server_start_time,
+        "guard daemon changed"
+    );
+    let registry = read_bridge_registry(session)?.context("guard bridge not registered")?;
+    let producer = &intent.producer;
+    ensure!(
+        registry.lifecycle_pid == Some(locator.host.0)
+            && registry.pid == Some(producer.pid)
+            && registry.protocol == Some(producer.protocol.max)
+            && capture_producer_peer(producer.pid)?
+                == (producer.start_time, producer.exe_path.clone()),
+        "guard bridge changed"
+    );
+    let credential = fs::sha256_hex(
+        registry
+            .secret
+            .context("bridge credential missing")?
+            .as_bytes(),
+    );
+    let fingerprint = locator.fingerprint(&intent, instance, lease_epoch)?;
+    let key = locator.event_key(&fingerprint, &credential)?;
+    if let Some(operation) = operation {
+        verify_guard_operation(&paths, instance, operation)?;
+    }
+    ensure!(
+        (signalled(&key, None)? || (operation.is_some() && signalled(&key, operation)?))
+            && identity(locator.guard.0)? == locator.guard,
+        "no matching live managed guard"
+    );
+    Ok(fingerprint)
+}
+
+fn signalled(key: &str, operation: Option<&str>) -> Result<bool> {
+    let name = event_name(key, operation);
     // SAFETY: open only an existing manual-reset event with wait-only access.
     let raw = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
     if raw == 0 {
-        return Err(std::io::Error::last_os_error()).context("no matching live managed guard");
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(error.into());
     }
     let event = unsafe { OwnedHandle::from_raw_handle(raw as _) };
-    ensure!(
-        identity(locator.guard.0)? == locator.guard
-            && unsafe { WaitForSingleObject(event.as_raw_handle() as _, 0) } == WAIT_OBJECT_0,
-        "managed guard exited or suspended"
-    );
-    Ok(())
+    match unsafe { WaitForSingleObject(event.as_raw_handle() as _, 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(false),
+        _ => Err(std::io::Error::last_os_error().into()),
+    }
 }

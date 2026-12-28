@@ -3,7 +3,7 @@
 use super::*;
 use std::fs;
 use telex::backend::{sqlite::SqliteBackend, Backend};
-use telex::commands::copilot::verify_fixture_guard;
+use telex::commands::copilot::{fixture_guard_identity, verify_fixture_guard};
 use telex::model::{now_ms, Attention, NewMessage};
 
 fn until(seconds: u64, reason: &str, mut ready: impl FnMut() -> bool) {
@@ -33,28 +33,21 @@ fn command(f: &Fixture, session: &str, address: &str) -> Command {
 }
 
 impl<'a> Recipient<'a> {
+    fn identity(&self, instance: &str, operation: Option<&str>) -> anyhow::Result<String> {
+        let key = format!("sqlite:{}", self.fixture.isolation.db_path.display());
+        fixture_guard_identity(instance, &key, &self.session, &self.address, 1, operation)
+    }
+
     fn eligible(&self, instance: &str, epoch: i64) -> bool {
         let key = format!("sqlite:{}", self.fixture.isolation.db_path.display());
         verify_fixture_guard(instance, &key, &self.session, &self.address, epoch).is_ok()
     }
 
-    fn start(f: &'a Fixture, address: &str) -> Self {
-        let session = uuid::Uuid::new_v4().to_string();
-        let log = f.isolation.root.join(format!("{session}.log"));
-        let callbacks = log.with_extension("callbacks");
-        let mut attach = command(f, &session, address);
-        attach.args([
-            "copilot",
-            "attach",
-            "--session",
-            &session,
-            "--copilot-bridge",
-        ]);
-        run_with_timeout(attach, Duration::from_secs(30)).assert_success("attach test push");
+    fn load_bridge(f: &Fixture, session: &str, callbacks: &Path) -> Host {
         let home = f.user_home.join(".copilot");
         let extension = home
             .join("session-state")
-            .join(&session)
+            .join(session)
             .join("extensions")
             .join("telex-bridge");
         let sdk = extension
@@ -84,7 +77,7 @@ impl<'a> Recipient<'a> {
         .unwrap();
         // The registry is written before the extension's startup notification
         // finishes. Wait for module initialization, not that intermediate file.
-        let loaded = log.with_extension("loaded");
+        let loaded = callbacks.with_extension(uuid::Uuid::new_v4().to_string());
         let mut bridge = Host(
             f.process(Path::new("node"))
                 .args([
@@ -99,8 +92,8 @@ impl<'a> Recipient<'a> {
                 ])
                 .arg(extension.join("extension.mjs"))
                 .arg(&loaded)
-                .env("COPILOT_AGENT_SESSION_ID", &session)
-                .env("TEST_CALLBACKS", &callbacks)
+                .env("COPILOT_AGENT_SESSION_ID", session)
+                .env("TEST_CALLBACKS", callbacks)
                 .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap(),
@@ -109,6 +102,23 @@ impl<'a> Recipient<'a> {
             assert!(bridge.0.try_wait().unwrap().is_none());
             loaded.is_file()
         });
+        bridge
+    }
+
+    fn start(f: &'a Fixture, address: &str) -> Self {
+        let session = uuid::Uuid::new_v4().to_string();
+        let log = f.isolation.root.join(format!("{session}.log"));
+        let callbacks = log.with_extension("callbacks");
+        let mut attach = command(f, &session, address);
+        attach.args([
+            "copilot",
+            "attach",
+            "--session",
+            &session,
+            "--copilot-bridge",
+        ]);
+        run_with_timeout(attach, Duration::from_secs(30)).assert_success("attach test push");
+        let bridge = Self::load_bridge(f, &session, &callbacks);
         let guard = Host(
             command(f, &session, address)
                 .args(["copilot", "watch-bridge"])
@@ -128,7 +138,61 @@ impl<'a> Recipient<'a> {
         recipient.expect("Watching authenticated push bridge");
         recipient
     }
+}
 
+#[tokio::test]
+async fn guard_witness_is_read_only_and_requires_live_unlimited_host_and_producer() {
+    let _guard = isolation::ENV_LOCK.lock().await;
+    let (f, bundle) = Fixture::bundled();
+    let iso = &f.isolation;
+    let mut env = iso.apply_env();
+    env.set("USERPROFILE", &f.user_home);
+    let absent = iso.root.join("uncreated");
+    env.set("TELEX_RUN_DIR", &absent);
+    assert!(verify_fixture_guard("absent", "test", "session", "test:missing", 1).is_err());
+    assert!(!absent.exists());
+    env.set("TELEX_RUN_DIR", &iso.run_dir);
+    stage_after(&f, &bundle);
+    telex::daemon::test_support::enroll_managed_fixture(&iso.trusted_root()).unwrap();
+    let mut supervisor = supervisor_command(&f);
+    supervisor.env("TELEX_LIVENESS_WINDOW_SECS", "15");
+    let _host = Host(supervisor.spawn().unwrap());
+    telex::daemon::test_support::wait_fixture_ready(1, || Ok(()))
+        .await
+        .unwrap();
+    let pin = pin_daemon().await;
+    let mut recipient = Recipient::start(&f, "test:rotate");
+    assert!(recipient.eligible(pin.instance(), 1));
+    let original = recipient.identity(pin.instance(), None).unwrap();
+    recipient.bridge.0.kill().unwrap();
+    recipient.bridge.0.wait().unwrap();
+    assert!(!recipient.eligible(pin.instance(), 1));
+    recipient.bridge = Recipient::load_bridge(&f, &recipient.session, &recipient.callbacks);
+    recipient.expect("Continuing authenticated push bridge watch from PID");
+    until(5, "rotation did not republish readiness", || {
+        recipient.eligible(pin.instance(), 1)
+    });
+    assert_ne!(recipient.identity(pin.instance(), None).unwrap(), original);
+
+    // No Drop on forced exit. A leftover locator cannot qualify this or a
+    // later timed watch, even though the timed watch holds the generic lock.
+    recipient.guard.0.kill().unwrap();
+    recipient.guard.0.wait().unwrap();
+    assert!(!recipient.eligible(pin.instance(), 1));
+    recipient.guard = Host(
+        command(&f, &recipient.session, &recipient.address)
+            .args(["copilot", "watch-bridge", "--for-secs", "10"])
+            .stderr(fs::File::create(&recipient.log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    recipient.expect("10 seconds");
+    recipient.assert_exclusive();
+    assert!(!recipient.eligible(pin.instance(), 1));
+    iso.stop_daemon();
+}
+
+impl Recipient<'_> {
     fn expect(&mut self, message: &str) {
         self.expect_count(message, 1);
     }
@@ -361,8 +425,44 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
     assert!(!fs::read_to_string(&recipient.log)
         .unwrap()
         .contains("Bridge watch suspended"));
+    until(15, "retry never confirmed the original guard", || {
+        recipient.eligible(predecessor.instance(), 1)
+    });
+    let mut exiting = Recipient::start(f, "test:exit");
+    let exiting_id = exiting.identity(predecessor.instance(), None).unwrap();
+    let captured = recipient.identity(predecessor.instance(), None).unwrap();
     let aborted = pause_switch_at(f, "TELEX_TEST_HANDOFF_BEFORE_DRAIN");
+    let planned: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let op = planned["pending"]["id"].as_str().unwrap();
+    // Bundle validation may already have blocked ordinary polls before
+    // publication. A retry alone is not proof; wait for the exact plan.
+    if recipient.eligible(predecessor.instance(), 1) {
+        assert_eq!(
+            recipient
+                .identity(predecessor.instance(), Some(op))
+                .unwrap(),
+            captured
+        );
+    }
     recipient.expect("Bridge watch suspended");
+    assert!(!recipient.eligible(predecessor.instance(), 1));
+    assert_eq!(
+        recipient
+            .identity(predecessor.instance(), Some(op))
+            .unwrap(),
+        captured
+    );
+    assert!(recipient
+        .identity(predecessor.instance(), Some("unrelated"))
+        .is_err());
+    exiting.expect("Bridge watch suspended");
+    assert_eq!(
+        exiting.identity(predecessor.instance(), Some(op)).unwrap(),
+        exiting_id
+    );
+    exiting.guard.0.kill().unwrap();
+    exiting.guard.0.wait().unwrap();
+    assert!(exiting.identity(predecessor.instance(), Some(op)).is_err());
     recipient.assert_exclusive();
     drop(aborted);
     await_recovery(f, false);
@@ -371,6 +471,13 @@ async fn guard_rechecks_aborted_switch_and_ends_on_stop_during_suspension() {
         5,
         "aborted switch did not restore the guard witness",
         || recipient.eligible(predecessor.instance(), 1),
+    );
+    assert!(recipient
+        .identity(predecessor.instance(), Some(op))
+        .is_err());
+    assert_eq!(
+        recipient.identity(predecessor.instance(), None).unwrap(),
+        captured
     );
     let resumed: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(resumed["supervisor"][0], host.0.id());

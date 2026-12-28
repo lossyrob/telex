@@ -264,6 +264,41 @@ pub struct Pin {
     retry_from: Option<u64>,
 }
 
+/// Guard admission is observational, including when the installation is absent.
+/// `DaemonPaths::current` would create directories and repair their ACLs.
+pub(crate) fn guard_paths() -> Result<DaemonPaths> {
+    let singleton = daemon::SingletonKey::from_parts(
+        daemon::platform::current_user_identity()?,
+        std::fs::canonicalize(crate::config::telex_home()?)?,
+        crate::daemon_ipc::PROTOCOL_MAJOR,
+    );
+    let run = crate::platform_fs::open_owner_private_dir(&daemon::resolved_runtime_dir()?)?;
+    Ok(DaemonPaths::for_key(singleton, run))
+}
+
+/// Supplemental, lock-free check for a caller that independently validates
+/// the drain. Neither a completed operation nor a drained child qualifies.
+pub(crate) fn verify_guard_operation(
+    paths: &DaemonPaths,
+    instance: &str,
+    operation: &str,
+) -> Result<()> {
+    let state = read(paths)?;
+    let link = state
+        .succession
+        .as_ref()
+        .context("no planned daemon switch")?;
+    ensure!(
+        matches!(link.step, Step::Planned)
+            && link.from.child.instance == instance
+            && link.plan.id == operation
+            && link.valid(&state, Permit::ticks())
+            && capture_process_start_time(link.from.child.pid) == Some(link.from.child.started),
+        "not the live predecessor's planned switch"
+    );
+    Ok(())
+}
+
 // Consumed by the separately gated guard integration.
 #[allow(dead_code)]
 pub enum Probe {
@@ -340,6 +375,22 @@ impl Pin {
 
     pub fn instance(&self) -> &str {
         &self.peer.child.instance
+    }
+
+    pub(crate) fn observed_operation(&self) -> Option<&str> {
+        self.observed.as_ref().map(|plan| plan.id.as_str())
+    }
+
+    /// A selector wait can cross the publication of a plan. Re-sample only
+    /// the link on a cancelled or retryable poll; this never confirms a peer.
+    pub(crate) fn observe_pending(&mut self) -> Result<bool> {
+        let state = read(&guard_paths()?)?;
+        if state.pending.is_none() {
+            return Ok(false);
+        }
+        self.check_window(Permit::ticks())?;
+        self.observed = Some(self.link(&state)?.plan.clone());
+        Ok(true)
     }
 
     /// Authenticate only this pinned image and process, even if the caller
