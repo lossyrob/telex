@@ -3692,6 +3692,34 @@ impl Backend for SqliteBackend {
         })
         .await
     }
+    #[cfg(feature = "history-search")]
+    async fn observer_journal(
+        &self,
+        expected_store: &str,
+        window: Option<(i64, i64)>,
+    ) -> Result<super::ObserverJournal> {
+        use super::observer_sql::{history_change, JOURNAL_VERSION, JOURNAL_WINDOW};
+        let expected = expected_store.to_string();
+        self.run(move |c| {
+            let tx = observer_snapshot(c, &expected)?;
+            let current_version = tx.query_row(JOURNAL_VERSION, [], |row| row.get(0))?;
+            let mut entries = Vec::new();
+            if let Some((after, limit)) = window {
+                let mut stmt = tx.prepare(JOURNAL_WINDOW)?;
+                let mut rows = stmt.query(params![after, limit])?;
+                while let Some(row) = rows.next()? {
+                    let change =
+                        history_change(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?)?;
+                    entries.push((row.get(0)?, change));
+                }
+            }
+            Ok(super::ObserverJournal {
+                current_version,
+                entries,
+            })
+        })
+        .await
+    }
     async fn max_message_id(&self) -> Result<i64> {
         self.run(move |c| {
             Ok(c.query_row("SELECT COALESCE(MAX(id),0) FROM messages", [], |r| r.get(0))?)

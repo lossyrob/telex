@@ -120,6 +120,38 @@ cargo build --locked --no-default-features --features sqlite,history-search --ex
 python -B tests/history_search.py
 ```
 
+### Returning to an earlier browse (experimental Rust API only)
+
+With `history-search`, call `StoreObserver::history_checkpoint()` **before**
+browsing. Save the whole cursor, then pass it to `history_changes(&cursor, 100)`
+on return. Each call examines 1-100 journal versions in one store-checked
+snapshot. Save `page.next` after processing the page, even if `changes` is
+empty. Continue while `next.after_version < next.current_version`.
+
+Each change names a message ID and a kind: `message`, `consumption` or
+`disposition`. IDs can repeat, CC consumption can precede the message entry,
+and an old ID can change. A disposition can be automated and does not prove
+human action. For example, when the daemon rejects an oversized delivery,
+`detail(id)` shows `daemon-quarantine` in the affected disposition's optional
+`origin` field (`dispositions[].origin`).
+
+The page covers journaled writes only, not legacy writes or backfills.
+On `ResyncRequired` (a gap or observed version regression), discard the
+cursor, take a new checkpoint and rebuild the browse. **Do the same after
+a known restore or history replacement**, even if the logical store ID is
+unchanged. The store can reuse versions and catch up before the next read,
+hiding changes from the old cursor. Never reuse a cursor with another store.
+A cursor is not a credential or proof that saved data is authentic.
+
+If a page repeatedly returns `Unavailable`, investigate the cause before
+moving the cursor. If you confirm a malformed journal reference, retrying
+the same page cannot recover it. Take a fresh checkpoint and rebuild the
+browse rather than skipping the row.
+
+Run `cargo test --locked --features history-search --test history_changes`
+against synthetic writes. Set `TELEX_PG_URL` and `TELEX_PG_REQUIRE=1` to
+require the disposable PostgreSQL schema as well as SQLite.
+
 ## Station-intent boundary coverage
 
 The `station-intent-lock` CI job runs the complete station-intent and
