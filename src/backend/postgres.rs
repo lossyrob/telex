@@ -665,6 +665,9 @@ async fn pg_tx_append_state_delta(
     entity_id: &str,
     payload_json: &str,
 ) -> Result<StateDeltaRecord> {
+    // Message and disposition writers already hold the clock. Take the two
+    // singleton locks in that order even when this is the transaction's first tick.
+    let at_ms = pg_tx_advance_clock_hwm(tx).await?;
     let version: i64 = tx
         .query_one(
             "UPDATE application_state_version
@@ -675,7 +678,6 @@ async fn pg_tx_append_state_delta(
         )
         .await?
         .get("version");
-    let at_ms = pg_tx_advance_clock_hwm(tx).await?;
     tx.execute(
         "INSERT INTO application_state_deltas(version, axis, entity_id, payload_json, at_ms)
          VALUES ($1,$2,$3,$4,$5)",
@@ -872,55 +874,34 @@ async fn raise_clock_hwm_to_existing_timestamps(
 // schema-setup:end
 
 async fn materialize_pending_delivery_rows_for_recipient(
-    client: &tokio_postgres::Client,
+    client: &(impl GenericClient + Sync),
     recipient: &str,
 ) -> Result<()> {
+    // Concurrent repairs must claim unique delivery keys in the same order.
+    // OFFSET 0 discourages flattening so Postgres can sort just the missing rows
+    // without requiring PostgreSQL 12's MATERIALIZED syntax.
     client
         .execute(
             "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
-             SELECT m.id,
-                    $1,
-                    m.created_at_ms,
-                    CASE WHEN m.to_addr = $1 THEN NULL ELSE m.created_at_ms END
-             FROM messages m
-             WHERE (m.to_addr=$1 OR EXISTS (
-                   SELECT 1 FROM unnest(string_to_array(COALESCE(m.cc, ''), ',')) AS cc_addr
-                   WHERE btrim(cc_addr) = $1
-             ))
-               AND NOT EXISTS (
-                   SELECT 1 FROM deliveries d
-                   WHERE d.message_id=m.id AND d.recipient=$1
-               )
+             SELECT id, $1, created_at_ms, CASE WHEN to_addr=$1 THEN NULL ELSE created_at_ms END
+             FROM (
+                 SELECT m.id, m.to_addr, m.created_at_ms
+                 FROM messages m
+                 WHERE (m.to_addr=$1 OR EXISTS (
+                       SELECT 1 FROM unnest(string_to_array(COALESCE(m.cc, ''), ',')) AS cc_addr
+                       WHERE btrim(cc_addr) = $1
+                 ))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM deliveries d
+                       WHERE d.message_id=m.id AND d.recipient=$1
+                   )
+                 OFFSET 0
+             ) AS missing
+             ORDER BY id
              ON CONFLICT(message_id, recipient) DO NOTHING",
             &[&recipient],
         )
         .await?;
-    Ok(())
-}
-
-async fn materialize_pending_delivery_rows_for_recipient_tx(
-    tx: &Transaction<'_>,
-    recipient: &str,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
-         SELECT m.id,
-                $1,
-                m.created_at_ms,
-                CASE WHEN m.to_addr = $1 THEN NULL ELSE m.created_at_ms END
-         FROM messages m
-         WHERE (m.to_addr=$1 OR EXISTS (
-               SELECT 1 FROM unnest(string_to_array(COALESCE(m.cc, ''), ',')) AS cc_addr
-               WHERE btrim(cc_addr) = $1
-         ))
-           AND NOT EXISTS (
-               SELECT 1 FROM deliveries d
-               WHERE d.message_id=m.id AND d.recipient=$1
-           )
-         ON CONFLICT(message_id, recipient) DO NOTHING",
-        &[&recipient],
-    )
-    .await?;
     Ok(())
 }
 
@@ -2333,7 +2314,7 @@ impl Backend for PgBackend {
             return Ok(DeliveryOutcome::NotOwner);
         }
 
-        materialize_pending_delivery_rows_for_recipient_tx(&tx, recipient).await?;
+        materialize_pending_delivery_rows_for_recipient(&tx, recipient).await?;
         let consumed = tx
             .query_opt(
                 "SELECT consumed_at_ms
@@ -2418,7 +2399,7 @@ impl Backend for PgBackend {
             return Ok(DeliveryOutcome::NotOwner);
         }
 
-        materialize_pending_delivery_rows_for_recipient_tx(&tx, recipient).await?;
+        materialize_pending_delivery_rows_for_recipient(&tx, recipient).await?;
         let row = tx
             .query_opt(
                 "SELECT id, consumed_at_ms
@@ -2488,7 +2469,7 @@ impl Backend for PgBackend {
 
     async fn pending_unconsumed_count(&self, address: &str) -> Result<i64> {
         let client = self.client().await?;
-        materialize_pending_delivery_rows_for_recipient(&client, address).await?;
+        materialize_pending_delivery_rows_for_recipient(&*client, address).await?;
         let sql = format!(
             "SELECT COUNT(*) FROM deliveries d
              JOIN messages m ON m.id=d.message_id
@@ -2504,7 +2485,7 @@ impl Backend for PgBackend {
 
     async fn inbound_actionable_count(&self, address: &str) -> Result<i64> {
         let client = self.client().await?;
-        materialize_pending_delivery_rows_for_recipient(&client, address).await?;
+        materialize_pending_delivery_rows_for_recipient(&*client, address).await?;
         // Actionable inbound = requires this recipient's disposition (primary to_addr +
         // requires_disposition), not consumed, not terminally dispositioned.
         let sql = format!(
@@ -2525,7 +2506,7 @@ impl Backend for PgBackend {
     async fn pending_and_actionable_counts(&self, address: &str) -> Result<(i64, i64)> {
         let client = self.client().await?;
         // Materialize once, then run both counts on the same connection.
-        materialize_pending_delivery_rows_for_recipient(&client, address).await?;
+        materialize_pending_delivery_rows_for_recipient(&*client, address).await?;
         let terminal = terminal_dispositions_sql_list();
         let pending_sql = format!(
             "SELECT COUNT(*) FROM deliveries d
@@ -2819,7 +2800,7 @@ impl Backend for PgBackend {
 
     async fn fetch_undelivered(&self, address: &str) -> Result<Vec<MessageRow>> {
         let client = self.client().await?;
-        materialize_pending_delivery_rows_for_recipient(&client, address).await?;
+        materialize_pending_delivery_rows_for_recipient(&*client, address).await?;
         let sql = format!(
             "SELECT {MSG_COLS_M}, d.id AS delivery_id,
                     (SELECT version FROM application_state_version WHERE singleton=1)
@@ -2930,7 +2911,7 @@ impl Backend for PgBackend {
 
     async fn has_delivery_for_recipient(&self, message_id: i64, recipient: &str) -> Result<bool> {
         let client = self.client().await?;
-        materialize_pending_delivery_rows_for_recipient(&client, recipient).await?;
+        materialize_pending_delivery_rows_for_recipient(&*client, recipient).await?;
         Ok(client
             .query_opt(
                 "SELECT 1 FROM deliveries WHERE message_id=$1 AND recipient=$2 LIMIT 1",
@@ -3075,6 +3056,20 @@ impl Backend for PgBackend {
     ) -> Result<DispositionRow> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        // ACKs and application dispositions lock a pending delivery before the clock.
+        // A terminal disposition without a pending delivery still records its own delta.
+        let pending_delivery = if Disposition::is_terminal_str(state) {
+            materialize_pending_delivery_rows_for_recipient(&tx, recipient).await?;
+            tx.query_opt(
+                "SELECT id FROM deliveries
+                 WHERE message_id=$1 AND recipient=$2 AND consumed_at_ms IS NULL FOR UPDATE",
+                &[&message_id, &recipient],
+            )
+            .await?
+            .map(|row| row.get::<_, i64>("id"))
+        } else {
+            None
+        };
         let now = pg_tx_advance_clock_hwm(&tx).await?;
         let quarantine = false;
         let id: i64 = tx
@@ -3085,39 +3080,26 @@ impl Backend for PgBackend {
             )
             .await?
             .get("id");
-        if Disposition::is_terminal_str(state) {
-            materialize_pending_delivery_rows_for_recipient_tx(&tx, recipient).await?;
-            let consumed = tx
-                .execute(
-                    "UPDATE deliveries SET consumed_at_ms=$1
-                 WHERE message_id=$2 AND recipient=$3 AND consumed_at_ms IS NULL",
-                    &[&now, &message_id, &recipient],
-                )
-                .await?;
-            if consumed > 0 {
-                let delivery_id: i64 = tx
-                    .query_one(
-                        "SELECT id FROM deliveries
-                         WHERE message_id=$1 AND recipient=$2",
-                        &[&message_id, &recipient],
-                    )
-                    .await?
-                    .get("id");
-                pg_tx_append_state_delta(
-                    &tx,
-                    "acknowledgment",
-                    &format!("delivery:{delivery_id}"),
-                    &serde_json::json!({
-                        "delivery_id": delivery_id,
-                        "message_id": message_id,
-                        "recipient": recipient,
-                        "by_principal": by,
-                        "evidence": quarantine.then_some("daemon-quarantine"),
-                    })
-                    .to_string(),
-                )
-                .await?;
-            }
+        if let Some(delivery_id) = pending_delivery {
+            tx.execute(
+                "UPDATE deliveries SET consumed_at_ms=$1 WHERE id=$2",
+                &[&now, &delivery_id],
+            )
+            .await?;
+            pg_tx_append_state_delta(
+                &tx,
+                "acknowledgment",
+                &format!("delivery:{delivery_id}"),
+                &serde_json::json!({
+                    "delivery_id": delivery_id,
+                    "message_id": message_id,
+                    "recipient": recipient,
+                    "by_principal": by,
+                    "evidence": quarantine.then_some("daemon-quarantine"),
+                })
+                .to_string(),
+            )
+            .await?;
         }
         pg_tx_append_state_delta(
             &tx,
@@ -3180,7 +3162,7 @@ impl Backend for PgBackend {
             tx.rollback().await?;
             return Ok((None, DeliveryOutcome::NotOwner));
         }
-        materialize_pending_delivery_rows_for_recipient_tx(&tx, recipient).await?;
+        materialize_pending_delivery_rows_for_recipient(&tx, recipient).await?;
         let delivery = tx
             .query_opt(
                 "SELECT id, consumed_at_ms FROM deliveries
@@ -3584,7 +3566,7 @@ impl Backend for PgBackend {
         recipient: &str,
     ) -> Result<Option<DeliveryRow>> {
         let client = self.client().await?;
-        materialize_pending_delivery_rows_for_recipient(&client, recipient).await?;
+        materialize_pending_delivery_rows_for_recipient(&*client, recipient).await?;
         Ok(client
             .query_opt(
                 "SELECT id, message_id, recipient, occupant, delivered_at_ms, consumed_at_ms

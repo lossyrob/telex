@@ -1477,7 +1477,7 @@ mod postgres_fixture {
             .expect("post-test schema drop");
     }
 
-    /// `TELEX_PG_URL`-derived config for the schema-setup tests below; `None` means skip.
+    /// `TELEX_PG_URL`-derived config for the Postgres tests below; `None` means skip.
     fn pg_test_config(test: &str) -> Option<tokio_postgres::Config> {
         let require = std::env::var("TELEX_PG_REQUIRE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1532,6 +1532,168 @@ mod postgres_fixture {
         drop(client);
         let _ = handle.await;
         Ok(row?)
+    }
+
+    #[tokio::test]
+    async fn postgres_repairs_missing_deliveries_in_message_order() -> anyhow::Result<()> {
+        let Some(cfg) = pg_test_config("legacy delivery lock order") else {
+            return Ok(());
+        };
+        let schema = sanitize_ident(&format!("telex_repair_order_{}", unique_suffix()))?;
+        let store = make_store(cfg.clone(), schema.clone()).await;
+        let backend = store.connect().await;
+        // Legacy messages without delivery rows, physically stored out of ID order.
+        admin_exec(
+            &cfg,
+            &format!(
+                "INSERT INTO {schema}.messages(id, to_addr, cc, body, sent_at_ms, created_at_ms)
+                 VALUES (3, 'primary', 'copy', 'three', 3, 3),
+                        (1, 'primary', 'copy', 'one', 1, 1),
+                        (2, 'primary', 'copy', 'two', 2, 2)"
+            ),
+        )
+        .await?;
+        backend
+            .insert_disposition(2, "primary", "handled", None, None)
+            .await?;
+        let copies = backend.fetch_undelivered("copy").await?;
+        let rows = admin_row(
+            &cfg,
+            &format!(
+                "SELECT array_agg(message_id ORDER BY id) FILTER (WHERE recipient='primary'),
+                        array_agg(message_id ORDER BY id) FILTER (WHERE recipient='copy'),
+                        array_agg(message_id ORDER BY id) FILTER (WHERE consumed_at_ms IS NULL)
+                 FROM {schema}.deliveries"
+            ),
+        )
+        .await?;
+        admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE")).await?;
+        assert_eq!(rows.get::<_, Vec<i64>>(0), [1, 2, 3]);
+        assert_eq!(rows.get::<_, Vec<i64>>(1), [1, 2, 3]);
+        assert_eq!(rows.get::<_, Vec<i64>>(2), [1, 3]);
+        assert!(copies.is_empty());
+        Ok(())
+    }
+
+    async fn wait_for_blocked_writer(
+        control: &tokio_postgres::Transaction<'_>,
+        blocker: i32,
+    ) -> anyhow::Result<i32> {
+        loop {
+            if let Some(row) = control
+                .query_opt(
+                    "SELECT pid FROM pg_locks
+                     WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                    &[&blocker],
+                )
+                .await?
+            {
+                return Ok(row.get(0));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // Wait for second -> first -> gate before releasing the gate. Neither the
+    // polling cadence nor which transaction Postgres aborts decides the result.
+    async fn run_blocked_writers<A, B>(
+        gate: tokio_postgres::Transaction<'_>,
+        first: impl Future<Output = anyhow::Result<A>>,
+        second: impl Future<Output = anyhow::Result<B>>,
+    ) -> anyhow::Result<(A, B)> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let pid = gate.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            tokio::try_join!(first, async {
+                let first_pid = wait_for_blocked_writer(&gate, pid).await?;
+                let (result, ()) = tokio::try_join!(second, async {
+                    wait_for_blocked_writer(&gate, first_pid).await?;
+                    gate.rollback().await?;
+                    Ok(())
+                })?;
+                Ok(result)
+            })
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn postgres_disposition_and_unrelated_ack_share_lock_order() -> anyhow::Result<()> {
+        let Some(cfg) = pg_test_config("disposition and ACK lock order") else {
+            return Ok(());
+        };
+        let schema = sanitize_ident(&format!("telex_lock_order_{}", unique_suffix()))?;
+        let store = make_store(cfg.clone(), schema.clone()).await;
+        let handler = store.connect().await;
+        let writer = store.connect().await;
+        let addr = "lock:recipient";
+        let EpochClaimResult::Claimed(lease) = writer.claim_epoch_lease(addr, "owner", 60).await?
+        else {
+            anyhow::bail!("expected a fresh lease");
+        };
+        let target = writer.insert_message(&new_msg(addr)).await?;
+        let fresh = writer.insert_message(&new_msg(addr)).await?;
+        let epoch = lease.lease_epoch;
+        assert_eq!(
+            writer
+                .mark_consumed_if_current_owner(addr, "owner", epoch, target.id)
+                .await?,
+            DeliveryOutcome::Marked
+        );
+        let version = writer.current_state_version().await?;
+
+        // Stop the handler after it takes the clock. Release it only once the fresh ACK
+        // is blocked behind it: a version-first ACK would now deadlock the handler.
+        let (mut control, connection) = cfg.connect(make_tls()?).await?;
+        let driver = tokio::spawn(connection);
+        let gate = control.transaction().await?;
+        gate.batch_execute(&format!("LOCK TABLE {schema}.dispositions IN SHARE MODE"))
+            .await?;
+        let result = run_blocked_writers(
+            gate,
+            handler.insert_disposition(target.id, addr, "handled", None, None),
+            writer.mark_consumed_if_current_owner(addr, "owner", epoch, fresh.id),
+        )
+        .await;
+        let deltas = writer.state_deltas(version, 3).await?;
+
+        // Now queue an ACK first on a pending delivery. A clock-first handler
+        // would hold the clock while waiting for that same delivery behind the ACK.
+        let pending = writer.insert_message(&new_msg(addr)).await?;
+        let before = writer.current_state_version().await?;
+        let gate = control.transaction().await?;
+        gate.query_one(
+            &format!("SELECT id FROM {schema}.deliveries WHERE message_id=$1 FOR UPDATE"),
+            &[&pending.id],
+        )
+        .await?;
+        let same_delivery = run_blocked_writers(
+            gate,
+            writer.mark_consumed_if_current_owner(addr, "owner", epoch, pending.id),
+            handler.insert_disposition(pending.id, addr, "handled", None, None),
+        )
+        .await;
+        drop(control);
+        driver.await??;
+        let same_deltas = writer.state_deltas(before, 3).await?;
+        admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE")).await?;
+
+        let (disposition, ack) = result?;
+        assert_eq!(ack, DeliveryOutcome::Marked);
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].axis, "disposition");
+        assert_eq!(deltas[1].axis, "acknowledgment");
+        assert_eq!(deltas[0].version, version + 1);
+        assert_eq!(deltas[1].version, version + 2);
+        assert!(disposition.at_ms < deltas[0].at_ms && deltas[0].at_ms < deltas[1].at_ms);
+        let (ack, disposition) = same_delivery?;
+        assert_eq!(ack, DeliveryOutcome::Marked);
+        assert_eq!(same_deltas.len(), 2);
+        assert_eq!(same_deltas[0].axis, "acknowledgment");
+        assert_eq!(same_deltas[1].axis, "disposition");
+        assert!(
+            same_deltas[0].at_ms < disposition.at_ms && disposition.at_ms < same_deltas[1].at_ms
+        );
+        Ok(())
     }
 
     /// A runtime role with exactly the grants the Postgres guide documents.
