@@ -101,8 +101,16 @@ pub enum Change {
     Remove,
 }
 
+struct TickSubtotal {
+    total_changes: u64,
+    data_version: i64,
+    rows: u64,
+    bytes: u64,
+}
+
 pub(crate) struct Registry {
     connection: Connection,
+    tick_subtotal: Option<TickSubtotal>,
     _ownership: Ownership,
     pub responsibility: String,
     warning_rows: u64,
@@ -316,6 +324,7 @@ impl Registry {
         tx.commit()?;
         let mut registry = Self {
             connection,
+            tick_subtotal: None,
             _ownership: ownership,
             responsibility,
             warning_rows,
@@ -1340,8 +1349,20 @@ impl Registry {
         Ok(())
     }
 
-    pub fn save_runtime(&self, health: &RuntimeHealth) -> Result<()> {
-        save_runtime(&self.connection, health)
+    pub fn save_runtime(&mut self, health: &RuntimeHealth) -> Result<()> {
+        let previous = self.tick_subtotal.take();
+        let before = self.connection.total_changes();
+        let written = save_runtime(&self.connection, health)?;
+        let after = self.connection.total_changes();
+        // Only this autocommitted runtime upsert can advance the local counter.
+        // Keep the old data_version so an intervening external commit still misses.
+        if written == 1 && self.connection.is_autocommit() && before.checked_add(1) == Some(after) {
+            if let Some(mut subtotal) = previous.filter(|s| s.total_changes == before) {
+                subtotal.total_changes = after;
+                self.tick_subtotal = Some(subtotal);
+            }
+        }
+        Ok(())
     }
 
     pub fn runtime(&self, id: &str) -> Result<Option<RuntimeHealth>> {
@@ -1352,7 +1373,59 @@ impl Registry {
         )
     }
 
+    pub fn tick_retention(&mut self) -> Result<Retention> {
+        let previous = self.tick_subtotal.take();
+        // total_changes includes rolled-back writes. Never reuse or publish
+        // a subtotal from inside a caller's transaction.
+        if !self.connection.is_autocommit() {
+            return self.retention(None);
+        }
+
+        // Pin the version check, all seven tables and the live runtime and
+        // compaction reads to one snapshot, even with a concurrent WAL writer.
+        let tx = self.connection.unchecked_transaction()?;
+        let data_version = match tx.query_row("PRAGMA main.data_version", [], |row| row.get(0)) {
+            Ok(version) => version,
+            Err(error) => {
+                // A full scan needs the same lock. Don't spend another busy
+                // timeout under the registry mutex if SQLite couldn't get it.
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) {
+                    return Err(error.into());
+                }
+                let fresh = self.retention(None).with_context(|| {
+                    format!("full retention scan after data_version failed: {error}")
+                })?;
+                tx.commit()?;
+                return Ok(fresh);
+            }
+        };
+        let total_changes = tx.total_changes();
+        let (rows, bytes) = match previous {
+            Some(s) if s.total_changes == total_changes && s.data_version == data_version => {
+                (s.rows, s.bytes)
+            }
+            _ => self.retention_subtotal(None)?,
+        };
+        let retention = self.finish_retention(None, rows, bytes)?;
+        tx.commit()?;
+        self.tick_subtotal = Some(TickSubtotal {
+            total_changes,
+            data_version,
+            rows,
+            bytes,
+        });
+        Ok(retention)
+    }
+
     pub fn retention(&self, watch_id: Option<&str>) -> Result<Retention> {
+        let (rows, bytes) = self.retention_subtotal(watch_id)?;
+        self.finish_retention(watch_id, rows, bytes)
+    }
+
+    fn retention_subtotal(&self, watch_id: Option<&str>) -> Result<(u64, u64)> {
         const TOTALS: &str = "SELECT count(*),coalesce(sum(length(CAST(data AS BLOB))),0)";
         let mut rows = 0_u64;
         let mut bytes = 0_u64;
@@ -1379,6 +1452,15 @@ impl Registry {
             rows += count;
             bytes += size;
         }
+        Ok((rows, bytes))
+    }
+
+    fn finish_retention(
+        &self,
+        watch_id: Option<&str>,
+        mut rows: u64,
+        mut bytes: u64,
+    ) -> Result<Retention> {
         if watch_id.is_none() {
             let (count,size): (u64,u64) = self.connection.query_row(
                 "SELECT count(*),coalesce(sum(length(CAST(data AS BLOB))),0) FROM watcher_v2_runtimes",
@@ -1713,10 +1795,9 @@ fn save_attempt(connection: &Connection, attempt: &Attempt) -> Result<()> {
         params![attempt.id, attempt.watch_id, attempt.started_at_ms, serde_json::to_string(attempt)?])?;
     Ok(())
 }
-fn save_runtime(connection: &Connection, health: &RuntimeHealth) -> Result<()> {
-    connection.execute("INSERT INTO watcher_v2_runtimes VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-        params![health.runtime_id, serde_json::to_string(health)?])?;
-    Ok(())
+fn save_runtime(connection: &Connection, health: &RuntimeHealth) -> Result<usize> {
+    Ok(connection.execute("INSERT INTO watcher_v2_runtimes VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        params![health.runtime_id, serde_json::to_string(health)?])?)
 }
 fn revision(connection: &Connection, watch: &Watch) -> Result<()> {
     connection.execute(

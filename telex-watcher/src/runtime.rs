@@ -38,6 +38,11 @@ impl RuntimeConfig {
 
 type SharedRegistry = Arc<Mutex<Registry>>;
 
+enum HealthRefresh {
+    Fresh,
+    SchedulerTick,
+}
+
 pub struct Runtime {
     registry: SharedRegistry,
     id: String,
@@ -265,7 +270,7 @@ impl Runtime {
             loop {
                 interval.tick().await;
                 let update = (|| -> Result<()> {
-                    let registry = lock(&registry)?;
+                    let mut registry = lock(&registry)?;
                     let mut health = registry.runtime(&id)?.context("runtime record missing")?;
                     health.heartbeat_at = timestamp(now_ms());
                     health.registry_revision = registry.revision()?;
@@ -359,7 +364,7 @@ impl Runtime {
             Err(error) => return Err(error.into()),
         }
         {
-            let registry = lock(&self.registry)?;
+            let mut registry = lock(&self.registry)?;
             let mut health = registry
                 .runtime(&self.id)?
                 .context("runtime record missing")?;
@@ -410,7 +415,7 @@ impl Runtime {
                     self.clients = clients;
                     self.apply_membership(revision, watches)?;
                     next_membership = now_ms().saturating_add(30_000);
-                    self.refresh_health()?;
+                    self.refresh_health(HealthRefresh::Fresh)?;
                 }
                 _ = tick.tick() => {
                     #[cfg(windows)]
@@ -439,7 +444,7 @@ impl Runtime {
                         };
                         next_compaction = now_ms().saturating_add(delay);
                     }
-                    self.refresh_health()?;
+                    self.refresh_health(HealthRefresh::SchedulerTick)?;
                 }
             }
         }
@@ -900,18 +905,28 @@ impl Runtime {
         Ok(())
     }
 
-    fn refresh_health(&self) -> Result<()> {
-        let registry = lock(&self.registry)?;
-        let health = self.current_health(&registry, &registry.list()?)?;
+    fn refresh_health(&self, refresh: HealthRefresh) -> Result<()> {
+        let mut registry = lock(&self.registry)?;
+        let watches = registry.list()?;
+        let retention = match refresh {
+            HealthRefresh::Fresh => registry.retention(None)?,
+            HealthRefresh::SchedulerTick => registry.tick_retention()?,
+        };
+        let health = self.current_health(&registry, &watches, retention)?;
         registry.save_runtime(&health)
     }
 
-    fn current_health(&self, registry: &Registry, watches: &[Watch]) -> Result<RuntimeHealth> {
+    fn current_health(
+        &self,
+        registry: &Registry,
+        watches: &[Watch],
+        retention: Retention,
+    ) -> Result<RuntimeHealth> {
         let mut health = registry
             .runtime(&self.id)?
             .context("runtime record missing")?;
         health.senders = self.clients.health.values().cloned().collect();
-        health.retention = registry.retention(None)?;
+        health.retention = retention;
         health.registry_revision = registry.revision()?;
         health.reconciled_registry_revision = self.reconciled_registry_revision;
         health.diagnostics.clear();
@@ -1006,7 +1021,7 @@ impl Runtime {
 
     fn owner_snapshot(&self, registry: &Registry) -> Result<crate::inspection::Owner> {
         let watches = registry.list()?;
-        let health = self.current_health(registry, &watches)?;
+        let health = self.current_health(registry, &watches, registry.retention(None)?)?;
         Ok(crate::inspection::Owner::snapshot(
             registry.responsibility.clone(),
             self.installation.clone(),
@@ -1200,7 +1215,7 @@ impl Runtime {
             Command::Remove { id } => self.mutate(&id, Change::Remove),
             Command::ReconcileNow { .. } => unreachable!("dispatched separately"),
             Command::Health => {
-                self.refresh_health()?;
+                self.refresh_health(HealthRefresh::Fresh)?;
                 Ok(Response::Health(
                     lock(&self.registry)?
                         .runtime(&self.id)?
@@ -1257,7 +1272,7 @@ impl Runtime {
                     .compact()
                     .context("compaction-failed")?;
                 self.maintenance_deferred = false;
-                self.refresh_health()?;
+                self.refresh_health(HealthRefresh::Fresh)?;
                 Ok(Response::Compaction(report))
             }
             Command::Backup { path } => Ok(Response::Backup(
