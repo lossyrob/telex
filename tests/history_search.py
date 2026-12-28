@@ -16,6 +16,10 @@ EXE = ".exe" if os.name == "nt" else ""
 EXAMPLE = DEBUG / "examples" / ("history-search" + EXE)
 
 
+def deliveries(detail):
+    return sorted((d["message_id"], d["recipient"], d["consumed_at_ms"]) for d in detail["deliveries"])
+
+
 def exercise(root, decision, other_store=None):
     env = clean_environment(root)
     subprocess.run([DEBUG / ("telex" + EXE), "init"], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -29,11 +33,12 @@ def exercise(root, decision, other_store=None):
         )
         db.execute("UPDATE messages SET cc='demo:c,demo:d' WHERE id=4")
         db.executemany(
-            "INSERT INTO deliveries(message_id,recipient,delivered_at_ms,consumed_at_ms) VALUES(4,?,1,?)",
-            [("demo:b", None), ("demo:c", 1), ("demo:d", 1)],
+            "INSERT INTO deliveries(message_id,recipient,delivered_at_ms,consumed_at_ms) VALUES(?,?,1,?)",
+            [(4, "demo:b", None), (4, "demo:c", 1), (4, "demo:d", 1), (5, "demo:b", 3)],
         )
         db.execute("INSERT INTO dispositions(message_id,recipient,state,note,at_ms) "
-                   "VALUES(4,'demo:b','deferred','Review later',2)")
+                   "VALUES(4,'demo:b','deferred','Review later',2),"
+                   "(5,'demo:b','closed','Alternative dropped',3)")
         db.commit()
 
         def read(*args, expected=store, error=None):
@@ -54,28 +59,57 @@ def exercise(root, decision, other_store=None):
         second = read("--subject", "violet", "--limit", "2", "--before", str(first["next_before"]))
         hit, = second["hits"]
         assert hit["id"] == 2 and "body" not in hit
-        thread = read("--thread", str(hit["thread_id"]))
+        selector = ("--thread", str(hit["thread_id"]))
+        thread = read(*selector)
         rows = thread["messages"]
         assert [(m["id"], m["parent_id"]) for m in rows] == [(5, 3), (4, 2), (3, 1), (2, 1), (1, None)]
         assert all("body" not in m for m in rows)
         assert read("--thread", "4") == {"messages": [], "next_before": None}
-        reply, = [m for m in rows if m["parent_id"] == hit["id"]]
+
+        newest = read(*selector, "--limit", "3")
+        assert newest == {"messages": rows[:3], "next_before": 3}
+        sibling, reply, _ = newest["messages"]
+        assert (sibling["latest_disposition"], reply["latest_disposition"]) == ("closed", "deferred")
+        older = (*selector, "--limit", "3", "--before", str(newest["next_before"]))
+        page = read(*older)
+        assert page == {"messages": rows[3:], "next_before": None}
+        assert page["messages"][0]["id"] == reply["parent_id"] == hit["id"]
+
         detail = read("--detail", str(reply["id"]))
-        assert detail["message"]["id"] == 4 and detail["message"]["body"] == decision
-        assert {d["recipient"]: d["consumed_at_ms"] for d in detail["deliveries"]} == {
-            "demo:b": None, "demo:c": 1, "demo:d": 1,
-        }
+        message = detail["message"]
+        assert (message["id"], message["parent_id"], message["body"]) == (4, hit["id"], decision)
+        assert (message["to_addr"], message["cc"]) == ("demo:b", "demo:c,demo:d")
+        assert deliveries(detail) == [
+            (4, "demo:b", None), (4, "demo:c", 1), (4, "demo:d", 1),
+        ]
         disposition, = detail["dispositions"]
+        assert (disposition["message_id"], disposition["recipient"]) == (4, "demo:b")
         assert (disposition["state"], disposition["note"]) == ("deferred", "Review later")
+        closed = read("--detail", str(sibling["id"]))
+        assert closed["message"]["id"] == 5 and closed["message"]["body"] == "violet"
+        assert deliveries(closed) == [(5, "demo:b", 3)]
+        closure, = closed["dispositions"]
+        assert (closure["message_id"], closure["recipient"], closure["state"]) == (5, "demo:b", "closed")
         if other_store:
             read("--detail", "4", expected=other_store, error=b"store binding does not match")
+        assert list(db.iterdump()) == before
+
+        # Consumption alone does not change the primary's deferred disposition.
+        db.execute("UPDATE deliveries SET consumed_at_ms=3 WHERE message_id=4 AND recipient='demo:b'")
+        db.commit()
+        before = list(db.iterdump())
+        consumed = read("--detail", "4")
+        assert consumed["message"] == message and consumed["dispositions"] == [disposition]
+        assert deliveries(consumed) == [(4, "demo:b", 3), (4, "demo:c", 1), (4, "demo:d", 1)]
         assert list(db.iterdump()) == before
 
         db.execute("DELETE FROM messages WHERE id=2")
         db.commit()
         before = list(db.iterdump())
-        read("--detail", "2", error=b"message not available")
-        assert read("--detail", "4") == detail
+        assert read(*selector, "--limit", "3") == newest
+        assert read(*older) == {"messages": rows[4:], "next_before": None}
+        read("--detail", str(reply["parent_id"]), error=b"message not available")
+        assert read("--detail", "4") == consumed
         assert list(db.iterdump()) == before
         return store, second, thread
 
