@@ -259,7 +259,9 @@ enrollment, candidate metadata and managed receipts. Enrollment requires
 `succession` even when null. The v2 `offline-rescue-v2` record and its strict
 readers are not upgraded in place. Disable, settle if applicable, and remove
 using the original CLI before offline replacement and fresh enrollment.
-Use the same offline procedure to return to a v2 entry. An inaccessible task
+Use the same offline procedure to return to a v2 entry. A reader from the
+other contract can report `conflicting_enrollment` / `unverified_record`;
+check the reader version before concluding the record is damaged. An inaccessible task
 (`task_inspection_failed`), a scheduler
 outage (`activation_unconfirmed`) and an externally disabled task
 (`task_disabled`) are not proof of a corrupt enrollment.
@@ -329,7 +331,9 @@ An unconfirmed exit earns no credit.
 tracks one operation for at most 90 seconds from acceptance, measured by
 Windows uptime under the same live supervisor. `planned` allows suspension
 only. Only the requester can record `drained`, after the authenticated
-maintenance ACK and exact process exit. If it disappears, settlement of the
+maintenance ACK and exact process exit. Expiry alone retires the link, not
+the switch. A competing service start must win the owner election before
+settling an abandoned operation. If the requester disappears, settlement of the
 old selector drops the link; settlement of the approved target can advance
 only a confirmed drain. Settlement, first launch permit and admitted child
 each update the link in the same atomic write as the corresponding enrollment
@@ -340,7 +344,9 @@ Independent readers must already have pinned the predecessor. They check
 scope, generation, both selection identities and manifest digests, operation,
 permit and the exact admitted instance, PID and start time. They wait for
 supervisor confirmation, authenticate the selected peer without launching,
-then recheck authority after asynchronous work. Later polls can authenticate
+then recheck authority after asynchronous work. A pre-drain abort can return
+the same authenticated peer. Pending and transient retry results provide no
+coverage and do not extend the deadline. Later polls can authenticate
 that same peer without extending the switch window. This proves neither
 recipient attendance nor Watcher delivery. Release handoff remains gated.
 

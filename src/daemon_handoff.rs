@@ -80,6 +80,10 @@ impl Outcome {
     pub(super) fn committed_to(&self, id: &str, tag: &str) -> bool {
         self.committed && self.id == id && self.selected == tag
     }
+
+    pub(super) fn aborted_on(&self, id: &str, tag: &str) -> bool {
+        !self.committed && self.id == id && self.selected == tag
+    }
 }
 
 #[derive(Deserialize)]
@@ -867,6 +871,10 @@ pub(crate) async fn execute(
             offline_rescue: false,
         });
         save(&paths, &now)?;
+    }
+    #[cfg(all(debug_assertions, feature = "sqlite"))]
+    if state.registration.is_none() {
+        super::test_barrier("TELEX_TEST_HANDOFF_BEFORE_DRAIN")?;
     }
     let watcher = if let Some(reservation) = reservation {
         let (exclusive, switch) = reservation

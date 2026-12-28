@@ -1,12 +1,13 @@
 //! Evidence for one planned change of daemon. The enrollment is the only
 //! journal. Each step is saved with the state it describes under transition.lock.
 use super::{active, read, service, transition, Child, Enrollment, Permit, SelectionToken};
-use crate::daemon::{self, DaemonClient, DaemonPaths};
-use crate::daemon_bootstrap::SelectorAdmission;
+use crate::daemon::{self, DaemonClient, DaemonError, DaemonPaths};
+use crate::daemon_bootstrap::{DaemonBootstrapFailure, SelectorAdmission};
 use crate::daemon_ipc::{Request, Response};
 use crate::session_watch::capture_process_start_time;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 // Boot-relative, never extended by observation, settlement or restart. The
@@ -66,8 +67,11 @@ impl Peer {
     }
 
     fn matches(&self, state: &Enrollment) -> bool {
+        self.same_child(state) && state.supervisor == Some(self.supervisor)
+    }
+
+    fn same_child(&self, state: &Enrollment) -> bool {
         self.same_owner(state)
-            && state.supervisor == Some(self.supervisor)
             && state.child.as_ref() == Some(&self.child)
             && state.permit.is_none()
             && state.selection == self.selection
@@ -121,11 +125,18 @@ impl Link {
         })
     }
 
-    fn valid(&self, state: &Enrollment, now: u64) -> bool {
-        let plan = &self.plan;
-        if !now
-            .checked_sub(plan.opened)
+    fn within_window(&self, now: u64) -> bool {
+        now.checked_sub(self.plan.opened)
             .is_some_and(|age| age < WINDOW_MS)
+    }
+
+    fn valid(&self, state: &Enrollment, now: u64) -> bool {
+        self.within_window(now) && self.matches_state(state, now)
+    }
+
+    fn matches_state(&self, state: &Enrollment, now: u64) -> bool {
+        let plan = &self.plan;
+        if now < plan.opened
             || plan.id.is_empty()
             || plan.target.trusted_root != self.from.selection.trusted_root
             || plan.target.root_identity != self.from.selection.root_identity
@@ -187,15 +198,19 @@ impl Link {
 // Only the requester that received the authenticated ACK and waited on the
 // exact process handle may advance this step. Recovery cannot infer it.
 pub(super) fn confirm_drain(state: &mut Enrollment, id: &str) -> Result<()> {
+    confirm_drain_at(state, id, Permit::ticks())
+}
+
+fn confirm_drain_at(state: &mut Enrollment, id: &str, now: u64) -> Result<()> {
     let mut link = state.succession.take().context("missing planned drain")?;
     ensure!(
-        link.plan.id == id
-            && matches!(link.step, Step::Planned)
-            && link.valid(state, Permit::ticks()),
+        link.plan.id == id && matches!(link.step, Step::Planned) && link.matches_state(state, now),
         "stale or superseded managed drain"
     );
-    link.step = Step::Drained;
-    state.succession = Some(link);
+    if link.within_window(now) {
+        link.step = Step::Drained;
+        state.succession = Some(link);
+    }
     Ok(())
 }
 
@@ -246,23 +261,79 @@ pub(super) fn admitted(state: &Enrollment, child: &Child) -> Option<Link> {
 pub struct Pin {
     peer: Peer,
     observed: Option<Plan>,
+    retry_from: Option<u64>,
+}
+
+// Consumed by the separately gated guard integration.
+#[allow(dead_code)]
+pub enum Probe {
+    Current(DaemonClient),
+    Pending,
+    Successor(Box<Pin>, DaemonClient),
+}
+
+#[derive(Debug)]
+pub enum VerifyError {
+    Retry(anyhow::Error),
+    Ended(anyhow::Error),
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retry(error) | Self::Ended(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+impl From<anyhow::Error> for VerifyError {
+    fn from(error: anyhow::Error) -> Self {
+        let transient = match error.downcast_ref::<DaemonError>() {
+            Some(DaemonError::Io { source, .. }) => matches!(
+                source.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ),
+            Some(DaemonError::Timeout(_) | DaemonError::PeerCapabilityPending(_)) => true,
+            _ => {
+                matches!(
+                    error.downcast_ref::<DaemonBootstrapFailure>(),
+                    Some(DaemonBootstrapFailure::SelectionUnstable)
+                ) || error.is::<tokio::time::error::Elapsed>()
+            }
+        };
+        if transient {
+            Self::Retry(error)
+        } else {
+            Self::Ended(error)
+        }
+    }
 }
 
 // The recipient integration is separate from the journal contract.
 #[allow(dead_code)]
 impl Pin {
-    pub async fn capture(instance: &str, store_key: &str) -> Result<Self> {
-        let paths = DaemonPaths::current()?;
-        let state = read(&paths)?;
-        let peer = Peer::current(&state)?;
-        ensure!(peer.child.instance == instance, "different admitted daemon");
+    fn new(state: &Enrollment) -> Result<Self> {
+        Ok(Self {
+            peer: Peer::current(state)?,
+            observed: None,
+            retry_from: None,
+        })
+    }
+
+    pub async fn capture(instance: &str, store_key: &str) -> Result<Self, VerifyError> {
+        let paths = DaemonPaths::current().map_err(anyhow::Error::from)?;
+        let state = read(&paths).map_err(anyhow::Error::from)?;
+        let pin = Self::new(&state)?;
+        if pin.instance() != instance {
+            return Err(VerifyError::Ended(anyhow::anyhow!(
+                "different admitted daemon"
+            )));
+        }
         if state.registration.is_some() {
             service::verify_recovery_task(&paths, &state)?;
         }
-        let pin = Self {
-            peer,
-            observed: None,
-        };
         pin.connect(store_key).await?;
         Ok(pin)
     }
@@ -273,7 +344,11 @@ impl Pin {
 
     /// Authenticate only this pinned image and process, even if the caller
     /// itself is an older image. Never request demand or acquire a lease.
-    pub async fn connect(&self, store_key: &str) -> Result<DaemonClient> {
+    pub async fn connect(&self, store_key: &str) -> Result<DaemonClient, VerifyError> {
+        self.connect_current(store_key).await.map_err(Into::into)
+    }
+
+    async fn connect_current(&self, store_key: &str) -> Result<DaemonClient> {
         let paths = DaemonPaths::current()?;
         let _selector =
             SelectorAdmission::shared_async(self.peer.selection.trusted_root.clone()).await?;
@@ -283,29 +358,50 @@ impl Pin {
             service::verify_index(&paths, &state)?;
         }
         service::verify_selection(&state)?;
-        let client = tokio::time::timeout(daemon::READINESS_TIMEOUT, async {
-            let mut client = daemon::connect_existing_with_selection(store_key, &self.peer.selection).await?;
-            let cap = daemon::read_cap_file(&paths.cap_path)?;
-            let child = &self.peer.child;
-            ensure!(
-                cap.instance_id == child.instance
-                    && daemon::cap_required_peer_identity(&cap)? == (child.pid, child.started),
-                "pinned capability changed"
-            );
-            let response = client.request(&Request::Status {
-                store_key: None, detail: false, proof: Some(cap.admin_cap),
-            }).await?;
-            ensure!(matches!(response, Response::StatusReport { status } if status.instance_id == child.instance),
-                "pinned daemon did not authenticate");
-            Ok::<_, anyhow::Error>(client)
-        }).await.context("pinned daemon handshake timed out")??;
+        let client = tokio::time::timeout(daemon::READINESS_TIMEOUT, self.authenticate(store_key))
+            .await
+            .context("pinned daemon handshake timed out")??;
         let _lock = transition(&paths)?;
         self.check_current(&read(&paths)?)?;
         Ok(client)
     }
 
+    async fn authenticate(&self, store_key: &str) -> Result<DaemonClient> {
+        let child = &self.peer.child;
+        let connect = || async {
+            let (client, cap) =
+                daemon::connect_selected_peer(store_key, &self.peer.selection).await?;
+            ensure!(
+                cap.instance_id == child.instance
+                    && daemon::cap_required_peer_identity(&cap)? == (child.pid, child.started),
+                "pinned capability changed"
+            );
+            Ok::<_, anyhow::Error>((client, cap.admin_cap))
+        };
+        let (mut probe, proof) = connect().await?;
+        let response = probe
+            .request(&Request::Status {
+                store_key: None,
+                detail: false,
+                proof: Some(proof.clone()),
+            })
+            .await?;
+        ensure!(
+            matches!(response, Response::StatusReport { status } if status.instance_id == child.instance),
+            "pinned daemon did not authenticate"
+        );
+        // The daemon serves one request per pipe. Bind the unused connection
+        // independently to the same OS process, image, instance and proof.
+        let (client, current) = connect().await?;
+        ensure!(current == proof, "pinned capability changed");
+        Ok(client)
+    }
+
     fn check_current(&self, state: &Enrollment) -> Result<()> {
         let child = &self.peer.child;
+        if state.pending.is_some() && self.link(state).is_ok() {
+            return Err(DaemonError::Timeout("planned switch in progress".into()).into());
+        }
         ensure!(
             state.pending.is_none()
                 && self.peer.matches(state)
@@ -329,36 +425,79 @@ impl Pin {
         Ok(link)
     }
 
-    /// None means suspended, not covered. An error ends this attempt. Each
-    /// recipient may independently see the same operation, even after launch.
-    pub async fn successor(&mut self, store_key: &str) -> Result<Option<(Self, DaemonClient)>> {
+    fn check_window(&self, now: u64) -> Result<()> {
+        for opened in [self.retry_from, self.observed.as_ref().map(|p| p.opened)]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                now.checked_sub(opened).is_some_and(|age| age < WINDOW_MS),
+                "managed succession window expired"
+            );
+        }
+        Ok(())
+    }
+
+    /// Pending and Retry mean no verified coverage. Reuse the same pin;
+    /// neither the first transient failure nor a plan's opening time moves.
+    pub async fn probe(&mut self, store_key: &str) -> Result<Probe, VerifyError> {
+        self.retry_from.get_or_insert_with(Permit::ticks);
+        self.check_window(Permit::ticks())?;
+        let result = self.observe(store_key).await;
+        self.check_window(Permit::ticks())?;
+        if matches!(result, Ok(Probe::Current(_))) {
+            self.observed = None;
+            self.retry_from = None;
+        }
+        result.map_err(Into::into)
+    }
+
+    async fn observe(&mut self, store_key: &str) -> Result<Probe> {
         let paths = DaemonPaths::current()?;
         let state = {
             let _lock = transition(&paths)?;
             read(&paths)?
         };
+        if state.pending.is_none() && self.peer.same_child(&state) {
+            if let Some(plan) = &self.observed {
+                ensure!(
+                    state
+                        .last_switch
+                        .as_ref()
+                        .is_some_and(|s| s.aborted_on(&plan.id, &self.peer.selection.tag)),
+                    "managed operation superseded"
+                );
+            }
+            let child = &self.peer.child;
+            if state.supervisor.is_none()
+                && capture_process_start_time(child.pid) == Some(child.started)
+            {
+                return Err(DaemonError::Timeout("awaiting supervisor confirmation".into()).into());
+            }
+            return self.connect_current(store_key).await.map(Probe::Current);
+        }
         let link = self.link(&state)?;
         self.observed = Some(link.plan.clone());
         if !matches!(link.step, Step::Admitted { .. }) || state.supervisor.is_none() {
-            return Ok(None);
+            return Ok(Probe::Pending);
         }
-        let next = Self {
-            peer: Peer::current(&state)?,
-            observed: None,
-        };
-        let client = next.connect(store_key).await?;
-        self.recheck_successor(&next).await?;
-        Ok(Some((next, client)))
+        let next = Self::new(&state)?;
+        let client = next.connect_current(store_key).await?;
+        next.recheck_with(Some(self)).await?;
+        Ok(Probe::Successor(Box::new(next), client))
     }
 
     /// Recheck after asynchronous binding/lease checks, before replacing a
     /// pin. The old operation window never applies to ordinary later polls.
-    pub async fn recheck_successor(&self, next: &Self) -> Result<()> {
-        next.recheck_with(Some(self)).await
+    pub async fn recheck_successor(&self, next: &Self) -> Result<(), VerifyError> {
+        self.check_window(Permit::ticks())?;
+        let result = next.recheck_with(Some(self)).await;
+        self.check_window(Permit::ticks())?;
+        result.map_err(Into::into)
     }
 
-    pub async fn recheck(&self) -> Result<()> {
-        self.recheck_with(None).await
+    pub async fn recheck(&self) -> Result<(), VerifyError> {
+        self.recheck_with(None).await.map_err(Into::into)
     }
 
     async fn recheck_with(&self, predecessor: Option<&Self>) -> Result<()> {
@@ -375,6 +514,7 @@ impl Pin {
         let state = read(&paths)?;
         self.check_current(&state)?;
         if let Some(previous) = predecessor {
+            previous.check_window(Permit::ticks())?;
             ensure!(
                 previous.observed.is_some()
                     && matches!(previous.link(&state)?.step, Step::Admitted { .. }),
@@ -406,6 +546,34 @@ mod tests {
         state.succession = Some(Link::plan(&state, "op", &target, "after").unwrap());
         state.pending = Some(serde_json::from_value(pending).unwrap());
         state
+    }
+
+    #[test]
+    fn retry_never_outlives_the_earlier_of_first_failure_and_plan_acceptance() {
+        let link = planned().succession.unwrap();
+        let mut pin = Pin {
+            peer: link.from,
+            observed: Some(link.plan),
+            retry_from: Some(100),
+        };
+        pin.observed.as_mut().unwrap().opened = 200;
+        assert!(pin.check_window(100 + WINDOW_MS - 1).is_ok());
+        assert!(pin.check_window(100 + WINDOW_MS).is_err());
+        pin.observed.as_mut().unwrap().opened = 50;
+        assert!(pin.check_window(50 + WINDOW_MS).is_err());
+        assert!(pin.check_window(49).is_err());
+    }
+
+    #[test]
+    fn drain_expiry_retires_continuity_but_only_for_the_exact_operation() {
+        let mut state = planned();
+        let deadline = state.succession.as_ref().unwrap().plan.opened + WINDOW_MS;
+        confirm_drain_at(&mut state, "op", deadline).unwrap();
+        assert!(state.succession.is_none() && state.pending.is_some());
+        let mut changed = planned();
+        changed.generation += 1;
+        let expired = changed.succession.as_ref().unwrap().plan.opened + WINDOW_MS;
+        assert!(confirm_drain_at(&mut changed, "op", expired).is_err());
     }
 
     #[test]

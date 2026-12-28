@@ -14,6 +14,8 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+#[cfg(all(windows, debug_assertions))]
+use telex::daemon::test_support::{ManagedPin, ManagedProbe, VerifyError};
 
 struct Fixture {
     isolation: Isolation,
@@ -516,19 +518,45 @@ async fn start_enrolled_with(f: &Fixture, bundle: &Path, mut supervisor: Command
 }
 
 #[cfg(all(windows, debug_assertions))]
-async fn pin_daemon() -> telex::daemon::test_support::ManagedPin {
+async fn pin_daemon() -> ManagedPin {
     let paths = telex::daemon::DaemonPaths::current().unwrap();
     let cap = telex::daemon::read_cap_file(&paths.cap_path).unwrap();
-    telex::daemon::test_support::ManagedPin::capture(&cap.instance_id, "managed")
+    ManagedPin::capture(&cap.instance_id, "managed")
         .await
         .unwrap()
+}
+
+#[cfg(all(windows, debug_assertions))]
+async fn request_pinned(mut client: telex::daemon::DaemonClient, instance: &str) {
+    use telex::daemon_ipc::{Request, Response};
+    let cap = telex::daemon::read_cap_file(&client.paths.cap_path).unwrap();
+    let request = Request::Status {
+        store_key: None,
+        detail: false,
+        proof: Some(cap.admin_cap),
+    };
+    let response = tokio::time::timeout(Duration::from_secs(5), client.request(&request))
+        .await
+        .expect("fixture status timed out")
+        .unwrap();
+    assert!(
+        matches!(response, Response::StatusReport { status } if status.instance_id == instance)
+    );
+}
+
+#[cfg(all(windows, debug_assertions))]
+async fn verified_successor(probe: ManagedProbe) -> ManagedPin {
+    let ManagedProbe::Successor(next, client) = probe else {
+        panic!("expected admitted successor");
+    };
+    request_pinned(client, next.instance()).await;
+    *next
 }
 
 #[cfg(all(windows, debug_assertions))]
 #[tokio::test]
 async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() {
     use telex::daemon::test_support::connect_fixture;
-    use telex::daemon_ipc::{Request, Response};
     use telex::session_watch::{capture_process_start_time, ProcessExitWatch};
 
     let _guard = isolation::ENV_LOCK.lock().await;
@@ -558,25 +586,26 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
         assert_eq!(child["instance"], cap.instance_id);
         let watch = ProcessExitWatch::open(cap.server_pid.unwrap(), cap.server_start_time.unwrap())
             .unwrap();
-        let mut connection = connect_fixture(&iso.install_root).await.unwrap();
-        let request = Request::Status {
-            store_key: None,
-            detail: false,
-            proof: Some(cap.admin_cap),
-        };
-        let response = tokio::time::timeout(Duration::from_secs(5), connection.request(&request))
-            .await
-            .expect("fixture status timed out")
-            .unwrap();
-        assert!(
-            matches!(response, Response::StatusReport { status } if status.instance_id == cap.instance_id)
-        );
+        let connection = connect_fixture(&iso.install_root).await.unwrap();
+        request_pinned(connection, &cap.instance_id).await;
         assert!(!watch.wait_until(Instant::now()).unwrap());
         (state, watch)
     };
     let (original, predecessor) = observe_child().await;
     let (mut early, mut missed_launch, mut late_reader) =
         (pin_daemon().await, pin_daemon().await, pin_daemon().await);
+    let aborted = pause_switch_at(f, "TELEX_TEST_HANDOFF_BEFORE_DRAIN");
+    assert!(matches!(
+        early.probe("managed").await,
+        Ok(ManagedProbe::Pending)
+    ));
+    drop(aborted);
+    await_recovery(f, false);
+    assert!(!predecessor.wait_until(Instant::now()).unwrap());
+    let ManagedProbe::Current(current) = early.probe("managed").await.unwrap() else {
+        panic!("aborted operation must preserve the exact predecessor");
+    };
+    request_pinned(current, early.instance()).await;
     // This barrier follows the authenticated maintenance ACK and exact process exit.
     // The controller still owns the switch lock, so recovery cannot publish a child.
     let controller = paused_controller(f, true);
@@ -588,7 +617,33 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
     assert!(pending["id"].is_string());
     assert_eq!(pending["generation"], original["generation"]);
     assert_eq!(pending["target"]["tag"], "after");
-    assert!(early.successor("managed").await.unwrap().is_none());
+    let transition = telex::platform_fs::try_acquire_owner_private_advisory_lock(
+        &record.with_file_name("transition.lock"),
+    )
+    .unwrap();
+    assert!(matches!(
+        early.probe("managed").await,
+        Err(VerifyError::Retry(_))
+    ));
+    drop(transition);
+    assert!(matches!(
+        early.probe("managed").await,
+        Ok(ManagedProbe::Pending)
+    ));
+    let competing = telex::daemon::test_support::guarded_fixture_start(1, || {
+        panic!("start must not dispatch a second owner")
+    });
+    let error = tokio::time::timeout(Duration::from_secs(3), competing)
+        .await
+        .expect("start must not queue behind the selector writer")
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<telex::daemon::DaemonError>(),
+        Some(telex::daemon::DaemonError::Managed {
+            reason: "switch_pending",
+            ..
+        })
+    ));
     drop(controller);
 
     // The debug delay only opens an observation window. Check the real permit
@@ -624,16 +679,12 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
     .unwrap();
     assert!(left.0["permit"] == right.0["permit"]);
     await_recovery(f, true);
-    let (a, b) = tokio::join!(
-        early.successor("managed"),
-        missed_launch.successor("managed")
-    );
-    let (next, client) = a.unwrap().unwrap();
-    let (other, second_client) = b.unwrap().unwrap();
+    let (a, b) = tokio::join!(early.probe("managed"), missed_launch.probe("managed"));
+    let next = verified_successor(a.unwrap()).await;
+    let other = verified_successor(b.unwrap()).await;
     assert_eq!(next.instance(), other.instance());
-    drop((client, second_client));
     early.recheck_successor(&next).await.unwrap();
-    next.connect("managed").await.unwrap();
+    request_pinned(next.connect("managed").await.unwrap(), next.instance()).await;
     next.recheck().await.unwrap();
     let ((first, first_exit), (second, second_exit)) =
         tokio::join!(observe_child(), observe_child());
@@ -675,10 +726,19 @@ async fn enrolled_switch_observers_distinguish_first_child_from_later_restart() 
     assert_eq!(late["last_switch"], first["last_switch"]);
     assert_eq!(late["selection"], first["selection"]);
     assert_ne!(late["child"]["instance"], first["child"]["instance"]);
-    assert!(late_reader.successor("managed").await.is_err());
-    assert!(early.recheck_successor(&next).await.is_err());
-    assert!(next.connect("managed").await.is_err());
-    assert!(next.recheck().await.is_err());
+    assert!(matches!(
+        late_reader.probe("managed").await,
+        Err(VerifyError::Ended(_))
+    ));
+    assert!(matches!(
+        early.recheck_successor(&next).await,
+        Err(VerifyError::Ended(_))
+    ));
+    assert!(matches!(
+        next.connect("managed").await,
+        Err(VerifyError::Ended(_))
+    ));
+    assert!(matches!(next.recheck().await, Err(VerifyError::Ended(_))));
     fixture.stop();
     iso.stop_daemon();
 }
@@ -706,7 +766,10 @@ async fn enrolled_switch_recovers_pair_loss_and_requires_verified_operator_repai
         // Model only the next native activation, never a client fallback.
         host = activate_fixture(f);
         await_recovery(f, committed);
-        assert!(pin.successor("managed").await.is_err());
+        assert!(matches!(
+            pin.probe("managed").await,
+            Err(VerifyError::Ended(_))
+        ));
     }
     let switch = |tag: &'static str| {
         telex::daemon::test_support::switch_managed_fixture(&iso.install_root, tag)
@@ -775,7 +838,10 @@ async fn enrolled_offline_settlement_preserves_withdrawal_and_allows_removal() {
         fixture.stop();
         let mut pin = pin_daemon().await;
         let controller = paused_controller(f, committed);
-        assert!(pin.successor("managed").await.unwrap().is_none());
+        assert!(matches!(
+            pin.probe("managed").await,
+            Ok(ManagedProbe::Pending)
+        ));
         drop(host);
         drop(controller);
         let pinned = iso.layout().versions_dir.join("before").join("telex.exe");
@@ -795,7 +861,10 @@ async fn enrolled_offline_settlement_preserves_withdrawal_and_allows_removal() {
         drop(unrelated);
         let settled = service(&["settle"]);
         settled.assert_success("settle without reversing stop");
-        assert!(pin.successor("managed").await.is_err());
+        assert!(matches!(
+            pin.probe("managed").await,
+            Err(VerifyError::Ended(_))
+        ));
         let output: Value = serde_json::from_str(&settled.stdout).unwrap();
         let scope = &output["managed"];
         assert_eq!(scope["last_switch"]["committed"], committed);
@@ -1350,12 +1419,14 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
     let mut interrupted = pin_daemon().await;
     drop(paused_controller(f, false));
     await_recovery(f, false);
-    assert!(interrupted.successor("managed").await.is_err());
+    assert!(matches!(
+        interrupted.probe("managed").await,
+        Err(VerifyError::Ended(_))
+    ));
     let mut predecessor = pin_daemon().await;
     drop(paused_controller(f, true));
     await_recovery(f, true);
-    let (mut successor, client) = predecessor.successor("managed").await.unwrap().unwrap();
-    drop(client);
+    let mut successor = verified_successor(predecessor.probe("managed").await.unwrap()).await;
     assert_ne!(iso.daemon_pid(), Some(before));
     let switched = f.management(&["inspect"]);
     let next = &switched["result"]["value"]["owner"];
@@ -1400,11 +1471,13 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
             .await
             .unwrap();
     assert_eq!(rollback["selected"], "before");
-    let (returned, client) = successor.successor("managed").await.unwrap().unwrap();
-    drop(client);
+    let returned = verified_successor(successor.probe("managed").await.unwrap()).await;
     assert_ne!(returned.instance(), predecessor.instance());
     assert!(predecessor.recheck_successor(&successor).await.is_err());
-    assert!(predecessor.successor("managed").await.is_err());
+    assert!(matches!(
+        predecessor.probe("managed").await,
+        Err(VerifyError::Ended(_))
+    ));
     fixture.stop();
     assert_eq!(
         f.telex_watcher(&["ensure"])["error"]["code"],

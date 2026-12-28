@@ -1172,6 +1172,28 @@ fn verify_start_candidate(state: &Enrollment, anchor: &SelectionToken) -> Result
     verify_consumers(&state.selection, anchor, state.watcher.as_ref())
 }
 
+async fn settle_for_start(paths: &DaemonPaths, observed: &Enrollment) -> Result<Enrollment> {
+    // supervisor is cleared between settlement and readiness. Exclude both
+    // the incumbent and a new election through the entire writer handoff.
+    let _owner = match lock(paths, "owner.lock") {
+        Err(crate::daemon::DaemonError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            return Err(super::refusal("switch_pending", "managed owner settling handoff").into())
+        }
+        other => other?,
+    };
+    let state = read(paths)?;
+    ensure!(
+        state.generation == observed.generation
+            && state.registration == observed.registration
+            && state.pending == observed.pending,
+        "pending handoff changed before service start"
+    );
+    super::handoff::recover(paths).await?;
+    Ok(read(paths)?)
+}
+
 #[cfg(all(debug_assertions, feature = "sqlite"))]
 pub async fn guarded_fixture_start(
     generation: u64,
@@ -1183,12 +1205,16 @@ pub async fn guarded_fixture_start(
         state.registration.is_none() && state.anchor == state.selection.target_exe,
         "not a primary-selection test fixture"
     );
-    check_agent_start(
-        &state,
-        &ServiceCmd::Start {
-            expect_generation: Some(generation),
-        },
-    )?;
+    let cmd = ServiceCmd::Start {
+        expect_generation: Some(generation),
+    };
+    check_agent_start(&state, &cmd)?;
+    let state = if state.pending.is_some() {
+        settle_for_start(&paths, &state).await?
+    } else {
+        state
+    };
+    check_agent_start(&state, &cmd)?;
     verify_start_candidate(&state, &state.selection)?;
     wait_ready(&paths, generation, demand).await
 }
@@ -1524,8 +1550,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 ServiceCmd::Enable | ServiceCmd::Start { .. } => {
                     verify_demand_scope(&entry, &state)?;
                     if state.pending.is_some() {
-                        super::handoff::recover(&paths).await?;
-                        state = read(&paths)?;
+                        state = settle_for_start(&paths, &state).await?;
                         check_agent_start(&state, &cmd)?;
                         entry.verify_scope(&paths, &state)?;
                     }
