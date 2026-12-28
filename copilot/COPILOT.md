@@ -296,7 +296,7 @@ recovery; reinstalling is not a drop-in replacement for reload.
    When restoring an operator-approved Windows RC cutover or backout, use
    the absolute selected executable verified for that outcome in place of
    `telex` for this long-lived watch only. This keeps the launcher free
-   for maintenance. Never pin an old executable across a selector change.
+   for maintenance. Never start a new watch from a superseded executable.
 
    Check for `Watching authenticated push bridge PID ...` before claiming the
    watch is armed. Startup verifies the original push lease and finalizes the
@@ -315,12 +315,29 @@ recovery; reinstalling is not a drop-in replacement for reload.
    refreshes the `Live` producer record only for the same host, session, daemon
    and live lease epoch. Same-binding address edits are preserved. A stale
    heartbeat ends rotation; match the daemon's liveness window (default 15 seconds).
-   `Continuing authenticated push bridge watch ...`
+   `Continuing authenticated push bridge watch from PID ... to PID ...`
    confirms the handoff. No new task, approval, reload or turn is needed.
    A timed watch ends on producer exit; never extend it.
    If the binding changes or the task is denied, stopped or fails to arm,
    report that watch coverage ended or was not established.
    Task completion alone never authorizes a relaunch.
+
+   **Planned Windows daemon switch (capable builds only):** keep the
+   original unlimited managed watch. `Bridge watch suspended` is **not**
+   proof of attendance. Do not reload, reattach or launch a second guard.
+   `Bridge watch resumed ... on successor daemon` means this guard verified
+   the exact planned child and next lease epoch. `on original daemon` means
+   the switch aborted before drain and the original binding was rechecked.
+   Wait for every guard before a separate compatible rollback. An unanswered
+   check or a retrying bridge is not readiness and cannot extend the plan.
+   `Managed switch ineligible` applies for the rest of this watch: it can
+   only verify the unchanged daemon. Report it before another switch.
+   Readiness is not a continuous task check. Loss of the supervisor alone,
+   unavailable readiness publication or temporary task inspection failure
+   can cause this. Respect any explicit stop or disable. On
+   `attendance_unverified` or any error, report the gap and verify the
+   original binding below. Check the outcome: exit code 1 alone does not
+   distinguish this from `producer_exited` or permit a replacement.
 
    **Daemon missing or replaced on Windows:** a different session can lose
    the shared daemon while your bridge stays alive. For **each** original
@@ -378,7 +395,8 @@ recovery; reinstalling is not a drop-in replacement for reload.
    previously armed bindings even after a completed daemon drain, which
    does not withdraw them. A session mismatch skips recovery and turn-end
    drain. Report it; do not change identities. A running daemon can retry
-   busy deliveries after 30 seconds. Never carry a watch across daemon instances. Verify fresh
+   busy deliveries after 30 seconds. Outside a verified planned switch,
+   never carry a watch across daemon instances. Verify fresh
    ownership and approval separately before starting a new watch.
 
    **`producer_exited` while the App stays open:** the watch could not continue.
@@ -391,6 +409,11 @@ recovery; reinstalling is not a drop-in replacement for reload.
    original backend. Verify the same daemon instance, live lease owner and
    epoch. Require `attended_push` and `push_registered: true` on the member
    matching this address and session.
+   A changed producer and **new epoch on the same daemon** after an unloaded
+   binding was reclaimed is neither rotation nor planned succession. The old
+   watch must end. Do not automatically resume or relaunch. Only the original
+   recipient may set up a fresh watch with explicit current authorization,
+   after verifying this binding and confirming no other guard is running.
    Only for the original, still-authorized and wanted unlimited watch, with
    no other watch running, use the recipient's PowerShell step above **once**
    without reload, attach or resume. Check readiness names the new PID and

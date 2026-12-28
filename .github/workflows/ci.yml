@@ -176,7 +176,9 @@ jobs:
 
       - name: Prebuild workspace test symbols
         if: runner.os == 'Windows'
-        run: cargo test --workspace --no-run --verbose
+        run: |
+          python -B .github/scripts/test_windows_workspace_tests.py &&
+          python .github/scripts/windows_workspace_tests.py --prebuild
 
       - name: Prepare Linux Watcher test guardians
         if: runner.os == 'Linux'
@@ -232,7 +234,7 @@ jobs:
 
       - name: Test
         timeout-minutes: ${{ runner.os == 'Windows' && 30 || 360 }}
-        run: cargo test --workspace --verbose
+        run: ${{ runner.os == 'Windows' && 'python .github/scripts/windows_workspace_tests.py' || 'cargo test --workspace --verbose' }}
 
       - name: Assert Unix test home root is empty
         if: always() && runner.os == 'Linux' && env.TELEX_TEST_HOME_ROOT != ''

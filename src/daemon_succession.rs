@@ -32,6 +32,13 @@ struct Peer {
 
 impl Peer {
     fn current(state: &Enrollment) -> Result<Self> {
+        Self::for_child(
+            state,
+            service::live_supervisor(state).context("no live managed supervisor")?,
+        )
+    }
+
+    fn for_child(state: &Enrollment, supervisor: (u32, u64)) -> Result<Self> {
         active(state, state.generation)?;
         ensure!(
             state.registration.is_some() || cfg!(all(debug_assertions, feature = "sqlite")),
@@ -45,7 +52,7 @@ impl Peer {
             registration: state.registration.clone(),
             anchor: state.anchor.clone(),
             generation: state.generation,
-            supervisor: service::live_supervisor(state).context("no live managed supervisor")?,
+            supervisor,
             selection: state.selection.clone(),
             digest: state.selected_digest.clone(),
             child: state.child.clone().context("no admitted daemon")?,
@@ -53,6 +60,11 @@ impl Peer {
     }
 
     fn same_owner(&self, state: &Enrollment) -> bool {
+        self.same_scope(state)
+            && capture_process_start_time(self.supervisor.0) == Some(self.supervisor.1)
+    }
+
+    fn same_scope(&self, state: &Enrollment) -> bool {
         state.running
             && state.enabled
             && !state.exhausted
@@ -63,7 +75,6 @@ impl Peer {
             && state.scope == self.scope
             && state.run_dir == self.run_dir
             && state.config == self.config
-            && capture_process_start_time(self.supervisor.0) == Some(self.supervisor.1)
     }
 
     fn matches(&self, state: &Enrollment) -> bool {
@@ -71,8 +82,11 @@ impl Peer {
     }
 
     fn same_child(&self, state: &Enrollment) -> bool {
-        self.same_owner(state)
-            && state.child.as_ref() == Some(&self.child)
+        self.same_owner(state) && self.same_image_and_child(state)
+    }
+
+    fn same_image_and_child(&self, state: &Enrollment) -> bool {
+        state.child.as_ref() == Some(&self.child)
             && state.permit.is_none()
             && state.selection == self.selection
             && state.selected_digest == self.digest
@@ -262,6 +276,51 @@ pub struct Pin {
     peer: Peer,
     observed: Option<Plan>,
     retry_from: Option<u64>,
+    attendance_only: bool,
+}
+
+pub(crate) fn verify_guard_supervisor(supervisor: (u32, u64)) -> Result<()> {
+    if capture_process_start_time(supervisor.0) != Some(supervisor.1) {
+        return Err(
+            super::refusal("guard_supervisor_lost", "original supervisor unavailable").into(),
+        );
+    }
+    Ok(())
+}
+
+/// Guard admission is observational, including when the installation is absent.
+/// `DaemonPaths::current` would create directories and repair their ACLs.
+pub(crate) fn guard_paths() -> Result<DaemonPaths> {
+    let singleton = daemon::SingletonKey::from_parts(
+        daemon::platform::current_user_identity()?,
+        std::fs::canonicalize(crate::config::telex_home()?)?,
+        crate::daemon_ipc::PROTOCOL_MAJOR,
+    );
+    let run = crate::platform_fs::open_owner_private_dir(&daemon::resolved_runtime_dir()?)?;
+    Ok(DaemonPaths::for_key(singleton, run))
+}
+
+/// Supplemental, lock-free check for a caller that independently validates
+/// the drain. Neither a completed operation nor a drained child qualifies.
+pub(crate) fn verify_guard_operation(
+    paths: &DaemonPaths,
+    instance: &str,
+    operation: &str,
+) -> Result<()> {
+    let state = read(paths)?;
+    let link = state
+        .succession
+        .as_ref()
+        .context("no planned daemon switch")?;
+    ensure!(
+        matches!(link.step, Step::Planned)
+            && link.from.child.instance == instance
+            && link.plan.id == operation
+            && link.valid(&state, Permit::ticks())
+            && capture_process_start_time(link.from.child.pid) == Some(link.from.child.started),
+        "not the live predecessor's planned switch"
+    );
+    Ok(())
 }
 
 // Consumed by the separately gated guard integration.
@@ -288,22 +347,47 @@ impl std::fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-impl From<anyhow::Error> for VerifyError {
-    fn from(error: anyhow::Error) -> Self {
-        let transient = match error.downcast_ref::<DaemonError>() {
-            Some(DaemonError::Io { source, .. }) => matches!(
-                source.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-            ),
-            Some(DaemonError::Timeout(_) | DaemonError::PeerCapabilityPending(_)) => true,
-            _ => {
+impl VerifyError {
+    pub(crate) fn transport_unanswered(source: &std::io::Error) -> bool {
+        matches!(
+            source.kind(),
+            ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::UnexpectedEof
+        )
+    }
+
+    pub(crate) fn unanswered(error: &anyhow::Error) -> bool {
+        match error.downcast_ref::<DaemonError>() {
+            Some(DaemonError::Io { source, .. }) => Self::transport_unanswered(source),
+            Some(
+                DaemonError::Timeout(_)
+                | DaemonError::PeerCapabilityPending(_)
+                | DaemonError::Managed {
+                    reason: "activation_unconfirmed",
+                    ..
+                },
+            ) => true,
+            Some(_) => false,
+            None => {
                 matches!(
                     error.downcast_ref::<DaemonBootstrapFailure>(),
                     Some(DaemonBootstrapFailure::SelectionUnstable)
                 ) || error.is::<tokio::time::error::Elapsed>()
             }
-        };
-        if transient {
+        }
+    }
+}
+
+impl From<anyhow::Error> for VerifyError {
+    fn from(error: anyhow::Error) -> Self {
+        if Self::unanswered(&error) {
             Self::Retry(error)
         } else {
             Self::Ended(error)
@@ -319,6 +403,7 @@ impl Pin {
             peer: Peer::current(state)?,
             observed: None,
             retry_from: None,
+            attendance_only: false,
         })
     }
 
@@ -338,8 +423,118 @@ impl Pin {
         Ok(pin)
     }
 
+    /// This path may forgo succession, never authentication of the admitted
+    /// child. A degraded pin cannot be upgraded or used to follow a link.
+    pub(crate) async fn capture_guard(instance: &str, store_key: &str) -> Result<Self> {
+        let paths = guard_paths()?;
+        let state = read(&paths)?;
+        let peer = Peer::for_child(&state, state.supervisor.context("no recorded supervisor")?)?;
+        ensure!(peer.child.instance == instance, "different admitted daemon");
+        let mut pin = Self {
+            peer,
+            observed: None,
+            retry_from: None,
+            attendance_only: false,
+        };
+        if service::live_supervisor(&state).is_none() {
+            pin.attendance_only("supervisor unavailable");
+        }
+        if let Err(error) = pin.connect_current(store_key).await {
+            pin.recover_supervisor_loss(error)?;
+            pin.connect_current(store_key).await?;
+        }
+        Ok(pin)
+    }
+
+    pub(crate) fn attendance_only(&mut self, reason: &str) {
+        if !self.attendance_only {
+            self.attendance_only = true;
+            eprintln!("Managed switch ineligible: {reason}; verifying only the original daemon");
+        }
+    }
+
+    pub(crate) fn eligible(&self) -> bool {
+        !self.attendance_only
+    }
+
+    pub(crate) fn guard_supervisor(&self) -> (u32, u64) {
+        self.peer.supervisor
+    }
+
+    /// A guard may lose its supervisor between observing enrollment and
+    /// finishing I/O. Re-read only for this typed failure, never for a lost
+    /// child, ambiguous identity, or failure during planned succession.
+    pub(crate) fn recover_supervisor_loss(&mut self, error: anyhow::Error) -> Result<()> {
+        if self.attendance_only
+            || self.observed.is_some()
+            || !matches!(
+                error.downcast_ref::<DaemonError>(),
+                Some(DaemonError::Managed {
+                    reason: "guard_supervisor_lost",
+                    ..
+                })
+            )
+        {
+            return Err(error);
+        }
+        let state = read(&guard_paths()?)?;
+        self.degrade_on_same_child(&state)
+    }
+
+    fn degrade_on_same_child(&mut self, state: &Enrollment) -> Result<()> {
+        ensure!(
+            state.pending.is_none()
+                && self.peer.same_scope(state)
+                && self.peer.same_image_and_child(state)
+                && capture_process_start_time(self.peer.child.pid) == Some(self.peer.child.started)
+                && service::live_supervisor(state) != Some(self.peer.supervisor),
+            "cannot isolate supervisor loss from a change of authority"
+        );
+        self.attendance_only("supervisor lost or replaced");
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_guard(&mut self) -> Result<()> {
+        let paths = guard_paths()?;
+        let state = read(&paths)?;
+        if let Err(error) = self.check_current(&state) {
+            self.recover_supervisor_loss(error)?;
+        }
+        if state.registration.is_some() && !service::guard_task_ready(&paths, &state)? {
+            self.attendance_only("recovery task disabled or temporarily unavailable");
+        }
+        if let Err(error) = self.recheck_attendance().await {
+            self.recover_supervisor_loss(error)?;
+            self.recheck_attendance().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_attendance(&self) -> Result<()> {
+        self.recheck_with(None, false).await
+    }
+
     pub fn instance(&self) -> &str {
         &self.peer.child.instance
+    }
+
+    pub(crate) fn observed_operation(&self) -> Option<&str> {
+        self.observed.as_ref().map(|plan| plan.id.as_str())
+    }
+
+    /// A selector wait can cross the publication of a plan. Re-sample only
+    /// the link on a cancelled or retryable poll; this never confirms a peer.
+    pub(crate) fn observe_pending(&mut self) -> Result<bool> {
+        if self.attendance_only {
+            return Ok(false);
+        }
+        let state = read(&guard_paths()?)?;
+        if state.pending.is_none() {
+            return Ok(false);
+        }
+        self.check_window(Permit::ticks())?;
+        self.observed = Some(self.link(&state)?.plan.clone());
+        Ok(true)
     }
 
     /// Authenticate only this pinned image and process, even if the caller
@@ -349,16 +544,30 @@ impl Pin {
         self.connect_current(store_key).await.map_err(Into::into)
     }
 
-    async fn connect_current(&self, store_key: &str) -> Result<DaemonClient> {
-        let paths = DaemonPaths::current()?;
-        let _selector =
+    async fn admit_current(&self, paths: &DaemonPaths) -> Result<SelectorAdmission> {
+        let selector =
             SelectorAdmission::shared_async(self.peer.selection.trusted_root.clone()).await?;
-        let state = read(&paths)?;
+        let state = read(paths)?;
         self.check_current(&state)?;
         if state.registration.is_some() {
-            service::verify_index(&paths, &state)?;
+            service::verify_index(paths, &state)?;
         }
         service::verify_selection(&state)?;
+        Ok(selector)
+    }
+
+    /// A Current connection does not retain admission. A planned drain can
+    /// clear members on another pipe before this caller sends its first RPC.
+    pub(crate) async fn admit_member_check(
+        &self,
+        paths: &DaemonPaths,
+    ) -> Result<SelectorAdmission, VerifyError> {
+        self.admit_current(paths).await.map_err(Into::into)
+    }
+
+    async fn connect_current(&self, store_key: &str) -> Result<DaemonClient> {
+        let paths = DaemonPaths::current()?;
+        let _selector = self.admit_current(&paths).await?;
         let client = tokio::time::timeout(daemon::READINESS_TIMEOUT, self.authenticate(store_key))
             .await
             .context("pinned daemon handshake timed out")??;
@@ -400,6 +609,16 @@ impl Pin {
 
     fn check_current(&self, state: &Enrollment) -> Result<()> {
         let child = &self.peer.child;
+        if self.attendance_only {
+            ensure!(
+                state.pending.is_none()
+                    && self.peer.same_scope(state)
+                    && self.peer.same_image_and_child(state)
+                    && capture_process_start_time(child.pid) == Some(child.started),
+                "attendance-only daemon withdrawn or superseded"
+            );
+            return Ok(());
+        }
         // Settlement clears pending before the first launch. A poll that
         // waited on selector admission may have missed the entire drain.
         if state
@@ -413,7 +632,8 @@ impl Pin {
         }
         ensure!(
             state.pending.is_none()
-                && self.peer.same_child(state)
+                && self.peer.same_scope(state)
+                && self.peer.same_image_and_child(state)
                 && capture_process_start_time(child.pid) == Some(child.started),
             "managed peer withdrawn or superseded"
         );
@@ -426,18 +646,24 @@ impl Pin {
                 "managed operation superseded"
             );
         }
+        verify_guard_supervisor(self.peer.supervisor)?;
         if state.supervisor.is_none() {
             self.check_window(Permit::ticks())?;
             return Err(DaemonError::Timeout("awaiting supervisor confirmation".into()).into());
         }
-        ensure!(
-            state.supervisor == Some(self.peer.supervisor),
-            "managed supervisor replaced"
-        );
+        if state.supervisor != Some(self.peer.supervisor) {
+            return Err(
+                super::refusal("guard_supervisor_lost", "managed supervisor replaced").into(),
+            );
+        }
         Ok(())
     }
 
     fn link<'a>(&self, state: &'a Enrollment) -> Result<&'a Link> {
+        ensure!(
+            !self.attendance_only,
+            "guard is not eligible for succession"
+        );
         let link = state
             .succession
             .as_ref()
@@ -480,12 +706,15 @@ impl Pin {
     }
 
     async fn observe(&mut self, store_key: &str) -> Result<Probe> {
+        if self.attendance_only {
+            return self.connect_current(store_key).await.map(Probe::Current);
+        }
         let paths = DaemonPaths::current()?;
         // A snapshot can suspend, never authorize. Do not compete with drain,
         // settlement or supervisor reconfirmation while recipients are waiting.
         // Both successful paths re-read under transition.lock after I/O.
         let state = read(&paths)?;
-        if state.pending.is_none() && self.peer.same_child(&state) {
+        if state.pending.is_none() && self.peer.same_image_and_child(&state) {
             self.check_current(&state)?;
             return self.connect_current(store_key).await.map(Probe::Current);
         }
@@ -497,7 +726,7 @@ impl Pin {
         }
         let next = Self::new(&state)?;
         let client = next.connect_current(store_key).await?;
-        next.recheck_with(Some(self)).await?;
+        next.recheck_with(Some(self), true).await?;
         Ok(Probe::Successor(Box::new(next), client))
     }
 
@@ -505,16 +734,16 @@ impl Pin {
     /// pin. The old operation window never applies to ordinary later polls.
     pub async fn recheck_successor(&self, next: &Self) -> Result<(), VerifyError> {
         self.check_window(Permit::ticks())?;
-        let result = next.recheck_with(Some(self)).await;
+        let result = next.recheck_with(Some(self), true).await;
         self.check_window(Permit::ticks())?;
         result.map_err(Into::into)
     }
 
     pub async fn recheck(&self) -> Result<(), VerifyError> {
-        self.recheck_with(None).await.map_err(Into::into)
+        self.recheck_with(None, true).await.map_err(Into::into)
     }
 
-    async fn recheck_with(&self, predecessor: Option<&Self>) -> Result<()> {
+    async fn recheck_with(&self, predecessor: Option<&Self>, strict_task: bool) -> Result<()> {
         let paths = DaemonPaths::current()?;
         let _selector =
             SelectorAdmission::shared_async(self.peer.selection.trusted_root.clone()).await?;
@@ -523,8 +752,10 @@ impl Pin {
             previous.link(&state)?;
         }
         self.check_current(&state)?;
-        if state.registration.is_some() {
+        if state.registration.is_some() && strict_task {
             service::verify_recovery_task(&paths, &state)?;
+        } else if state.registration.is_some() {
+            service::verify_index(&paths, &state)?;
         }
         service::verify_selection(&state)?;
         let _lock = transition(&paths)?;
@@ -566,6 +797,55 @@ mod tests {
     }
 
     #[test]
+    fn guard_supervisor_race_degrades_only_an_unchanged_live_child() {
+        let mut state = planned();
+        let plan = state.succession.take().unwrap().plan;
+        state.pending = None;
+        let (pid, started) = state.supervisor.unwrap();
+        let child = state.child.as_mut().unwrap();
+        child.pid = pid;
+        child.started = started;
+        let mut pin = Pin::new(&state).unwrap();
+        pin.check_current(&state).unwrap();
+        // Supervisor changed after the initial read. Stop and identity
+        // conflicts in the second snapshot cannot be excused by that race.
+        state.supervisor = Some((pid, started + 1));
+        let error = pin.check_current(&state).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DaemonError>(),
+            Some(DaemonError::Managed {
+                reason: "guard_supervisor_lost",
+                ..
+            })
+        ));
+        pin.observed = Some(plan);
+        assert!(pin.recover_supervisor_loss(error).is_err());
+        pin.observed = None;
+        assert!(pin
+            .recover_supervisor_loss(DaemonError::Unauthorized("wrong peer".into()).into())
+            .is_err());
+        for invalidate in [
+            (|s: &mut Enrollment| s.running = false) as fn(&mut Enrollment),
+            |s| s.enabled = false,
+            |s| s.generation += 1,
+            |s| s.child.as_mut().unwrap().instance.push_str("-changed"),
+            |s| s.child.as_mut().unwrap().started += 1,
+            |s| s.selected_digest.push_str("-changed"),
+        ] {
+            let mut changed =
+                serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+            invalidate(&mut changed);
+            assert!(pin.degrade_on_same_child(&changed).is_err());
+            assert!(pin.eligible());
+        }
+        pin.degrade_on_same_child(&state).unwrap();
+        assert!(!pin.eligible());
+        pin.check_current(&state).unwrap();
+        state.child.as_mut().unwrap().instance.push_str("-later");
+        assert!(pin.check_current(&state).is_err());
+    }
+
+    #[test]
     fn reconfirmation_gap_requires_the_same_live_predecessor_and_unexpired_retry() {
         let mut state = planned();
         let link = state.succession.take().unwrap();
@@ -603,6 +883,7 @@ mod tests {
             peer: link.from,
             observed: Some(link.plan),
             retry_from: Some(100),
+            attendance_only: false,
         };
         pin.observed.as_mut().unwrap().opened = 200;
         assert!(pin.check_window(100 + WINDOW_MS - 1).is_ok());

@@ -315,7 +315,14 @@ The Windows `build-test` job has independent hosted ceilings around whole steps:
 
 These are failure-cost limits chosen from whole-step receipts, not product
 deadlines or latency percentiles; see [#209](https://github.com/lossyrob/telex/issues/209).
-Other OS bounds, test commands, profiles, PageHeap checks, teardown and artifact
+On Windows the workspace `Test` step uses a Cargo runner to split only the
+prebuilt Watcher `installation` test executable. Its `guards::` cases run
+serially in a second process alongside the remaining installation cases,
+so each group has its own environment lock. Both groups must run tests and
+exit successfully. Other targets keep their original arguments. Run
+`python -B .github/scripts/test_windows_workspace_tests.py` to check the split.
+
+Other OS bounds, profiles, PageHeap checks, teardown and artifact
 definitions are unchanged. Existing failure collection still runs where its
 conditions permit; a job cancellation can preempt cleanup or artifact upload.
 

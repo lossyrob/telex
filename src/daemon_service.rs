@@ -275,6 +275,50 @@ pub(super) fn verify_recovery_task(paths: &DaemonPaths, state: &Enrollment) -> R
     Ok(())
 }
 
+/// An existing child can provide ordinary attendance even when the task
+/// cannot activate a replacement. Never use this for switch authorization.
+pub(super) fn guard_task_ready(paths: &DaemonPaths, state: &Enrollment) -> Result<bool> {
+    let entry = Entry::load(&state.selection.trusted_root)?;
+    entry.verify_scope(paths, state)?;
+    entry.verify_image()?;
+    ensure!(
+        state.enabled && state.running && entry.phase == Phase::Registered,
+        "managed registration withdrawn"
+    );
+    guard_inspection(entry.task()?.apply(Operation::Inspect))
+}
+
+fn guard_inspection(inspection: Result<State>) -> Result<bool> {
+    match inspection {
+        Ok(State::Enabled) => Ok(true),
+        Ok(State::Disabled) => Ok(false),
+        Ok(State::Missing) => anyhow::bail!("managed task missing"),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<crate::daemon::DaemonError>(),
+                Some(crate::daemon::DaemonError::Managed {
+                    reason: "activation_unconfirmed",
+                    ..
+                })
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn guard_inspection_only_tolerates_disabled_or_transient_inspection() {
+    assert!(guard_inspection(Ok(State::Enabled)).unwrap());
+    assert!(!guard_inspection(Ok(State::Disabled)).unwrap());
+    assert!(guard_inspection(Ok(State::Missing)).is_err());
+    let failure = |reason| Err(super::refusal(reason, "inspection").into());
+    assert!(!guard_inspection(failure("activation_unconfirmed")).unwrap());
+    assert!(guard_inspection(failure("task_inspection_failed")).is_err());
+    assert!(guard_inspection(anyhow::Result::Err(anyhow::anyhow!("different image"))).is_err());
+}
+
 pub(super) fn reserved(paths: &DaemonPaths, executable: &Path) -> Result<bool> {
     // InstalledCurrent callers can be a different executable (e.g. Station).
     // Use the daemon image, not the application or a caller-supplied override.
