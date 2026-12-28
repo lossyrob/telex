@@ -398,6 +398,22 @@ async fn original_guards_follow_switch_and_rollback_but_not_a_later_restart() {
             verify_fixture_guard(peer.instance(), &key, "other", &recipient.address, 1).is_err()
         );
     }
+    // Exercise ordinary managed polls before any plan exists. Keep the
+    // default Windows process stack, including while sharing the selector.
+    let selector = fs::File::open(iso.trusted_root().join(".telex-selector.lock")).unwrap();
+    fs2::FileExt::try_lock_shared(&selector).unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_secs(6));
+        for recipient in &mut recipients {
+            assert!(
+                recipient.guard.0.try_wait().unwrap().is_none(),
+                "{}",
+                fs::read_to_string(&recipient.log).unwrap()
+            );
+            assert!(recipient.eligible(peer.instance(), 1));
+        }
+    }
+    drop(selector);
     let (mut controller, marker) = switch_barrier(f, "TELEX_TEST_HANDOFF_BEFORE_COMMIT");
     let mut pending = vec![];
     for recipient in &mut recipients {

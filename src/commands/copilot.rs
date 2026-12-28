@@ -137,19 +137,28 @@ pub const COPILOT_BRIDGE_PROTOCOL: u32 = 2;
 /// Oldest telex plugin whose bootstrap is compatible with this binary's Copilot path.
 pub const MIN_COMPATIBLE_PLUGIN_VERSION: &str = "0.1.0";
 
-pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
+pub fn run(
+    ctx: &Ctx,
+    cmd: CopilotCmd,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32>> + '_>> {
     // Defensive: `cli::run` is the composition root, but `copilot` verbs are also reachable from
     // tests that call this function directly. Registration is idempotent.
     register_copilot_handler_kind();
+    // Choose the future before polling. In Windows debug builds even a
+    // boxed guard can overflow under the full Copilot dispatcher's poll frame.
+    #[cfg(windows)]
+    if let CopilotCmd::WatchBridge { for_secs } = cmd {
+        return Box::pin(watch_bridge(ctx, for_secs.map(Duration::from_secs)));
+    }
+    Box::pin(run_command(ctx, cmd))
+}
+
+async fn run_command(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
     match cmd {
         CopilotCmd::Attach(args) => attach(ctx, args).await,
         CopilotCmd::Resume(args) => resume(ctx, args).await,
         #[cfg(windows)]
-        CopilotCmd::WatchBridge { for_secs } => {
-            // Keep the nested guard and succession futures off the Windows
-            // main stack, including in unoptimized builds.
-            Box::pin(watch_bridge(ctx, for_secs.map(Duration::from_secs))).await
-        }
+        CopilotCmd::WatchBridge { .. } => unreachable!("dispatched before polling"),
         #[cfg(windows)]
         CopilotCmd::PushStatus => push_status(ctx).await,
 
@@ -2090,7 +2099,7 @@ impl WatchMember {
         let deadline = tokio::time::Instant::now() + WATCH_MEMBER_CHECK_TIMEOUT;
         let planned = match tokio::time::timeout_at(
             deadline,
-            previous.probe(&self.current.store_key),
+            Box::pin(previous.probe(&self.current.store_key)),
         )
         .await
         {
@@ -2322,7 +2331,7 @@ impl WatchBinding<'_> {
                 Some(probe) => Ok(probe),
                 None => {
                     tokio::time::sleep(WATCH_SUCCESSION_POLL).await;
-                    previous.probe(&member.store_key).await
+                    Box::pin(previous.probe(&member.store_key)).await
                 }
             };
             verify(
@@ -2728,7 +2737,7 @@ async fn follow_watch_successor(
             return Ok(None);
         }
         if Instant::now() >= check_at {
-            let check = membership.poll(Some(binding), previous, None).await?;
+            let check = Box::pin(membership.poll(Some(binding), previous, None)).await?;
             if !membership.verdict(check)? {
                 eprintln!(
                     "Bridge watch ended during rotation: original push member is no longer current"
@@ -3061,21 +3070,19 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
         // Heartbeat demotion removes the member without rewriting the intent.
         // Do not poll detailed status here: it queries the backend for mailbox counts.
         if generation_changed || Instant::now() >= check_member_at {
-            let check = match membership
-                .poll(binding.as_ref(), &armed, Some(&watch))
-                .await
-            {
-                Ok(check) => check,
-                Err(error) if membership.pin.is_some() => {
-                    eprintln!("Managed bridge watch ended: {error:#}");
-                    report_gap();
-                    break "attendance_unverified";
-                }
-                Err(error) => {
-                    report_gap();
-                    return Err(error);
-                }
-            };
+            let check =
+                match Box::pin(membership.poll(binding.as_ref(), &armed, Some(&watch))).await {
+                    Ok(check) => check,
+                    Err(error) if membership.pin.is_some() => {
+                        eprintln!("Managed bridge watch ended: {error:#}");
+                        report_gap();
+                        break "attendance_unverified";
+                    }
+                    Err(error) => {
+                        report_gap();
+                        return Err(error);
+                    }
+                };
             let confirmed = matches!(check, MemberCheck::Answered(true));
             if let Some(witness) = &membership.witness {
                 let signal = if confirmed {

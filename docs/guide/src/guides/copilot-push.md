@@ -225,8 +225,9 @@ is provably gone and the same daemon still owns the binding. Startup verifies
 the matching `Live` record on disk. If it cannot, report the error and check
 the original session, binding and configuration; do not automatically reattach.
 
-While the producer runs, the watch checks the original
-member and lease epoch in daemon memory every five seconds. If the daemon demotes the receiver,
+While the producer runs, the watch checks the pinned
+member and lease epoch in daemon memory every five seconds. Outside a
+[verified planned switch](#planned-windows-daemon-switch-gated-preview), if the daemon demotes the receiver,
 answers that the member is no longer current, has stopped (its pipe or capability
 file is gone), or returns an unexpected response, the watch ends immediately. If
 the daemon cannot confirm the member (a check times out after three seconds, the
@@ -270,19 +271,30 @@ while suspended for that exact unexpired plan. This does not count as
 attendance or qualify a new switch. An unanswered poll alone proves
 neither. Inaccessible evidence means ineligible; do not relax permissions.
 
+`Managed switch ineligible` means the existing watch can verify only the
+same daemon. If the supervisor exits or is replaced, the recovery task is
+externally disabled or temporarily unavailable, or the guard cannot publish
+its readiness, the watch can continue only with the original verified
+child, host, producer, binding and lease. It will not follow another daemon.
+Report this before a switch. An explicit Telex stop or disable, a conflicting
+registration or a changed image is not an eligibility-only failure.
+
 `Bridge watch suspended` means the guard is still running but **attendance
 is unverified**. Do not start another watch. The guard waits within the
 original 90-second operation window for the same supervisor's first admitted
 child, not just a daemon running the selected version. It rechecks the host,
 live bridge, unchanged push intent, attended member, fresh next lease epoch
-and absence of withdrawal before reporting `on successor daemon`. It never
+and absence of withdrawal before reporting `Bridge watch resumed ... on
+successor daemon`. A retryable reconciliation or failed first delivery
+keeps the guard suspended, without extending the deadline. It never
 starts the daemon, reattaches, rewrites the intent or claims a lease to
 complete the switch. If maintenance aborts before drain, only the original
-daemon with its unchanged epoch can resume the watch.
+daemon with its unchanged epoch can resume the watch (`on original daemon`).
 
 Wait for every guard to confirm attendance before a compatible rollback:
 the reverse switch needs its own proof. Stop, withdrawal, an unrelated
-restart, an ambiguous handoff or expired proof ends continuity. Report the
+restart, an ambiguous handoff or expired proof ends continuity. On
+`attendance_unverified`, `binding_changed` or any error, report the
 gap and verify `copilot push-status` from the original recipient before
 considering a newly authorized watch. A running guard alone does not prove
 that Desktop retained the conversation or delivered a turn.
@@ -320,6 +332,12 @@ prints `Continuing authenticated push bridge watch from PID ... to PID ...`.
 The same checks apply on every rotation; no agent turn or new approval is
 needed.
 
+If a replacement producer reclaims an unloaded binding at a **new epoch on
+the same daemon**, the old guard ends. This is neither a same-epoch rotation
+nor planned succession. Do not automatically resume or relaunch. Fresh setup
+requires explicit current authorization, verification of this binding by the
+original recipient and confirmation that no other guard is running.
+
 **Upgrading from v0.3.0 or v0.3.1:** a running guard keeps the old code.
 An unlimited v0.3.1 guard can follow a verified bridge replacement on the
 same daemon and lease epoch; a v0.3.0 guard cannot. An ordinary
@@ -334,8 +352,8 @@ gap. Do not loop or extend a timed watch. The same-daemon recovery steps
 below are not for a daemon replacement.
 
 **If another session loses the shared Windows daemon**, your bridge may
-stay up without a session-start event. A missing endpoint or a different
-daemon ends the old watch. Its completion notice names the binding. In the
+stay up without a session-start event. Without verified planned succession,
+a missing endpoint or a different daemon ends the old watch. In the
 receiving session, check each original backend separately, even for the same
 address, using the same overrides and liveness window as at attach:
 
