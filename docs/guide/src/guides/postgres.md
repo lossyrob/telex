@@ -136,9 +136,9 @@ host back to one.
 
 To pick up the PostgreSQL lock-order fix, upgrade every CLI, daemon and
 application client that writes to the store. Restart running daemons after
-upgrading. Even on one host, an old daemon and a new CLI can still deadlock
-when acknowledging messages or recording dispositions. PostgreSQL rolls
-back one transaction, so the command can fail without committing a partial write.
+upgrading. Even on one host, an old daemon and a new CLI can still deadlock.
+PostgreSQL rolls back one transaction, so a send, acknowledgment or
+disposition can fail without committing a partial write.
 
 `station takeover` additionally requires owning the `leases` table or inheriting
 its owner's privileges (see [Coordinate multiple sessions](multi-session.md)).

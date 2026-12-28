@@ -862,11 +862,13 @@ async fn materialize_pending_delivery_rows_for_recipient(
     recipient: &str,
 ) -> Result<()> {
     // Concurrent repairs must claim unique delivery keys in the same order.
-    // Materialize the anti-join first so a fully populated inbox sorts no rows.
+    // OFFSET 0 discourages flattening so Postgres can sort just the missing rows
+    // without requiring PostgreSQL 12's MATERIALIZED syntax.
     client
         .execute(
             "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
-             WITH missing AS MATERIALIZED (
+             SELECT id, $1, created_at_ms, CASE WHEN to_addr=$1 THEN NULL ELSE created_at_ms END
+             FROM (
                  SELECT m.id, m.to_addr, m.created_at_ms
                  FROM messages m
                  WHERE (m.to_addr=$1 OR EXISTS (
@@ -877,9 +879,9 @@ async fn materialize_pending_delivery_rows_for_recipient(
                        SELECT 1 FROM deliveries d
                        WHERE d.message_id=m.id AND d.recipient=$1
                    )
-             )
-             SELECT id, $1, created_at_ms, CASE WHEN to_addr=$1 THEN NULL ELSE created_at_ms END
-             FROM missing ORDER BY id
+                 OFFSET 0
+             ) AS missing
+             ORDER BY id
              ON CONFLICT(message_id, recipient) DO NOTHING",
             &[&recipient],
         )
