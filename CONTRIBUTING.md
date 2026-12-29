@@ -118,8 +118,8 @@ decisions. It distinguishes a deferred reply and its auto-consumed CCs from
 a closed reply on another branch, checks for writes, and compares an off-page
 parent with a deleted one. The Windows **Copilot fallback E2E** job runs the
 argument tests and walk-through using its existing SQLite CLI. The walk-through
-also sends synthetic messages in an isolated store and follows journal pages
-to a summary.
+also writes a synthetic thread through the CLI in an isolated store, replays
+its journal and recovers from a failed lookup and a missing reply.
 
 ```text
 cargo build --locked --no-default-features --features sqlite --bin telex
@@ -198,14 +198,63 @@ bodies, notes, principals or arbitrary origins. Do not infer CC, an explicit
 ACK, intent or human action from order or missing fields. A terminal
 disposition can itself consume a pending delivery.
 
-If a change names `message_id` 4, run `& $example @profileArgs --summary 4`
-to check its current subject and status without reading the body. Keep the same
-independently trusted `--store`. On a read error, retain the old cursor and
-retry transient failures unchanged. If the exact ID is confirmed missing,
-record a gap and stop. Recording the gap does not complete the page or advance
-the cursor. Never substitute an adjacent ID or fall back to reading the body.
-Use `--detail MESSAGE_ID` explicitly to read the current body and delivery
-records.
+#### Which branch was recorded handled first?
+
+Two sibling replies can both show `handled` now. In the synthetic walk, the
+journal records `deferred` for First, `handled` for Second, a new message,
+then `handled` for First. **Second was recorded handled first.** The new
+message intervened; its **current** `parent_id` points to First. That reply
+wasn't in the original browse. Filtering by the IDs you saved then would
+miss it.
+
+Start with the **pre-browse** checkpoint above, not the cursor after the
+reference loop. Use the same trusted profile and store. For each bounded
+page, look up every distinct ID once, including IDs you don't recognize.
+Filter by the summary's current `thread_id`, not by recipient or subject.
+Keep every matching event in journal version order, even for repeated IDs.
+
+```powershell
+$threadId = 1  # Replace with the thread_id from your browse.
+$cursor = $checkpoint
+do {
+    $json = & $example @profileArgs --changes $cursor --evidence --limit 10
+    if ($LASTEXITCODE -ne 0) { throw 'Read failed; keep the previous cursor' }
+    $page = $json | ConvertFrom-Json -ErrorAction Stop
+    $current = @{}
+    $events = @(foreach ($event in $page.changes) {
+        $id = $event.message_id
+        if (!$current.ContainsKey($id)) {
+            $json = & $example @profileArgs --summary $id
+            if ($LASTEXITCODE -ne 0) { throw "Cannot resolve $id at version $($event.version)" }
+            $row = ($json | ConvertFrom-Json -ErrorAction Stop).summary
+            if ($row.id -ne $id) { throw "Wrong summary for $id" }
+            $current[$id] = $row
+        }
+        if ($current[$id].thread_id -eq $threadId) { $event }
+    })
+    $current.Values | Where-Object thread_id -eq $threadId |
+        Format-Table id, parent_id, latest_disposition
+    $events | Format-Table version, kind, message_id, recipient, state, evidence
+    # Save next only once both sets of results have been processed successfully.
+    $cursor = $page.next | ConvertTo-Json -Compress -ErrorAction Stop
+} while ($page.next.after_version -lt $page.next.current_version)
+```
+
+The first output describes **current links and status** from separate reads,
+not the tree at each event. The second shows **journal evidence**: compare
+`disposition` events with `state` equal to `handled` for the relevant
+recipients, not consumption events. Neither output tells you who acted or
+whether anyone read a message. A page of unrelated traffic still advances
+`next` even though neither output has rows.
+
+On a transient failure, retry the whole page with the previous cursor and
+a fresh summary cache. If an exact ID is confirmed missing, record the
+store, version and message ID as a gap. The journal event can survive, but
+you cannot confirm its current thread. Stop without advancing, even if
+the next higher ID exists. Never substitute a neighbor or fall back to
+`--detail`. To abandon that incomplete browse, keep the gap record, take
+a fresh checkpoint **before** rebuilding with `--thread`, and resume from
+the new checkpoint. This does not recover the missing history.
 
 The page covers journaled writes only, not legacy writes or backfills.
 The walk-through's direct SQL fixtures do not create journal entries; its
