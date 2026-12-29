@@ -1680,12 +1680,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             );
             experimental_windows.then_some(*existing_user)
         }
-        ServiceCmd::Preview {
-            existing_user: true,
-            ..
-        } => {
+        ServiceCmd::Preview { existing_user, .. } => {
             demand_build()?;
-            Some(true)
+            existing_user.then_some(true)
         }
         ServiceCmd::Enable | ServiceCmd::Start { .. } | ServiceCmd::WatcherStart => {
             demand_build()?;
@@ -2061,6 +2058,22 @@ mod tests {
         proof["journal"] = json!("different");
         fs::replace_owner_only_file_atomic(&receipt, &serde_json::to_vec(&proof)?)?;
         assert!(verify_approval(&entry, &successor, &digest).is_err());
+
+        // Even a matching receipt cannot extend the pinned entry's release series.
+        proof["journal"] = json!(super::super::JOURNAL);
+        for tag in ["v0.4.0", "v0.5.0-rc.1"] {
+            let target = install_trial(tag, metadata.clone())?;
+            let dir = layout.versions_dir.join(tag);
+            let digest = bundle::file_sha256(&dir.join("manifest.json"))?;
+            proof["tag"] = json!(tag);
+            proof["manifest_sha256"] = json!(digest);
+            fs::write_owner_only_file_exact(
+                &dir.join("managed-release.json"),
+                &serde_json::to_vec(&proof)?,
+            )?;
+            let error = verify_approval(&entry, &target, &digest).unwrap_err();
+            assert!(error.to_string().contains("v0.4.0-rc.5"), "{tag}: {error}");
+        }
         metadata.copilot_bridge_protocol += 1;
         let wrong = install_trial("v0.4.0-rc.7", metadata)?;
         let digest =

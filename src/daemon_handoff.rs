@@ -228,8 +228,13 @@ fn managed_pending_settlement_preserves_withdrawal_and_refuses_unrelated_sides()
     value["pending"]["repair_required"] = json!(false);
     value["pending"]["offline_rescue"] = json!(false);
     let mut state: Enrollment = serde_json::from_value(value).unwrap();
-    let pending = state.pending.take().unwrap();
+    let mut pending = state.pending.take().unwrap();
     pending.verify_scope(&state).unwrap();
+    for tag in ["v0.4.0", "v0.5.0-rc.1"] {
+        pending.target.tag = tag.into();
+        assert!(pending.verify_scope(&state).is_err(), "{tag}");
+    }
+    pending.target.tag = "v0.4.0-rc.6".into();
     state.generation += 1;
     pending.verify_scope(&state).unwrap();
     state.running = true;

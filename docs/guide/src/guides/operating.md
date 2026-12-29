@@ -72,7 +72,10 @@ cannot load a bridge or attend a conversation.
 PowerShell lifecycle hooks remain enabled by default. On each Windows
 trial machine [opt out explicitly](#windows-trial-hook-opt-out) before cutover.
 Numeric `rc.N` builds on Windows x64 require explicit consent. The version
-gate is not proof of origin. Stable releases remain portable by default.
+gate is not proof of origin. Stable builds currently support portable
+operation, not Windows demand activation. `service status` remains
+available, but `service preview` refuses activation on unsupported builds.
+See [leaving the trial](#leaving-the-trial-for-portable-use) before changing release series.
 
 Use a non-elevated PowerShell outside an agent. For bootstrap, download
 [the RC5 ZIP](https://github.com/lossyrob/telex/releases/download/v0.4.0-rc.5/telex-v0.4.0-rc.5-x86_64-pc-windows-msvc.zip)
@@ -663,6 +666,42 @@ the barrier only once the original verified setup is ready. Complete
 Never roll back a database to undo a CLI switch. Use offline maintenance
 for a demand-only registration or incompatible release. For eligible
 enrollments see [managed upgrade and recovery](#managed-upgrade-and-recovery-gated-windows-preview).
+
+#### Leaving the trial for portable use
+
+**This ends supervision.** An RC5 or RC6 task entry cannot accept stable
+or another RC series, even after a managed switch to a later 0.4 RC. If
+you need supervision, keep the verified trial. Do not install over it or
+remove enrollment to bypass a refusal.
+
+1. Before approving downtime, independently verify both complete releases,
+   including publisher, signatures, checksums and workflow attestations.
+   Require a qualified reverse path for the exact pair and registry.
+   Retain the original entry, launcher hashes, role intent and backups.
+2. Resolve any [interrupted switch](#interrupted-switch-and-offline-recovery)
+   first. If another version is selected, return to the verified anchor
+   under enrollment. Follow the [backout checks](#backout-and-later-rcs)
+   for the maintenance barrier, inventory, withdrawal, confirmed exit and
+   removal with the pinned entry. Keep both roles stopped.
+3. Only after confirmed removal, stage the verified destination in portable
+   mode. `--no-switch` can still replace the launcher. Verify its hash,
+   the unchanged selection and explicit bootstrap admission on both sides.
+   Require a free endpoint and successful preflight of the exact stopped,
+   bundle-following Watcher record, if present. Require zero pending sends
+   and in-flight attempts, including removed watches.
+4. Run `rollback --offline-from <selected-RC> --version <destination>`
+   from the **selected versioned RC**, not the stable CLI. Pass
+   `--watcher-record <record>` in both directions if moving a record.
+   For backout after selection, first use that same RC as the **target**
+   to [refresh its launcher](#existing-desktop-conversations) with the
+   approved hashes, then reverse the tags from that RC executable.
+   Never use `previous` to infer the direction.
+5. Verify the selector, launcher, registry identity, revision and pins
+   before restoring only authorized portable operation and
+   [attendance](#restore-desktop-attendance). A return to the RC is
+   still portable; re-enrollment requires fresh approval. If a switch
+   is interrupted, inspect the selector and recover the original record
+   before any further switch. Stop on uncertain ownership or evidence.
 
 #### Already selected a portable RC
 

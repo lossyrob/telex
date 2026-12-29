@@ -69,6 +69,12 @@ async fn release_trial_preview_and_refusals_do_not_register() {
     let mut iso = Isolation::new_empty("rc-demand");
     iso.install_tag(concat!("v", env!("CARGO_PKG_VERSION")), true);
     let limit = Duration::from_secs(10);
+    let status = iso.run_cli(["--json", "service", "status"], limit);
+    status.assert_success("inspect portable installation");
+    let report: serde_json::Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(report["mode"], "portable");
+    assert_eq!(report["registration"], "records_absent");
+    let preview = iso.run_cli(["--json", "service", "preview"], limit);
     let consent = iso.run_cli(["service", "install", "--existing-user"], limit);
     assert_eq!(consent.code, Some(2), "{consent:?}");
     assert!(consent.stderr.contains("--experimental-windows"));
@@ -103,6 +109,15 @@ async fn release_trial_preview_and_refusals_do_not_register() {
     }
     if !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
         assert!(shared.stderr.contains("release candidate"), "{shared:?}");
+        assert_eq!(preview.code, Some(1), "{preview:?}");
+        assert!(preview.stderr.contains("release candidate"), "{preview:?}");
+        let version = iso.run_cli(["--json", "version"], limit);
+        version.assert_success("inspect release capabilities");
+        let info: serde_json::Value = serde_json::from_str(&version.stdout).unwrap();
+        assert_eq!(info["managedRuntime"]["guardHandoff"], false);
+        assert!(!iso.install_root.join("managed-entry.json").exists());
+        assert!(!iso.home.join("managed-runtime").exists());
+        assert!(iso.cap_json().is_none());
         return;
     }
     assert!(shared.stderr.contains("use isolated install"), "{shared:?}");
@@ -116,7 +131,6 @@ async fn release_trial_preview_and_refusals_do_not_register() {
         missing.stderr.contains("--experimental-windows"),
         "{missing:?}"
     );
-    let preview = iso.run_cli(["--json", "service", "preview"], limit);
     preview.assert_success("inspect without native registration");
     let action: serde_json::Value = serde_json::from_str(&preview.stdout).unwrap();
     assert_eq!(action["activation"], "on_demand");
@@ -238,6 +252,17 @@ async fn release_trial_offline_switch_refuses_late_owner_and_backs_out_without_l
     select("prior", tag).assert_success("select RC offline");
     assert_eq!(iso.current_binary(), rc);
     assert_eq!(select("prior", tag).code, Some(1));
+    // Even a partial enrollment fences the portable exit. No scheduler calls.
+    let index = iso.install_root.join("managed-entry.json");
+    std::fs::write(&index, b"incomplete fixture").unwrap();
+    let enrolled = select(tag, "prior");
+    assert!(
+        enrolled.stderr.contains("coordinated handoff"),
+        "{enrolled:?}"
+    );
+    assert_eq!(iso.current_binary(), rc);
+    assert_eq!(digest(&launcher), rc_hash);
+    std::fs::remove_file(index).unwrap();
     select(tag, "prior").assert_success("restore previous selection offline");
     assert_eq!(iso.current_binary(), original);
     assert_eq!(digest(&launcher), digest(&rc));
