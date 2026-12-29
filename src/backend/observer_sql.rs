@@ -103,24 +103,69 @@ pub(super) const JOURNAL_WINDOW: &str =
 
 #[cfg(feature = "history-search")]
 pub(super) fn history_change(
+    version: i64,
     axis: &str,
     payload: &str,
-) -> anyhow::Result<Option<crate::application_client::observer::HistoryChange>> {
-    use crate::application_client::observer::{HistoryChange, HistoryChangeKind};
+) -> anyhow::Result<super::ObserverJournalEntry> {
+    use super::ObserverJournalEntry;
+    use crate::application_client::observer::{
+        HistoryChange, HistoryChangeEvidence, HistoryChangeKind,
+    };
+    use crate::model::Disposition;
+    use serde_json::Value;
+
     #[derive(serde::Deserialize)]
     struct Reference {
         message_id: i64,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Fields {
+        to_addr: Option<Value>,
+        recipient: Option<Value>,
+        state: Option<Value>,
+        evidence: Option<Value>,
     }
 
     let kind = match axis {
         "message" => HistoryChangeKind::Message,
         "acknowledgment" => HistoryChangeKind::Consumption,
         "disposition" => HistoryChangeKind::Disposition,
-        _ => return Ok(None),
+        _ => return Ok(ObserverJournalEntry::Unrelated(version)),
     };
     // Consumption entity IDs identify deliveries, not messages.
     let Reference { message_id } = serde_json::from_str(payload)
         .map_err(|_| anyhow::anyhow!("invalid history journal reference"))?;
     anyhow::ensure!(message_id > 0, "invalid history journal message ID");
-    Ok(Some(HistoryChange { kind, message_id }))
+    let mut row = HistoryChangeEvidence {
+        version,
+        change: HistoryChange { kind, message_id },
+        recipient: None,
+        state: None,
+        evidence: None,
+    };
+    // Optional fields must never invalidate a previously readable reference.
+    // Ignore ambiguous (e.g. duplicate) fields rather than claiming provenance.
+    if let Ok(fields) = serde_json::from_str::<Fields>(payload) {
+        let address = match row.change.kind {
+            HistoryChangeKind::Message => fields.to_addr,
+            HistoryChangeKind::Consumption | HistoryChangeKind::Disposition => {
+                if fields.evidence.as_ref().and_then(Value::as_str) == Some("daemon-quarantine") {
+                    row.evidence = Some("daemon-quarantine");
+                }
+                fields.recipient
+            }
+        };
+        if let Some(Value::String(address)) = address {
+            row.recipient = Some(address);
+        }
+        if let (HistoryChangeKind::Disposition, Some(Value::String(state))) =
+            (&row.change.kind, fields.state)
+        {
+            row.state = Disposition::parse(&state)
+                .ok()
+                .filter(|s| s.as_str() == state);
+        }
+    }
+    Ok(ObserverJournalEntry::Change(row))
 }

@@ -3727,9 +3727,11 @@ impl Backend for SqliteBackend {
                 let mut stmt = tx.prepare(JOURNAL_WINDOW)?;
                 let mut rows = stmt.query(params![after, limit])?;
                 while let Some(row) = rows.next()? {
-                    let change =
-                        history_change(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?)?;
-                    entries.push((row.get(0)?, change));
+                    entries.push(history_change(
+                        row.get(0)?,
+                        row.get_ref(1)?.as_str()?,
+                        row.get_ref(2)?.as_str()?,
+                    )?);
                 }
             }
             Ok(super::ObserverJournal {

@@ -43,10 +43,13 @@ pub struct ObserverDetail {
 #[cfg(feature = "history-search")]
 pub struct ObserverJournal {
     pub current_version: i64,
-    pub entries: Vec<(
-        i64,
-        Option<crate::application_client::observer::HistoryChange>,
-    )>,
+    pub entries: Vec<ObserverJournalEntry>,
+}
+
+#[cfg(feature = "history-search")]
+pub enum ObserverJournalEntry {
+    Unrelated(i64),
+    Change(crate::application_client::observer::HistoryChangeEvidence),
 }
 
 #[derive(Debug)]

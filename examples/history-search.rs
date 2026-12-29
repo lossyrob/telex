@@ -18,6 +18,9 @@ struct Options {
     store: String,
     #[command(flatten)]
     query: Query,
+    /// Include journal versions and recorded recipient, state and quarantine evidence.
+    #[arg(long, conflicts_with_all = ["subject", "thread", "summary", "detail", "checkpoint"])]
+    evidence: bool,
     /// Exclusive message ID. For search, use next_before even after zero hits.
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
     before: Option<i64>,
@@ -81,7 +84,15 @@ async fn run(args: Options) -> anyhow::Result<Value> {
     let mut result = if args.query.checkpoint {
         serde_json::to_value(observer.history_checkpoint().await?)?
     } else if let Some(cursor) = args.query.changes {
-        serde_json::to_value(observer.history_changes(&cursor, args.limit).await?)?
+        if args.evidence {
+            serde_json::to_value(
+                observer
+                    .history_change_evidence(&cursor, args.limit)
+                    .await?,
+            )?
+        } else {
+            serde_json::to_value(observer.history_changes(&cursor, args.limit).await?)?
+        }
     } else if let Some(id) = args.query.summary {
         // Newer is exclusive. A gap can return the next higher ID instead.
         let summary = observer
@@ -163,6 +174,13 @@ mod tests {
         let cursor = r#"{"logical_store_id":"store","after_version":0,"current_version":1}"#;
         for args in [
             &["--checkpoint", "--subject", "violet"][..],
+            &["--evidence"],
+            &["--checkpoint", "--evidence"],
+            &["--subject", "violet", "--evidence"],
+            &["--thread", "1", "--evidence"],
+            &["--summary", "1", "--evidence"],
+            &["--detail", "1", "--evidence"],
+            &["--changes", cursor, "--evidence", "--before", "1"],
             &["--checkpoint", "--before", "1"],
             &["--checkpoint", "--limit", "100"],
             &["--checkpoint", "--changes", cursor],
@@ -270,6 +288,20 @@ mod tests {
                     {"kind":"disposition","message_id":message.id}
                 ],
                 "next":{"logical_store_id":store,"after_version":current,"current_version":current}
+            })
+        );
+        let evidence = read(&store, &["--changes", &saved, "--evidence"]).await?;
+        assert_eq!(
+            evidence,
+            json!({
+                "logical_store_id":store,
+                "changes":[
+                    {"version":version+2,"kind":"consumption","message_id":message.id,"recipient":"test:copy"},
+                    {"version":version+3,"kind":"message","message_id":message.id,"recipient":"test:primary"},
+                    {"version":version+4,"kind":"consumption","message_id":message.id,"recipient":"test:primary"},
+                    {"version":version+5,"kind":"disposition","message_id":message.id,"recipient":"test:primary","state":"handled"}
+                ],
+                "next":page["next"]
             })
         );
         let caught_up = read(&store, &["--changes", &page["next"].to_string()]).await?;
