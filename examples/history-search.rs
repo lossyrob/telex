@@ -2,7 +2,7 @@
 use clap::{Args, Parser};
 use serde_json::{json, Value};
 use telex::application_client::{
-    observer::{HistoryCursor, StoreObserver},
+    observer::{Direction, HistoryCursor, MessagePage, StoreObserver},
     LogicalStoreId,
 };
 
@@ -35,6 +35,14 @@ struct Query {
     /// Follow a hit with a page of thread summaries, newest first.
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
     thread: Option<i64>,
+    /// Read one current message summary without fetching the body.
+    #[arg(
+        long,
+        value_name = "MESSAGE_ID",
+        conflicts_with_all = ["before", "limit"],
+        value_parser = clap::value_parser!(i64).range(1..)
+    )]
+    summary: Option<i64>,
     /// Read one message including its body, deliveries and dispositions.
     #[arg(
         long,
@@ -74,6 +82,22 @@ async fn run(args: Options) -> anyhow::Result<Value> {
         serde_json::to_value(observer.history_checkpoint().await?)?
     } else if let Some(cursor) = args.query.changes {
         serde_json::to_value(observer.history_changes(&cursor, args.limit).await?)?
+    } else if let Some(id) = args.query.summary {
+        // Newer is exclusive. A gap can return the next higher ID instead.
+        let summary = observer
+            .messages(MessagePage {
+                direction: Direction::Newer,
+                cursor: Some(id - 1),
+                address_filter: None,
+                recipient: None,
+                thread_id: None,
+                limit: 1,
+            })
+            .await?
+            .into_iter()
+            .find(|message| message.id == id)
+            .ok_or_else(|| anyhow::anyhow!("message not available on selected backend"))?;
+        json!({ "summary": summary })
     } else if let Some(id) = args.query.detail {
         serde_json::to_value(observer.detail(id).await?)?
     } else if let Some(subject) = args.query.subject {
@@ -111,19 +135,26 @@ mod tests {
     }
 
     #[test]
-    fn detail_requires_one_positive_message_id_and_no_pagination() {
+    fn single_message_selectors_require_one_positive_id_and_no_pagination() {
+        assert_eq!(parse(&["--summary", "4"]).unwrap().query.summary, Some(4));
         assert_eq!(parse(&["--detail", "4"]).unwrap().query.detail, Some(4));
-        for args in [
-            &[][..],
-            &["--detail", "0"],
-            &["--detail", "-1"],
-            &["--detail", "4", "--detail", "5"],
-            &["--detail", "4", "--subject", "violet"],
-            &["--thread", "1", "--detail", "4"],
-            &["--detail", "4", "--before", "5"],
-            &["--limit", "100", "--detail", "4"],
-        ] {
-            assert!(parse(args).is_err(), "accepted {args:?}");
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--summary", "4", "--detail", "4"]).is_err());
+        for selector in ["--summary", "--detail"] {
+            for args in [
+                &[selector][..],
+                &[selector, "0"],
+                &[selector, "-1"],
+                &[selector, "9223372036854775808"],
+                &[selector, "4", selector, "5"],
+                &[selector, "4", "--subject", "violet"],
+                &["--thread", "1", selector, "4"],
+                &[selector, "4", "--checkpoint"],
+                &[selector, "4", "--before", "5"],
+                &["--limit", "100", selector, "4"],
+            ] {
+                assert!(parse(args).is_err(), "accepted {args:?}");
+            }
         }
     }
 
@@ -136,6 +167,7 @@ mod tests {
             &["--checkpoint", "--limit", "100"],
             &["--checkpoint", "--changes", cursor],
             &["--changes", cursor, "--thread", "1"],
+            &["--changes", cursor, "--summary", "1"],
             &["--changes", cursor, "--detail", "1"],
             &["--changes", cursor, "--before", "1"],
             &["--changes", cursor, "--limit", "0"],
