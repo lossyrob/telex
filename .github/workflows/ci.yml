@@ -1241,6 +1241,7 @@ jobs:
           cargo test --no-fail-fast --all-features
           --test conformance --test daemon_core_postgres --test wait_recovery_process
           --test application_client_conformance --test application_client_observer
+          --test history_changes
           -- --test-threads=1
 
       - name: Run public fixtures and InstalledCurrent process proofs

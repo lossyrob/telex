@@ -89,6 +89,13 @@ async fn replay_evidence(writer: &dyn Backend, observer: &StoreObserver) -> anyh
     writer
         .append_state_delta("disposition", "private", &untrusted.to_string())
         .await?;
+    writer
+        .append_state_delta(
+            "disposition",
+            "ambiguous",
+            r#"{"message_id":702,"evidence":"private","evidence":"daemon-quarantine"}"#,
+        )
+        .await?;
 
     let expected = [
         json!([]),
@@ -105,6 +112,7 @@ async fn replay_evidence(writer: &dyn Backend, observer: &StoreObserver) -> anyh
         json!([{"kind":"disposition","message_id":rejected,"recipient":primary,"state":"rejected","evidence":"daemon-quarantine"}]),
         json!([{"kind":"consumption","message_id":700}]),
         json!([{"kind":"disposition","message_id":701}]),
+        json!([{"kind":"disposition","message_id":702}]),
     ];
     let end = writer.current_state_version().await?;
     let mut cursor = start;

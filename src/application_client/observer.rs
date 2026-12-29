@@ -134,7 +134,7 @@ pub struct HistoryChange {
     pub message_id: i64,
 }
 
-/// Recorded journal fields only, not a reconstruction from current message detail.
+/// Recorded journal fields only. They can outlive current message detail.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
 pub struct HistoryChangeEvidence {
@@ -143,9 +143,11 @@ pub struct HistoryChangeEvidence {
     pub change: HistoryChange,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient: Option<String>,
+    /// Only canonical disposition states. `None` does not rule out a disposition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<crate::model::Disposition>,
     /// Only the structured `daemon-quarantine` marker, never inferred from text.
+    /// A missing or unrecognized marker (`None`) does not rule out automation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<&'static str>,
 }
