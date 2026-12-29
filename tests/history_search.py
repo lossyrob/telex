@@ -4,16 +4,57 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
-import tempfile
+from types import SimpleNamespace
 
-from release_candidate import clean_environment
+from release_candidate import CANDIDATE_PROTOCOL_MINOR, Proof, clean_environment, create_fixture_root
 
 
 DEBUG = Path(__file__).resolve().parents[1] / "target" / "debug"
 EXE = ".exe" if os.name == "nt" else ""
+CLI = DEBUG / ("telex" + EXE)
 EXAMPLE = DEBUG / "examples" / ("history-search" + EXE)
+
+
+def replay(root):
+    proof = Proof(SimpleNamespace(postgres_url=None), root,
+                  {"commands": [], "daemons": [], "cleanup": []})
+    env, _ = proof.environment("journal")
+    proof.telex(CLI, env, "init")
+    store = proof.sql(env, None, "SELECT logical_store_id FROM application_store_identity")
+
+    def read(*args):
+        return proof.run([EXAMPLE, "--backend", "default", "--store", store, *args], env).stdout.strip()
+
+    try:
+        proof.start_daemon(CLI, env, CANDIDATE_PROTOCOL_MINOR)
+        proof.telex(CLI, env, "--address", "demo:a", "attach", "--session", env["TELEX_SESSION_ID"])
+        cursor = read("--checkpoint")
+        sent = []
+        for subject in ("First", "Second"):
+            receipt = proof.telex(CLI, env, "send", "--from", "demo:a", "--to", "demo:b",
+                                  "--subject", subject, "--body", "private body")
+            sent.append((json.loads(receipt.stdout)["id"], subject))
+    finally:
+        proof.cleanup()
+
+    with closing(sqlite3.connect(env["TELEX_DB"])) as db:
+        before = list(db.iterdump())
+        for message_id, subject in sent:
+            page = json.loads(read("--changes", cursor, "--limit", "1"))
+            assert page["logical_store_id"] == page["next"]["logical_store_id"] == store
+            assert page["changes"] == [{"kind": "message", "message_id": message_id}]
+            result = json.loads(read("--summary", str(page["changes"][0]["message_id"])))
+            assert result["logical_store_id"] == store
+            assert (result["summary"]["id"], result["summary"]["subject"]) == (message_id, subject)
+            assert "body" not in result["summary"] and "private body" not in json.dumps(result)
+            cursor = json.dumps(page["next"])
+        assert json.loads(read("--changes", cursor)) == {
+            "logical_store_id": store, "changes": [], "next": json.loads(cursor),
+        }
+        assert list(db.iterdump()) == before
 
 
 def deliveries(detail):
@@ -22,7 +63,7 @@ def deliveries(detail):
 
 def exercise(root, decision, other_store=None):
     env = clean_environment(root)
-    subprocess.run([DEBUG / ("telex" + EXE), "init"], env=env, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([CLI, "init"], env=env, check=True, stdout=subprocess.DEVNULL)
     with closing(sqlite3.connect(env["TELEX_DB"])) as db:
         store = db.execute("SELECT logical_store_id FROM application_store_identity").fetchone()[0]
         checkpoint = subprocess.check_output(
@@ -86,6 +127,9 @@ def exercise(root, decision, other_store=None):
         assert page == {"messages": rows[3:], "next_before": None}
         assert page["messages"][0]["id"] == reply["parent_id"] == hit["id"]
 
+        for row in (rows[-1], reply, sibling):
+            assert read("--summary", str(row["id"])) == {"summary": row}
+        read("--summary", "6", error=b"message not available")
         detail = read("--detail", str(reply["id"]))
         message = detail["message"]
         assert (message["id"], message["parent_id"], message["body"]) == (4, hit["id"], decision)
@@ -102,6 +146,7 @@ def exercise(root, decision, other_store=None):
         closure, = closed["dispositions"]
         assert (closure["message_id"], closure["recipient"], closure["state"]) == (5, "demo:b", "closed")
         if other_store:
+            read("--summary", "4", expected=other_store, error=b"store binding does not match")
             read("--detail", "4", expected=other_store, error=b"store binding does not match")
         assert list(db.iterdump()) == before
 
@@ -119,15 +164,30 @@ def exercise(root, decision, other_store=None):
         before = list(db.iterdump())
         assert read(*selector, "--limit", "3") == newest
         assert read(*older) == {"messages": rows[4:], "next_before": None}
+        read("--summary", str(reply["parent_id"]), error=b"message not available")
         read("--detail", str(reply["parent_id"]), error=b"message not available")
         assert read("--detail", "4") == consumed
+        assert list(db.iterdump()) == before
+
+        # A detail read would fail decoding this body. Summary must not fetch it.
+        maximum = 2**63 - 1
+        db.execute("INSERT INTO messages(id,to_addr,subject,body,sent_at_ms,created_at_ms) "
+                   "VALUES(?,'demo:b','Boundary',X'FF',1,1)", (maximum,))
+        db.commit()
+        before = list(db.iterdump())
+        read("--summary", str(maximum - 1), error=b"message not available")
+        boundary = read("--summary", str(maximum))["summary"]
+        assert boundary["id"] == maximum and boundary["subject"] == "Boundary" and "body" not in boundary
         assert list(db.iterdump()) == before
         return store, second, thread
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
+    root = create_fixture_root()
+    try:
+        replay(root)
         a, hits, thread = exercise(root / "a", "Proceed\n\x1b[31mUntrusted text")
         b, other_hits, other_thread = exercise(root / "b", "Hold\n\x1b[31mUntrusted text", a)
         assert a != b and hits == other_hits and thread == other_thread
+    finally:
+        shutil.rmtree(root)
