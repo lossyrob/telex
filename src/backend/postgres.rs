@@ -3520,8 +3520,7 @@ impl Backend for PgBackend {
         let mut entries = Vec::new();
         if let Some((after, limit)) = window {
             for row in tx.query(JOURNAL_WINDOW, &[&after, &limit]).await? {
-                let change = history_change(row.get(1), row.get(2))?;
-                entries.push((row.get(0), change));
+                entries.push(history_change(row.get(0), row.get(1), row.get(2))?);
             }
         }
         tx.commit().await?;

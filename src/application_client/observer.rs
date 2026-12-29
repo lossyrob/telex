@@ -134,11 +134,29 @@ pub struct HistoryChange {
     pub message_id: i64,
 }
 
+/// Recorded journal fields only. They can outlive current message detail.
+#[cfg(feature = "history-search")]
+#[derive(Debug, Serialize)]
+pub struct HistoryChangeEvidence {
+    pub version: i64,
+    #[serde(flatten)]
+    pub change: HistoryChange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    /// Only canonical disposition states. `None` does not rule out a disposition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::model::Disposition>,
+    /// Only the structured `daemon-quarantine` marker, never inferred from text.
+    /// A missing or unrecognized marker (`None`) does not rule out automation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<&'static str>,
+}
+
 /// Experimental page in journal order. This API may change.
 #[cfg(feature = "history-search")]
 #[derive(Debug, Serialize)]
-pub struct HistoryChangePage {
-    pub changes: Vec<HistoryChange>,
+pub struct HistoryChangePage<T = HistoryChange> {
+    pub changes: Vec<T>,
     /// Last examined version, including unrelated rows. Keep even when caught up.
     pub next: HistoryCursor,
 }
@@ -347,6 +365,24 @@ impl StoreObserver {
         cursor: &HistoryCursor,
         window: i64,
     ) -> Result<HistoryChangePage> {
+        let page = self.history_change_evidence(cursor, window).await?;
+        Ok(HistoryChangePage {
+            changes: page.changes.into_iter().map(|row| row.change).collect(),
+            next: page.next,
+        })
+    }
+
+    /// Like [`Self::history_changes`], including its cursor and recovery rules,
+    /// but include the journal version and any recorded evidence. Consumption
+    /// does not identify an explicit ACK, a CC, or who acted.
+    #[cfg(feature = "history-search")]
+    pub async fn history_change_evidence(
+        &self,
+        cursor: &HistoryCursor,
+        window: i64,
+    ) -> Result<HistoryChangePage<HistoryChangeEvidence>> {
+        use crate::backend::ObserverJournalEntry;
+
         if cursor.logical_store_id != self.expected {
             return Err(ApplicationClientError::StoreBindingMismatch {
                 staged: cursor.logical_store_id.clone(),
@@ -375,7 +411,15 @@ impl StoreObserver {
             .min(cursor.after_version.saturating_add(window));
         let mut after_version = cursor.after_version;
         let mut changes = Vec::new();
-        for (version, change) in journal.entries {
+        for entry in journal.entries {
+            let version = match entry {
+                ObserverJournalEntry::Unrelated(version) => version,
+                ObserverJournalEntry::Change(change) => {
+                    let version = change.version;
+                    changes.push(change);
+                    version
+                }
+            };
             if after_version.checked_add(1) != Some(version) || version > end {
                 return Err(ApplicationClientError::ResyncRequired {
                     expected_version: after_version.saturating_add(1).min(end),
@@ -383,7 +427,6 @@ impl StoreObserver {
                 });
             }
             after_version = version;
-            changes.extend(change);
         }
         // A missing suffix (including a fully pruned journal) has no next row
         // on which to observe a gap.

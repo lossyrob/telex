@@ -172,14 +172,40 @@ or use `--before`. In Rust, use `StoreObserver::history_checkpoint()` and
 Each change names a message ID and a kind: `message`, `consumption` or
 `disposition`. IDs can repeat, CC consumption can precede the message entry,
 and an old ID can change. These are references, not historical snapshots.
+
+To see what was recorded at each version, add `--evidence` to `--changes`:
+`& $example @profileArgs --changes $cursor --evidence --limit 1`. In Rust,
+use `history_change_evidence(&cursor, limit)`. Both views accept the same
+complete cursor and advance over the same versions. For example, two pages
+can show `deferred` and then `handled` for ID 4 even when its current
+summary shows only `handled`:
+
+```json
+{"version":18,"kind":"disposition","message_id":4,"recipient":"test:primary","state":"deferred"}
+```
+
+`recipient` comes from the message's `to_addr` or the consumption or
+disposition's `recipient`. Only dispositions have `state`. Only a structured
+`evidence` value of `daemon-quarantine` on a consumption or disposition
+appears as `evidence`; a note cannot set it. In current `--detail` output,
+the corresponding disposition marker is `dispositions[].origin`. Missing or
+unrecognized states and markers are omitted, so absence rules out neither
+a disposition nor automation. Only canonical states appear (`acknowledged`,
+not `ack`). Journal fields can remain after current detail becomes unavailable.
+
+Neither change view fetches live detail or returns payloads, subjects,
+bodies, notes, principals or arbitrary origins. Do not infer CC, an explicit
+ACK, intent or human action from order or missing fields. A terminal
+disposition can itself consume a pending delivery.
+
 If a change names `message_id` 4, run `& $example @profileArgs --summary 4`
-to check its current subject and status without reading the body. Keep the
-same independently trusted `--store` and stop on error before advancing the cursor.
+to check its current subject and status without reading the body. Keep the same
+independently trusted `--store`. On a read error, retain the old cursor and
+retry transient failures unchanged. If the exact ID is confirmed missing,
+record a gap and stop. Recording the gap does not complete the page or advance
+the cursor. Never substitute an adjacent ID or fall back to reading the body.
 Use `--detail MESSAGE_ID` explicitly to read the current body and delivery
-records. Neither consumption nor disposition proves human action. For
-example, when the daemon rejects an oversized delivery, `detail(id)` shows
-`daemon-quarantine` in the affected disposition's optional `origin` field
-(`dispositions[].origin`).
+records.
 
 The page covers journaled writes only, not legacy writes or backfills.
 The walk-through's direct SQL fixtures do not create journal entries; its
