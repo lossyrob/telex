@@ -312,7 +312,9 @@ async fn application_client_schema_v3_operation_smoke() {
                 path: None,
                 url: Some(url.clone()),
                 auth: Some("password".into()),
-                password_env: None,
+                password_env: std::env::var_os("TELEX_PG_PASSWORD")
+                    .filter(|pw| !pw.is_empty())
+                    .map(|_| "TELEX_PG_PASSWORD".into()),
                 password_command: None,
                 schema: Some(schema.clone()),
                 entra_cred: None,
@@ -3375,6 +3377,24 @@ impl PgCmdOutput {
 
 impl PgProcessEnv {
     fn new(label: &str, config: &std::path::Path) -> Self {
+        #[cfg(target_os = "macos")]
+        let root = {
+            use std::os::unix::fs::DirBuilderExt;
+
+            // Darwin's long TMPDIR can push the daemon socket past sockaddr_un.sun_path.
+            let base = std::env::var_os("TELEX_TEST_BASE_DIR")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/private/tmp"));
+            let root = base.join(format!("pg-{label}-{}-{}", std::process::id(), now_ms()));
+            // Only tear down a fresh, private child, even under the shared fallback.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .expect("create private PostgreSQL process fixture");
+            root
+        };
+        #[cfg(not(target_os = "macos"))]
         let root = std::env::temp_dir().join(format!(
             "telex-pg-process-{label}-{}-{}",
             std::process::id(),
