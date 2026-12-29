@@ -79,23 +79,28 @@ rehearsal. Neither merge nor publication authorizes a live trial.
 
 1. **Review the entire delta.** Compare published RC6
    (`c063af1bfb06cfb2dbd0dc923a6ba526f4d2b333`) to the preparation PR and
-   again to the exact merged `main` SHA. At preparation base
-   `3a8c19f5779762d73d35879724fc0cfeb6d2171f` the net changes are:
+   again to the exact merged `main` SHA. Review these changes together:
    - Watcher scheduler ticks reuse only unchanged non-runtime retention
      totals. Check invalidation on local and external writes, rollback,
      compaction and reopen, single-snapshot reads, live runtime bytes and
-     fresh request and heartbeat accounting. At this base a capacity
-     warning alone can still report the owner unready. Before tagging,
-     verify the reviewed correction on the final SHA: `retention.warning`
-     stays visible above threshold and clears on recovery, but by itself
-     does not block readiness. Confirm a simultaneous blocking diagnostic
-     (such as an unready sender) or incomplete restart reconciliation still
-     prevents readiness. Do not claim the correction before integration.
+     fresh request and heartbeat accounting.
+   - Verify both row and byte thresholds on the final SHA. In runtime
+     `telex --json watcher health` and `telex --json watcher status`
+     without a watch ID, `result.value.retention.warning` must turn true
+     at either limit and clear on recovery. The advisory alone must not
+     enter current `diagnostics` or degrade `inspect`. Check that older
+     records remain readable and that `maintenance-deferred` or incomplete
+     restart reconciliation still prevents readiness.
    - PostgreSQL locks a pending delivery before the clock and advances the
      clock before the state version. Repairs insert missing rows in message
      ID order. Check both ACK/disposition contention cases, no second ACK
      for consumed deliveries and ordered primary and CC repair. Keep the
-     mixed-writer warning in the [notes](../releases/v0.4.0-rc.7.md).
+     mixed-writer warning in the [notes](../releases/v0.4.0-rc.7.md):
+     replacing the CLI does not update embedded writers such as Operator
+     Station. An isolated PostgreSQL 17.12 test reproduced `40P01` with a
+     `3a8c19f5` send and an RC5 ACK, but passed with both writers on
+     `3a8c19f5`. This does not diagnose a field incident or settle an
+     uncertain send.
    - Ordinary SQLite and PostgreSQL observer summaries share refactored
      SQL and row mapping. Check unchanged recipient, projection and latest
      disposition semantics. Thread lookup, checkpoints, change evidence
@@ -108,11 +113,15 @@ rehearsal. Neither merge nor publication authorizes a live trial.
    final SHA. Require independent review and green routine Windows CI on
    both the PR and merged `main`, including Watcher archive coverage and
    the live InstalledCurrent PostgreSQL job. Confirm the lock-order and
-   delivery-repair tests passed. On the final SHA require a recorded pass
-   for `postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc`
-   with `TELEX_PG_REQUIRE=1`. Retain and investigate any first-CC marker
-   timeout: a missing marker alone does not identify a runtime fault.
-   These jobs do not qualify release bytes.
+   delivery-repair tests passed. The Windows CC fixture now uses a native
+   child and read-only `TestDaemon` observations, not a delivery change.
+   On the final SHA require hosted passes with `TELEX_PG_REQUIRE=1` for
+   `postgres_on_deliver_wake_on_cc_pushes_live_cc_without_replay` and
+   `postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc`.
+   Only the `postgres_cc_retry_handler` child is intentionally ignored
+   in this trio. Retain and investigate any first-CC marker timeout:
+   a missing marker alone does not identify a runtime fault. These jobs
+   do not qualify release bytes.
 2. **Check the pinned contract before tagging.** Verify [coupled
    versions](#tag-and-version-convention), both locks, the independent
    skill-only plugin and the previous-release fixture against RC6:
@@ -151,7 +160,12 @@ Only a separately approved, isolated signed round trip can establish field
 continuity. Keep the original RC5 service entry and launcher pinned; check
 both releases' trust, per-version approvals, original guards on the first
 admitted child, idle push and ACK, Watcher receipts and PostgreSQL delivery
-in each direction. Do not infer eligibility for stable or 0.5 from RC7.
+in each direction. For an enrolled Watcher check the whole registry, not
+an individual watch. Require `retention.warning: false` and headroom in
+both `rows` and `bytes` before **each** leg, including return to RC5 or RC6.
+Those owners can block departure or fail readiness on return at either
+threshold. Defer rather than force. Do not infer eligibility for stable
+or 0.5 from RC7.
 
 ### Windows x64 RC6
 
