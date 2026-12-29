@@ -1206,25 +1206,80 @@ fn assert_neutral_decision(output: &Output) {
 
 fn collect_skill_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let entries = std::fs::read_dir(dir).expect("read dir");
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.components().any(|c| {
-            let c = c.as_os_str();
-            c == "target"
-                || c == ".git"
-                || c == ".paw"
-                || c == ".streamliner"
-                || c == "node_modules"
-                || c == ".venv"
-                || c == "dist"
-        }) {
+    for entry in entries {
+        let entry = entry.expect("read skill scan entry");
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some("target" | ".git" | ".paw" | ".streamliner" | "node_modules" | ".venv" | "dist")
+        ) {
             continue;
         }
-        if path.is_dir() {
+        let path = entry.path();
+        // Unlike Path::is_dir, DirEntry::file_type does not follow directory links.
+        let kind = entry.file_type().expect("inspect skill scan entry");
+        if kind.is_dir() {
+            // A nested checkout owns its own skills. Linked worktrees use a .git file.
+            match std::fs::symlink_metadata(path.join(".git")) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("cannot check for a nested checkout at {path:?}: {e}"),
+            }
             collect_skill_files(&path, out);
-        } else if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+        } else if name == "SKILL.md" {
             out.push(path);
         }
     }
     out.sort();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn skill_scan_stops_at_nested_checkouts_but_keeps_ordinary_siblings() {
+    let root = launcher_test_root();
+    std::fs::write(root.join(".git"), "gitdir: outer").unwrap();
+    let bootstrap = "copilot/plugin/skills/telex/SKILL.md";
+    let stray = "local/ordinary/SKILL.md";
+    for file in [
+        "SKILL.md",
+        bootstrap,
+        stray,
+        "local/linked/.git",
+        "local/linked/SKILL.md",
+        "local/repo/.git/HEAD",
+        "local/repo/SKILL.md",
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "fixture").unwrap();
+    }
+
+    let mut found = Vec::new();
+    collect_skill_files(&root, &mut found);
+    std::fs::remove_dir_all(&root).unwrap();
+    let mut expected = [
+        root.join("SKILL.md"),
+        root.join(bootstrap),
+        root.join(stray),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_scan_does_not_follow_directory_symlinks() {
+    let root = launcher_test_root();
+    let checkout = root.join("checkout");
+    let outside = root.join("outside");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(checkout.join("SKILL.md"), "local").unwrap();
+    std::fs::write(outside.join("SKILL.md"), "external").unwrap();
+    std::os::unix::fs::symlink(&outside, checkout.join("link")).unwrap();
+
+    let mut found = Vec::new();
+    collect_skill_files(&checkout, &mut found);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(found, [checkout.join("SKILL.md")]);
 }
