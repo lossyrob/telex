@@ -55,7 +55,7 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   Use the checklist for the exact tag: [RC6](#windows-x64-rc6),
+   Use the checklist for the exact tag: [RC7](#windows-x64-rc7), [RC6](#windows-x64-rc6),
    [RC5](#windows-x64-rc5), [RC4](#windows-x64-rc4) or [RC3](#windows-x64-rc3).
    No evidence exception carries over.
 2. Require `windows-signing` approval, timestamped CLI and Watcher signatures
@@ -69,6 +69,103 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC7
+
+For **`v0.4.0-rc.7` only**, use these gates instead of the full
+[pre-cut checklist](#pre-cut-checklist). This is a Windows x64 runtime
+update, not a version-only successor. Do not dispatch full CI or a signing
+rehearsal. Neither merge nor publication authorizes a live trial.
+
+1. **Review the entire delta.** Compare published RC6
+   (`c063af1bfb06cfb2dbd0dc923a6ba526f4d2b333`) to the preparation PR and
+   again to the exact merged `main` SHA. Review these changes together:
+   - Watcher scheduler ticks reuse only unchanged non-runtime retention
+     totals. Check invalidation on local and external writes, rollback,
+     compaction and reopen, single-snapshot reads, live runtime bytes and
+     fresh request and heartbeat accounting.
+   - Verify both row and byte thresholds on the final SHA. In runtime
+     `telex --json watcher health` and `telex --json watcher status`
+     without a watch ID, `result.value.retention.warning` must turn true
+     at either limit and clear on recovery. The advisory alone must not
+     enter current `diagnostics` or degrade `inspect`. Check that older
+     records remain readable and that `maintenance-deferred` or incomplete
+     restart reconciliation still prevents readiness.
+   - PostgreSQL locks a pending delivery before the clock and advances the
+     clock before the state version. Repairs insert missing rows in message
+     ID order. Check both ACK/disposition contention cases, no second ACK
+     for consumed deliveries and ordered primary and CC repair. Keep the
+     mixed-writer warning in the [notes](../releases/v0.4.0-rc.7.md):
+     replacing the CLI does not update embedded writers such as Operator
+     Station. An isolated PostgreSQL 17.12 test reproduced `40P01` with a
+     `3a8c19f5` send and an RC5 ACK, but passed with both writers on
+     `3a8c19f5`. This does not diagnose a field incident or settle an
+     uncertain send.
+   - Ordinary SQLite and PostgreSQL observer summaries share refactored
+     SQL and row mapping. Check unchanged recipient, projection and latest
+     disposition semantics. Thread lookup, checkpoints, change evidence
+     and replay remain experimental: **no `history-search`** in either
+     release build. The shared Darwin registry lock is macOS-only.
+     Timing fixtures, PostgreSQL password and socket fixtures, plugin
+     discovery, example, test, CI and contributor changes add no targets.
+
+   Reconcile every intervening change, open failure and note against that
+   final SHA. Require independent review and green routine Windows CI on
+   both the PR and merged `main`, including Watcher archive coverage and
+   the live InstalledCurrent PostgreSQL job. Confirm the lock-order and
+   delivery-repair tests passed. The Windows CC fixture now uses a native
+   child and read-only `TestDaemon` observations, not a delivery change.
+   On the final SHA require hosted passes with `TELEX_PG_REQUIRE=1` for
+   `postgres_on_deliver_wake_on_cc_pushes_live_cc_without_replay` and
+   `postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc`.
+   Only the `postgres_cc_retry_handler` child is intentionally ignored
+   in this trio. Retain and investigate any first-CC marker timeout:
+   a missing marker alone does not identify a runtime fault. These jobs
+   do not qualify release bytes.
+2. **Check the pinned contract before tagging.** Verify [coupled
+   versions](#tag-and-version-convention), both locks, the independent
+   skill-only plugin and the previous-release fixture against RC6:
+   station-intent schema 1, IPC 1.7, bridge 2, minimum plugin `0.1.0`.
+   Compare local Windows x64 `--release --locked` binaries from that SHA,
+   RC6 and RC5 (`654399fa1e8df647b0ef899f32b21081ef2f6b55`), using the
+   workflow's CLI `--features entra` and Watcher `--no-default-features
+   --features sqlite,postgres,entra`. Record each build ID and check the
+   [full managed contract](../guide/src/guides/operating.md#rc5-to-rc6-and-back)
+   with `--json version` and `--json handoff-info`. Run RC5's own managed
+   source probe and `compatible_release` against RC7, including negative
+   controls for IPC minor and capability order. Stop on drift. Metadata
+   acceptance is not provenance, signed staging or live handoff evidence.
+3. **Authorize one tag run.** Reconfirm the reviewed `main` SHA, tag and
+   package agreement, no existing tag, draft or release, and Latest
+   `v0.3.2`. Require a separate explicit tag decision for that SHA. Check
+   the repository, workflow, ref, SHA and run before protected
+   `windows-signing` approval. Require timestamped, trusted signatures
+   with the approved profile EKU on both programs and post-signing hashes.
+   Require the [native proofs](#immutable-candidate-proof) for the **same
+   SHA, run and attempt**: Windows x64 install and upgrade, file observer,
+   inherited-profile bridge and Watcher archive; Linux x64 install and
+   upgrade and the separate PostgreSQL proof against that Linux archive.
+   Linux is evidence only. No Mac or Windows ARM64 build.
+4. **Bind draft and public bytes.** Require GitHub attestation for
+   `telex-v0.4.0-rc.7-x86_64-pc-windows-msvc.zip`. Permit exactly that ZIP
+   and its `.sha256` sidecar. Before finalization require verified draft
+   notes, executable hashes, source, run, attempt, native receipts and
+   downloaded asset bytes. Recheck the same draft ID, asset IDs, body and
+   Latest. [Verify the public pair](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.7`, including tag-bound attestation,
+   manifest, both signatures, prerelease status and unchanged Latest. On
+   failure [stop and retain evidence](#failed-rc1-tag-run).
+
+Only a separately approved, isolated signed round trip can establish field
+continuity. Keep the original RC5 service entry and launcher pinned; check
+both releases' trust, per-version approvals, original guards on the first
+admitted child, idle push and ACK, Watcher receipts and PostgreSQL delivery
+in each direction. For an enrolled Watcher check the whole registry, not
+an individual watch. Require `retention.warning: false` and headroom in
+both `rows` and `bytes` before **each** leg, including return to RC5 or RC6.
+Those owners can block departure or fail readiness on return at either
+threshold. Defer rather than force. Do not infer eligibility for stable
+or 0.5 from RC7.
 
 ### Windows x64 RC6
 
@@ -543,6 +640,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.7` use the [RC7 checklist](#windows-x64-rc7) instead.
 For `v0.4.0-rc.6` use the [RC6 checklist](#windows-x64-rc6) instead.
 For `v0.4.0-rc.5` use the [RC5 checklist](#windows-x64-rc5) instead.
 For `v0.4.0-rc.4` use the [RC4 checklist](#windows-x64-rc4) instead.
