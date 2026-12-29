@@ -16453,6 +16453,15 @@ pub mod test_support {
         root: PathBuf,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OnDeliverObservation {
+        Missing,
+        InFlight,
+        Deferred,
+        Failed(u32),
+        Accepted(u32),
+    }
+
     pub struct ListenerGuard {
         _inner: platform::Listener,
     }
@@ -17167,6 +17176,41 @@ pub mod test_support {
 
         pub async fn heartbeat_once(&self) {
             heartbeat_members_once(self.state.clone()).await;
+        }
+
+        pub fn on_deliver_observation(
+            &self,
+            store_key: &str,
+            session_id: &str,
+            address: &str,
+            message_id: i64,
+        ) -> OnDeliverObservation {
+            let member = DaemonState::member_key(store_key, session_id, address);
+            let key = OnDeliverKey {
+                store_key: store_key.to_string(),
+                address: address.to_string(),
+                message_id,
+            };
+            let pushed = self.state.on_deliver.pushed.lock().unwrap();
+            if self
+                .state
+                .on_deliver
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key(&key)
+            {
+                return OnDeliverObservation::InFlight;
+            }
+            match pushed
+                .get(&member)
+                .and_then(|attempts| attempts.get(&message_id))
+            {
+                None => OnDeliverObservation::Missing,
+                Some(a) if a.deferred => OnDeliverObservation::Deferred,
+                Some(a) if a.accepted => OnDeliverObservation::Accepted(a.attempts),
+                Some(a) => OnDeliverObservation::Failed(a.attempts),
+            }
         }
 
         pub fn rewind_on_deliver_attempt(
