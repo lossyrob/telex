@@ -1262,10 +1262,11 @@ changes non-reuse, sequence high-water, unresolved operations, operation/payload
 hashes, receipt binding, recipient dedupe evidence or watch health semantics.
 
 The runtime health surface exposes retained rows/bytes and positive warning
-thresholds: 100,000 rows or 256 MiB of live JSON content by default. These are
-warnings, not hard limits. Physical SQLite pages can exceed the live-byte
-count until an operator-approved offline vacuum. Permanent evidence grows with
-events; bounded disposable history is not unlimited-duration total-size retention.
+thresholds: 100,000 rows or 256 MiB of live JSON content by default. Reaching
+either sets `retention.warning`, not a readiness diagnostic or a hard limit.
+SQLite disk usage can exceed the live-byte count even after an offline vacuum.
+Permanent evidence grows with events; bounded disposable history does not
+bound total registry size.
 
 The initial operating target is 100 watches with default concurrency four.
 Telex release bundles distribute Watcher on Windows x64/ARM64, Linux x64 and
