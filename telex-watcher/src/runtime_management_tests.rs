@@ -555,29 +555,70 @@ async fn tick_retention_warning_tracks_audit_only_writes_and_external_deletion()
             (expected.rows, expected.bytes)
         );
         assert_eq!(saved.registry_revision, 0);
-        assert_eq!(
-            saved
-                .diagnostics
-                .contains(&RuntimeDiagnostic::RetentionWarning),
-            expected.warning
-        );
-        assert_eq!(saved.production_ready, !expected.warning);
+        assert_eq!(saved.retention.warning, expected.warning);
+        assert!(saved.production_ready);
+        assert!(saved.diagnostics.is_empty());
         saved
     };
-    assert!(tick(&runtime).production_ready);
+    assert!(!tick(&runtime).retention.warning);
     lock(&runtime.registry)
         .unwrap()
         .change("missing", Change::Pause, now_ms())
         .unwrap();
     let warned = tick(&runtime);
-    assert!(!warned.production_ready);
+    assert!(warned.retention.warning);
+    assert_eq!(warned.retention.rows, warned.retention.warning_rows);
+    assert!(warned.retention.bytes < warned.retention.warning_bytes);
     assert_ne!(tick(&runtime).retention.bytes, warned.retention.bytes);
     rusqlite::Connection::open(path)
         .unwrap()
         .execute("DELETE FROM watcher_v2_audits", [])
         .unwrap();
-    assert!(tick(&runtime).production_ready);
+    assert!(!tick(&runtime).retention.warning);
     assert!(health(&mut runtime).await.production_ready);
+}
+
+#[tokio::test]
+async fn byte_warning_is_advisory_but_deferred_maintenance_still_degrades_the_owner() {
+    let fixture = Fixture::new();
+    let mut config =
+        RuntimeConfig::installed(fixture.root.join("registry.sqlite"), fixture.root.clone());
+    config.retention_warning_bytes = 1;
+    let (mut runtime, _management) = Runtime::open(config).unwrap();
+    let now = now_ms();
+    {
+        let mut registry = lock(&runtime.registry).unwrap();
+        let mut previous = registry.start_runtime(&runtime.id, now, |_| true).unwrap();
+        previous.reconciled_registry_revision = Some(0);
+        previous.retention = registry.retention(None).unwrap();
+        previous
+            .diagnostics
+            .push(RuntimeDiagnostic::RetentionWarning);
+        registry.save_runtime(&previous).unwrap();
+    }
+    runtime.reconciled_registry_revision = Some(0);
+    runtime.clients.reconciliation_needed = false;
+    for deferred in [false, true] {
+        runtime.maintenance_deferred = deferred;
+        let observed = health(&mut runtime).await;
+        assert!(observed.retention.rows < observed.retention.warning_rows);
+        assert!(observed.retention.bytes >= observed.retention.warning_bytes);
+        assert!(observed.retention.warning);
+        assert_eq!(observed.production_ready, !deferred);
+        let Response::Owner(owner) = runtime.manage(Command::Inspect).await.unwrap() else {
+            panic!("expected owner snapshot");
+        };
+        if deferred {
+            assert_eq!(
+                observed.diagnostics,
+                [RuntimeDiagnostic::MaintenanceDeferred]
+            );
+            assert_eq!(owner.state(now), "degraded");
+        } else {
+            assert!(observed.diagnostics.is_empty());
+            assert_eq!(owner.state(now), "healthy");
+        }
+    }
 }
 
 #[tokio::test]

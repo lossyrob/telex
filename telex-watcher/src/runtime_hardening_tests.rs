@@ -944,7 +944,7 @@ async fn capacity(iso: &Isolation, receiver: &ApplicationClient) {
     assert_eq!(retained["warningRows"], 200);
     assert_eq!(retained["warningBytes"], 256 * 1024 * 1024);
     assert_eq!(retained["warning"], true);
-    assert!(health["diagnostics"]
+    assert!(!health["diagnostics"]
         .as_array()
         .unwrap()
         .contains(&json!("retention-warning")));

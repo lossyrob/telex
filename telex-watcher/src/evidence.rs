@@ -355,6 +355,7 @@ pub enum RuntimeDiagnostic {
     SenderUnready,
     PartialMembership,
     InboundActionableBacklog,
+    /// Older runtime records included this advisory in readiness diagnostics.
     RetentionWarning,
     MaintenanceDeferred,
     ContainmentUnproven,
