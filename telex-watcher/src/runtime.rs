@@ -999,9 +999,6 @@ impl Runtime {
                 .diagnostics
                 .push(RuntimeDiagnostic::InboundActionableBacklog);
         }
-        if health.retention.warning {
-            health.diagnostics.push(RuntimeDiagnostic::RetentionWarning);
-        }
         if self.maintenance_deferred {
             health
                 .diagnostics

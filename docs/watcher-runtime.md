@@ -752,17 +752,26 @@ dedupe identities, recurrence summary and unresolved payloads are retained.
 Consequently the proof spine grows with accepted events and management activity.
 This policy bounds disposable history, **not total registry size indefinitely**.
 
-Default warnings are **100,000 rows or 256 MiB of live serialized JSON bytes**.
-`retention.bytes` counts live JSON BLOB content, not SQLite pages, indexes,
-free pages or sidecars. Warnings are observations, not hard admission limits.
+In `telex --json watcher health` or `status` without a watch ID, check
+`result.value.retention.warning`, not `diagnostics` or the `inspect` state.
+It becomes true when `rows` reaches `warningRows` (default **100,000**) or
+`bytes` reaches `warningBytes` (default **256 MiB**). This is a capacity
+advisory, not an admission limit or a reason to set `productionReady` false.
+Older runtimes can also report `retention-warning` in `diagnostics`.
+`maintenance-deferred` still blocks readiness even during a capacity warning.
+
+`retention.bytes` counts live serialized JSON, not disk usage. It excludes
+SQLite page overhead, indexes, free pages and sidecars.
 Only scheduler ticks can reuse non-runtime row and byte totals, and only
 while SQLite reports no changes other than the owner's single-row runtime
 saves. Each tick still counts runtime JSON before saving health and reads
 current compaction statistics. Requests and heartbeats always scan afresh.
-Deleting rows does not shrink the physical file: it can exceed the live-byte
-count until an operator-approved offline SQLite `VACUUM`. Stop the owner,
-retain a verified backup and allow enough spare disk before that separate
-maintenance; `compact` never vacuums or discards permanent evidence.
+
+`compact` deletes only eligible history. It cannot remove permanent evidence
+or guarantee a smaller file or a cleared warning. An operator-approved
+offline SQLite `VACUUM` can reclaim free pages, but it does not reduce the
+retained rows or JSON bytes. Stop the owner, retain a verified backup and
+allow enough spare disk before that separate maintenance.
 
 For sizing, a local **Windows x86_64 / SQLite** hardening run of implementation
 `db56467f` with this change's review corrections measured the following
