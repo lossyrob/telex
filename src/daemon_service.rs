@@ -54,6 +54,18 @@ impl AnchorApproval {
         );
         Ok(())
     }
+
+    fn check_manifest_binding(&self, entry: &Entry, now: i64) -> Result<()> {
+        self.check(entry, now)?;
+        let pin = &entry.entry;
+        let layout = crate::install::layout_for_root(&pin.trusted_root);
+        let manifest = crate::install::read_manifest(&layout, &pin.tag)?;
+        ensure!(
+            manifest.bundle.as_ref() == Some(&self.bundle),
+            "installed bundle differs from attested anchor"
+        );
+        Ok(())
+    }
 }
 
 // ADR 0025: the home identifies the scope; only the local runtime directory
@@ -131,13 +143,7 @@ fn approve_anchor(entry: &Entry) -> Result<String> {
         &cache.join(format!("{}.json", pin.tag)),
         65536,
     )?)?;
-    proof.check(entry, crate::model::now_ms())?;
-    let layout = crate::install::layout_for_root(&pin.trusted_root);
-    let manifest = crate::install::read_manifest(&layout, &pin.tag)?;
-    ensure!(
-        manifest.bundle.as_ref() == Some(&proof.bundle),
-        "installed bundle differs from attested anchor"
-    );
+    proof.check_manifest_binding(entry, crate::model::now_ms())?;
     super::handoff::verify_approved_bundle(pin, &entry.manifest_digest)?;
     Ok(proof.archive_sha256)
 }
@@ -1980,6 +1986,34 @@ mod tests {
     use super::*;
     use anyhow::bail;
 
+    fn fixture_approval(
+        entry: &Entry,
+        bundle: crate::bundle::BundleManifest,
+    ) -> Result<AnchorApproval> {
+        Ok(AnchorApproval {
+            tag: entry.entry.tag.clone(),
+            version: super::super::CONTRACT_VERSION,
+            journal: super::super::JOURNAL.into(),
+            host: fs::host_id()?,
+            sid: entry.sid.clone(),
+            root: entry.entry.trusted_root.clone(),
+            home: entry.home.clone(),
+            run_dir: entry.run_dir.clone(),
+            config: entry.config.clone(),
+            verified_ms: 500,
+            archive_sha256: "a".repeat(64),
+            bundle,
+        })
+    }
+
+    fn fixture_watcher(home: &Path) -> Result<watcher::Role> {
+        Ok(serde_json::from_value(json!({
+            "path": home.join("missing.json"), "registry":home.join("watch.sqlite"),
+            "fingerprint":"missing", "desired":true, "starts":0,
+            "child":null, "permit":null, "ready":false
+        }))?)
+    }
+
     #[test]
     fn release_consent_is_not_inherited_by_stable_or_nightly_builds() {
         assert!(release_candidate("rc.2"));
@@ -2014,21 +2048,8 @@ mod tests {
         );
         let mut entry = new_entry(&paths, anchor.clone())?;
         entry.config = base.join("config.toml");
-        let approval = AnchorApproval {
-            tag: anchor.tag.clone(),
-            version: super::super::CONTRACT_VERSION,
-            journal: super::super::JOURNAL.into(),
-            host: fs::host_id()?,
-            sid: entry.sid.clone(),
-            root: root.clone(),
-            home: entry.home.clone(),
-            run_dir: entry.run_dir.clone(),
-            config: entry.config.clone(),
-            verified_ms: 500,
-            archive_sha256: "a".repeat(64),
-            bundle: metadata.bundle.clone().unwrap(),
-        };
-        approval.check(&entry, 500)?;
+        let approval = fixture_approval(&entry, metadata.bundle.clone().unwrap())?;
+        approval.check_manifest_binding(&entry, 500)?;
         assert!(approval.check(&entry, 499).is_err());
         assert!(approval.check(&entry, 86_400_500).is_err());
         entry.run_dir = base.join("other");
@@ -2085,6 +2106,92 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", feature = "sqlite", not(debug_assertions)))]
     #[tokio::test]
+    async fn stable_anchor_evidence_never_grants_service_or_switch_authority() -> Result<()> {
+        use crate::{bundle, install};
+
+        let temp = std::env::temp_dir().join(random_token("telex-anchor-scope")?);
+        let base = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&base.join("install"))?;
+        let home = fs::ensure_owner_private_dir(&base.join("home"))?;
+        let layout = install::layout_for_root(&root);
+        let paths = DaemonPaths::for_key(
+            crate::daemon::SingletonKey::from_parts(
+                platform::current_user_identity()?,
+                &home,
+                crate::daemon_ipc::PROTOCOL_MAJOR,
+            ),
+            base.join("run"),
+        );
+        let tag = "v0.4.0";
+        let (source, mut metadata) = install::tests::bundled_source(&base);
+        metadata.package_version = "0.4.0".into();
+        install::install_binary(&layout, tag, &source, "fixture", true, Some(metadata))?;
+        let entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+        let dir = layout.versions_dir.join(tag);
+        let bundle = bundle::BundleManifest::read(source.parent().unwrap())?;
+        let mut proof = fixture_approval(&entry, bundle.clone())?;
+        // Binding evidence is synthetic. Inert bytes must never pass Windows trust.
+        proof.check_manifest_binding(&entry, 500)?;
+        proof.bundle.verify(&dir, &entry.entry.build_id, true)?;
+        assert!(bundle::verify_signature_offline(&entry.entry.target_exe).is_err());
+        assert!(approve_anchor(&entry).is_err());
+        assert!(!indexed(&root)? && !enrolled(&paths)?);
+        assert!(!dir.join("managed-release.json").exists());
+        proof.bundle.members[0].sha256 = "0".repeat(64);
+        assert!(proof.check_manifest_binding(&entry, 500).is_err());
+        proof.bundle = bundle;
+
+        // Exercise the record writer with a fake disabled task, never Task Scheduler.
+        register(&paths, entry, None, |_| Ok(State::Disabled))?;
+        let entry = Entry::load(&root)?;
+        assert!(entry.archive_sha256.is_none());
+        assert!(verify_handoff_anchor(&entry).is_err());
+        let state = read(&paths)?;
+        assert!(!state.enabled && !state.running && state.watcher.is_none());
+        assert!(watcher::request(&paths, state.generation, true).is_err());
+        assert!(verify_demand_scope(&entry, &state).is_err());
+        assert!(reject_managed_switch(&root).is_err());
+        super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
+        let before = std::fs::read(directory(&paths).join(super::super::RECORD))?;
+        proof.check_manifest_binding(&entry, 501)?;
+        let withdrawn = read(&paths)?;
+        assert!(demand(&paths, &withdrawn, |_| panic!("withdrawn task")).is_err());
+        assert!(check_agent_start(
+            &withdrawn,
+            &ServiceCmd::Start {
+                expect_generation: Some(withdrawn.generation),
+            }
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(directory(&paths).join(super::super::RECORD))?,
+            before
+        );
+        assert!(Entry::load(&root)?.archive_sha256.is_none());
+        remove(&paths, entry, |_| Ok(State::Missing))?;
+
+        // A separate Watcher opt-in can be withdrawn before any activation.
+        let entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+        register(&paths, entry, Some(fixture_watcher(&home)?), |_| {
+            Ok(State::Disabled)
+        })?;
+        let entry = Entry::load(&root)?;
+        let state = read(&paths)?;
+        assert!(state.watcher.as_ref().unwrap().desired);
+        watcher::request(&paths, state.generation, false)?;
+        proof.check_manifest_binding(&entry, 502)?;
+        assert!(watcher::request(&paths, state.generation, true).is_err());
+        let state = read(&paths)?;
+        assert!(!state.enabled && !state.running && !state.watcher.unwrap().desired);
+        assert!(entry.archive_sha256.is_none());
+        remove(&paths, entry, |_| Ok(State::Missing))?;
+        assert!(!indexed(&root)? && !enrolled(&paths)?);
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "sqlite", not(debug_assertions)))]
+    #[tokio::test]
     async fn release_trial_admits_the_original_selection_with_an_optional_watcher() -> Result<()> {
         let temp = std::env::temp_dir().join(random_token("telex-demand")?);
         let base = fs::ensure_owner_private_dir(&temp)?;
@@ -2111,14 +2218,14 @@ mod tests {
         );
         let mut entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
         entry.config = base.join("config.toml");
-        let role = serde_json::from_value(json!({
-            "path": home.join("missing.json"), "registry":home.join("watch.sqlite"),
-            "fingerprint":"missing", "desired":true, "starts":0,
-            "child":null, "permit":null, "ready":false
-        }))?;
-        register(&paths, entry, Some(role), |_| Ok(State::Disabled))?;
+        register(&paths, entry, Some(fixture_watcher(&home)?), |_| {
+            Ok(State::Disabled)
+        })?;
         let entry = Entry::load(&root)?;
         let mut state = super::super::read_record(&paths)?;
+        assert!(!state.running && !state.enabled);
+        assert!(entry.archive_sha256.is_none());
+        assert!(verify_handoff_anchor(&entry).is_err());
         assert_eq!(
             verify_demand_scope(&entry, &state).is_ok(),
             release_candidate(env!("CARGO_PKG_VERSION_PRE"))
@@ -2450,11 +2557,7 @@ mod tests {
         })?;
         assert_eq!(requests, 1);
         // A missing optional installation must not block a verified task.
-        state.watcher = Some(serde_json::from_value(json!({
-            "path": home.join("missing-record.json"), "registry":home.join("watch.sqlite"),
-            "fingerprint":"unavailable", "desired":true, "starts":0,
-            "child":null, "permit":null, "ready":false
-        }))?);
+        state.watcher = Some(fixture_watcher(&home)?);
         save(&paths, &state)?;
         assert!(demand(&paths, &state, |_| {
             requests += 1;

@@ -21,12 +21,20 @@ pub(super) fn require_official_source(config: &release::FetchConfig) -> Result<(
     Ok(())
 }
 
+fn matches_published_release(
+    release: &release::Release,
+    requested: Option<&str>,
+    prerelease: bool,
+) -> bool {
+    !release.draft && release.prerelease == prerelease && requested == Some(&release.tag_name)
+}
+
 pub(super) fn require_public_trial(
     release: &release::Release,
     requested: Option<&str>,
 ) -> Result<()> {
     ensure!(
-        !release.draft && release.prerelease && requested == Some(&release.tag_name),
+        matches_published_release(release, requested, true),
         "managed trial requires the exact published prerelease"
     );
     crate::daemon::managed::service::require_trial_tag(&release.tag_name)
@@ -424,13 +432,55 @@ mod tests {
     }
 
     #[test]
+    fn stable_anchor_metadata_is_not_a_managed_upgrade_grant() -> Result<()> {
+        let tag = "v0.4.0";
+        let target = "x86_64-pc-windows-msvc";
+        let kind = release::ArchiveKind::Zip;
+        let mut published: release::Release = serde_json::from_value(serde_json::json!({
+            "tag_name":tag, "draft":false, "prerelease":false,
+            "assets":[{"name":"telex-v0.4.0-x86_64-pc-windows-msvc.zip"},
+                      {"name":"telex-v0.4.0-x86_64-pc-windows-msvc.zip.sha256"}]
+        }))?;
+        let matches = |r: &release::Release| matches_published_release(r, Some(tag), false);
+        assert!(matches(&published));
+        release::select_asset(&published.asset_names(), tag, target, kind)?;
+        assert!(require_public_trial(&published, Some(tag)).is_err());
+        assert!(!matches_published_release(&published, None, false));
+        published.draft = true;
+        assert!(!matches(&published));
+        published.draft = false;
+        published.prerelease = true;
+        assert!(!matches(&published));
+        published.prerelease = false;
+        for other in [
+            "main",
+            "v0.4.0-rc.7",
+            "v0.4.0+local",
+            "v0.4.1",
+            "v0.5.0-rc.1",
+        ] {
+            published.tag_name = other.into();
+            assert!(!matches(&published), "{other}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn managed_staging_refuses_mirrors_and_unsigned_images() {
-        let config = release::FetchConfig {
+        let mut config = release::FetchConfig {
             repo: REPO.into(),
-            api_base: "https://example.invalid".into(),
+            api_base: "https://api.github.com".into(),
             download_base: "https://github.com".into(),
             token: None,
         };
+        require_official_source(&config).unwrap();
+        config.api_base = "https://example.invalid".into();
+        assert!(require_official_source(&config).is_err());
+        config.api_base = "https://api.github.com".into();
+        config.download_base = "https://example.invalid".into();
+        assert!(require_official_source(&config).is_err());
+        config.download_base = "https://github.com".into();
+        config.repo = "fixture/other".into();
         assert!(require_official_source(&config).is_err());
         assert!(verify_signature(&std::env::current_exe().unwrap()).is_err());
     }
