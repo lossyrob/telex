@@ -18,6 +18,23 @@ CLI = DEBUG / ("telex" + EXE)
 EXAMPLE = DEBUG / "examples" / ("history-search" + EXE)
 
 
+def thread_page(read, cursor, thread_id, limit):
+    page = read("--changes", json.dumps(cursor), "--evidence", "--limit", str(limit))
+    assert page["next"]["logical_store_id"] == cursor["logical_store_id"]
+    current = {}
+    events = []
+    for event in page["changes"]:
+        message_id = event["message_id"]
+        if message_id not in current:
+            summary = read("--summary", str(message_id))["summary"]
+            assert summary["id"] == message_id and "body" not in summary
+            current[message_id] = summary
+        if current[message_id]["thread_id"] == thread_id:
+            events.append(event)
+    members = {i: row for i, row in current.items() if row["thread_id"] == thread_id}
+    return events, members, page["next"]
+
+
 def replay(root):
     proof = Proof(SimpleNamespace(postgres_url=None), root,
                   {"commands": [], "daemons": [], "cleanup": []})
@@ -26,34 +43,125 @@ def replay(root):
     store = proof.sql(env, None, "SELECT logical_store_id FROM application_store_identity")
 
     def read(*args):
-        return proof.run([EXAMPLE, "--backend", "default", "--store", store, *args], env).stdout.strip()
+        result = subprocess.check_output([EXAMPLE, "--backend", "default", "--store", store, *args],
+                                         env=env, stderr=subprocess.PIPE, timeout=45)
+        assert b"private body" not in result
+        page = json.loads(result)
+        assert page["logical_store_id"] == store
+        return page
+
+    def write(address, *args):
+        receipt = proof.telex(CLI, env, "--address", address, *args, "--session", address)
+        return json.loads(receipt.stdout)
+
+    def send(subject):
+        return write("demo:a", "send", "--to", "demo:b", "--subject", subject, "--body", "private body")
 
     try:
         proof.start_daemon(CLI, env, CANDIDATE_PROTOCOL_MINOR)
-        proof.telex(CLI, env, "--address", "demo:a", "attach", "--session", env["TELEX_SESSION_ID"])
+        for address in ("demo:a", "demo:b"):
+            write(address, "attach")
         cursor = read("--checkpoint")
-        sent = []
-        for subject in ("First", "Second"):
-            receipt = proof.telex(CLI, env, "send", "--from", "demo:a", "--to", "demo:b",
-                                  "--subject", subject, "--body", "private body")
-            sent.append((json.loads(receipt.stdout)["id"], subject))
+        plan = send("Plan")
+        thread_id = plan["thread_id"]
+        first, second = [write("demo:b", "reply", "--to-message", plan["id"],
+                               "--subject", subject, "--body", "private body")["id"]
+                         for subject in ("First", "Second")]
+        checkpoint = read("--checkpoint")
+        original = read("--thread", str(thread_id))["messages"]
+        assert [row["id"] for row in original] == [second, first, plan["id"]]
+
+        unrelated = send("Unrelated")["id"]
+        write("demo:a", "defer", "--id", first)
+        write("demo:a", "handle", "--id", second)
+        noise = send("Another thread")["id"]
+        child = write("demo:a", "reply", "--to-message", first, "--body", "private body")["id"]
+        write("demo:a", "handle", "--id", first)
+        neighbor = send("Neighbor")["id"]
     finally:
         proof.cleanup()
 
     with closing(sqlite3.connect(env["TELEX_DB"])) as db:
         before = list(db.iterdump())
-        for message_id, subject in sent:
-            page = json.loads(read("--changes", cursor, "--limit", "1"))
-            assert page["logical_store_id"] == page["next"]["logical_store_id"] == store
+        for message_id, subject in [(plan["id"], "Plan"), (first, "First"), (second, "Second")]:
+            page = read("--changes", json.dumps(cursor), "--limit", "1")
+            assert page["next"]["logical_store_id"] == store
             assert page["changes"] == [{"kind": "message", "message_id": message_id}]
-            result = json.loads(read("--summary", str(page["changes"][0]["message_id"])))
-            assert result["logical_store_id"] == store
+            result = read("--summary", str(page["changes"][0]["message_id"]))
             assert (result["summary"]["id"], result["summary"]["subject"]) == (message_id, subject)
-            assert "body" not in result["summary"] and "private body" not in json.dumps(result)
-            cursor = json.dumps(page["next"])
-        assert json.loads(read("--changes", cursor)) == {
-            "logical_store_id": store, "changes": [], "next": json.loads(cursor),
+            assert "body" not in result["summary"]
+            cursor = page["next"]
+        assert cursor["after_version"] == checkpoint["after_version"]
+
+        lookups = []
+
+        def tracked_read(*args):
+            if args[0] == "--summary":
+                lookups.append(int(args[1]))
+            return read(*args)
+
+        events, current, cursor = thread_page(tracked_read, checkpoint, thread_id, 1)
+        assert not events and not current and lookups == [unrelated]
+        assert checkpoint["after_version"] < cursor["after_version"] < cursor["current_version"]
+        saved = cursor.copy()
+
+        def interrupted_read(*args):
+            if args == ("--summary", str(second)):
+                raise subprocess.TimeoutExpired(args, 45)
+            return read(*args)
+
+        try:
+            events, current, cursor = thread_page(interrupted_read, cursor, thread_id, 10)
+        except subprocess.TimeoutExpired:
+            assert cursor == saved and not events and not current
+        else:
+            raise AssertionError("expected a transient summary failure")
+
+        lookups.clear()
+        events, current, cursor = thread_page(tracked_read, cursor, thread_id, 10)
+        assert lookups == [first, second, noise, child, neighbor]
+        assert set(current) == {first, second, child}
+        assert all(current[i]["parent_id"] == plan["id"] and
+                   current[i]["latest_disposition"] == "handled" for i in (first, second))
+        assert current[child]["parent_id"] == first
+        versions = [e["version"] for e in events]
+        assert versions == sorted(set(versions))
+        assert [(e["message_id"], e["kind"], e["recipient"], e.get("state")) for e in events] == [
+            (first, "disposition", "demo:a", "deferred"),
+            (second, "consumption", "demo:a", None),
+            (second, "disposition", "demo:a", "handled"),
+            (child, "message", "demo:b", None),
+            (first, "consumption", "demo:a", None),
+            (first, "disposition", "demo:a", "handled"),
+        ]
+        assert read("--changes", json.dumps(cursor)) == {
+            "logical_store_id": store, "changes": [], "next": cursor,
         }
+        assert list(db.iterdump()) == before
+
+        # Replay the saved page after losing a current row, not its journal entry.
+        db.execute("DELETE FROM messages WHERE id=?", (child,))
+        db.commit()
+        before = list(db.iterdump())
+        cursor = saved.copy()
+        try:
+            events, current, cursor = thread_page(read, cursor, thread_id, 10)
+        except subprocess.CalledProcessError as error:
+            assert error.cmd[-2:] == ["--summary", str(child)]
+            assert not error.output and b"message not available" in error.stderr
+            assert cursor == saved
+        else:
+            raise AssertionError("missing child resolved to a neighbor")
+        journal = read("--changes", json.dumps(cursor), "--evidence", "--limit", "10")
+        missing, = [e for e in journal["changes"] if e["message_id"] == child]
+        gap = (journal["logical_store_id"], missing["version"], missing["message_id"])
+        assert gap == (store, versions[3], child)
+        assert read("--summary", str(neighbor))["summary"]["id"] == neighbor
+        # Abandon the incomplete browse; checkpoint before rebuilding current membership.
+        fresh = read("--checkpoint")
+        rebuilt = read("--thread", str(thread_id))["messages"]
+        assert [row["id"] for row in rebuilt] == [second, first, plan["id"]]
+        assert thread_page(read, fresh, thread_id, 10) == ([], {}, fresh)
         assert list(db.iterdump()) == before
 
 
