@@ -106,32 +106,7 @@ fn lock(file: &File, mode: Mode) -> std::io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn lock(file: &File, mode: Mode) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // Darwin's whole-file flock conflicts with SQLite's POSIX locks. An OFD
-    // byte outside SQLite's range retains last-close lifetime and exclusion
-    // across separate opens, even in this process, without extending the file.
-    let lock = libc::flock {
-        l_start: i64::MAX - 1,
-        l_len: 1,
-        l_pid: 0,
-        l_type: match mode {
-            Mode::Exclusive => libc::F_WRLCK,
-            Mode::SharedProbe => libc::F_RDLCK,
-        },
-        l_whence: libc::SEEK_SET as libc::c_short,
-    };
-    let result = unsafe {
-        libc::fcntl(
-            file.as_raw_fd(),
-            libc::F_OFD_SETLK,
-            &lock as *const libc::flock,
-        )
-    };
-    if result == -1 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    telex::watcher_installation::lock_registry(file, matches!(mode, Mode::Exclusive))
 }
 
 /// Metadata-only endpoint identity. This neither opens SQLite nor takes an
@@ -219,6 +194,76 @@ fn lock(file: &File, mode: Mode) -> std::io::Result<()> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use super::{lock, physical_identity, probe_unowned, File, Mode, Ownership};
+
+    #[test]
+    fn registry_owner_and_shared_probes_contend_until_last_close() {
+        use std::os::fd::AsRawFd;
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("watcher-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let path = fixture.0.join("registry.sqlite");
+        let alias = fixture.0.join("alias.sqlite");
+        let owner = Ownership::acquire(&path).unwrap();
+        let identity = physical_identity(&path).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+
+        // Check the byte used by older Watchers independently of the shared helper.
+        let reader = File::open(&alias).unwrap();
+        let mut query = libc::flock {
+            l_start: i64::MAX - 1,
+            l_len: 1,
+            l_pid: 0,
+            l_type: libc::F_RDLCK,
+            l_whence: libc::SEEK_SET as libc::c_short,
+        };
+        // SAFETY: the descriptor is live and query is writable for the entire call.
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_OFD_GETLK, &mut query) },
+            0
+        );
+        assert_eq!(query.l_type, libc::F_WRLCK);
+        assert_eq!((query.l_start, query.l_len), (i64::MAX - 1, 1));
+        drop(reader);
+
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        db.execute_batch("CREATE TABLE writes (n INTEGER); INSERT INTO writes VALUES (1);")
+            .unwrap();
+        drop(db);
+
+        // Closing SQLite and the original owner must leave the duplicated OFD locked.
+        let duplicate = owner._file.try_clone().unwrap();
+        drop(owner);
+        assert_eq!(
+            probe_unowned(&alias, &identity).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let assert_busy = || {
+            let error = Ownership::acquire(&alias).err().unwrap();
+            assert_eq!(error.to_string(), "registry-already-owned");
+        };
+        assert_busy();
+        drop(duplicate);
+        probe_unowned(&alias, &identity).unwrap();
+
+        // Hold one probe across a second, independently opened inspection.
+        let shared = File::open(&path).unwrap();
+        lock(&shared, Mode::SharedProbe).unwrap();
+        probe_unowned(&alias, &identity).unwrap();
+        assert_busy();
+        drop(shared);
+        Ownership::acquire(&alias).unwrap();
+    }
+
     #[test]
     fn only_lock_conflicts_are_classified_as_already_owned() {
         for code in [
