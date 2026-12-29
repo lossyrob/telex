@@ -84,8 +84,13 @@ rehearsal. Neither merge nor publication authorizes a live trial.
    - Watcher scheduler ticks reuse only unchanged non-runtime retention
      totals. Check invalidation on local and external writes, rollback,
      compaction and reopen, single-snapshot reads, live runtime bytes and
-     fresh request and heartbeat accounting. Check warning and recovery
-     behavior separately from performance.
+     fresh request and heartbeat accounting. At this base a capacity
+     warning alone can still report the owner unready. Before tagging,
+     verify the reviewed correction on the final SHA: `retention.warning`
+     stays visible above threshold and clears on recovery, but by itself
+     does not block readiness. Confirm a simultaneous blocking diagnostic
+     (such as an unready sender) or incomplete restart reconciliation still
+     prevents readiness. Do not claim the correction before integration.
    - PostgreSQL locks a pending delivery before the clock and advances the
      clock before the state version. Repairs insert missing rows in message
      ID order. Check both ACK/disposition contention cases, no second ACK
