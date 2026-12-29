@@ -12,7 +12,9 @@ use telex::application_client::{
 };
 use telex::backend::postgres::{make_tls, sanitize_ident, PgBackend};
 use telex::backend::Backend;
-use telex::daemon::test_support::{registered_epoch, send_request, TestDaemon};
+use telex::daemon::test_support::{
+    registered_epoch, send_request, OnDeliverObservation, TestDaemon,
+};
 use telex::daemon_ipc::{self as proto, Request, Response, WatchPidSpec};
 use telex::model::{
     now_ms, ApplicationMessageOperation, ApplicationOperationBegin, ApplicationRecordScope,
@@ -812,58 +814,68 @@ fn record_stdin_argv(path: &std::path::Path) -> Vec<String> {
     }
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "native CC handler invoked by the daemon with a descriptor on stdin"]
+fn postgres_cc_retry_handler() {
+    let root = PathBuf::from(std::env::var_os("TELEX_CONFIG").expect("isolated config"))
+        .with_file_name("cc-retry");
+    // Claim an invocation before reading stdin, independently of the descriptor's contents.
+    let stage = ["first-1", "second", "first-retry"]
+        .into_iter()
+        .find(
+            |name| match std::fs::File::create_new(root.join(format!("{name}.entered"))) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(_) => panic!("cannot record handler entry"),
+            },
+        )
+        .expect("unexpected extra CC invocation");
+    let descriptor: serde_json::Value =
+        serde_json::from_reader(std::io::stdin().lock()).expect("parse CC descriptor");
+    let parsed = root.join(format!("{stage}.parsed"));
+    let projection = serde_json::json!({
+        "message_id": descriptor["message_id"].as_i64(),
+        "delivery_role": descriptor["delivery_role"].as_str().filter(|role| *role == "cc"),
+    });
+    std::fs::write(&parsed, projection.to_string()).unwrap();
+    let body = if stage == "second" {
+        "second cc"
+    } else {
+        "first cc"
+    };
+    assert!(descriptor["body"] == body, "unexpected CC order or body");
+    if stage != "second" {
+        let count = root.join("first.count");
+        let previous = match std::fs::read_to_string(&count) {
+            Ok(text) => text.parse::<u32>().unwrap(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(_) => panic!("cannot read CC count"),
+        };
+        let temp = root.join("first.count.tmp");
+        std::fs::write(&temp, (previous + 1).to_string()).unwrap();
+        std::fs::rename(temp, count).unwrap();
+    }
+    std::fs::rename(parsed, root.join(format!("{stage}.json"))).unwrap();
+    if stage == "first-1" {
+        std::process::exit(1);
+    }
+}
+
 fn fail_first_then_record_argv(root: &std::path::Path) -> Vec<String> {
     std::fs::create_dir_all(root).expect("create handler root");
     #[cfg(windows)]
     {
-        let script = root.join("handler.ps1");
-        std::fs::write(
-            &script,
-            r#"
-param([string]$Root)
-$ErrorActionPreference = 'Stop'
-function Publish-Result([string]$Path, [string]$Text) {
-  # The reader uses existence as readiness. Close the sibling before publishing it.
-  $temp = "$Path.$PID.tmp"
-  [IO.File]::WriteAllText($temp, $Text, [Text.UTF8Encoding]::new($false))
-  if ([IO.File]::Exists($Path)) {
-    [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
-  } else {
-    [IO.File]::Move($temp, $Path)
-  }
-}
-New-Item -ItemType Directory -Force -Path $Root | Out-Null
-$inputText = [Console]::In.ReadToEnd()
-if ($inputText -match '"body":"first cc"') {
-  $countPath = Join-Path $Root 'first.count'
-  $count = 0
-  if (Test-Path -LiteralPath $countPath) {
-    $count = [int]((Get-Content -LiteralPath $countPath -Raw).Trim())
-  }
-  $count += 1
-  Publish-Result $countPath "$count"
-  Publish-Result (Join-Path $Root "first-$count.json") $inputText
-  if ($count -eq 1) { exit 1 }
-  Publish-Result (Join-Path $Root 'first-retry.json') $inputText
-  exit 0
-}
-if ($inputText -match '"body":"second cc"') {
-  Publish-Result (Join-Path $Root 'second.json') $inputText
-  exit 0
-}
-Publish-Result (Join-Path $Root 'unexpected.json') $inputText
-exit 0
-"#,
-        )
-        .expect("write handler script");
         vec![
-            "powershell".into(),
-            "-NoProfile".into(),
-            "-ExecutionPolicy".into(),
-            "Bypass".into(),
-            "-File".into(),
-            script.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
+            std::env::current_exe()
+                .unwrap()
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            "--ignored".into(),
+            "--exact".into(),
+            "postgres_cc_retry_handler".into(),
+            "--test-threads=1".into(),
         ]
     }
     #[cfg(unix)]
@@ -1203,19 +1215,6 @@ async fn wait_for_file(path: &std::path::Path, timeout: Duration) -> bool {
     while Instant::now() < deadline {
         if path.exists() {
             return true;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    false
-}
-
-async fn wait_for_count(path: &std::path::Path, expected: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if text.trim().parse::<u32>().unwrap_or_default() >= expected {
-                return true;
-            }
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1583,6 +1582,54 @@ async fn postgres_on_deliver_wake_on_cc_pushes_live_cc_without_replay() {
     restore_env("TELEX_CONFIG", prior_config);
 }
 
+async fn expect_cc_attempt(
+    daemon: &TestDaemon,
+    store_key: &str,
+    root: &std::path::Path,
+    stage: &str,
+    id: i64,
+    expected: OnDeliverObservation,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let observe = || daemon.on_deliver_observation(store_key, "observer", "addr:observer", id);
+    let mut observed = observe();
+    while observed != expected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        observed = observe();
+    }
+    let timed_out = Instant::now() >= deadline;
+    let published = root.join(format!("{stage}.json"));
+    let entered = if cfg!(windows) {
+        root.join(format!("{stage}.entered")).exists()
+    } else {
+        published.exists() || root.join("unexpected.json").exists()
+    };
+    let (published, bytes) = match std::fs::read(published) {
+        Ok(bytes) => (true, Some(bytes)),
+        Err(_) => {
+            // Only diagnose the staging file. It must never satisfy publication.
+            (
+                false,
+                std::fs::read(root.join(format!("{stage}.parsed"))).ok(),
+            )
+        }
+    };
+    let descriptor = bytes.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let id_matches = descriptor.as_ref().is_some_and(|d| d["message_id"] == id);
+    let cc = descriptor
+        .as_ref()
+        .is_some_and(|d| d["delivery_role"] == "cc");
+    let count = std::fs::read_to_string(root.join("first.count"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let expected_count = if stage == "first-retry" { 2 } else { 1 };
+    assert!(
+        !timed_out && observed == expected && entered && published && id_matches && cc && count == Some(expected_count),
+        "{stage}: expected {expected:?}, observed {observed:?}; timed_out={timed_out}, entered={entered}, parsed={}, id_matches={id_matches}, cc={cc}, published={published}, first_count={count:?}",
+        descriptor.is_some(),
+    );
+}
+
 #[tokio::test]
 async fn postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1632,12 +1679,7 @@ async fn postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc() {
 
     let daemon = TestDaemon::new("pg-push-cc-retry");
     registered_epoch(&daemon, &store_key, "sender", "addr:sender").await;
-    let output_root = std::env::temp_dir().join(format!(
-        "telex-pg-push-cc-retry-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&output_root);
+    let output_root = config_path.with_file_name("cc-retry");
 
     let register = Request::Register {
         store_key: store_key.clone(),
@@ -1671,32 +1713,25 @@ async fn postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc() {
         .await;
     let first_id = match first {
         Response::Sent { receipt } => receipt.id,
-        other => panic!("first live CC send failed: {other:?}"),
+        _ => panic!("first live CC send failed"),
     };
-    let first_count = output_root.join("first.count");
+    expect_cc_attempt(
+        &daemon,
+        &store_key,
+        &output_root,
+        "first-1",
+        first_id,
+        OnDeliverObservation::Failed(1),
+    )
+    .await;
     assert!(
-        wait_for_count(&first_count, 1, Duration::from_secs(10)).await,
-        "first CC should be attempted once and fail transiently (count present: {}, first descriptor present: {}, unexpected descriptor present: {})",
-        first_count.exists(),
-        output_root.join("first-1.json").exists(),
-        output_root.join("unexpected.json").exists()
-    );
-    let mut rewound = false;
-    for _ in 0..100 {
-        if daemon.rewind_on_deliver_attempt(
+        daemon.rewind_on_deliver_attempt(
             &store_key,
             "observer",
             "addr:observer",
             first_id,
             Duration::from_secs(60),
-        ) {
-            rewound = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        rewound,
+        ),
         "failed first CC attempt should be recorded in push bookkeeping"
     );
 
@@ -1712,39 +1747,44 @@ async fn postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc() {
         .await;
     let second_id = match second {
         Response::Sent { receipt } => receipt.id,
-        other => panic!("second live CC send failed: {other:?}"),
+        _ => panic!("second live CC send failed"),
     };
-    let second_path = output_root.join("second.json");
-    assert!(
-        wait_for_file(&second_path, Duration::from_secs(10)).await,
-        "second CC should be accepted by the handler"
+    assert_ne!(second_id, first_id);
+    expect_cc_attempt(
+        &daemon,
+        &store_key,
+        &output_root,
+        "second",
+        second_id,
+        OnDeliverObservation::Accepted(1),
+    )
+    .await;
+    assert_eq!(
+        daemon.on_deliver_observation(&store_key, "observer", "addr:observer", first_id),
+        OnDeliverObservation::Failed(1),
+        "first CC must still be pending when the second is accepted"
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     daemon.heartbeat_once().await;
-    assert!(
-        wait_for_count(&first_count, 2, Duration::from_secs(10)).await,
-        "failed first CC should remain retryable after later CC succeeds"
+    expect_cc_attempt(
+        &daemon,
+        &store_key,
+        &output_root,
+        "first-retry",
+        first_id,
+        OnDeliverObservation::Accepted(2),
+    )
+    .await;
+    assert_eq!(
+        daemon.on_deliver_observation(&store_key, "observer", "addr:observer", second_id),
+        OnDeliverObservation::Accepted(1),
+        "heartbeat must not replay the accepted CC"
     );
-    let first_retry_path = output_root.join("first-retry.json");
-    assert!(
-        wait_for_file(&first_retry_path, Duration::from_secs(10)).await,
-        "first CC retry descriptor should be written after the retry count advances"
-    );
-    let retry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(first_retry_path).unwrap()).unwrap();
-    assert_eq!(retry["message_id"], first_id);
-    assert_eq!(retry["delivery_role"], "cc");
-    let second_descriptor: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(second_path).unwrap()).unwrap();
-    assert_eq!(second_descriptor["message_id"], second_id);
-    assert_eq!(second_descriptor["delivery_role"], "cc");
 
     admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .await
         .expect("post-test schema cleanup");
     let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
-    let _ = std::fs::remove_dir_all(&output_root);
     restore_env("TELEX_CONFIG", prior_config);
 }
 
