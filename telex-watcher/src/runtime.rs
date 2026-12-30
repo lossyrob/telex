@@ -395,7 +395,12 @@ impl Runtime {
                 }
                 request = self.requests.recv() => {
                     if let Some(request) = request {
+                        let global_health = matches!(request.command, Command::Health);
                         self.dispatch(request).await;
+                        if global_health {
+                            // Give the reply receiver a chance to run before more ready owner work.
+                            tokio::task::yield_now().await;
+                        }
                     } else {
                         self.stopping = true;
                     }
