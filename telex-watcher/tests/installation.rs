@@ -1639,19 +1639,12 @@ async fn enrolled_watcher_delivers_without_creators_and_honors_role_withdrawal()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-#[test]
-fn rc_offline_switch_repins_only_an_idle_registry_and_backs_out_without_launch() {
-    let after = format!("v{}", telex::daemon_ipc::DAEMON_VERSION);
-    if !after.contains("-rc.") {
-        return;
-    }
+fn rc_offline_fixture(before: &str, after: &str) -> ManagedFixture {
     let mut f = Fixture::new();
     let config = f.isolation.root.join("config.toml");
     std::fs::rename(&f.isolation.config_path, &config).unwrap();
     f.isolation.config_path = config;
     let bundle = f.bundle();
-    let before = "v0.4.0-rc.1";
-    let after = after.as_str();
     for tag in [before, after] {
         let mut stage = f.process(&f.isolation.current_binary());
         stage
@@ -1669,37 +1662,55 @@ fn rc_offline_switch_repins_only_an_idle_registry_and_backs_out_without_launch()
         .unwrap()
         .join(telex::bundle::WATCHER_DIRECTORY)
         .join(telex::bundle::watcher_name());
-    let fixture = ManagedFixture::prepare(f, false);
+    ManagedFixture::prepare(f, false)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn offline_switch(f: &Fixture, from: &str, to: &str, explicit: bool) -> CliOutput {
+    let layout = f.isolation.layout();
+    let rc = layout
+        .versions_dir
+        .join(format!("v{}", telex::daemon_ipc::DAEMON_VERSION))
+        .join("telex.exe");
+    let mut cmd = f.process(&rc);
+    cmd.env("PATH", &layout.bin_dir).args([
+        "--json",
+        "rollback",
+        "--offline-from",
+        from,
+        "--version",
+        to,
+    ]);
+    if explicit {
+        cmd.arg("--watcher-record").arg(f.record_path());
+    }
+    run_with_timeout(cmd, Duration::from_secs(120))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn rc_offline_switch_repins_only_an_idle_registry_and_backs_out_without_launch() {
+    let after = format!("v{}", telex::daemon_ipc::DAEMON_VERSION);
+    if !after.contains("-rc.") {
+        return;
+    }
+    let before = "v0.4.0-rc.1";
+    let after = after.as_str();
+    let fixture = rc_offline_fixture(before, after);
     let f = &fixture.0;
     let record =
         || serde_json::from_slice::<Value>(&std::fs::read(f.record_path()).unwrap()).unwrap();
     let original = record();
-    let rc = layout.versions_dir.join(after).join("telex.exe");
-    let switch = |from: &str, to: &str, explicit: bool| {
-        let mut cmd = f.process(&rc);
-        cmd.env("PATH", &layout.bin_dir).args([
-            "--json",
-            "rollback",
-            "--offline-from",
-            from,
-            "--version",
-            to,
-        ]);
-        if explicit {
-            cmd.arg("--watcher-record").arg(f.record_path());
-        }
-        run_with_timeout(cmd, Duration::from_secs(120))
-    };
-    assert_eq!(switch(before, after, false).code, Some(1));
+    assert_eq!(offline_switch(f, before, after, false).code, Some(1));
     assert_eq!(f.telex_watcher(&["ensure"])["ok"], true);
-    assert_eq!(switch(before, after, true).code, Some(1));
+    assert_eq!(offline_switch(f, before, after, true).code, Some(1));
     assert_eq!(record(), original);
     fixture.stop();
     if f.isolation.daemon_pid().is_some() {
         f.isolation.stop_daemon();
     }
     for (from, to) in [(before, after), (after, before)] {
-        let out = switch(from, to, true);
+        let out = offline_switch(f, from, to, true);
         out.assert_success("move selector and stopped Watcher together");
         let report: Value = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(
@@ -1719,6 +1730,113 @@ fn rc_offline_switch_repins_only_an_idle_registry_and_backs_out_without_launch()
         assert!(!f.isolation.install_root.join("managed-entry.json").exists());
     }
     assert_eq!(record(), original);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn rc_offline_switch_refuses_unfinished_work_before_writing_a_marker() {
+    let after = format!("v{}", telex::daemon_ipc::DAEMON_VERSION);
+    if !after.contains("-rc.") {
+        return;
+    }
+    let before = "v0.4.0-rc.1";
+    let after = after.as_str();
+    let fixture = rc_offline_fixture(before, after);
+    let f = &fixture.0;
+    let layout = f.isolation.layout();
+    // Defer recovery inside the staging transaction so we can remove the
+    // watch before its first send. Capture the preceding in-flight row too.
+    let db = || rusqlite::Connection::open(&f.registry).unwrap();
+    db().execute_batch(
+        "CREATE TABLE running(data TEXT);
+         CREATE TRIGGER defer_send AFTER INSERT ON watcher_v2_operations BEGIN
+           INSERT INTO running SELECT data FROM watcher_v2_watches WHERE id=NEW.watch_id;
+           UPDATE watcher_v2_operations SET data=json_set(data,'$.nextRecoveryMs',9223372036854775807)
+             WHERE id=NEW.id;
+         END;",
+    )
+    .unwrap();
+    let detector = f.isolation.root.join("event.json");
+    let event = json!({"schemaVersion":2,"outcome":"event","nextState":{"cursor":1},
+        "event":{"kind":"fixture.changed","subject":"Changed","body":"pending"}});
+    std::fs::write(&detector, json!({"stdout":event.to_string()}).to_string()).unwrap();
+    let registration = f.isolation.root.join("watch.json");
+    std::fs::write(
+        &registration,
+        json!({
+            "schemaVersion":2,"id":"pending","target":"agent:recipient",
+            "command":[env!("CARGO_BIN_EXE_fake_detector"),detector],
+            "intervalSeconds":86400,"timeoutSeconds":30
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let reply = f.telex_watcher(&["register", registration.to_str().unwrap()]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !f.management(&["show", "pending"])["result"]["value"]["pendingOperationId"].is_string() {
+        assert!(Instant::now() < deadline, "operation did not stage");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let removed = f.telex_watcher(&["remove", "pending"]);
+    assert_eq!(
+        removed["result"]["value"]["watch"]["lifecycle"], "removed",
+        "{removed}"
+    );
+    fixture.stop();
+    f.isolation.stop_daemon();
+    let stopped_pid = f.isolation.daemon_pid();
+
+    let refuse = |from: &str, to: &str, pending: usize, in_flight: usize| {
+        let plan = f.telex_watcher(&["preflight", "--version", to]);
+        assert_eq!(plan["ok"], true, "{plan}");
+        let state = &plan["result"]["value"]["state"];
+        assert!(state["runtimeId"].is_null());
+        assert_eq!(state["summary"]["pending"], pending);
+        assert_eq!(state["summary"]["inFlight"], in_flight);
+        let snapshot = || {
+            [
+                std::fs::read(&layout.current_path).unwrap(),
+                std::fs::read(&layout.previous_path).unwrap(),
+                std::fs::read(f.record_path()).unwrap(),
+                std::fs::read(&f.registry).unwrap(),
+            ]
+        };
+        let original = snapshot();
+        let out = offline_switch(f, from, to, true);
+        assert_eq!(out.code, Some(1), "{out:?}");
+        assert!(out.stderr.contains("no pending sends"), "{out:?}");
+        assert!(
+            snapshot() == original,
+            "refusal changed selector, pins or registry"
+        );
+        assert!(!f.record_path().with_extension("json.handoff").exists());
+        assert_eq!(f.isolation.daemon_pid(), stopped_pid);
+        assert!(!f.isolation.daemon_running());
+    };
+    let pending: String = db()
+        .query_row("SELECT data FROM watcher_v2_watches", [], |row| row.get(0))
+        .unwrap();
+    let running: String = db()
+        .query_row("SELECT data FROM running", [], |row| row.get(0))
+        .unwrap();
+    let set_watch = |data: &str| {
+        db().execute(
+            "UPDATE watcher_v2_watches SET data=?1 WHERE id='pending'",
+            [data],
+        )
+        .unwrap();
+    };
+    for (from, to) in [(before, after), (after, before)] {
+        refuse(from, to, 1, 0);
+        set_watch(&running);
+        refuse(from, to, 0, 1);
+        set_watch(&pending);
+        // The ordinary portable path can carry the same pending operation.
+        let mut portable = f.process(&f.isolation.current_binary());
+        portable.args(["--backend", "fixture", "rollback", "--version", to]);
+        run_with_timeout(portable, Duration::from_secs(120)).assert_success("portable handoff");
+    }
 }
 
 #[test]

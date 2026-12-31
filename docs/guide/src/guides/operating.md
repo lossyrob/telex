@@ -215,6 +215,15 @@ Require both `summary.inFlight: 0` and `summary.pending: 0`.
 Reconcile the final revision and counts with the saved inventory. Stop
 on an in-flight operation, interrupted switch or unexplained difference.
 
+`watcher preflight` checks compatibility, not quiescence. Repeat the stopped
+check before **each** offline switch, including backout. The versioned CLI
+running `rollback --offline-from` enforces the counts with `--watcher-record`
+only if it includes the offline safety fix. Do not rely on older CLIs,
+including RC5 in this example, to reject pending sends on removed watches.
+For a transition to a fixed RC, invoke that RC directly as the target on
+the way in and as the source on the way back. An unrelated third version
+cannot guard a switch between two older versions.
+
 **Stage in portable mode.** Follow step 4 below with the saved hashes and
 verified RC5 bundle. This local install does not add a managed receipt.
 Never force, edit or reinstall a tag. Require `current` still names RC4,

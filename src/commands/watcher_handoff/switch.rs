@@ -30,17 +30,17 @@ pub(crate) struct Switch {
     installation: Installation,
     pending: Pending,
     _guard: platform_fs::OwnerPrivateAdvisoryLock,
-    enrolled: bool,
+    require_quiet: bool,
 }
 
 pub(crate) struct Reservation {
     installation: Installation,
-    enrolled: bool,
     plan: Option<super::Plan>,
     from: String,
     to: String,
     guard: platform_fs::OwnerPrivateAdvisoryLock,
-    #[cfg(windows)]
+    // Portable handoffs can drain work. Offline and enrolled switches bind
+    // an exact owner (including no owner) and require a quiet registry.
     expected_owner: Option<Option<String>>,
 }
 
@@ -61,7 +61,6 @@ impl Reservation {
             "enrolled Watcher record changed"
         );
         self.expected_owner = Some(owner);
-        self.enrolled = true;
         Ok(platform_fs::sha256_hex(&replacement(
             &self.installation,
             &self.to,
@@ -118,11 +117,8 @@ impl Reservation {
             Some(plan) => plan,
             None => preflight(&self.installation, &self.to).await?,
         };
-        if self.enrolled {
-            check_quiet_registry(&plan.state)?;
-        }
-        #[cfg(windows)]
         if let Some(owner) = &self.expected_owner {
+            check_quiet_registry(&plan.state)?;
             ensure!(
                 &plan.state.runtime_id == owner,
                 "Watcher is not the admitted owner; offline switches require a stopped Watcher"
@@ -148,7 +144,7 @@ impl Reservation {
             installation: self.installation,
             pending,
             _guard: self.guard,
-            enrolled: self.enrolled,
+            require_quiet: self.expected_owner.is_some(),
         };
         switch.stop(timeout_ms).await?;
         drop(shared);
@@ -174,7 +170,7 @@ fn check_quiet_registry(state: &HandoffState) -> Result<()> {
 }
 
 #[test]
-fn enrolled_registry_must_be_quiet_even_without_active_watches() {
+fn bound_registry_must_be_quiet_even_without_active_watches() {
     let mut state = HandoffState {
         installation: "enrolled".into(),
         runtime_id: None,
@@ -333,12 +329,10 @@ impl Switch {
                 .context("another Watcher switch is in progress or its lock is unavailable")?;
         Ok(Some(Reservation {
             installation,
-            enrolled: false,
             plan: None,
             from,
             to: tag.into(),
             guard,
-            #[cfg(windows)]
             expected_owner: None,
         }))
     }
@@ -381,7 +375,7 @@ impl Switch {
     }
 
     fn check_revision(&self, observed: &HandoffState) -> Result<()> {
-        if self.enrolled {
+        if self.require_quiet {
             check_quiet_registry(observed)?;
         }
         ensure!(
@@ -598,7 +592,7 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
         installation,
         pending,
         _guard: guard,
-        enrolled: false,
+        require_quiet: false,
     };
     let selected = selected_tag(&install::layout_for_root(root))?;
     if selected == switch.pending.to && switch.installation.fingerprint == switch.pending.before {
@@ -734,7 +728,7 @@ pub(crate) fn settle_enrolled(
         installation,
         pending,
         _guard: guard,
-        enrolled: true,
+        require_quiet: true,
     };
     if selected == to && switch.installation.fingerprint == before {
         switch.publish()?;
