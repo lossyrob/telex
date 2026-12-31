@@ -9,6 +9,7 @@ mod event;
 mod filter;
 mod terminal;
 mod ui;
+mod watches;
 
 use anyhow::Result;
 use clap::Parser;
@@ -48,6 +49,21 @@ struct Args {
     /// Show timestamps in UTC instead of system local time.
     #[arg(long)]
     utc: bool,
+
+    /// Watcher installation record to show in the Watches view (repeatable). Records
+    /// under the Telex config root are discovered automatically.
+    #[arg(long = "watcher-record", value_name = "PATH")]
+    watcher_records: Vec<std::path::PathBuf>,
+
+    /// Watcher registry to show in the Watches view without an installation record
+    /// (repeatable).
+    #[arg(long = "watcher-registry", value_name = "PATH")]
+    watcher_registries: Vec<std::path::PathBuf>,
+
+    /// Do not scan the Telex config root for Watcher installation records; show only
+    /// --watcher-record / --watcher-registry.
+    #[arg(long)]
+    no_watcher_discovery: bool,
 }
 
 #[tokio::main]
@@ -67,7 +83,21 @@ async fn run() -> Result<()> {
     let kind = store.kind().to_string();
 
     let state = AppState::new(name, kind, args.address.clone(), backfill);
-    app::run(state, store, args.poll_secs).await
+    let discovery = watches::Discovery {
+        config_root: telex::config::telex_home().ok(),
+        scan: !args.no_watcher_discovery,
+        records: absolute(&args.watcher_records),
+        registries: absolute(&args.watcher_registries),
+    };
+    app::run(state, store, args.poll_secs, discovery).await
+}
+
+/// Resolve relative paths given on the command line against the working directory.
+fn absolute(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    paths
+        .iter()
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+        .collect()
 }
 
 /// Resolve and open the backend to inspect, reusing the core library's profile logic.
