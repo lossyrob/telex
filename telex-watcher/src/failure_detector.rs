@@ -170,6 +170,7 @@ fn evaluate(
                 return Ok(result);
             }
             let last = episode.last_success_at.as_deref().unwrap_or("none");
+            let category = json!(category);
             (
                 "watcher.detector.failing",
                 format!("Watcher: {id} has not committed in {count} attempts"),
@@ -177,7 +178,7 @@ fn evaluate(
                     "Watch {id}: {count} consecutive failures; latest: {}. Last successful scan: {last}. \
                      Inspect `telex watcher health {id}` and `telex watcher attempts {id} --limit 3` \
                      on the source installation.",
-                    json!(category)
+                    category.as_str().expect("diagnostic category is a string")
                 ),
             )
         }
@@ -232,6 +233,11 @@ mod tests {
         source["consecutiveFailures"] = json!(3);
         let alert = evaluate(read(&source), None).unwrap();
         assert_eq!(alert.outcome, Outcome::Event);
+        assert!(alert
+            .event
+            .unwrap()
+            .body
+            .contains("latest: process-failure."));
         let previous = serde_json::from_value(alert.next_state.unwrap()).unwrap();
         source["lifecycle"] = json!("paused");
         source["eligibility"] = json!("inactive");

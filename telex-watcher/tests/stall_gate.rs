@@ -407,6 +407,7 @@ async fn scheduled_failure_detector_alerts_once_then_recovers_on_idle() {
         });
         std::fs::write(&path, serde_json::to_vec(&registration).unwrap()).unwrap();
         gate.successful(&["register", path.to_str().unwrap()]);
+        path
     };
     register(
         "source",
@@ -414,7 +415,7 @@ async fn scheduled_failure_detector_alerts_once_then_recovers_on_idle() {
         "project:gate/member",
     );
     gate.wait_for(&["health", "source"], |s| s["lastSuccessAt"].is_string());
-    register(
+    let alert_file = register(
         "alerts",
         json!([
             env!("CARGO_BIN_EXE_telex-watcher"),
@@ -456,7 +457,13 @@ async fn scheduled_failure_detector_alerts_once_then_recovers_on_idle() {
     gate.wait_for(&["health", "source"], |s| {
         s["consecutiveFailures"].as_u64().unwrap() > failed["consecutiveFailures"].as_u64().unwrap()
     });
+    // Updating the observer after a bundle switch must not reset the source episode.
+    gate.successful(&["pause", "alerts"]);
+    let paused = gate.successful(&["show", "alerts"]);
+    let updated = gate.successful(&["update", "alerts", alert_file.to_str().unwrap()]);
+    assert_eq!(updated["watch"]["stateHash"], paused["stateHash"]);
     let repeat = gate.successful(&["health", "alerts"]);
+    gate.successful(&["resume", "alerts"]);
     gate.wait_for(&["health", "alerts"], |s| {
         s["lastSuccessAt"] != repeat["lastSuccessAt"]
     });

@@ -84,6 +84,12 @@ executable and registry before retrying, and never replace an owner by PID.
 An accepted registration is not proof of delivery: verify the route, sender
 health, committed event receipt and the target's Telex inbox.
 
+To flag repeated failures even while the owner is healthy, see
+[opt-in failure alerts](https://github.com/lossyrob/telex/blob/main/docs/watcher-runtime.md#opt-in-to-failure-alerts-for-one-watch).
+Check the verified Watcher executable's `detect-failures --help` first;
+older bundles, including RC7, lack this command. Retain the complete private
+registration file for [switches and cleanup](#maintain-versioned-detector-commands).
+
 For a Windows GitHub PR, use the [registration and verification helper](https://github.com/lossyrob/telex/tree/main/telex-watcher/field-validation/github-pr#register-and-verify-a-pr-on-windows)
 from a trusted source tag or approved commit. The scripts are not bundled.
 Copy them once to a persistent directory, select a separate approved profile
@@ -487,6 +493,9 @@ the JSON result and `telex watcher inspect`. Compare watch IDs, paused
 state, event sequence and receipts; check actual delivery after a trigger.
 Rollback follows the same admission checks. It does not restore a database
 snapshot or undo schema changes.
+Handoff updates **record pins only**, not registration commands. Follow
+[the detector inventory procedure](#maintain-versioned-detector-commands)
+before and after each selector change.
 
 `--no-switch` stages files only. `--skip-drain` cannot bypass a managed
 handoff. Explicitly pinned or standalone managed installations refuse a
@@ -495,6 +504,62 @@ are not managed or rewritten. Older owners without a compatible handoff
 contract and incompatible registry schemas require explicit operator
 reconfiguration; keep the original files and evidence. There is no automatic
 legacy database conversion.
+
+### Maintain versioned detector commands
+
+Before each upgrade, rollback or RC leg, inventory **every** affected
+registry, including explicit records. While its authorized owner is running,
+use `telex --json watcher list --all` and `telex --json watcher show ID`.
+Save IDs, lifecycle, `registration.executable`, `registration.workingDirectory`,
+revision, state hash and pending operations privately. The projection omits
+arguments: check the original registration files for every `command` element
+that references `versions/<tag>`. Include paused watches. For a stopped owner
+use the saved inventory, not a new launch. Keep all referenced bundles if
+the inventory is incomplete. Do not switch with unresolved sends or in-flight
+attempts in a Windows RC leg.
+
+After each successful selector change, run `telex --json watcher inspect`
+and verify the record, selection and expected registry. Use `--record PATH`
+after `watcher` on every command for an explicit installation. For an
+authorized active alert watch with no pending send or blocker:
+
+1. Check the newly recorded `watcherExecutable` with `detect-failures --help`.
+   If supported, copy the saved **full** registration to `alerts-next.json`.
+   Replace only `command[0]` with that verified absolute executable. Keep the
+   registry argument, source ID, route and working directory unchanged.
+2. Run these commands one at a time from the original directory. Stop on
+   refusal or uncertain output; inspect the ID and pending send before retrying.
+   Omit `--state-file` to preserve the alert episode.
+
+   ```text
+   telex watcher pause source-watch-alerts
+   telex watcher update source-watch-alerts alerts-next.json
+   telex watcher show source-watch-alerts
+   ```
+
+3. Before resuming, verify the new executable, revision and unchanged state
+   hash. Resume starts a new **observer activation**, not a new source
+   activation. Preserve an intentional pause or withdrawal; never resume the
+   source as part of this procedure.
+
+   ```text
+   telex watcher resume source-watch-alerts
+   telex watcher health source-watch-alerts
+   telex watcher attempts source-watch-alerts --limit 3
+   ```
+
+   Require a fresh `stateCommitted: true` attempt at that revision
+   matching `lastSuccessAt`. At the next event verify the receipt and inbox.
+
+**If the destination lacks the command**, do not repoint the watch or
+remove its last supporting bundle. Before switching, confirm that retaining
+the approved executable with that owner is supported, or defer the switch.
+If a monitoring gap is authorized instead, pause the observer before the
+switch and record the gap. After rollback, recheck compatibility and fresh
+commits before claiming coverage. Do not start a stopped owner for this
+check. Before [named GC](operating.md#retain-and-remove-a-bundled-version),
+repeat the inventory and confirm no registration command or working directory
+still depends on the named version.
 
 ### Interrupted switch
 

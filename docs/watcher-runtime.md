@@ -579,13 +579,19 @@ Save as `alerts.json` in a stable, private working directory. From there run
 `telex watcher register alerts.json`, then check `telex watcher health
 source-watch-alerts` for a committed first scan. For an explicit record,
 insert `--record PATH` after `watcher` on **every** Telex command. Managed
-registration fills the sender and backend. After every switch or rollback,
-recheck `telex watcher health source-watch-alerts` for a **fresh** successful
-scan. Registration pins the command path, not the selected bundle. If the
-command is missing or incompatible, pause the alert watch, update its command
-to the verified compatible executable, then resume and check again. A bundle
-without `detect-failures` cannot supply this detector. To stop coverage,
-pause or remove **only** `source-watch-alerts`.
+registration fills the sender and backend. To stop coverage, pause or remove
+**only** `source-watch-alerts`.
+
+Keep the full registration: switching bundles updates the installation
+record, **not** `command[0]`. Follow the [command inventory and update
+procedure](guide/src/guides/watcher-installation.md#maintain-versioned-detector-commands)
+before and after each upgrade, rollback or RC leg. Inspect the selection,
+check `detect-failures --help` on the new verified executable, then pause,
+update and resume the authorized alert watch without replacing its state.
+Require a fresh successful attempt on the new revision. If the destination
+lacks the command (including RC7), retain the last supporting bundle; do
+not blindly repoint the watch. Before `gc --remove-bundle TAG`, verify no
+registration command or working directory references `versions/<tag>`.
 
 - The first sample with an active, eligible, degraded v2 source and **at
   least three consecutive failed attempts** emits `watcher.detector.failing`
