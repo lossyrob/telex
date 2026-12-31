@@ -6,13 +6,32 @@ use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
-use telex_watcher::evidence::{DiagnosticCategory, Eligibility, Health, Lifecycle, WatchHealth};
+use telex_watcher::evidence::{DiagnosticCategory, Eligibility, Health, Lifecycle};
 use telex_watcher::management::Command;
 use telex_watcher::protocol_v2::{self, DetectorEvent, DetectorResult, Outcome, SCHEMA_VERSION};
 use telex_watcher::transport;
 
 const FAILURE_LIMIT: u32 = 3;
 const MAX_INPUT: u64 = 1024 * 1024;
+
+// Consume only the public health fields used here. Nullable evidence must be
+// present, but unrelated additions to the owner's projection need not break us.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceHealth {
+    schema_version: u32,
+    detector_schema_version: u32,
+    id: String,
+    activated_at: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    last_success_at: Option<String>,
+    lifecycle: Lifecycle,
+    eligibility: Eligibility,
+    health: Health,
+    consecutive_failures: u32,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    diagnostic_category: Option<DiagnosticCategory>,
+}
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,10 +94,9 @@ async fn detect(registry: &Path, id: &str) -> Result<DetectorResult, &'static st
                 && envelope.schema_version == telex_watcher::presentation::OUTPUT_SCHEMA_VERSION
                 && envelope.command == "health"
                 && r.r#type == "watchHealth"
-                && r.value.get("lastSuccessAt").is_some()
         })
         .ok_or("missing watch health")?;
-    let health: WatchHealth =
+    let health: SourceHealth =
         serde_json::from_value(result.value).map_err(|_| "invalid watch health")?;
     if health.id != id
         || health.schema_version != SCHEMA_VERSION
@@ -97,7 +115,7 @@ async fn detect(registry: &Path, id: &str) -> Result<DetectorResult, &'static st
 }
 
 fn evaluate(
-    health: WatchHealth,
+    health: SourceHealth,
     previous: Option<Episode>,
 ) -> Result<DetectorResult, &'static str> {
     let mut result = DetectorResult {
@@ -111,7 +129,8 @@ fn evaluate(
             result.outcome = Outcome::Terminal;
             return Ok(result);
         }
-        Lifecycle::Paused => return Ok(result),
+        Lifecycle::Paused if health.health == Health::Inactive => return Ok(result),
+        Lifecycle::Paused => return Err("source watch is blocked; inspect its health"),
         Lifecycle::Active => {}
     }
     let id = &health.id;
@@ -190,4 +209,35 @@ fn evaluate(
         metadata: json!({"watchId": id}),
     });
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_prior_commit_is_distinct_from_missing_evidence_and_blocking_is_not_a_pause() {
+        let mut source = json!({
+            "schemaVersion":2,"detectorSchemaVersion":2,"id":"source",
+            "activatedAt":"2026-10-26T11:00:00Z","lastSuccessAt":null,
+            "lifecycle":"active","eligibility":"eligible","health":"degraded",
+            "consecutiveFailures":2,"diagnosticCategory":"process-failure",
+            "futureOwnerField":"unrelated"
+        });
+        let read = |value: &Value| serde_json::from_value::<SourceHealth>(value.clone()).unwrap();
+        assert_eq!(
+            evaluate(read(&source), None).unwrap().outcome,
+            Outcome::Idle
+        );
+        source["consecutiveFailures"] = json!(3);
+        let alert = evaluate(read(&source), None).unwrap();
+        assert_eq!(alert.outcome, Outcome::Event);
+        let previous = serde_json::from_value(alert.next_state.unwrap()).unwrap();
+        source["lifecycle"] = json!("paused");
+        source["eligibility"] = json!("inactive");
+        source["health"] = json!("blocked");
+        assert!(evaluate(read(&source), previous).is_err());
+        source.as_object_mut().unwrap().remove("lastSuccessAt");
+        assert!(serde_json::from_value::<SourceHealth>(source).is_err());
+    }
 }

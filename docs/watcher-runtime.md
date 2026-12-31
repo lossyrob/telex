@@ -579,8 +579,13 @@ Save as `alerts.json` in a stable, private working directory. From there run
 `telex watcher register alerts.json`, then check `telex watcher health
 source-watch-alerts` for a committed first scan. For an explicit record,
 insert `--record PATH` after `watcher` on **every** Telex command. Managed
-registration fills the sender and backend. Keep the executable path valid
-across upgrades. To stop coverage, pause or remove **only** `source-watch-alerts`.
+registration fills the sender and backend. After every switch or rollback,
+recheck `telex watcher health source-watch-alerts` for a **fresh** successful
+scan. Registration pins the command path, not the selected bundle. If the
+command is missing or incompatible, pause the alert watch, update its command
+to the verified compatible executable, then resume and check again. A bundle
+without `detect-failures` cannot supply this detector. To stop coverage,
+pause or remove **only** `source-watch-alerts`.
 
 - The first sample with an active, eligible, degraded v2 source and **at
   least three consecutive failed attempts** emits `watcher.detector.failing`
@@ -594,8 +599,11 @@ across upgrades. To stop coverage, pause or remove **only** `source-watch-alerts
   sends one `watcher.detector.recovered` after an alert. A committed idle
   result counts even without an event. A retained `latestFailure`, absent
   events, pending delivery or a resume alone cannot trigger recovery.
-  Pause clears the episode silently; removal or terminal completion ends
-  observation silently. A later activation starts a separate episode.
+  An operator pause clears the episode silently; removal or terminal completion
+  ends observation silently. A later activation starts a separate episode.
+  A runtime-blocked source (`paused` with `health: blocked`) degrades the
+  alert watch without clearing its state or sending a detector-failure alert.
+  Inspect the source's `blockedReason` before attempting recovery.
 - Missing, invalid or unavailable health (including a five-second query
   timeout) degrades the **alert watch** without committing state or sending.
   No detector stderr, parameters, payload or credentials go into alerts.
