@@ -1,4 +1,5 @@
 mod diagnostics;
+mod failure_detector;
 
 use anyhow::Context;
 use clap::Parser;
@@ -62,6 +63,9 @@ async fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
+    if let Some(Action::DetectFailures { id }) = &args.action {
+        return failure_detector::run(registry, id).await;
+    }
     let command_name = args.command_name();
     let envelope = if matches!(args.action, Some(Action::Inspect)) {
         telex_watcher::inspection::inspect(registry, args.install_root.as_deref()).await

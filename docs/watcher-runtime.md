@@ -328,6 +328,7 @@ require a running owner; `run` (or no command) starts that owner.
 | `close-not-accepted ID` | Close a definitively permanent pre-acceptance rejection without advancing state. |
 | `remove ID` | Stop future execution and retain the ID, tombstone, and unresolved evidence. |
 | `status [ID]`, `health [ID]` | Inspect runtime readiness/heartbeat/staleness or per-watch health. |
+| `detect-failures ID` | Run the [opt-in alert detector](#opt-in-to-failure-alerts-for-one-watch) on v2 stdin, not a management command. |
 | `attempts ID [--limit N]`, `events ID [--limit N]` | Inspect retained attempts and operation/receipt evidence. |
 | `pending ID` | Inspect the exact staged operation and its independent query/send budgets. |
 | `receipt-evidence OPERATION_ID [--limit N]` | Inspect typed receipt observations. |
@@ -538,6 +539,74 @@ The migration is forward-only: older Watcher binaries refuse the version-3
 registry, including marked snapshots and restored fenced registries.
 Historical attempts have null excerpts; the migration cannot recover discarded
 stderr or reconstruct historical failure summaries.
+
+### Opt in to failure alerts for one watch
+
+A fresh owner heartbeat does not prove that a detector commits scans. To
+notify an operator, register a **separate** v2 watch running the bundled
+`telex-watcher --registry PATH detect-failures ID` detector. It asks the
+same owner for `health ID`, not the source detector for an event. Only the
+alert watch sends messages and records its own episode state. No watch is
+enrolled by default.
+
+For a [managed installation](guide/src/guides/watcher-installation.md), verify
+`telex --json watcher inspect` reports the expected, selected owner. Check
+`telex watcher show source-watch` and `telex watcher list` first. Adapt this
+example: use the verified record's absolute `watcherExecutable` and
+`watcherRegistry`, the existing source ID, a new permanent alert ID, and a
+**different, attended** target on the record's backend. Check that the
+recorded executable supports `detect-failures --help`. The target receives
+the source ID, so use only non-sensitive IDs. Do not monitor the alert watch
+itself, chain alert watches, or enable shared observation.
+
+```json
+{
+  "schemaVersion": 2,
+  "id": "source-watch-alerts",
+  "command": [
+    "C:\\trusted-bundle\\watcher\\telex-watcher.exe",
+    "--registry", "C:\\watcher-data\\registry.sqlite",
+    "detect-failures", "source-watch"
+  ],
+  "target": "project:example/operations",
+  "attention": "interrupt",
+  "intervalSeconds": 30,
+  "timeoutSeconds": 15
+}
+```
+
+Save as `alerts.json` in a stable, private working directory. From there run
+`telex watcher register alerts.json`, then check `telex watcher health
+source-watch-alerts` for a committed first scan. For an explicit record,
+insert `--record PATH` after `watcher` on **every** Telex command. Managed
+registration fills the sender and backend. Keep the executable path valid
+across upgrades. To stop coverage, pause or remove **only** `source-watch-alerts`.
+
+- The first sample with an active, eligible, degraded v2 source and **at
+  least three consecutive failed attempts** emits `watcher.detector.failing`
+  if the current category is `process-failure`, `detector-degraded`,
+  `malformed-output`, `canonicalization-failed`, `output-limit` or `timeout`.
+  The owner counter includes mixed failures; it is not a count of identical
+  errors or elapsed intervals. Backoff and sampling delay notification.
+  No age threshold applies; a streak that ends between samples may be missed.
+- Repeated samples stay quiet, even if the count or category changes. A new
+  `lastSuccessAt` with ready health and zero failures in the same activation
+  sends one `watcher.detector.recovered` after an alert. A committed idle
+  result counts even without an event. A retained `latestFailure`, absent
+  events, pending delivery or a resume alone cannot trigger recovery.
+  Pause clears the episode silently; removal or terminal completion ends
+  observation silently. A later activation starts a separate episode.
+- Missing, invalid or unavailable health (including a five-second query
+  timeout) degrades the **alert watch** without committing state or sending.
+  No detector stderr, parameters, payload or credentials go into alerts.
+  Inspect `telex watcher attempts source-watch --limit 3` locally for causes.
+
+This covers detector failures, **not** an unavailable owner, stalled
+scheduling, or a broken shared sender/backend. Both watches need the owner
+and the managed route. The alert uses ordinary receipt-gated delivery: check
+`telex watcher events source-watch-alerts` for durable acceptance and the
+operator's inbox separately for receipt. Messages reflect the sampled state;
+pausing the source does not recall an already staged alert.
 
 ## Persistent event transaction
 
