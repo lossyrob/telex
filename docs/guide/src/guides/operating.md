@@ -667,7 +667,9 @@ enrollments see [managed upgrade and recovery](#managed-upgrade-and-recovery-gat
 #### Already selected a portable RC
 
 An ordinary portable upgrade does **not** enroll the service. To remain
-on the portable RC, no cutover is required. An unversioned `telex upgrade`
+on the portable RC, no cutover is required. For the IPC 1.7/1.8 boundary
+use only [RC9 offline maintenance](#rc9-offline-maintenance), not ordinary
+upgrade or rollback. An unversioned `telex upgrade`
 requests stable Latest, even when it is older. For an ordinary portable
 return to a verified compatible installed tag, coordinate the drain and
 use `telex rollback --version <prior>`; it does not restore launcher bytes.
@@ -1061,15 +1063,175 @@ lost, do not delete a task based on its name. Independent owner, definition
 and registration evidence is required; automatic orphan removal is not
 available in this preview.
 
+### RC9 offline maintenance
+
+**Stay on the approved pair by default.** RC9 is the first Windows RC
+with the offline Watcher guard and the first with daemon IPC 1.8. An
+RC5-anchored 1.7 service cannot stage RC9, even with `--no-switch`, or
+switch live in either direction. Keep the original RC5 entry and launcher
+pinned. Do not force an upgrade, copy approvals or re-enroll. Do not assume
+an approved 1.8 enrollment anchor. On 1.7, RC9 Watcher can start but
+sender health reports `unsupported-capability`: the group stays unready
+and detectors cannot launch. Report the mismatch instead of restarting or
+retrying registration. An older Watcher on 1.8 still collects full status.
+
+These are limits for a **separately authorized Windows x64 offline trial**,
+not permission for downtime, service removal, monitoring or cleanup. Start
+in isolation from a verified portable 1.7 pair. Do not cross 1.7/1.8 by
+ordinary upgrade, rollback or `install.ps1` over an existing root, even
+if the command permits it and even without Watcher. There is no in-place
+path here from v0.3.2, RC4 (both IPC 1.6) or earlier releases. Stay on
+that version or start fresh in a clean Windows account without Telex or
+a fully [isolated scope](#isolated-test-scope) with separate install,
+home, run, `config.toml` and a disposable store. A new install root alone
+does not isolate the daemon.
+
+**Return restores only the portable 1.7 pair.**
+It cannot undo a service exit. Restoring supervision requires separate
+approval and qualification for a new enrollment.
+
+**Before exiting or staging**, verify the exact default user layout
+(`%LOCALAPPDATA%\telex`, its `run` directory, `%USERPROFILE%\.telex`
+and its `config.toml`) or the [isolated layout](#isolated-test-scope)
+(`install`, `run`, `home` and `config.toml` under one private directory).
+Reject redirected paths. Check **all** profiles, including unused ones,
+for `password_env`. If any uses it or the layout does not qualify, stay
+on 1.7. Even portable `--no-switch` staging can replace the launcher.
+Verify both published releases online and inventory all roles, guards
+and Watcher state before interrupting anything.
+
+**If enrolled, stop here unless the operator independently approved exit.**
+First require a verified return to RC5 under the existing enrollment.
+Follow the [maintenance barrier](#desktop-maintenance-barrier) and use
+only the original pinned RC5 entry for `service disable` and
+`--json service status`. Verify a disabled task and confirmed supervisor,
+daemon and Watcher exits. If needed, run `service settle` after exit and
+recheck RC5 selection, pins and no pending handoff. Only then use
+`service remove --restore-portable`. **Stop at verified portable RC5**:
+confirm task and registration removal, RC5 selected, and the launcher
+and versioned CLI still matching the approved RC5 hash. Do not continue
+to RC4 or stable. Restore authorized portable attendance and verify
+delivery before considering a separate trial. Defer on any uncertainty.
+
+**Portable trial only.** Record the verified install root as `$root`
+and the original selected 1.7 tag as `$prior`, not a value inferred
+from `previous`. Keep the
+independently approved CLI SHA-256 values `$priorHash` and `$rc9Hash`
+outside the installation. Require the original launcher to match the
+signed prior CLI and retain both complete bundles for recovery.
+
+```powershell
+$rc9 = Join-Path $root 'versions\v0.4.0-rc.9\telex.exe'
+$launcher = Join-Path $root 'bin\telex.exe'
+$priorExe = Join-Path $root "versions\$prior\telex.exe"
+```
+
+Before **each** leg, including return, run commands individually. Stop
+on errors, unverified changes or any warning except the exact staging
+notice in step 3.
+
+1. Verify both published bundles online against their own approved commits,
+   attestations, checksums and timestamped signatures. Keep both versions.
+   Apply the [Desktop maintenance barrier](#desktop-maintenance-barrier).
+   Account for every original session, guard, intent and lease. Defer for
+   pull waits, missing guards, uncertain ownership or a pending handoff.
+2. Inventory default and explicit Watcher records. Defer for multiple or
+   uncertain owners. For one bundle-following v2 record, preserve the registry,
+   revision, cursors, lifecycle, pending operations, events and receipts.
+   [Inventory detector commands](watcher-installation.md#maintain-versioned-detector-commands)
+   and check compatibility in both directions. Require row and byte
+   headroom and no unfinished work before stopping the verified owner
+   with approval. Confirm `unowned` and check
+   [stopped handoff status](#backout-and-later-rcs) on the same
+   registry: `runtimeId: null`, `summary.pending: 0` **including removed
+   watches**, and `summary.inFlight: 0`. Preflight alone is insufficient.
+   Resolve uncertainty on the original owner; never replay, re-register,
+   rewind or delete state to pass a check.
+3. Require no service, the expected source selection and this root's
+   `bin\telex.exe` first on PATH. **First entry only**, with RC9 absent,
+   use the verified prior CLI and verified extracted RC9 `$bundle`:
+   `& $priorExe --json upgrade --from $bundle --version v0.4.0-rc.9 --no-switch`.
+   Never restage or overwrite a version.
+
+   **At staging only**, with or without a Watcher record, expect this
+   notice on stderr and
+   the same message without the `warning: ` prefix in `installed.warnings`:
+
+   ```text
+   warning: Watcher files installed only; any installation record remains pinned and requires explicit cutover after a Telex selector change. No Watcher runtime was changed.
+   ```
+
+   Require successful staging, `switch: null`, `drain.skipped: true`,
+   unchanged selection and unchanged Watcher record and pins if present.
+   **On both legs**, verify both raw manifests (explicit bootstrap
+   admission `1`), build IDs and installed CLI and Watcher hashes.
+
+   `could not refresh launcher` **stops entry**, even on exit 0. Do not
+   follow its suggestion to rerun the installer. Do not drain. Diagnose
+   the failure. Only if this is the sole additional warning, the staged
+   bundle is verified, `$prior` is
+   still selected, no handoff is pending, the launcher still matches
+   `$priorHash` and the blocker is gone, repair it with
+   `& $rc9 --json service refresh-launcher --version v0.4.0-rc.9 --expect-current $prior --expect-sha256 $priorHash --source-sha256 $rc9Hash`
+   and repeat the checks without staging. In all cases require launcher
+   signature, `$rc9Hash`, PATH resolution and dispatch to the expected
+   source before drain.
+4. With a Watcher, check preflight for the destination and recheck stopped
+   counts. Set `$pins = @('--watcher-record', $record)` for the exact
+   absolute record path both ways, or `$pins = @()` only with no record. If the
+   identified portable daemon is running, use its verified source CLI
+   (`$priorExe` on entry, `$rc9` on return) for `--json daemon stop --drain`
+   once. Require confirmed exit and a free endpoint. Never drain a late peer.
+5. Run **only the applicable command**, from the verified versioned RC9
+   CLI. RC8 and earlier CLIs lack the guard. A third CLI cannot switch
+   two older versions.
+   - Entry (RC9 as target): `& $rc9 --json rollback --offline-from $prior --version v0.4.0-rc.9 @pins`
+   - Return (RC9 as source): `& $rc9 --json rollback --offline-from v0.4.0-rc.9 --version $prior @pins`
+
+After **each** leg, verify selection, matching daemon and Watcher pins,
+unchanged registry and saved state before resuming authorized roles.
+The switch does not update the launcher or start either role. On refusal
+or uncertainty, inspect selection, launcher, record and handoff state
+before acting.
+
+**On return or if you abandon entry after staging**, keep the barrier in
+place. Require `$prior` selected, no pending handoff and the original
+record pins intact. If the launcher already matches `$priorHash`, skip
+replacement and verify it below. If it matches `$rc9Hash`, restore it
+from the installed prior version using the verified versioned RC9 CLI.
+Stop for manual recovery on unknown bytes or an unverifiable selection.
+
+```powershell
+if ((Get-FileHash -LiteralPath $rc9).Hash -ne $rc9Hash -or
+    (Get-FileHash -LiteralPath $priorExe).Hash -ne $priorHash) { throw 'Unexpected CLI' }
+$observed = (Get-FileHash -LiteralPath $launcher).Hash
+if ($observed -eq $rc9Hash) {
+    & $rc9 --json service refresh-launcher --version $prior --expect-current $prior `
+      --expect-sha256 $observed --source-sha256 $priorHash
+    if ($LASTEXITCODE) { throw 'Launcher restore not confirmed' }
+} elseif ($observed -ne $priorHash) { throw 'Unexpected launcher' }
+if ((Get-Command telex).Source -ne $launcher -or
+    (Get-FileHash -LiteralPath $launcher).Hash -ne $priorHash -or
+    (Get-AuthenticodeSignature -LiteralPath $launcher).Status -ne 'Valid') { throw 'Check launcher' }
+& $launcher --json version
+```
+
+Require the approved prior publisher, selected tag, executable and build ID.
+Never substitute a new digest to bypass a refusal.
+
+**On every exit**, release the barrier only on the verified pair.
+[Restore attendance](#restore-desktop-attendance) in the original sessions,
+including after backout. Check the original guards and record any gap or
+replacement as a break in continuity. Verify fresh idle push and matching
+ACK, PostgreSQL delivery and, where authorized, a new Watcher event,
+receipt and recipient delivery without duplication on **both** versions.
+Keep withdrawn roles stopped. Offline recovery is not live succession.
+
 ### Managed upgrade and recovery (gated Windows preview)
 
 **IPC 1.7 enrollment cannot stage or switch to IPC 1.8.** Managed handoff
-requires the same IPC minor, even with upgrade consent. Stay on the
-approved 1.7 pair unless the operator approves an offline exit to portable
-operation. Disabling the service alone is not enough: verify removal of the
-registration before an offline switch. Do not assume there is an approved
-1.8 enrollment anchor. Use the guarded versioned CLI in both directions
-and keep the daemon and Watcher matched.
+requires the same IPC minor, even with upgrade consent. See
+[RC9 offline maintenance](#rc9-offline-maintenance) instead.
 
 This procedure requires a published, signed Windows x64 `v0.4.0-rc.N`
 bundle with `N` at least 5 and explicit upgrade enrollment. RC4 and older
@@ -1408,6 +1570,9 @@ None of these delete durable messages; a later attach or wait resumes against th
 retained buffer.
 
 ## Upgrading the binary
+
+For the Windows IPC 1.7/1.8 boundary use only
+[RC9 offline maintenance](#rc9-offline-maintenance), not the commands below.
 
 Release installs use a versioned layout instead of overwriting the binary on
 `PATH` in place. A stable launcher lives under the install root's `bin/`, immutable

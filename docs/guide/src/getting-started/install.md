@@ -18,16 +18,18 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**RC5 through RC8 target Windows x64 only.** Without upgrade consent, stay on
+**RC5 through RC9 target Windows x64 only.** Without upgrade consent, stay on
 your current version and keep portable or demand-only operation unchanged.
-Do not select portable RC6, RC7 or RC8 to prepare for the
+Do not select portable RC6 through RC9 to prepare for the
 [managed trial](../guides/operating.md#windows-x64-rc-trial): that can
 replace the RC5 launcher. The
 [RC5 to RC6 round trip](../guides/operating.md#rc5-to-rc6-and-back) covers
-that pair only. Do not substitute RC7 or RC8. Read the
-[RC7 notes](https://github.com/lossyrob/telex/blob/v0.4.0-rc.7/docs/releases/v0.4.0-rc.7.md)
-or [RC8 notes](https://github.com/lossyrob/telex/blob/v0.4.0-rc.8/docs/releases/v0.4.0-rc.8.md)
-before considering a separate trial.
+that pair only. Read the
+[RC7](https://github.com/lossyrob/telex/blob/v0.4.0-rc.7/docs/releases/v0.4.0-rc.7.md),
+[RC8](https://github.com/lossyrob/telex/blob/v0.4.0-rc.8/docs/releases/v0.4.0-rc.8.md)
+or [RC9 notes](https://github.com/lossyrob/telex/blob/v0.4.0-rc.9/docs/releases/v0.4.0-rc.9.md)
+before considering a separate trial. RC5 enrollment cannot stage or switch
+to RC9. See the [IPC 1.8 maintenance limits](../guides/operating.md#rc9-offline-maintenance).
 
 For the RC5 to RC6 trial, start on verified RC5 and
 follow the [trial procedure](../guides/operating.md#windows-x64-rc-trial)
@@ -94,6 +96,9 @@ telex --version
 ```
 
 ## Updating
+
+Do not use the commands below to cross the Windows RC9 IPC boundary.
+See [prerelease limits](#opt-into-a-prerelease) first.
 
 Once telex is installed, update in place to the latest compatible public release:
 
@@ -218,7 +223,23 @@ prerelease's published release assets; preparation/build-only artifacts are not
 installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
-For a **portable-only** installation on a supported target, use
+**RC9 on Windows x64:** a new install root alone still shares the daemon
+endpoint, home and configuration, and may share the store. A fresh
+install needs a clean Windows account without Telex or a fully
+[isolated scope](../guides/operating.md#isolated-test-scope) with separate
+install, home, run, `config.toml` and a disposable store. Use only the
+layout setup there, not the RC5 commands. Keep the session PATH private
+and set `$env:TELEX_NO_MODIFY_PATH = '1'` before running the installer.
+Neither v0.3.2 nor RC4 (both IPC 1.6) nor earlier releases have an
+in-place RC9 path here. Stay on the current version or use a fresh scope.
+
+For an existing root, the only supported IPC 1.7/1.8 trial is an approved
+[offline round trip](../guides/operating.md#rc9-offline-maintenance)
+from a verified portable 1.7 pair. Do not cross by ordinary upgrade,
+rollback or `install.ps1`, even if accepted and even without Watcher.
+Stay on the approved pair if enrolled. Return cannot restore supervision.
+
+For other **portable-only** upgrades on a supported target, use
 `telex upgrade --version <tag>`.
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release
@@ -226,7 +247,7 @@ instead of installing another platform's binary. For the RC5 service trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
 do not use this shortcut or the fresh-install commands. If you already
 selected RC5 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
-If already on portable RC6, RC7 or RC8, stay portable. The RC5 recovery steps
+If already on portable RC6 through RC9, stay portable. The RC5 recovery steps
 do not cover those starting points.
 For a fresh portable install, pin both the installer source and the
 requested version:
