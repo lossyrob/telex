@@ -796,6 +796,8 @@ to upgrade to 1.8 or roll back across this boundary**. For a release after
 RC8, verify an offline switch to a matched 1.8 daemon and Watcher and an
 offline rollback to the previous matched pair. An old client can still
 request status from a new daemon, but that does not give it scoped readiness.
+Keep `CANDIDATE_PROTOCOL_MINOR` in `tests/release_candidate.py` pinned to
+the source daemon's exact minor. Do not change the historical binary pins.
 
 Four independent version axes ship with the binary. They are *not* the crate version, and each moves
 for its own reason. `tests/release_contract.rs` asserts each against a frozen previous-release

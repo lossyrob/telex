@@ -56,6 +56,12 @@ and Watcher pair. Older status reports cannot prove the application
 responsibility. Updating only the daemon leaves an older Watcher using
 full status. The lease check at send time remains separate.
 
+Keep `TELEX_LIVENESS_WINDOW_SECS` positive (default: 15 seconds). A zero
+window makes even a just-renewed lease stale for this check. Watcher no
+longer requests store-wide counts, but another caller's slow query can
+still hold the shared backend connection and delay proof or renewal.
+Timeouts leave the entire sender group unready.
+
 ## Share a detector read across recipients
 
 Use this only with a trusted detector that can read the same source for both
