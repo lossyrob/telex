@@ -79,6 +79,36 @@ async fn health(runtime: &mut Runtime) -> RuntimeHealth {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn global_health_receiver_can_run_before_the_owner_drains_ready_work() {
+    use futures_util::poll;
+
+    let fixture = Fixture::new();
+    let (runtime, management) = fixture.open();
+    let receiver = async {
+        // Queue both requests before the owner runs so it never has to wait for work.
+        let status = management.execute(Command::Health);
+        let show = management.execute(Command::Show {
+            id: "absent".into(),
+        });
+        tokio::pin!(status, show);
+        assert!(poll!(&mut status).is_pending());
+        assert!(poll!(&mut show).is_pending());
+
+        assert!(matches!(status.await.unwrap(), Response::Health(_)));
+        assert!(
+            poll!(&mut show).is_pending(),
+            "owner drained the queue before returning control"
+        );
+        assert!(matches!(show.await.unwrap(), Response::Watch(None)));
+        management.execute(Command::Shutdown).await.unwrap();
+    };
+    // Give the receiver first poll whenever the owner returns control, independent
+    // of how Tokio would order separately spawned tasks.
+    let ((), result) = tokio::join!(biased; receiver, runtime.run());
+    result.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delayed_membership_keeps_management_and_completions_live() {
     use crate::transport;
