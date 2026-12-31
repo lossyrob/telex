@@ -56,6 +56,11 @@ and Watcher pair. Older status reports cannot prove the application
 responsibility. Updating only the daemon leaves an older Watcher using
 full status. The lease check at send time remains separate.
 
+A sender-health `partial` error with empty membership means at least one
+binding failed proof. It does not identify which address failed. No sender
+in the group is ready, and Watcher automatically retries reconciliation
+for the whole group. This is not a send outcome. Do not replay a send.
+
 Use the daemon's default `TELEX_LIVENESS_WINDOW_SECS` of 15 seconds.
 The daemon renews every 5 seconds. A window at or near 5 seconds leaves
 little or no margin for a delayed renewal; zero makes even a just-renewed
@@ -389,8 +394,9 @@ Compatibility alone does not authorize a Windows `rollback --offline-from`
 with `--watcher-record`. The switching CLI requires a stopped owner, zero
 pending sends (including removed watches) and zero in-flight attempts
 before writing the handoff marker and rechecks before changing the selector.
-Check these counts manually in both directions. RC8 and earlier CLIs,
-including RC4, lack this guard. For a switch across the IPC 1.7/1.8
+Check these counts manually in both directions. RC9 is the first guarded
+Windows RC. RC8 and earlier CLIs, including RC4, lack this protection.
+For a switch across the IPC 1.7/1.8
 boundary, use the verified, fixed versioned CLI directly in both directions:
 as the target on entry and the source on backout. Selecting a fixed bundle
 with an older CLI does not apply the guard.

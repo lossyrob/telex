@@ -667,7 +667,9 @@ enrollments see [managed upgrade and recovery](#managed-upgrade-and-recovery-gat
 #### Already selected a portable RC
 
 An ordinary portable upgrade does **not** enroll the service. To remain
-on the portable RC, no cutover is required. An unversioned `telex upgrade`
+on the portable RC, no cutover is required. For the IPC 1.7/1.8 boundary
+use only [RC9 offline maintenance](#rc9-offline-maintenance), not ordinary
+rollback. An unversioned `telex upgrade`
 requests stable Latest, even when it is older. For an ordinary portable
 return to a verified compatible installed tag, coordinate the drain and
 use `telex rollback --version <prior>`; it does not restore launcher bytes.
@@ -1061,15 +1063,71 @@ lost, do not delete a task based on its name. Independent owner, definition
 and registration evidence is required; automatic orphan removal is not
 available in this preview.
 
+### RC9 offline maintenance
+
+**Stay on the approved pair by default.** RC9 is the first Windows RC
+with the offline Watcher guard and the first with daemon IPC 1.8. An
+RC5-anchored 1.7 service cannot stage RC9, even with `--no-switch`, or
+switch live in either direction. Keep the original RC5 entry and launcher
+pinned. Do not force an upgrade, copy approvals or re-enroll. Do not assume
+an approved 1.8 enrollment anchor. The RC9 Watcher refuses 1.7; an older Watcher
+on 1.8 still collects full status.
+
+These are limits for a **separately authorized Windows x64 offline trial**,
+not permission for downtime, service removal, monitoring or cleanup. Start
+in isolation. Require a verified portable starting point and a proven
+return plan. An enrolled scope needs a separately approved return to its
+anchor and [exit to portable operation](#backout-and-later-rcs) first.
+Confirm task and registration removal; disabling alone is insufficient.
+Stop if the exit or either bundle cannot be verified.
+
+Before **each** leg, including return:
+
+1. Verify both published bundles online against their own approved commits,
+   attestations, checksums and timestamped signatures. Check installed
+   manifests, build IDs and both executable hashes. Keep both versions.
+   Apply the [Desktop maintenance barrier](#desktop-maintenance-barrier).
+   Account for every original session, guard, intent and lease. Defer for
+   pull waits, missing guards, uncertain ownership or a pending handoff.
+2. Inventory default and explicit Watcher records. Defer for multiple or
+   uncertain owners. For one bundle-following v2 record, preserve the registry,
+   revision, cursors, lifecycle, pending operations, events and receipts.
+   [Inventory detector commands](watcher-installation.md#maintain-versioned-detector-commands)
+   and check compatibility in both directions. Require row and byte
+   headroom and no unfinished work before stopping the verified owner
+   with approval. Confirm `unowned`
+   and check [stopped handoff status](#backout-and-later-rcs) on the same
+   registry: `runtimeId: null`, `summary.pending: 0` **including removed
+   watches**, and `summary.inFlight: 0`. Preflight alone is insufficient.
+   Resolve uncertainty on the original owner; never replay, re-register,
+   rewind or delete state to pass a check.
+3. Require no service, an unchanged source selection, confirmed daemon
+   exit and a free endpoint. Do not drain a late peer. Portable staging
+   may replace the launcher even with `--no-switch`. Verify the RC9
+   launcher and PATH before entry. Invoke the verified installed
+   `versions\v0.4.0-rc.9\telex.exe` directly for
+   `rollback --offline-from SOURCE --version TARGET`: RC9 is the **target**
+   on entry and the **source** on return. Pass `--watcher-record PATH`
+   for the exact stopped record both ways. RC8 and earlier CLIs lack the
+   guard. A third CLI cannot switch two older versions.
+
+After **each** leg, verify selection, matching daemon and Watcher pins,
+unchanged registry and saved state before resuming authorized roles.
+The switch does not update the launcher or start either role. Restore and
+verify the original signed launcher on return. On refusal or uncertainty,
+inspect selection, launcher, record and handoff state before acting.
+[Restore attendance](#restore-desktop-attendance) in the original sessions,
+including after backout. Check the original guards and record any gap or
+replacement as a break in continuity. Verify fresh idle push and matching
+ACK, PostgreSQL delivery and, where authorized, a new Watcher event,
+receipt and recipient delivery without duplication on **both** versions.
+Keep withdrawn roles stopped. Offline recovery is not live succession.
+
 ### Managed upgrade and recovery (gated Windows preview)
 
 **IPC 1.7 enrollment cannot stage or switch to IPC 1.8.** Managed handoff
-requires the same IPC minor, even with upgrade consent. Stay on the
-approved 1.7 pair unless the operator approves an offline exit to portable
-operation. Disabling the service alone is not enough: verify removal of the
-registration before an offline switch. Do not assume there is an approved
-1.8 enrollment anchor. Use the guarded versioned CLI in both directions
-and keep the daemon and Watcher matched.
+requires the same IPC minor, even with upgrade consent. See
+[RC9 offline maintenance](#rc9-offline-maintenance) instead.
 
 This procedure requires a published, signed Windows x64 `v0.4.0-rc.N`
 bundle with `N` at least 5 and explicit upgrade enrollment. RC4 and older

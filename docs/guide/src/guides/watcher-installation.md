@@ -450,6 +450,11 @@ compatible even when operator policy pins the current Watcher.
 
 ## Upgrade or roll back a managed bundle
 
+**RC9 changes daemon IPC to 1.8.** Do not use either routine procedure
+below to cross the 1.7/1.8 boundary. A new Watcher refuses a 1.7 daemon;
+an old Watcher still uses full status on 1.8. See the
+[offline maintenance limits](operating.md#rc9-offline-maintenance).
+
 If the Windows **service** also owns this registry, demand-only enrollments
 require [disable, removal and offline selection](operating.md#windows-x64-rc-trial).
 For signed Windows x64 RC5 or later 0.4 trials enrolled with `--allow-upgrades`, use the

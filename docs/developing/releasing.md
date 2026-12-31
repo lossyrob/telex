@@ -55,7 +55,7 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   Use the checklist for the exact tag: [RC8](#windows-x64-rc8),
+   Use the checklist for the exact tag: [RC9](#windows-x64-rc9), [RC8](#windows-x64-rc8),
    [RC7](#windows-x64-rc7), [RC6](#windows-x64-rc6),
    [RC5](#windows-x64-rc5), [RC4](#windows-x64-rc4) or [RC3](#windows-x64-rc3).
    No evidence exception carries over.
@@ -70,6 +70,70 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC9
+
+For **`v0.4.0-rc.9` only**, use these gates instead of the full
+[pre-cut checklist](#pre-cut-checklist). No extra CI or Release dispatch,
+Mac jobs or signing rehearsal. Keep the following evidence separate.
+
+1. **Source and routine CI.** Review the full delta from the RC8 source tag
+   (`259f1004fbf399339a76c5cb72e1476f8b4a38a5`) through
+   [#396](https://github.com/lossyrob/telex/pull/396) and
+   [#397](https://github.com/lossyrob/telex/pull/397), the preparation PR
+   and the exact merged `main` SHA. Reconcile any intervening changes,
+   failures and [notes](../releases/v0.4.0-rc.9.md). The tag is not
+   evidence of a public RC8 bundle. Require independent review and green
+   routine Windows CI on the PR and final SHA, including Watcher archive
+   and required InstalledCurrent PostgreSQL coverage. Confirm on final source:
+   - Run both Windows `installation` tests matching `rc_offline_switch_`.
+     Require refusal for removed-watch pending sends and in-flight attempts
+     in both directions, before a marker or selector change. Check the
+     locked recheck, unchanged previous selection, record and registry on
+     refusal, and quiet repinning and return without launch. These fixtures
+     use the same build under different tags, not two signed releases.
+   - Run `send_only_health_`, `send_only_proof_` and
+     `sqlite_watcher_send_only_readiness_requires_every_live_lease`.
+     Verify 1.7 refusal, authenticated exact-group proof without unrelated
+     counts, loss and recovery, including a recheck at unchanged revision.
+     Check the `TELEX_PG_REQUIRE=1` Watcher matrix for actual PostgreSQL
+     execution, not a skip. A shared connection can still delay readiness.
+2. **Managed refusal, not compatibility.** Check [coupled versions](#tag-and-version-convention)
+   and both locks. Compare Windows x64 `--release --locked` source builds
+   of RC5 (`654399fa1e8df647b0ef899f32b21081ef2f6b55`), RC8 and final RC9
+   using CLI `--features entra` and Watcher `--no-default-features
+   --features sqlite,postgres,entra`. Record build IDs, `--json version`
+   and Watcher `--json handoff-info`. Against the
+   [RC5 contract](../guide/src/guides/operating.md#rc5-to-rc6-and-back),
+   require IPC **1.7 to 1.8**, identical ordered required capabilities,
+   station-intent schema 1, bridge 2 and minimum plugin `0.1.0`.
+   `check_send_only_members_v1` is optional at handshake but required by
+   RC9 Watcher. Retain the RC8 fixture and historical binary pins.
+   In isolation, check RC5's staging contract with RC9 metadata:
+   `compatible_release` must reject the IPC minor before recording approval.
+   Include a matching 1.7 control and reject capability reordering. Do not
+   count a download or trust failure as an IPC refusal, or a source check
+   as a signed staging attempt.
+3. **Signed release.** Follow the [Windows RC gates](#windows-x64-release-candidates)
+   for a separate exact-SHA tag decision and protected `windows-signing`
+   approval. Require both timestamped signatures, expected profile EKU,
+   post-signing hashes and [native proofs](#immutable-candidate-proof) on
+   that SHA, run and attempt: Windows x64 install, upgrade, file observer,
+   inherited-profile bridge and Watcher archive, plus Linux x64 install,
+   upgrade and PostgreSQL proof against that Linux archive (evidence only).
+   Attest only `telex-v0.4.0-rc.9-x86_64-pc-windows-msvc.zip`. Verify the
+   draft body, receipts, IDs and downloaded bytes for exactly that ZIP and
+   sidecar, then [verify the public pair](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.9`. Require prerelease status and
+   unchanged Latest `v0.3.2`. Do not reuse RC8 approvals or evidence.
+4. **Later isolated field proof only with separate authorization.** With
+   verified public bundles, confirm RC5-anchored managed staging refuses
+   RC9 even with `--no-switch`, leaving selection, launcher, registration
+   and running pair intact. Do not attempt live handoff. Separately verify
+   [offline entry and return](../guide/src/guides/operating.md#rc9-offline-maintenance)
+   with a verified 1.7 pair, using the versioned RC9 CLI on both legs.
+   Record guard and delivery evidence on return as well as entry. No
+   supported 1.8 anchor or signed continuity follows from publication.
 
 ### Windows x64 RC8
 
@@ -726,6 +790,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.9` use the [RC9 checklist](#windows-x64-rc9) instead.
 For `v0.4.0-rc.8` use the [RC8 checklist](#windows-x64-rc8) instead.
 For `v0.4.0-rc.7` use the [RC7 checklist](#windows-x64-rc7) instead.
 For `v0.4.0-rc.6` use the [RC6 checklist](#windows-x64-rc6) instead.
