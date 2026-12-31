@@ -156,6 +156,11 @@ pub enum Action {
     Health {
         id: Option<String>,
     },
+    /// Run a v2 detector on stdin for three consecutive failures of another watch.
+    DetectFailures {
+        /// Fixed source watch in this registry, distinct from the alert watch.
+        id: String,
+    },
     Attempts {
         id: String,
         #[command(flatten)]
@@ -321,6 +326,7 @@ impl Cli {
             Some(Action::Remove { .. }) => "remove",
             Some(Action::Status { .. }) => "status",
             Some(Action::Health { .. }) => "health",
+            Some(Action::DetectFailures { .. }) => "detect-failures",
             Some(Action::Attempts { .. }) => "attempts",
             Some(Action::Events { .. }) => "events",
             Some(Action::Pending { .. }) => "pending",
@@ -351,6 +357,12 @@ impl Cli {
                 })
             }
             Some(Action::Inspect) => Command::Inspect,
+            Some(Action::DetectFailures { .. }) => {
+                return Err(InputError {
+                    code: "invalid-command",
+                    message: "detect-failures runs a detector, not a management request",
+                })
+            }
             Some(Action::Handoff { target }) => {
                 Command::Handoff(serde_json::from_str(target).map_err(|_| InputError {
                     code: "invalid-handoff",

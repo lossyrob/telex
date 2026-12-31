@@ -30,6 +30,51 @@ struct Gate {
 }
 
 impl Gate {
+    fn new(label: &str) -> Self {
+        let isolation = Isolation::new(label);
+        let group = isolation.root.join("group");
+        std::fs::create_dir(&group).unwrap();
+        std::fs::write(
+            &isolation.config_path,
+            format!(
+                "[backends.fixture]\nkind = \"sqlite\"\npath = {}\n",
+                serde_json::to_string(&isolation.db_path).unwrap()
+            ),
+        )
+        .unwrap();
+        Self {
+            registry: isolation.root.join("watcher.sqlite"),
+            log: isolation
+                .root
+                .join(".copilot/session-state/member/events.jsonl"),
+            group,
+            isolation,
+        }
+    }
+
+    fn start(&self) -> Host {
+        let host = Host(
+            self.command(Path::new(env!("CARGO_BIN_EXE_telex-watcher")))
+                .arg("--registry")
+                .arg(&self.registry)
+                .arg("run")
+                .spawn()
+                .unwrap(),
+        );
+        self.wait_for(&["status"], |_| true);
+        host
+    }
+
+    fn stop(&self, mut host: Host) {
+        self.successful(&["shutdown"]);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while host.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "isolated host did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.isolation.stop_daemon();
+    }
+
     fn command(&self, binary: &Path) -> Command {
         let mut command = self.isolation.command_for(binary);
         command
@@ -105,6 +150,28 @@ impl Gate {
         std::fs::rename(temporary, &self.log).unwrap();
     }
 
+    fn detect_failures(&self, id: &str, state: &Value) -> (Value, String) {
+        let input = self.isolation.root.join("failure-request.json");
+        let request = json!({
+            "schemaVersion":2,
+            "attempt":{"id":"probe","now":"2026-10-26T12:00:00Z"},
+            "watch":{"id":"observer","activatedAt":"2026-10-26T11:00:00Z",
+                     "lastSuccessAt":null,"parameters":{}},
+            "state":state
+        });
+        std::fs::write(&input, serde_json::to_vec(&request).unwrap()).unwrap();
+        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_telex-watcher")));
+        command
+            .arg("--registry")
+            .arg(&self.registry)
+            .args(["detect-failures", id])
+            .stdin(std::fs::File::open(input).unwrap());
+        let output = isolation::run_with_timeout(command, Duration::from_secs(15));
+        output.assert_success("isolated detector observation");
+        telex::watcher_protocol::parse_result(output.stdout.as_bytes()).unwrap();
+        (serde_json::from_str(&output.stdout).unwrap(), output.stderr)
+    }
+
     fn assert_suppressed(&self) {
         let after = telex::model::now_ms() + 3_000;
         self.wait_for(&["attempts", "scheduled-stall"], |attempts| {
@@ -158,18 +225,8 @@ impl Gate {
 
 #[tokio::test]
 async fn scheduled_stall_reaches_own_host_and_delivers_once_per_episode_with_long_history() {
-    let isolation = Isolation::new("stall-gate");
-    let group = isolation.root.join("group");
-    std::fs::create_dir(&group).unwrap();
-    std::fs::write(
-        &isolation.config_path,
-        format!(
-            "[backends.fixture]\nkind = \"sqlite\"\npath = {}\n",
-            serde_json::to_string(&isolation.db_path).unwrap()
-        ),
-    )
-    .unwrap();
-    let backend = SqliteBackend::open(isolation.db_path.to_str().unwrap()).unwrap();
+    let gate = Gate::new("stall-gate");
+    let backend = SqliteBackend::open(gate.isolation.db_path.to_str().unwrap()).unwrap();
     backend.init_schema().await.unwrap();
     for _ in 0..1100 {
         let message = backend
@@ -187,7 +244,7 @@ async fn scheduled_stall_reaches_own_host_and_delivers_once_per_episode_with_lon
     }
     drop(backend);
     std::fs::write(
-        group.join("member.json"),
+        gate.group.join("member.json"),
         serde_json::to_vec(&json!({
             "schemaVersion":1,"sessionId":"member",
             "address":"project:gate/member","state":"active"
@@ -195,30 +252,11 @@ async fn scheduled_stall_reaches_own_host_and_delivers_once_per_episode_with_lon
         .unwrap(),
     )
     .unwrap();
-    let log_directory = isolation
-        .root
-        .join(".copilot")
-        .join("session-state")
-        .join("member");
-    std::fs::create_dir_all(&log_directory).unwrap();
-    let gate = Gate {
-        registry: isolation.root.join("watcher.sqlite"),
-        group,
-        log: log_directory.join("events.jsonl"),
-        isolation,
-    };
+    std::fs::create_dir_all(gate.log.parent().unwrap()).unwrap();
     gate.set_log(include_bytes!(
         "../../tests/fixtures/copilot-session-state/busy.jsonl"
     ));
-    let mut host = Host(
-        gate.command(Path::new(env!("CARGO_BIN_EXE_telex-watcher")))
-            .arg("--registry")
-            .arg(&gate.registry)
-            .arg("run")
-            .spawn()
-            .unwrap(),
-    );
-    gate.wait_for(&["status"], |_| true);
+    let host = gate.start();
     gate.register();
     gate.assert_suppressed();
     gate.set_log(include_bytes!(
@@ -341,11 +379,182 @@ async fn scheduled_stall_reaches_own_host_and_delivers_once_per_episode_with_lon
         }
     }
     assert_eq!(gate.invoke_at(210, state)["outcome"], "idle");
-    gate.successful(&["shutdown"]);
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while host.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "isolated host did not stop");
-        std::thread::sleep(Duration::from_millis(20));
+    gate.stop(host);
+}
+
+#[tokio::test]
+async fn scheduled_failure_detector_alerts_once_then_recovers_on_idle() {
+    let gate = Gate::new("failure-gate");
+    let backend = SqliteBackend::open(gate.isolation.db_path.to_str().unwrap()).unwrap();
+    backend.init_schema().await.unwrap();
+    drop(backend);
+    let host = gate.start();
+    let config = gate.isolation.root.join("source.json");
+    let set_source = |value: Value| {
+        let temp = config.with_extension("tmp");
+        std::fs::write(&temp, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::rename(temp, &config).unwrap();
+    };
+    let idle =
+        json!({"stdout":r#"{"schemaVersion":2,"outcome":"idle","nextState":"private-state"}"#});
+    set_source(idle.clone());
+    let register = |id: &str, command: Value, target: &str| {
+        let path = gate.isolation.root.join(format!("{id}-registration.json"));
+        let registration = json!({
+            "schemaVersion":2, "id":id, "command":command,
+            "intervalSeconds":1, "timeoutSeconds":15, "backendProfile":"fixture",
+            "sender":"service:gate-watcher", "target":target, "attention":"interrupt"
+        });
+        std::fs::write(&path, serde_json::to_vec(&registration).unwrap()).unwrap();
+        gate.successful(&["register", path.to_str().unwrap()]);
+        path
+    };
+    register(
+        "source",
+        json!([env!("CARGO_BIN_EXE_fake_detector"), config]),
+        "project:gate/member",
+    );
+    gate.wait_for(&["health", "source"], |s| s["lastSuccessAt"].is_string());
+    let alert_file = register(
+        "alerts",
+        json!([
+            env!("CARGO_BIN_EXE_telex-watcher"),
+            "--registry",
+            gate.registry,
+            "detect-failures",
+            "source"
+        ]),
+        "project:gate/root",
+    );
+    gate.wait_for(&["health", "alerts"], |s| s["lastSuccessAt"].is_string());
+    assert_eq!(gate.successful(&["events", "alerts"]), json!([]));
+
+    set_source(json!({"exitCode":23,"stderr":"private-error"}));
+    let failed = gate.wait_for(&["health", "source"], |s| {
+        s["consecutiveFailures"].as_u64().unwrap() >= 3
+    });
+    let (probe, _) = gate.detect_failures("source", &Value::Null);
+    assert_eq!(probe["outcome"], "event");
+    let episode = &probe["nextState"];
+    assert_eq!(failed["lifecycle"], "active");
+    assert_eq!(failed["diagnosticCategory"], "process-failure");
+    assert_eq!(failed["latestFailure"]["stderrExcerpt"], "private-error");
+    let attempts = gate.successful(&["attempts", "source"]);
+    let failure = attempts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == failed["latestFailure"]["attemptId"])
+        .unwrap();
+    assert_eq!(failure["stateCommitted"], false);
+    assert!(failed["nextAttemptMs"].as_i64().unwrap() > failure["finishedAtMs"].as_i64().unwrap());
+    gate.wait_for(&["health", "alerts"], |s| {
+        s["lastCommittedEventSequence"] == 1
+    });
+    let runtime = gate.successful(&["health"]);
+    assert_eq!(runtime["productionReady"], true);
+    assert_eq!(runtime["heartbeatStale"], false);
+    gate.wait_for(&["health", "source"], |s| {
+        s["consecutiveFailures"].as_u64().unwrap() > failed["consecutiveFailures"].as_u64().unwrap()
+    });
+    // Updating the observer after a bundle switch must not reset the source episode.
+    gate.successful(&["pause", "alerts"]);
+    let paused = gate.successful(&["show", "alerts"]);
+    let updated = gate.successful(&["update", "alerts", alert_file.to_str().unwrap()]);
+    assert_eq!(updated["watch"]["stateHash"], paused["stateHash"]);
+    let repeat = gate.successful(&["health", "alerts"]);
+    gate.successful(&["resume", "alerts"]);
+    gate.wait_for(&["health", "alerts"], |s| {
+        s["lastSuccessAt"] != repeat["lastSuccessAt"]
+    });
+    let events = gate.successful(&["events", "alerts"]);
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(
+        events[0]["receipt"]["axes"]["durableAcceptance"],
+        "accepted"
+    );
+    assert_eq!(gate.successful(&["events", "source"]), json!([]));
+
+    set_source(idle);
+    let recovered = gate.wait_for(&["health", "source"], |s| s["consecutiveFailures"] == 0);
+    assert_ne!(recovered["lastSuccessAt"], failed["lastSuccessAt"]);
+    assert_eq!(
+        recovered["latestFailure"]["diagnosticCategory"],
+        "process-failure"
+    );
+    let recovery = gate.wait_for(&["health", "alerts"], |s| {
+        s["lastCommittedEventSequence"] == 2
+    });
+    gate.wait_for(&["health", "alerts"], |s| {
+        s["lastSuccessAt"] != recovery["lastSuccessAt"]
+    });
+    let backend = SqliteBackend::open_readonly(gate.isolation.db_path.to_str().unwrap()).unwrap();
+    let inbox = backend.inbox("project:gate/root", true, 10).await.unwrap();
+    assert_eq!(inbox.len(), 2);
+    for (kind, detail) in [
+        ("watcher.detector.failing", "process-failure"),
+        ("watcher.detector.recovered", "successful scan"),
+    ] {
+        let entry = inbox
+            .iter()
+            .find(|entry| entry.message.kind == kind)
+            .unwrap();
+        assert!(entry.message.body.contains("source") && entry.message.body.contains(detail));
+        if kind == "watcher.detector.failing" {
+            assert!(entry.message.body.contains("telex watcher attempts source"));
+            let count = entry
+                .message
+                .body
+                .strip_prefix("Watch source: ")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u32>()
+                .unwrap();
+            assert!(count >= 3);
+        }
+        assert!(!serde_json::to_string(&entry.message)
+            .unwrap()
+            .contains("private-"));
     }
-    gate.isolation.stop_daemon();
+    drop(backend);
+    gate.successful(&["pause", "source"]);
+    let (paused, _) = gate.detect_failures("source", episode);
+    assert_eq!(
+        paused,
+        json!({"schemaVersion":2,"outcome":"idle","nextState":null})
+    );
+    gate.successful(&["resume", "source"]);
+    assert_eq!(gate.detect_failures("source", episode).0["outcome"], "idle");
+    gate.successful(&["remove", "source"]);
+    let (removed, _) = gate.detect_failures("source", episode);
+    assert_eq!(
+        removed,
+        json!({"schemaVersion":2,"outcome":"terminal","nextState":null})
+    );
+    gate.stop(host);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failure_detector_refuses_self_and_bounds_unanswered_health() {
+    use telex_watcher::{transport::Server, Runtime, RuntimeConfig};
+    let gate = Gate::new("failure-timeout");
+    let degraded = json!({"schemaVersion":2,"outcome":"degraded"});
+    let (result, diagnostic) = gate.detect_failures("observer", &Value::Null);
+    assert_eq!(result, degraded);
+    assert!(diagnostic.contains("different watch ID"));
+    assert_eq!(gate.detect_failures("missing", &Value::Null).0, degraded);
+
+    // Bind a real endpoint but never drive the owner to answer the admitted query.
+    let config =
+        RuntimeConfig::installed(gate.registry.clone(), gate.isolation.install_root.clone());
+    let (_owner, management) = Runtime::open(config).unwrap();
+    let server = Server::bind(&gate.registry, management).unwrap();
+    let listener = tokio::spawn(server.run());
+    let (result, diagnostic) = gate.detect_failures("source", &Value::Null);
+    assert_eq!(result, degraded);
+    assert!(diagnostic.contains("query timed out"), "{diagnostic}");
+    listener.abort();
+    assert!(listener.await.unwrap_err().is_cancelled());
 }

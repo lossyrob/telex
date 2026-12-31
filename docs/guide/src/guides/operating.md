@@ -517,6 +517,13 @@ before downtime. The example in step 5 is demand-only.
 
 #### Backout and later RCs
 
+For every RC leg, [inventory versioned detector commands](watcher-installation.md#maintain-versioned-detector-commands)
+alongside the record pins, including paused and terminal watches. A selector change
+does not rewrite `registration.command`. Keep the referenced binaries and
+check alert-detector support before switching; a rollback target may lack
+`detect-failures`. After each leg, recheck the selected executable and
+verify a fresh committed observer attempt on the expected registry.
+
 **Check the actual selection before disabling or removing anything.**
 `$entry` is the pinned RC5 service CLI, not necessarily the selected CLI.
 Read `current` and, if enrolled, `& $entry --json service status`. Verify
@@ -1215,7 +1222,9 @@ missing or mismatched evidence. A portable copy is not approval.
   Defer for pull waits, mixed or unsupported recipients or missing coverage.
   Do not replace a guard or reattach to make a check pass.
 - For an enrolled Watcher, recheck the exact record, registry identity, pins, cursors,
-  desired state and receipts. Require a confirmed owner if desired, otherwise
+  [detector command paths](watcher-installation.md#maintain-versioned-detector-commands),
+  desired state and receipts. Include alert watches in the inventory.
+  Require a confirmed owner if desired, otherwise
   keep it stopped. Require **zero** pending sends (including removed watches)
   and in-flight attempts. Resolve stale or uncertain operations on the original
   owner using [receipt recovery](https://github.com/lossyrob/telex/blob/v0.4.0-rc.6/docs/watcher-runtime.md#recovery-decisions).
@@ -1466,13 +1475,23 @@ rollback. The owner briefly stops and restarts on its original registry.
 Pass `--watcher-record PATH` for an explicit installation. A pin or an
 incompatible managed candidate blocks the switch; external owners remain
 operator-controlled. See [managed handoff and interruption recovery](watcher-installation.md#upgrade-or-roll-back-a-managed-bundle).
+Check [versioned detector commands](watcher-installation.md#maintain-versioned-detector-commands)
+separately: after switching, inspect the new pins and pause, update and resume
+eligible alert watches only with a verified compatible executable.
 
 ### Retain and remove a bundled version
 
 Ordinary `gc`, including `--force`, lists every retained bundled version with
 `action: keep` and a reason. It also retains an interrupted Watcher directory.
-After the operator stops the exact Watcher owner, preserves registry/receipts
-and removes all record pins to one obsolete version, name only that version:
+Before stopping the exact Watcher owner, [inventory all affected installations](watcher-installation.md#maintain-versioned-detector-commands).
+Require **no inventoried `command` or working directory referencing
+`versions/<tag>`**. Include paused and terminal watches and arguments
+omitted by `list`. Exclude only historical removed watches confirmed to
+have no pending work.
+`gc --dry-run` does not prove this. Retain the bundle on any doubt; do not
+delete the last compatible detector. GC is disabled while service-enrolled.
+After the operator stops the owner, preserves registry/receipts and removes
+all record pins to one obsolete version, name only that version:
 
 ```sh
 telex gc --dry-run --remove-bundle v0.3.0-rc.4
@@ -1485,7 +1504,8 @@ operator's confirmation that the named bundle is no longer pinned or running.
 Do not delete `versions/` files manually.
 
 **After rolling back to a pre-bundle binary such as v0.3.0-rc.3, do not run that old
-binary's `gc` while any record points into `versions/`.** It ignores additive
+binary's `gc` while any installation record, inventoried detector command
+or working directory points into `versions/`.** It ignores additive
 bundle metadata and can delete pinned companions. Use the retained bundle-aware
 Telex's absolute path for deliberate cleanup, still respecting its active-version
 protection.

@@ -90,6 +90,20 @@ update. Do not dispatch full CI, extra Mac jobs or a signing rehearsal.
      the receiver can observe the reply while the next queued request is
      pending. This is not a latency bound or evidence of notification
      delivery. Check that per-watch requests and `inspect` are unchanged.
+   - Verify `detect-failures --help` on the release Watcher. This opt-in
+     v2 detector samples one source via `WatchHealth`, **not** the global
+     path. Neither change fixes launch suppression when the shared sender
+     is unready. Run the `failure_detector` binary tests and the Windows
+     `stall_gate` cases `scheduled_failure_detector_alerts_once_then_recovers_on_idle`
+     and `failure_detector_refuses_self_and_bounds_unanswered_health`.
+     Require one alert when the sampled failure count reaches at least
+     three, quiet repeats across an observer update, and one recovery
+     after a new idle commit. Check receipt and separate inbox, no private output, self
+     refusal, missing or unanswered health, blocked versus paused sources
+     and removal. No automatic enrollment or independent owner monitoring.
+     Check the [detector inventory](../guide/src/guides/watcher-installation.md#maintain-versioned-detector-commands)
+     before rollback or cleanup: record changes do not rewrite commands,
+     and RC7 lacks the detector.
    - Exercise row and byte thresholds and recovery. Global status and
      health must report `result.value.retention.warning` at either limit
      without adding a blocking diagnostic or degrading `inspect`. Verify
