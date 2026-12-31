@@ -1079,8 +1079,14 @@ These are limits for a **separately authorized Windows x64 offline trial**,
 not permission for downtime, service removal, monitoring or cleanup. Start
 in isolation from a verified portable 1.7 pair. Do not cross 1.7/1.8 by
 ordinary upgrade, rollback or `install.ps1` over an existing root, even
-if the command permits it and even without Watcher. A fresh install in
-a new root is separate. **Return restores only the portable 1.7 pair.**
+if the command permits it and even without Watcher. There is no in-place
+path here from v0.3.2, RC4 (both IPC 1.6) or earlier releases. Stay on
+that version or start fresh in a clean Windows account without Telex or
+a fully [isolated scope](#isolated-test-scope) with separate install,
+home, run, `config.toml` and a disposable store. A new install root alone
+does not isolate the daemon.
+
+**Return restores only the portable 1.7 pair.**
 It cannot undo a service exit. Restoring supervision requires separate
 approval and qualification for a new enrollment.
 
@@ -1120,8 +1126,9 @@ $launcher = Join-Path $root 'bin\telex.exe'
 $priorExe = Join-Path $root "versions\$prior\telex.exe"
 ```
 
-Before **each** leg, including return, run commands individually and
-stop on errors, unverified changes or warnings:
+Before **each** leg, including return, run commands individually. Stop
+on errors, unverified changes or any warning except the exact staging
+notice in step 3.
 
 1. Verify both published bundles online against their own approved commits,
    attestations, checksums and timestamped signatures. Keep both versions.
@@ -1144,13 +1151,31 @@ stop on errors, unverified changes or warnings:
    `bin\telex.exe` first on PATH. **First entry only**, with RC9 absent,
    use the verified prior CLI and verified extracted RC9 `$bundle`:
    `& $priorExe --json upgrade --from $bundle --version v0.4.0-rc.9 --no-switch`.
-   Never restage or overwrite a version. Verify unchanged selection,
-   both raw manifests (explicit bootstrap admission `1`), build IDs and
-   installed CLI and Watcher hashes. If only the launcher is still at
-   `$priorHash`, clear the blocker and use
+   Never restage or overwrite a version.
+
+   **At staging only**, with or without a Watcher record, expect this
+   notice on stderr and
+   the same message without the `warning: ` prefix in `installed.warnings`:
+
+   ```text
+   warning: Watcher files installed only; any installation record remains pinned and requires explicit cutover after a Telex selector change. No Watcher runtime was changed.
+   ```
+
+   Require successful staging, `switch: null`, `drain.skipped: true`,
+   unchanged selection and unchanged Watcher record and pins if present.
+   **On both legs**, verify both raw manifests (explicit bootstrap
+   admission `1`), build IDs and installed CLI and Watcher hashes.
+
+   `could not refresh launcher` **stops entry**, even on exit 0. Do not
+   follow its suggestion to rerun the installer. Do not drain. Diagnose
+   the failure. Only if this is the sole additional warning, the staged
+   bundle is verified, `$prior` is
+   still selected, no handoff is pending, the launcher still matches
+   `$priorHash` and the blocker is gone, repair it with
    `& $rc9 --json service refresh-launcher --version v0.4.0-rc.9 --expect-current $prior --expect-sha256 $priorHash --source-sha256 $rc9Hash`
-   before entry. Check launcher signature, `$rc9Hash`, PATH resolution
-   and dispatch to the expected source. Stop before drain on any mismatch.
+   and repeat the checks without staging. In all cases require launcher
+   signature, `$rc9Hash`, PATH resolution and dispatch to the expected
+   source before drain.
 4. With a Watcher, check preflight for the destination and recheck stopped
    counts. Set `$pins = @('--watcher-record', $record)` for the exact
    absolute record path both ways, or `$pins = @()` only with no record. If the
@@ -1169,18 +1194,23 @@ The switch does not update the launcher or start either role. On refusal
 or uncertainty, inspect selection, launcher, record and handoff state
 before acting.
 
-**After confirming `$prior` is selected again**, restore the launcher
-from that installed version while the barrier is still in place. Run
-the versioned RC9 CLI, not the launcher. Stop on any mismatch:
+**On return or if you abandon entry after staging**, keep the barrier in
+place. Require `$prior` selected, no pending handoff and the original
+record pins intact. If the launcher already matches `$priorHash`, skip
+replacement and verify it below. If it matches `$rc9Hash`, restore it
+from the installed prior version using the verified versioned RC9 CLI.
+Stop for manual recovery on unknown bytes or an unverifiable selection.
 
 ```powershell
 if ((Get-FileHash -LiteralPath $rc9).Hash -ne $rc9Hash -or
     (Get-FileHash -LiteralPath $priorExe).Hash -ne $priorHash) { throw 'Unexpected CLI' }
 $observed = (Get-FileHash -LiteralPath $launcher).Hash
-if ($observed -ne $rc9Hash) { throw 'Unexpected launcher' }
-& $rc9 --json service refresh-launcher --version $prior --expect-current $prior `
-  --expect-sha256 $observed --source-sha256 $priorHash
-if ($LASTEXITCODE -or (Get-Command telex).Source -ne $launcher -or
+if ($observed -eq $rc9Hash) {
+    & $rc9 --json service refresh-launcher --version $prior --expect-current $prior `
+      --expect-sha256 $observed --source-sha256 $priorHash
+    if ($LASTEXITCODE) { throw 'Launcher restore not confirmed' }
+} elseif ($observed -ne $priorHash) { throw 'Unexpected launcher' }
+if ((Get-Command telex).Source -ne $launcher -or
     (Get-FileHash -LiteralPath $launcher).Hash -ne $priorHash -or
     (Get-AuthenticodeSignature -LiteralPath $launcher).Status -ne 'Valid') { throw 'Check launcher' }
 & $launcher --json version
@@ -1189,7 +1219,7 @@ if ($LASTEXITCODE -or (Get-Command telex).Source -ne $launcher -or
 Require the approved prior publisher, selected tag, executable and build ID.
 Never substitute a new digest to bypass a refusal.
 
-**After both entry and return**, release the barrier only on the verified pair.
+**On every exit**, release the barrier only on the verified pair.
 [Restore attendance](#restore-desktop-attendance) in the original sessions,
 including after backout. Check the original guards and record any gap or
 replacement as a break in continuity. Verify fresh idle push and matching

@@ -117,7 +117,10 @@ Mac jobs or signing rehearsal. Keep the following evidence separate.
      capability reordering. A download or trust failure is not an IPC refusal.
    - **Offline round trip:** reuse those actual RC8 and final RC9 builds
      in one isolated portable scope with a stopped bundle-following Watcher
-     record. Run the versioned RC9 CLI both ways, as target then source.
+     record. Capture RC8's actual `--no-switch` output and check the
+     [staging notice](../guide/src/guides/operating.md#rc9-offline-maintenance),
+     unchanged selection and record pins, and RC9 launcher hash before
+     entry. Run the versioned RC9 CLI both ways, as target then source.
      On each leg require pending-send refusal without a marker or changes
      to the selector, previous tag, record or registry. With a quiet fixture
      verify RC8 to RC9 and back, matching pins on the original registry

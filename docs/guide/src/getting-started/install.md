@@ -97,6 +97,9 @@ telex --version
 
 ## Updating
 
+Do not use the commands below to cross the Windows RC9 IPC boundary.
+See [prerelease limits](#opt-into-a-prerelease) first.
+
 Once telex is installed, update in place to the latest compatible public release:
 
 ```sh
@@ -220,8 +223,17 @@ prerelease's published release assets; preparation/build-only artifacts are not
 installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
-**RC9 on Windows x64:** a fresh portable install uses a new root. For an
-existing root, the only supported IPC 1.7/1.8 trial is an approved
+**RC9 on Windows x64:** a new install root alone still shares the daemon
+endpoint, home and configuration, and may share the store. A fresh
+install needs a clean Windows account without Telex or a fully
+[isolated scope](../guides/operating.md#isolated-test-scope) with separate
+install, home, run, `config.toml` and a disposable store. Use only the
+layout setup there, not the RC5 commands. Keep the session PATH private
+and set `$env:TELEX_NO_MODIFY_PATH = '1'` before running the installer.
+Neither v0.3.2 nor RC4 (both IPC 1.6) nor earlier releases have an
+in-place RC9 path here. Stay on the current version or use a fresh scope.
+
+For an existing root, the only supported IPC 1.7/1.8 trial is an approved
 [offline round trip](../guides/operating.md#rc9-offline-maintenance)
 from a verified portable 1.7 pair. Do not cross by ordinary upgrade,
 rollback or `install.ps1`, even if accepted and even without Watcher.
