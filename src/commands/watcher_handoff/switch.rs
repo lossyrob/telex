@@ -26,21 +26,36 @@ struct Pending {
     runtime_id: Option<String>,
 }
 
+impl Pending {
+    fn check_revision(&self, observed: &HandoffState, require_quiet: bool) -> Result<()> {
+        // Staging a send does not advance the registry revision.
+        if require_quiet {
+            check_quiet_registry(observed)?;
+        }
+        ensure!(
+            observed.summary.registry_id == self.registry_id
+                && observed.summary.registry_revision == self.revision,
+            "registry identity or revision changed during Watcher handoff"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) struct Switch {
     installation: Installation,
     pending: Pending,
     _guard: platform_fs::OwnerPrivateAdvisoryLock,
-    enrolled: bool,
+    require_quiet: bool,
 }
 
 pub(crate) struct Reservation {
     installation: Installation,
-    enrolled: bool,
     plan: Option<super::Plan>,
     from: String,
     to: String,
     guard: platform_fs::OwnerPrivateAdvisoryLock,
-    #[cfg(windows)]
+    // Portable handoffs can drain work. Offline and enrolled switches bind
+    // an exact owner (including no owner) and require a quiet registry.
     expected_owner: Option<Option<String>>,
 }
 
@@ -61,7 +76,6 @@ impl Reservation {
             "enrolled Watcher record changed"
         );
         self.expected_owner = Some(owner);
-        self.enrolled = true;
         Ok(platform_fs::sha256_hex(&replacement(
             &self.installation,
             &self.to,
@@ -118,15 +132,12 @@ impl Reservation {
             Some(plan) => plan,
             None => preflight(&self.installation, &self.to).await?,
         };
-        if self.enrolled {
-            check_quiet_registry(&plan.state)?;
-        }
-        #[cfg(windows)]
         if let Some(owner) = &self.expected_owner {
             ensure!(
                 &plan.state.runtime_id == owner,
                 "Watcher is not the admitted owner; offline switches require a stopped Watcher"
             );
+            check_quiet_registry(&plan.state)?;
         }
         ensure!(
             expected_hash == plan.manifest_hash,
@@ -148,7 +159,7 @@ impl Reservation {
             installation: self.installation,
             pending,
             _guard: self.guard,
-            enrolled: self.enrolled,
+            require_quiet: self.expected_owner.is_some(),
         };
         switch.stop(timeout_ms).await?;
         drop(shared);
@@ -168,33 +179,45 @@ impl Reservation {
 fn check_quiet_registry(state: &HandoffState) -> Result<()> {
     ensure!(
         state.summary.pending == 0 && state.summary.in_flight == 0,
-        "managed handoff requires no pending sends (including removed watches) or in-flight attempts"
+        "Watcher switch requires no pending sends (including removed watches) or in-flight attempts"
     );
     Ok(())
 }
 
 #[test]
-fn enrolled_registry_must_be_quiet_even_without_active_watches() {
+fn recheck_rejects_new_work_even_at_the_admitted_revision() {
     let mut state = HandoffState {
-        installation: "enrolled".into(),
+        installation: "before".into(),
         runtime_id: None,
         summary: crate::watcher_installation::RegistrySummary {
             registry_id: "original".into(),
             registry_revision: 1,
             active: 0,
             paused: 0,
-            pending: 1,
+            pending: 0,
             in_flight: 0,
             profiles: Default::default(),
             requires_shared_observations: false,
         },
     };
-    assert!(check_quiet_registry(&state).is_err());
+    let pending = Pending {
+        version: 1,
+        from: "old".into(),
+        to: "new".into(),
+        before: state.installation.clone(),
+        after: "after".into(),
+        manifest_hash: "manifest".into(),
+        registry_id: state.summary.registry_id.clone(),
+        revision: state.summary.registry_revision,
+        runtime_id: None,
+    };
+    pending.check_revision(&state, true).unwrap();
+    state.summary.pending = 1;
+    assert!(pending.check_revision(&state, true).is_err());
+    pending.check_revision(&state, false).unwrap();
     state.summary.pending = 0;
     state.summary.in_flight = 1;
-    assert!(check_quiet_registry(&state).is_err());
-    state.summary.in_flight = 0;
-    assert!(check_quiet_registry(&state).is_ok());
+    assert!(pending.check_revision(&state, true).is_err());
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -333,12 +356,10 @@ impl Switch {
                 .context("another Watcher switch is in progress or its lock is unavailable")?;
         Ok(Some(Reservation {
             installation,
-            enrolled: false,
             plan: None,
             from,
             to: tag.into(),
             guard,
-            #[cfg(windows)]
             expected_owner: None,
         }))
     }
@@ -381,15 +402,7 @@ impl Switch {
     }
 
     fn check_revision(&self, observed: &HandoffState) -> Result<()> {
-        if self.enrolled {
-            check_quiet_registry(observed)?;
-        }
-        ensure!(
-            observed.summary.registry_id == self.pending.registry_id
-                && observed.summary.registry_revision == self.pending.revision,
-            "registry identity or revision changed during Watcher handoff"
-        );
-        Ok(())
+        self.pending.check_revision(observed, self.require_quiet)
     }
 
     async fn stop(&self, timeout_ms: u64) -> Result<()> {
@@ -598,7 +611,7 @@ pub(in crate::commands) async fn recover(path: &Path) -> Result<Value> {
         installation,
         pending,
         _guard: guard,
-        enrolled: false,
+        require_quiet: false,
     };
     let selected = selected_tag(&install::layout_for_root(root))?;
     if selected == switch.pending.to && switch.installation.fingerprint == switch.pending.before {
@@ -734,7 +747,7 @@ pub(crate) fn settle_enrolled(
         installation,
         pending,
         _guard: guard,
-        enrolled: true,
+        require_quiet: true,
     };
     if selected == to && switch.installation.fingerprint == before {
         switch.publish()?;

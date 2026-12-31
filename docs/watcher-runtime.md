@@ -367,6 +367,13 @@ identity, revision, counts and required profile names, not detector state,
 credentials or message bodies. Unlike ordinary inspection, offline handoff
 status requires exclusive ownership; it never creates or migrates a file.
 
+Compatibility alone does not authorize a Windows `rollback --offline-from`
+with `--watcher-record`. The switching CLI requires a stopped owner, zero
+pending sends (including removed watches) and zero in-flight attempts
+before writing the handoff marker and rechecks before changing the selector.
+Check these counts manually in both directions; older CLIs may accept
+unresolved work even when switching to a fixed bundle.
+
 After the first shared registration, even an updated or removed watch leaves
 retained revisions. Managed preflight refuses a bundle without shared-read
 support before stopping the owner. Choose a compatible build; do not remove
