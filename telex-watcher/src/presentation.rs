@@ -505,6 +505,11 @@ fn client_error(error: &ApplicationClientError) -> Value {
             });
         }
         ApplicationClientError::AmbiguousSender(_) => "ambiguous-sender",
+        ApplicationClientError::UnsupportedCapability(requirement)
+            if requirement == telex::application_client::SEND_ONLY_HEALTH_REQUIREMENT =>
+        {
+            return json!({"code":"unsupported-capability","requirement":requirement});
+        }
         ApplicationClientError::UnsupportedCapability(_) => "unsupported-capability",
         ApplicationClientError::DeliveryMismatch { .. } => "delivery-mismatch",
         ApplicationClientError::OperationMismatch {

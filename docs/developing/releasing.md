@@ -788,6 +788,15 @@ Run through this before pushing a tag:
 
 ## Version axes
 
+The scoped send-only membership check moves daemon IPC from 1.7 to 1.8.
+It is optional at handshake and does not change the ordered required
+capabilities, station-intent schema, bridge or minimum plugin. Managed
+handoff requires identical IPC minors: **do not use the 1.7 handoff procedure
+to upgrade to 1.8 or roll back across this boundary**. For a release after
+RC8, verify an offline switch to a matched 1.8 daemon and Watcher and an
+offline rollback to the previous matched pair. An old client can still
+request status from a new daemon, but that does not give it scoped readiness.
+
 Four independent version axes ship with the binary. They are *not* the crate version, and each moves
 for its own reason. `tests/release_contract.rs` asserts each against a frozen previous-release
 fixture (`tests/fixtures/release/version-axes-previous.json`), so an axis that is supposed to stay

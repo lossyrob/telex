@@ -2,14 +2,14 @@
 //! address-keyed `ipc` module so P2 can add the daemon singleton surface without
 //! rewriting the current resident-holder verbs.
 
-use crate::model::DeliveryOutcome;
+use crate::model::{DeliveryOutcome, SendOnlyScope};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeSet;
 use std::fmt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 7;
+pub const PROTOCOL_MINOR: u16 = 8;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTH_POLICY_VERSION: u16 = 1;
 pub const MAX_JSONL_FRAME_BYTES: usize = 1024 * 1024;
@@ -407,6 +407,10 @@ pub enum Request {
         lease_epoch: i64,
         proof: String,
     },
+    CheckSendOnlyMembers {
+        scope: SendOnlyScope,
+        proof: String,
+    },
     Status {
         #[serde(default)]
         store_key: Option<String>,
@@ -739,6 +743,10 @@ pub enum Response {
     },
     PushMemberChecked {
         current: bool,
+    },
+    /// Success attests every binding in the exact request, never a subset.
+    SendOnlyMembersChecked {
+        scope: SendOnlyScope,
     },
     Registered {
         lease_epoch: i64,
@@ -1276,6 +1284,7 @@ pub fn daemon_capabilities() -> Vec<String> {
     caps.push(CAP_WAIT_BACKEND_RECOVERY.to_string());
     caps.push(CAP_BINDING_LIFETIME.to_string());
     caps.push(CAP_CHECK_PUSH_MEMBER.to_string());
+    caps.push(CAP_CHECK_SEND_ONLY_MEMBERS.to_string());
     #[cfg(windows)]
     caps.push(CAP_MANAGED_HANDOFF.to_string());
     caps
@@ -1284,10 +1293,21 @@ pub fn daemon_capabilities() -> Vec<String> {
 pub const CAP_BINDING_LIFETIME: &str = "binding_lifetime_watch_v1";
 pub const CAP_CHECK_PUSH_MEMBER: &str = "check_push_member_v1";
 pub const CHECK_PUSH_MEMBER_MIN_DAEMON_MINOR: u16 = 6;
+pub const CAP_CHECK_SEND_ONLY_MEMBERS: &str = "check_send_only_members_v1";
+pub const CHECK_SEND_ONLY_MEMBERS_MIN_DAEMON_MINOR: u16 = 8;
 #[cfg(windows)]
 pub const CAP_MANAGED_HANDOFF: &str = "managed_handoff_v3";
 
 impl HelloAck {
+    pub fn supports_check_send_only_members(&self) -> bool {
+        self.protocol_version.major == PROTOCOL_MAJOR
+            && self.protocol_version.minor >= CHECK_SEND_ONLY_MEMBERS_MIN_DAEMON_MINOR
+            && self
+                .capabilities
+                .iter()
+                .any(|c| c == CAP_CHECK_SEND_ONLY_MEMBERS)
+    }
+
     #[cfg(windows)]
     pub fn supports_managed_handoff(&self) -> bool {
         self.protocol_version.major == PROTOCOL_MAJOR

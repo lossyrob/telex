@@ -363,7 +363,7 @@ async fn routine_refresh_keeps_inspection_live_and_handoff_drains_until_rechecke
 async fn sqlite_watcher_progress_between_superseded_membership_checks() {
     use crate::isolation;
     let _lock = isolation::ENV_LOCK.lock().await;
-    let iso = isolation::Isolation::new("wr-churn");
+    let iso = isolation::Isolation::with_live_leases("wr-churn");
     let _restore = iso.apply_env();
     let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
     iso.write_config(&telex::profiles::ConfigFile {

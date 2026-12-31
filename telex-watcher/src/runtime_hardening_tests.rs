@@ -1379,7 +1379,7 @@ struct Fixture {
 impl Fixture {
     #[cfg(feature = "sqlite")]
     fn sqlite() -> Self {
-        let iso = Isolation::new("hardening-sqlite");
+        let iso = Isolation::with_live_leases("hardening-sqlite");
         iso.write_config(&telex::profiles::ConfigFile {
             default: None,
             backends: BTreeMap::from([(
@@ -1396,7 +1396,7 @@ impl Fixture {
 
     #[cfg(feature = "postgres")]
     fn postgres(url: String) -> Self {
-        let iso = Isolation::new("hardening-postgres");
+        let iso = Isolation::with_live_leases("hardening-postgres");
         let schema = format!("hardening_{}", uuid::Uuid::new_v4().simple());
         let mut profile = telex::profiles::implicit_sqlite(None);
         profile.kind = "postgres".into();

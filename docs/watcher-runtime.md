@@ -45,6 +45,17 @@ native containment conformance. Source builds require a matching
 hash and verifies the pair. Release-archive packaging and distribution remain
 separate from this source-build support.
 
+Watcher checks exactly the required senders for each logical store through
+`ApplicationClient::send_only_health`. This requires daemon IPC 1.8 with
+`check_send_only_members_v1`. The authenticated check verifies the current
+runtime, responsibility, process identity and live, attached leases without
+reading unrelated backlog or retention counts. A missing capability or
+failed proof leaves the group unready. If sender health reports
+`unsupported-capability` with the IPC 1.8 requirement, use a matched daemon
+and Watcher pair. Older status reports cannot prove the application
+responsibility. Updating only the daemon leaves an older Watcher using
+full status. The lease check at send time remains separate.
+
 ## Share a detector read across recipients
 
 Use this only with a trusted detector that can read the same source for both

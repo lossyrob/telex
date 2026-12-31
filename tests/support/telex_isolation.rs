@@ -241,6 +241,7 @@ pub struct Isolation {
     pub db_path: PathBuf,
     pub tag: String,
     binary: PathBuf,
+    liveness_window_secs: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +255,14 @@ impl Isolation {
     /// Create the isolated tree and install the branch binary as `current`.
     pub fn new(label: &str) -> Self {
         Self::with_root(label, unique_root(label), true)
+    }
+
+    /// Watcher readiness requires a fresh lease. Keep the instant-stale
+    /// default for fixtures exercising immediate takeover after a crash.
+    pub fn with_live_leases(label: &str) -> Self {
+        let mut iso = Self::new(label);
+        iso.liveness_window_secs = "15";
+        iso
     }
 
     /// Create the isolated tree *without* installing anything, so a caller can
@@ -292,6 +301,7 @@ impl Isolation {
             db_path,
             tag: tag.clone(),
             binary: branch_binary(),
+            liveness_window_secs: "0",
         };
         if install_current {
             harness.install_tag(&tag, true);
@@ -350,7 +360,7 @@ impl Isolation {
         restore.set(install::INSTALL_ROOT_ENV, &self.install_root);
         restore.set("TELEX_SESSION_ID", format!("{}-session", self.label));
         restore.set("TELEX_RECONNECT_GRACE_MS", "3000");
-        restore.set("TELEX_LIVENESS_WINDOW_SECS", "0");
+        restore.set("TELEX_LIVENESS_WINDOW_SECS", self.liveness_window_secs);
         #[cfg(windows)]
         restore.set("LOCALAPPDATA", &self.state_dir);
         #[cfg(not(windows))]
@@ -383,7 +393,7 @@ impl Isolation {
             .env(install::INSTALL_ROOT_ENV, &self.install_root)
             .env("TELEX_SESSION_ID", format!("{}-session", self.label))
             .env("TELEX_RECONNECT_GRACE_MS", "3000")
-            .env("TELEX_LIVENESS_WINDOW_SECS", "0")
+            .env("TELEX_LIVENESS_WINDOW_SECS", self.liveness_window_secs)
             .env_remove("TELEX_BACKEND")
             .env_remove("TELEX_ADDRESS")
             .env_remove("TELEX_SESSION_PID")

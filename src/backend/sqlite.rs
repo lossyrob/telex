@@ -2919,6 +2919,45 @@ impl Backend for SqliteBackend {
         .await
     }
 
+    async fn send_only_bindings_current(
+        &self,
+        scope: &SendOnlyScope,
+        window_ms: i64,
+    ) -> Result<bool> {
+        let scope = scope.clone();
+        self.run(move |c| {
+            let tx = observer_snapshot(c, &scope.logical_store_id)?;
+            let cutoff = durable_clock_read(&tx)?.saturating_sub(window_ms);
+            let mut check = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM leases
+                 WHERE address=?1 AND owner_instance_id=?2 AND lease_epoch=?3
+                   AND heartbeat_at_ms > ?4
+                   AND NOT EXISTS (SELECT 1 FROM detach_tombstones
+                                   WHERE session_id=?5 AND address=?1)
+                   AND NOT EXISTS (SELECT 1 FROM application_detach_intents
+                                   WHERE application_responsibility=?6 AND address=?1))",
+            )?;
+            for (address, epoch) in &scope.bindings {
+                let current: bool = check.query_row(
+                    params![
+                        address,
+                        scope.owner_instance_id,
+                        epoch,
+                        cutoff,
+                        scope.runtime_id,
+                        scope.application_responsibility
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
+    }
+
     async fn application_detach_intents(
         &self,
         application_responsibility: &str,

@@ -1125,9 +1125,90 @@ async fn actor_lifecycle(iso: &isolation::Isolation) {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_watcher_send_only_readiness_requires_every_live_lease() {
+    let _lock = isolation::ENV_LOCK.lock().await;
+    let iso = isolation::Isolation::with_live_leases("wr-proof");
+    let _restore = iso.apply_env();
+    let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
+    iso.write_config(&telex::profiles::ConfigFile {
+        default: None,
+        backends: BTreeMap::from([("watcher-test".into(), profile)]),
+    });
+    let mut registry = Registry::open(&iso.root.join("watcher.sqlite"), 10000, 10_000_000).unwrap();
+    let senders = ["service:first", "service:second"];
+    for (id, sender) in ["first", "second"].into_iter().zip(senders) {
+        registry
+            .register(registration(&iso, id, sender), now_ms())
+            .unwrap();
+    }
+    let mut clients = Clients::new(
+        registry.responsibility.clone(),
+        ApplicationDaemonBootstrap::InstalledCurrent {
+            trusted_root: iso.trusted_root(),
+        },
+    );
+    let watches = registry.list().unwrap();
+    clients.reconcile(&watches).await;
+    let client = clients.get("watcher-test").unwrap();
+    let ready = |clients: &Clients, sender| {
+        clients.ready("watcher-test", sender, Some(&client.logical_store_id().0))
+    };
+    assert!(senders.iter().all(|sender| ready(&clients, sender)));
+    let first = [senders[0].to_string()].into_iter().collect();
+    let receiver = AddressSpec {
+        address: "service:receiver".into(),
+        capability: ApplicationCapability::Bidirectional,
+        description: None,
+        scope: None,
+        tags: None,
+    };
+    assert!(client.attach(std::slice::from_ref(&receiver)).await.ready);
+    assert!(client
+        .health()
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.address == receiver.address && m.receive_ready));
+    let mixed = [senders[0].to_string(), receiver.address.clone()]
+        .into_iter()
+        .collect();
+    assert!(matches!(
+        client.send_only_health(&mixed).await,
+        Err(ApplicationClientError::InvalidRequest(_))
+    ));
+    assert_eq!(client.send_only_health(&first).await.unwrap().len(), 1);
+    client.detach(&receiver.address).await.unwrap();
+
+    // Release only the second lease at renewal commit, after the owner check
+    // succeeds. Lifecycle still succeeds; a cached or memory-only proof would lie.
+    let db = rusqlite::Connection::open(&iso.db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lose_second AFTER UPDATE OF heartbeat_at_ms ON leases
+         WHEN NEW.address='service:second' AND NEW.owner_instance_id IS NOT NULL
+         BEGIN
+            UPDATE leases SET owner_instance_id=NULL, daemon_fence_token=daemon_fence_token+1
+            WHERE address=NEW.address AND lease_epoch=NEW.lease_epoch
+              AND owner_instance_id=NEW.owner_instance_id;
+         END;",
+    )
+    .unwrap();
+    clients.reconcile(&watches).await;
+    let health = &clients.health["watcher-test"];
+    assert!(health.lifecycle.as_ref().unwrap().ready, "{health:?}");
+    assert!(health.error.is_some() && health.membership.is_empty());
+    assert!(senders.iter().all(|sender| !ready(&clients, sender)));
+    assert!(client.send_only_health(&first).await.unwrap()[0].sender_ready);
+    db.execute_batch("DROP TRIGGER lose_second").unwrap();
+    clients.reconcile(&watches).await;
+    assert!(senders.iter().all(|sender| ready(&clients, sender)));
+    assert!(clients.shutdown().await.iter().all(|outcome| outcome.ready));
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_watcher_runtime_matrix() {
     let _lock = isolation::ENV_LOCK.lock().await;
-    let iso = isolation::Isolation::new("watcher-v2-sqlite");
+    let iso = isolation::Isolation::with_live_leases("watcher-v2-sqlite");
     let _restore = iso.apply_env();
     let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
     iso.write_config(&telex::profiles::ConfigFile {
@@ -1144,7 +1225,7 @@ async fn postgres_watcher_runtime_matrix() {
     let Some(url) = isolation::postgres_url_or_fail_closed("watcher-v2") else {
         return;
     };
-    let iso = isolation::Isolation::new("watcher-v2-postgres");
+    let iso = isolation::Isolation::with_live_leases("watcher-v2-postgres");
     let _restore = iso.apply_env();
     let schema = format!("watcher_{}", uuid::Uuid::new_v4().simple());
     let mut profile = telex::profiles::implicit_sqlite(None);

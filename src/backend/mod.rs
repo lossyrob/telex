@@ -535,6 +535,15 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// Verify the store, live leases and both detach fences in one read snapshot.
+    async fn send_only_bindings_current(
+        &self,
+        _scope: &SendOnlyScope,
+        _window_ms: i64,
+    ) -> Result<bool> {
+        bail!("backend does not support send-only membership checks")
+    }
+
     async fn application_detach_intents(
         &self,
         _application_responsibility: &str,
