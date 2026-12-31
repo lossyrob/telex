@@ -216,12 +216,14 @@ Reconcile the final revision and counts with the saved inventory. Stop
 on an in-flight operation, interrupted switch or unexplained difference.
 
 `watcher preflight` checks compatibility, not quiescence. Repeat the stopped
-check before **each** offline switch, including backout. Do not rely on
-RC5 through RC8 to reject pending sends on removed watches. Check
+check before **each** offline switch, including backout. RC8 and earlier
+CLIs, including RC4, lack the offline pending-send guard. Check
 `& $entry rollback --help` on the verified versioned CLI: builds with the
 guard describe pending sends and in-flight attempts under `--offline-from`.
-Invoke that CLI directly as the target on the way in and as the source on
-the way back. The switch refuses a caller that is neither source nor target.
+When moving to a guarded bundle, invoke its verified versioned CLI directly
+as the target on the way in and as the source on the way back. The switch
+refuses a caller that is neither source nor target. For the historical
+RC4/RC5 pair neither side has this guard; the manual checks are essential.
 
 **Stage in portable mode.** Follow step 4 below with the saved hashes and
 verified RC5 bundle. This local install does not add a managed receipt.
@@ -1061,6 +1063,14 @@ available in this preview.
 
 ### Managed upgrade and recovery (gated Windows preview)
 
+**IPC 1.7 enrollment cannot stage or switch to IPC 1.8.** Managed handoff
+requires the same IPC minor, even with upgrade consent. Stay on the
+approved 1.7 pair unless the operator approves an offline exit to portable
+operation. Disabling the service alone is not enough: verify removal of the
+registration before an offline switch. Do not assume there is an approved
+1.8 enrollment anchor. Use the guarded versioned CLI in both directions
+and keep the daemon and Watcher matched.
+
 This procedure requires a published, signed Windows x64 `v0.4.0-rc.N`
 bundle with `N` at least 5 and explicit upgrade enrollment. RC4 and older
 need a coordinated offline migration. A demand-only trial cannot switch
@@ -1538,7 +1548,7 @@ upgrading those clients, and keep them on releases that support runtime roles
 
 Use the old daemon's owning binary for drain and let that process finish before
 starting the selected new image. A `draining` acknowledgement alone does not
-prove exit. Protocol 1.4 through 1.7 share a singleton major; avoid mixed explicit
+prove exit. Protocol 1.4 through 1.8 share a singleton major; avoid mixed explicit
 binary paths and do not treat `--skip-drain` as ordinary upgrade coordination.
 Reattach addresses still wanted after replacement; durable messages survive,
 but this does not promise automatic push-intent restoration.

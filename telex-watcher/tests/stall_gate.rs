@@ -31,7 +31,7 @@ struct Gate {
 
 impl Gate {
     fn new(label: &str) -> Self {
-        let isolation = Isolation::new(label);
+        let isolation = Isolation::with_live_leases(label);
         let group = isolation.root.join("group");
         std::fs::create_dir(&group).unwrap();
         std::fs::write(

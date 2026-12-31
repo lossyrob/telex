@@ -244,6 +244,20 @@ pub struct DetachTombstone {
     pub at_ms: i64,
 }
 
+/// Exact send-only bindings to check together, without renewing any lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOnlyScope {
+    pub store_key: String,
+    pub logical_store_id: String,
+    pub runtime_id: String,
+    pub application_responsibility: String,
+    pub owner_instance_id: String,
+    pub pid: u32,
+    pub start_time: u64,
+    /// Sorted, unique (address, lease epoch) pairs.
+    pub bindings: Vec<(String, i64)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplicationDetachIntent {
     pub application_responsibility: String,

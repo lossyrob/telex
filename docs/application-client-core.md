@@ -494,6 +494,12 @@ downstream of this suite.
 - Every membership declares `send-only` or `bidirectional`. Send-only membership
   can author messages but is excluded from inbound occupancy, receive, ack,
   history queries, and inbound backlog health evidence.
+- Use `send_only_health(&addresses)` to check a set of attached send-only
+  addresses without collecting store-wide diagnostics. It returns one
+  `ApplicationHealth` per requested address or an error for the whole set.
+  IPC 1.7 peers cannot attest the application responsibility and return
+  `UnsupportedCapability` through the client. Use `health()` for the full
+  lifecycle, detached addresses, and mixed or bidirectional memberships.
 - Strict recovery reports typed membership loss. Bounded recovery retries only
   within the caller's budget and preserves capability, sender, and liveness.
 - `attach`, `reconcile_many`, and `detach_many` return one aggregate result for

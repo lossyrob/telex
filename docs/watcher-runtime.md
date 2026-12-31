@@ -45,6 +45,24 @@ native containment conformance. Source builds require a matching
 hash and verifies the pair. Release-archive packaging and distribution remain
 separate from this source-build support.
 
+Watcher checks exactly the required senders for each logical store through
+`ApplicationClient::send_only_health`. This requires daemon IPC 1.8 with
+`check_send_only_members_v1`. The authenticated check verifies the current
+runtime, responsibility, process identity and live, attached leases without
+reading unrelated backlog or retention counts. A missing capability or
+failed proof leaves the group unready. If sender health reports
+`unsupported-capability` with the IPC 1.8 requirement, use a matched daemon
+and Watcher pair. Older status reports cannot prove the application
+responsibility. Updating only the daemon leaves an older Watcher using
+full status. The lease check at send time remains separate.
+
+Use the daemon's default `TELEX_LIVENESS_WINDOW_SECS` of 15 seconds.
+The daemon renews every 5 seconds. A window at or near 5 seconds leaves
+little or no margin for a delayed renewal; zero makes even a just-renewed
+lease stale. Watcher no longer requests store-wide counts, but another
+caller's slow query can still hold the shared backend connection and delay
+proof or renewal. Timeouts leave the entire sender group unready.
+
 ## Share a detector read across recipients
 
 Use this only with a trusted detector that can read the same source for both
@@ -371,8 +389,11 @@ Compatibility alone does not authorize a Windows `rollback --offline-from`
 with `--watcher-record`. The switching CLI requires a stopped owner, zero
 pending sends (including removed watches) and zero in-flight attempts
 before writing the handoff marker and rechecks before changing the selector.
-Check these counts manually in both directions; older CLIs may accept
-unresolved work even when switching to a fixed bundle.
+Check these counts manually in both directions. RC8 and earlier CLIs,
+including RC4, lack this guard. For a switch across the IPC 1.7/1.8
+boundary, use the verified, fixed versioned CLI directly in both directions:
+as the target on entry and the source on backout. Selecting a fixed bundle
+with an older CLI does not apply the guard.
 
 After the first shared registration, even an updated or removed watch leaves
 retained revisions. Managed preflight refuses a bundle without shared-read

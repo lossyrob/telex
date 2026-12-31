@@ -1313,6 +1313,16 @@ fn station_intent_version_axes_match_the_frozen_previous_release_contract() {
         "the Rust and JavaScript minimum probe protocol constants must be bumped together"
     );
     check_u64("protocol_minor", telex::daemon_ipc::PROTOCOL_MINOR as u64);
+    let proof = read("tests/release_candidate.py");
+    let candidate_minors: Vec<_> = proof
+        .lines()
+        .filter_map(|line| line.strip_prefix("CANDIDATE_PROTOCOL_MINOR = "))
+        .collect();
+    assert_eq!(
+        candidate_minors,
+        [telex::daemon_ipc::PROTOCOL_MINOR.to_string()],
+        "the shared candidate proof must pin the source daemon's exact IPC minor"
+    );
     check_u64(
         "station_intent_schema_version",
         telex::station_intent::STATION_INTENT_SCHEMA_VERSION as u64,

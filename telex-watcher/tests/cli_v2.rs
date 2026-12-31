@@ -1318,6 +1318,14 @@ fn runtime_and_watch_health_preserve_public_axes_but_not_raw_client_diagnostics(
         compensation: vec![],
         error: Some(ApplicationClientError::TransportUncertain(SECRET.into())),
     });
+    let mut incompatible = health.clone();
+    incompatible.senders[0].error = Some(ApplicationClientError::UnsupportedCapability(
+        telex::application_client::SEND_ONLY_HEALTH_REQUIREMENT.into(),
+    ));
+    let projected = assert_safe(Response::Health(incompatible));
+    let refusal = &projected["result"]["value"]["senders"][0]["error"];
+    assert_eq!(refusal["code"], "unsupported-capability");
+    assert!(refusal["requirement"].as_str().unwrap().contains("IPC 1.8"));
     let response = Response::Health(health);
     let fresh = Envelope::from_response("health", &response, None, heartbeat + 1_000);
     let fresh = serde_json::to_value(fresh).unwrap();

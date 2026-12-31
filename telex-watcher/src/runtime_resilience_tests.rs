@@ -482,7 +482,7 @@ async fn exercise(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_watcher_slow_send() {
     let _lock = isolation::ENV_LOCK.lock().await;
-    let iso = Isolation::new("wr-send");
+    let iso = Isolation::with_live_leases("wr-send");
     let _restore = iso.apply_env();
     let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
     iso.write_config(&ConfigFile {
@@ -611,7 +611,7 @@ async fn sqlite_watcher_sender_outage() {
 #[cfg(feature = "sqlite")]
 async fn sqlite_proof(release_before_observation: bool) {
     let _lock = isolation::ENV_LOCK.lock().await;
-    let iso = Isolation::new("wr-sqlite");
+    let iso = Isolation::with_live_leases("wr-sqlite");
     let _restore = iso.apply_env();
     let profile = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
     iso.write_config(&ConfigFile {
@@ -659,7 +659,7 @@ async fn postgres_proof(release_before_observation: bool) {
     );
     let quote = |value: &str| value.replace('\\', "\\\\").replace('\'', "\\'");
     for terminate_backend in [false, true] {
-        let iso = Isolation::new("wr-pg");
+        let iso = Isolation::with_live_leases("wr-pg");
         let _restore = iso.apply_env();
         let schema = format!("resilience_{}", uuid::Uuid::new_v4().simple());
         let mut profile = telex::profiles::implicit_sqlite(None);

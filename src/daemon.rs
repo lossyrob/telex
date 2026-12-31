@@ -20,7 +20,7 @@ use crate::daemon_ipc::{
 use crate::model::{
     cc_recipients, delivery_role, now_ms, requires_disposition_for_recipient,
     subject_without_reply_prefixes, ApplicationMessageOperation, Attention, DeliveryOutcome,
-    Disposition, EpochClaimResult, MessageRow, NewMessage, STATUS_RETIRED,
+    Disposition, EpochClaimResult, MessageRow, NewMessage, SendOnlyScope, STATUS_RETIRED,
 };
 #[cfg(all(test, feature = "sqlite"))]
 use crate::model::{ApplicationOperationBegin, NewApplicationOperation};
@@ -485,6 +485,8 @@ struct StoreEntry {
     notify: Arc<Notify>,
     #[cfg(test)]
     heartbeat_gate: Option<Arc<(Notify, Notify)>>,
+    #[cfg(test)]
+    status_count_gate: Option<(String, Arc<(Notify, Notify)>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -821,6 +823,19 @@ impl DaemonState {
             if pending_counts.contains_key(&key) {
                 continue;
             }
+            #[cfg(test)]
+            {
+                let gate = store_entries
+                    .iter()
+                    .find(|(key, _)| key == &member.store_key)
+                    .and_then(|(_, store)| store.status_count_gate.as_ref());
+                if let Some((address, gate)) = gate {
+                    if &member.address == address {
+                        gate.0.notify_one();
+                        gate.1.notified().await;
+                    }
+                }
+            }
             let (pending, actionable) = match store_backends.get(&member.store_key) {
                 Some(backend) => match backend.pending_and_actionable_counts(&member.address).await
                 {
@@ -1021,6 +1036,76 @@ impl DaemonState {
             ))),
             None => Err(proto::unauthorized("admin capability proof required")),
         }
+    }
+
+    async fn check_send_only_members(&self, scope: SendOnlyScope) -> Response {
+        let lost =
+            || proto::error_response(proto::ERROR_NEEDS_ATTACH, "send-only binding not current");
+        if self.is_draining()
+            || scope.owner_instance_id != self.instance_id
+            || scope.bindings.is_empty()
+            || scope.bindings.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return lost();
+        }
+        // A proof may only inspect an already loaded store, never open or repair one.
+        let Some(entry) = self.stores.lock().unwrap().get(&scope.store_key).cloned() else {
+            return lost();
+        };
+        match entry
+            .backend
+            .send_only_bindings_current(&scope, liveness_window_secs().max(0).saturating_mul(1_000))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return lost(),
+            Err(_) => {
+                return proto::error_response(
+                    proto::ERROR_BACKEND_UNAVAILABLE,
+                    "cannot verify send-only leases",
+                )
+            }
+        }
+
+        // Read daemon state after the backend await: a detach or demotion during
+        // the read must not be hidden by an earlier in-memory snapshot.
+        if self.is_draining()
+            || crate::session_watch::capture_process_start_time(scope.pid) != Some(scope.start_time)
+            || crate::session_watch::process_exited_with_start_time(scope.pid, scope.start_time)
+            || self
+                .ended_sessions
+                .lock()
+                .unwrap()
+                .get(&Self::session_key(&scope.store_key, &scope.runtime_id))
+                .is_some_and(|end| {
+                    scope
+                        .bindings
+                        .iter()
+                        .any(|(a, _)| end.addresses.contains(a))
+                })
+        {
+            return lost();
+        }
+        let members = self.members.lock().unwrap();
+        for (address, epoch) in &scope.bindings {
+            let key = Self::member_key(&scope.store_key, &scope.runtime_id, address);
+            let Some(member) = members.get(&key) else {
+                return lost();
+            };
+            if member.idle
+                || member.capability != StationCapability::SendOnly
+                || member.application_responsibility.as_ref()
+                    != Some(&scope.application_responsibility)
+                || member.owner_instance_id != self.instance_id
+                || member.lease_epoch != *epoch
+                || !matches!(member.watch_pids.as_slice(), [watch]
+                    if watch.role == WatchPidRole::Anchor && watch.pid == scope.pid
+                        && watch.start_time == Some(scope.start_time))
+            {
+                return lost();
+            }
+        }
+        Response::SendOnlyMembersChecked { scope }
     }
 
     async fn backend_for(
@@ -3466,6 +3551,8 @@ async fn open_store_entry(
                 notify: Arc::new(Notify::new()),
                 #[cfg(test)]
                 heartbeat_gate: None,
+                #[cfg(test)]
+                status_count_gate: None,
             });
         }
         #[cfg(not(feature = "sqlite"))]
@@ -3500,6 +3587,8 @@ async fn open_store_entry(
                 notify,
                 #[cfg(test)]
                 heartbeat_gate: None,
+                #[cfg(test)]
+                status_count_gate: None,
             });
         }
         #[cfg(not(feature = "postgres"))]
@@ -5209,6 +5298,25 @@ where
         }
     };
 
+    if let Request::CheckSendOnlyMembers { scope, .. } = &request {
+        if hello.store_key != scope.store_key
+            || hello.protocol_version.minor < proto::CHECK_SEND_ONLY_MEMBERS_MIN_DAEMON_MINOR
+            || !hello
+                .capabilities
+                .iter()
+                .any(|c| c == proto::CAP_CHECK_SEND_ONLY_MEMBERS)
+        {
+            write_json_line(
+                &mut write_half,
+                &proto::error_response(
+                    proto::ERROR_INCOMPATIBLE,
+                    "send-only check not negotiated for this store",
+                ),
+            )
+            .await?;
+            return Ok(ClientAction::Continue);
+        }
+    }
     let supports_delivery_quarantine = peer_supports_delivery_quarantine(&hello);
     let (mut response, action) =
         handle_request_with_capabilities(state, request, supports_delivery_quarantine).await;
@@ -5276,6 +5384,12 @@ async fn handle_request_with_capabilities(
             instance_id: state.instance_id.clone(),
             capabilities: proto::daemon_capabilities(),
         },
+        Request::CheckSendOnlyMembers { scope, proof } => {
+            if let Err(response) = state.check_admin_cap(Some(&proof)) {
+                return (response, ClientAction::Continue);
+            }
+            state.check_send_only_members(scope).await
+        }
         Request::CheckPushMember {
             store_key,
             session_id,
@@ -12118,6 +12232,268 @@ mod p3_tests {
 
     async fn request(state: Arc<DaemonState>, request: Request) -> Response {
         handle_request(state, request).await.0
+    }
+
+    async fn send_only_fixture(label: &str) -> (Arc<DaemonState>, SendOnlyScope) {
+        let state = test_state(label);
+        let store = store_key(label);
+        let pid = std::process::id();
+        let backend = state.backend_for(&store).await.unwrap();
+        let mut scope = SendOnlyScope {
+            store_key: store.clone(),
+            logical_store_id: backend.logical_store_id().await.unwrap(),
+            runtime_id: "sender-runtime".into(),
+            application_responsibility: "sender-app".into(),
+            owner_instance_id: state.instance_id.clone(),
+            pid,
+            start_time: crate::session_watch::capture_process_start_time(pid).unwrap(),
+            bindings: vec![],
+        };
+        for address in ["sender:a", "sender:b"] {
+            let response = request(
+                state.clone(),
+                Request::ApplicationRegister {
+                    store_key: store.clone(),
+                    address: address.into(),
+                    session_id: scope.runtime_id.clone(),
+                    application_responsibility: scope.application_responsibility.clone(),
+                    occupant: "display-label".into(),
+                    capability: StationCapability::SendOnly,
+                    description: None,
+                    scope: None,
+                    tags: None,
+                    watch_pids: vec![WatchPidSpec::anchor(pid)],
+                    recovery: false,
+                },
+            )
+            .await;
+            let Response::Registered { lease_epoch, .. } = response else {
+                panic!("registration failed: {response:?}");
+            };
+            scope.bindings.push((address.into(), lease_epoch));
+        }
+        (state, scope)
+    }
+
+    #[tokio::test]
+    async fn send_only_proof_bypasses_blocked_unrelated_status_but_not_lease_loss() {
+        let (state, scope) = send_only_fixture("scoped-status").await;
+        let store = &scope.store_key;
+        let backend = state.backend_for(store).await.unwrap();
+        registered_epoch(state.clone(), store, "other", "unrelated").await;
+        let gate = Arc::new((Notify::new(), Notify::new()));
+        state
+            .stores
+            .lock()
+            .unwrap()
+            .get_mut(store)
+            .unwrap()
+            .status_count_gate = Some(("unrelated".into(), gate.clone()));
+        let mut legacy = proto::client_hello(store);
+        legacy.protocol_version.minor = 7;
+        legacy
+            .capabilities
+            .retain(|c| c != proto::CAP_CHECK_SEND_ONLY_MEMBERS);
+        let status = tokio::spawn(backend_recovery_wire_request(
+            state.clone(),
+            legacy,
+            Request::Status {
+                store_key: Some(store.clone()),
+                detail: true,
+                proof: Some(state.admin_cap.clone()),
+            },
+        ));
+        let check = Request::CheckSendOnlyMembers {
+            scope: scope.clone(),
+            proof: state.admin_cap.clone(),
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            gate.0.notified().await;
+            let (address, _) = &scope.bindings[1];
+            let before = backend.get_lease(address).await.unwrap().unwrap();
+            let (ack, wire) = backend_recovery_wire_request(
+                state.clone(),
+                proto::client_hello(store),
+                check.clone(),
+            )
+            .await;
+            assert!(ack.supports_check_send_only_members());
+            assert_eq!(
+                serde_json::from_value::<Response>(wire.unwrap()).unwrap(),
+                Response::SendOnlyMembersChecked {
+                    scope: scope.clone()
+                }
+            );
+            assert_eq!(
+                backend
+                    .get_lease(address)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .heartbeat_at_ms,
+                before.heartbeat_at_ms
+            );
+            assert!(!status.is_finished());
+        })
+        .await
+        .expect("scoped check must not wait on full status");
+        gate.1.notify_one();
+        let (ack, legacy) = status.await.unwrap();
+        assert!(ack.accepted);
+        assert_eq!(
+            legacy.unwrap()["status"]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let (address, epoch) = &scope.bindings[1];
+        let db = rusqlite::Connection::open(store.strip_prefix("sqlite:").unwrap()).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE leases SET heartbeat_at_ms=0, daemon_fence_token=daemon_fence_token+1
+                 WHERE address=?1 AND lease_epoch=?2",
+                rusqlite::params![address, epoch],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(request(state.clone(), check.clone()).await,
+            Response::Error { code, .. } if code == proto::ERROR_NEEDS_ATTACH));
+        assert!(backend
+            .heartbeat_epoch(address, &scope.owner_instance_id, *epoch)
+            .await
+            .unwrap());
+        assert!(matches!(
+            request(state.clone(), check.clone()).await,
+            Response::SendOnlyMembersChecked { .. }
+        ));
+        assert!(backend
+            .release_epoch_lease(address, &scope.owner_instance_id, *epoch)
+            .await
+            .unwrap());
+        assert!(
+            !state
+                .get_member(store, &scope.runtime_id, address)
+                .unwrap()
+                .idle
+        );
+        assert!(
+            matches!(request(state, check).await, Response::Error { code, .. } if code == proto::ERROR_NEEDS_ATTACH)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_only_proof_requires_negotiation_admin_and_exact_live_bindings() {
+        let (state, scope) = send_only_fixture("scoped-fences").await;
+        let store = &scope.store_key;
+        let check = |scope: SendOnlyScope| Request::CheckSendOnlyMembers {
+            scope,
+            proof: state.admin_cap.clone(),
+        };
+        let mut no_offer = proto::client_hello(store);
+        no_offer
+            .capabilities
+            .retain(|c| c != proto::CAP_CHECK_SEND_ONLY_MEMBERS);
+        let mut old = proto::client_hello(store);
+        old.protocol_version.minor = 7;
+        for hello in [old, no_offer, proto::client_hello("other-store")] {
+            let (ack, wire) =
+                backend_recovery_wire_request(state.clone(), hello, check(scope.clone())).await;
+            assert!(ack.accepted);
+            assert_eq!(wire.unwrap()["code"], proto::ERROR_INCOMPATIBLE);
+        }
+        let unauthorized = Request::CheckSendOnlyMembers {
+            scope: scope.clone(),
+            proof: "bad".into(),
+        };
+        assert!(matches!(request(state.clone(), unauthorized).await,
+            Response::Error { code, .. } if code == proto::ERROR_UNAUTHORIZED));
+        let variations: &[fn(&mut SendOnlyScope)] = &[
+            |s| s.store_key.push('x'),
+            |s| s.logical_store_id.push('x'),
+            |s| s.runtime_id.push('x'),
+            |s| s.application_responsibility.push('x'),
+            |s| s.owner_instance_id.push('x'),
+            |s| s.pid = 0,
+            |s| s.start_time += 1,
+            |s| s.bindings[1].1 += 1,
+            |s| s.bindings[1].0.push('x'),
+            |s| s.bindings[1] = s.bindings[0].clone(),
+            |s| s.bindings.clear(),
+        ];
+        for change in variations {
+            let mut wrong = scope.clone();
+            change(&mut wrong);
+            assert!(
+                matches!(
+                    request(state.clone(), check(wrong.clone())).await,
+                    Response::Error { .. }
+                ),
+                "accepted {wrong:?}"
+            );
+        }
+        let address = &scope.bindings[0].0;
+        let original = state.get_member(store, &scope.runtime_id, address).unwrap();
+        let variations: &[fn(&mut MemberRecord)] = &[
+            |m| m.idle = true,
+            |m| m.capability = StationCapability::Bidirectional,
+            |m| m.application_responsibility = None,
+            |m| m.watch_pids[0].start_time = None,
+            |m| m.lease_epoch += 1,
+            |m| m.owner_instance_id.push('x'),
+        ];
+        for change in variations {
+            let mut changed = original.clone();
+            change(&mut changed);
+            state.insert_member(changed);
+            assert!(matches!(
+                request(state.clone(), check(scope.clone())).await,
+                Response::Error { .. }
+            ));
+        }
+        state.insert_member(original.clone());
+        let backend = state.backend_for(store).await.unwrap();
+        backend
+            .record_application_detach_intent(
+                &scope.application_responsibility,
+                address,
+                "different-runtime",
+                "send-only",
+                "detach",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            request(state.clone(), check(scope.clone())).await,
+            Response::Error { .. }
+        ));
+        backend
+            .clear_application_detach_intent(&scope.application_responsibility, address)
+            .await
+            .unwrap();
+        backend
+            .record_detach_tombstone(&scope.runtime_id, address, "detach")
+            .await
+            .unwrap();
+        assert!(matches!(
+            request(state.clone(), check(scope.clone())).await,
+            Response::Error { .. }
+        ));
+        backend
+            .clear_detach_tombstone(&scope.runtime_id, address)
+            .await
+            .unwrap();
+        assert!(matches!(
+            request(state.clone(), check(scope.clone())).await,
+            Response::SendOnlyMembersChecked { .. }
+        ));
+        state.record_definite_session_end(store, &scope.runtime_id, "SessionEnd", &[original]);
+        assert!(matches!(
+            request(state.clone(), check(scope.clone())).await,
+            Response::Error { .. }
+        ));
     }
 
     #[tokio::test]

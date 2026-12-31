@@ -2750,6 +2750,32 @@ impl Backend for PgBackend {
             }))
     }
 
+    async fn send_only_bindings_current(
+        &self,
+        scope: &SendOnlyScope,
+        window_ms: i64,
+    ) -> Result<bool> {
+        let (addresses, epochs): (Vec<_>, Vec<_>) = scope.bindings.iter().cloned().unzip();
+        let client = self.client().await?;
+        let row = client.query_one(
+            "SELECT EXISTS (SELECT 1 FROM application_store_identity
+                            WHERE singleton=1 AND logical_store_id=$1)
+                AND NOT EXISTS (
+                    SELECT 1 FROM unnest($2::text[], $3::bigint[]) AS b(address, epoch)
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM leases l
+                        WHERE l.address=b.address AND l.lease_epoch=b.epoch AND l.owner_instance_id=$4
+                          AND l.heartbeat_at_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint - $5::bigint)
+                       OR EXISTS (SELECT 1 FROM detach_tombstones t
+                                  WHERE t.session_id=$6 AND t.address=b.address)
+                       OR EXISTS (SELECT 1 FROM application_detach_intents i
+                                  WHERE i.application_responsibility=$7 AND i.address=b.address))",
+            &[&scope.logical_store_id, &addresses, &epochs, &scope.owner_instance_id,
+              &window_ms, &scope.runtime_id, &scope.application_responsibility],
+        ).await?;
+        Ok(row.get(0))
+    }
+
     async fn application_detach_intents(
         &self,
         application_responsibility: &str,

@@ -30,7 +30,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let isolation = Isolation::new("watcher-installation");
+        let isolation = Isolation::with_live_leases("watcher-installation");
         let mut profile = telex::profiles::implicit_sqlite(None);
         profile.path = Some(isolation.db_path.to_string_lossy().into_owned());
         isolation.write_config(&telex::profiles::ConfigFile {

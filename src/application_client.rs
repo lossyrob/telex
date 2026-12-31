@@ -23,7 +23,7 @@ use crate::model::{
     now_ms, ApplicationDetachIntent, ApplicationOperationBegin, ApplicationOperationRecord,
     ApplicationOperationSnapshot, ApplicationRecordScope, ApplicationStorageStats, CleanupReport,
     CompoundDispositionStep, CompoundStepRecord, CompoundStepState, DeliveryOutcome, HistoryOrder,
-    HistoryQuery, NewApplicationOperation, NewCompoundStepRecord, RetentionPolicy,
+    HistoryQuery, NewApplicationOperation, NewCompoundStepRecord, RetentionPolicy, SendOnlyScope,
     StateDeltaRecord, StoreDeltaCleanupReport, StoreDeltaRetentionPolicy,
 };
 use crate::profiles::BackendProfile;
@@ -36,6 +36,10 @@ use std::sync::{Arc, Mutex};
 pub mod observer;
 
 const PAYLOAD_FINGERPRINT_DOMAIN: &[u8] = b"telex-application-operation-v1\0";
+
+/// Public diagnostic for peers that cannot attest the sender's responsibility.
+pub const SEND_ONLY_HEALTH_REQUIREMENT: &str =
+    "send-only readiness requires daemon IPC 1.8 and check_send_only_members_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2959,6 +2963,140 @@ impl ApplicationClient {
             .map_err(unavailable)
     }
 
+    /// Prove the exact requested send-only bindings as a group. Unlike `health`,
+    /// this neither enumerates detached addresses nor observes inbound traffic.
+    /// A positive observation does not replace the lease fence at send time.
+    pub async fn send_only_health(
+        &self,
+        addresses: &BTreeSet<String>,
+    ) -> Result<Vec<ApplicationHealth>, ApplicationClientError> {
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut client = self.admit_request(true, false).await?;
+        require_send_only_health(&client.ack)?;
+        let cap = crate::daemon::read_cap_file(&client.paths.cap_path).map_err(unavailable)?;
+        let pid = std::process::id();
+        let start_time =
+            crate::session_watch::capture_process_start_time(pid).ok_or_else(|| {
+                ApplicationClientError::Unavailable("unknown process start time".into())
+            })?;
+        let mut scope = SendOnlyScope {
+            store_key: self.store_key.clone(),
+            logical_store_id: self.logical_store_id.0.clone(),
+            runtime_id: self.runtime_id.0.clone(),
+            application_responsibility: self.responsibility.0.clone(),
+            owner_instance_id: cap.instance_id,
+            pid,
+            start_time,
+            bindings: Vec::with_capacity(addresses.len()),
+        };
+        for address in addresses {
+            let local = self.membership(address)?;
+            if local.handle.capability != ApplicationCapability::SendOnly {
+                return Err(invalid("send-only readiness requires send-only membership"));
+            }
+            if local.handle.owner_instance_id != scope.owner_instance_id {
+                return Err(ApplicationClientError::MembershipLost {
+                    address: address.clone(),
+                    reason: MembershipLossReason::DaemonRestart,
+                    detail: "sender belongs to another daemon instance".into(),
+                });
+            }
+            scope
+                .bindings
+                .push((address.clone(), local.handle.lease_epoch));
+        }
+        let response = client
+            .request(&Request::CheckSendOnlyMembers {
+                scope: scope.clone(),
+                proof: cap.admin_cap,
+            })
+            .await
+            .map_err(transport_uncertain)?;
+        self.project_send_only_health(&scope, response)
+    }
+
+    fn project_send_only_health(
+        &self,
+        expected: &SendOnlyScope,
+        response: Response,
+    ) -> Result<Vec<ApplicationHealth>, ApplicationClientError> {
+        match response {
+            Response::SendOnlyMembersChecked { scope } if &scope == expected => {}
+            Response::Error { code, .. } if code == crate::daemon_ipc::ERROR_NEEDS_ATTACH => {
+                return Err(ApplicationClientError::Partial(
+                    "send-only binding not current".into(),
+                ));
+            }
+            Response::Error { code, .. } => return Err(unavailable(code)),
+            _ => return Err(unexpected_response("check_send_only_members")),
+        }
+        let mut health = Vec::with_capacity(expected.bindings.len());
+        for (address, epoch) in &expected.bindings {
+            let local = self.membership(address)?;
+            let evidence = self
+                .lifecycle_observations
+                .lock()
+                .unwrap()
+                .get(address)
+                .map(|o| o.evidence.clone())
+                .unwrap_or_default();
+            if local.handle.capability != ApplicationCapability::SendOnly
+                || local.handle.owner_instance_id != expected.owner_instance_id
+                || local.handle.lease_epoch != *epoch
+                || local.recovering
+                || local.last_recovery_failure.is_some()
+                || evidence.iter().any(|item| {
+                    !matches!(
+                        item,
+                        ApplicationLifecycleEvidence::Reconciliation {
+                            state: ReconciliationEvidence::Succeeded,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(ApplicationClientError::MembershipLost {
+                    address: address.clone(),
+                    reason: MembershipLossReason::NeedsAttach,
+                    detail: "local send-only membership changed or is not ready".into(),
+                });
+            }
+            health.push(ApplicationHealth {
+                logical_store_id: self.logical_store_id.clone(),
+                responsibility: self.responsibility.clone(),
+                runtime_id: self.runtime_id.clone(),
+                address: address.clone(),
+                capability: ApplicationCapability::SendOnly,
+                registered: true,
+                lease_epoch: Some(*epoch),
+                owner_instance_id: Some(expected.owner_instance_id.clone()),
+                pending_unconsumed: 0,
+                inbound_actionable: 0,
+                acknowledgment_pending: false,
+                outstanding_ack_count: 0,
+                liveness: vec![ProcessLivenessEvidence {
+                    pid: expected.pid,
+                    start_time: Some(expected.start_time),
+                    alive: true,
+                    role: "anchor".into(),
+                }],
+                sender_ready: true,
+                receive_ready: false,
+                attended_but_deaf: false,
+                recovering: false,
+                last_recovery_failure: None,
+                degraded: false,
+                stopped_or_unattended: false,
+                principal: principal_provenance(&self.profile),
+                lifecycle: evidence,
+                evidence: Vec::new(),
+            });
+        }
+        Ok(health)
+    }
+
     pub async fn health(&self) -> Result<Vec<ApplicationHealth>, ApplicationClientError> {
         let status = match self.store_status().await {
             Ok(status) => Some(status),
@@ -3419,6 +3557,19 @@ impl ApplicationClient {
                 | Request::ApplicationDetach { .. }
         )
     }
+}
+
+fn require_send_only_health(
+    ack: &crate::daemon_ipc::HelloAck,
+) -> Result<(), ApplicationClientError> {
+    // Legacy status exposes a mutable occupant label, not the member's
+    // application responsibility. It cannot supply an equivalent proof.
+    if !ack.supports_check_send_only_members() {
+        return Err(ApplicationClientError::UnsupportedCapability(
+            SEND_ONLY_HEALTH_REQUIREMENT.into(),
+        ));
+    }
+    Ok(())
 }
 
 fn health_projection(
@@ -4103,6 +4254,70 @@ mod tests {
     #[test]
     fn runtime_identity_is_fresh() {
         assert_ne!(RuntimeId::fresh().unwrap(), RuntimeId::fresh().unwrap());
+    }
+
+    #[test]
+    fn send_only_health_refuses_legacy_and_inconsistent_offers() {
+        use crate::daemon_ipc::{client_hello, evaluate_hello, CAP_CHECK_SEND_ONLY_MEMBERS};
+        let ack = evaluate_hello(&client_hello("store"));
+        assert!(require_send_only_health(&ack).is_ok());
+        let mut legacy = ack.clone();
+        legacy.protocol_version.minor = 7;
+        let mut missing = ack;
+        missing
+            .capabilities
+            .retain(|c| c != CAP_CHECK_SEND_ONLY_MEMBERS);
+        let mut old_without_offer = missing.clone();
+        old_without_offer.protocol_version.minor = 7;
+        for peer in [legacy, missing, old_without_offer] {
+            assert!(matches!(require_send_only_health(&peer),
+                Err(ApplicationClientError::UnsupportedCapability(detail))
+                if detail.contains("IPC 1.8") && detail.contains(CAP_CHECK_SEND_ONLY_MEMBERS)));
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn send_only_health_rejects_incomplete_mismatched_and_negative_proof() {
+        let (client, _) = sqlite_client("sender-proof", "app").await;
+        let expected = SendOnlyScope {
+            store_key: client.store_key.clone(),
+            logical_store_id: client.logical_store_id.0.clone(),
+            runtime_id: client.runtime_id.0.clone(),
+            application_responsibility: client.responsibility.0.clone(),
+            owner_instance_id: "owner".into(),
+            pid: std::process::id(),
+            start_time: 123,
+            bindings: vec![("sender".into(), 7)],
+        };
+        let mut missing = expected.clone();
+        missing.bindings.clear();
+        let mut mismatch = expected.clone();
+        mismatch.application_responsibility = "other".into();
+        for scope in [missing, mismatch] {
+            assert!(matches!(
+                client.project_send_only_health(
+                    &expected,
+                    Response::SendOnlyMembersChecked { scope }
+                ),
+                Err(ApplicationClientError::Protocol { .. })
+            ));
+        }
+        let refused = crate::daemon_ipc::needs_attach("not current");
+        assert!(matches!(
+            client.project_send_only_health(&expected, refused),
+            Err(ApplicationClientError::Partial(_))
+        ));
+        // Even an exact response may not resurrect a locally detached sender.
+        assert!(matches!(
+            client.project_send_only_health(
+                &expected,
+                Response::SendOnlyMembersChecked {
+                    scope: expected.clone()
+                }
+            ),
+            Err(ApplicationClientError::MembershipLost { .. })
+        ));
     }
 
     #[cfg(feature = "sqlite")]

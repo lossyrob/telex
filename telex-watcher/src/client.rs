@@ -250,7 +250,7 @@ impl Clients {
                     }
                 }
             }
-            let (membership, error) = match bounded(client.health()).await {
+            let (membership, error) = match bounded(client.send_only_health(&addresses)).await {
                 Ok(membership) => (membership, None),
                 Err(error) => (Vec::new(), Some(error)),
             };
