@@ -55,7 +55,8 @@ For RC3 and later matching tags, use the same release jobs as RC2:
 1. Confirm the reviewed `main` SHA, matching [versions](#tag-and-version-convention),
    curated notes, required qualification evidence, no existing tag or release,
    and stable Latest. Obtain a separate publication decision for that SHA.
-   Use the checklist for the exact tag: [RC7](#windows-x64-rc7), [RC6](#windows-x64-rc6),
+   Use the checklist for the exact tag: [RC8](#windows-x64-rc8),
+   [RC7](#windows-x64-rc7), [RC6](#windows-x64-rc6),
    [RC5](#windows-x64-rc5), [RC4](#windows-x64-rc4) or [RC3](#windows-x64-rc3).
    No evidence exception carries over.
 2. Require `windows-signing` approval, timestamped CLI and Watcher signatures
@@ -69,6 +70,91 @@ For RC3 and later matching tags, use the same release jobs as RC2:
    unchanged Latest. Follow the [failed tag procedure](#failed-rc1-tag-run)
    on error. Selecting an RC and enabling experimental services remain
    separate opt-ins.
+
+### Windows x64 RC8
+
+For **`v0.4.0-rc.8` only**, use these gates instead of the full
+[pre-cut checklist](#pre-cut-checklist). This is a Windows x64 runtime
+update. Do not dispatch full CI, extra Mac jobs or a signing rehearsal.
+
+1. **Review the net change** from published RC7
+   (`bb281e17f8ef5092fa813f692fc51cffda3a6805`) to the preparation PR and
+   again to the exact merged `main` SHA. Reconcile every intervening commit,
+   failure and [release note](../releases/v0.4.0-rc.8.md). Require independent
+   review and green routine Windows CI, including Watcher archive and live
+   InstalledCurrent PostgreSQL coverage, on the PR and merged `main`.
+   Confirm these results on the final SHA:
+   - The owner yields after dispatching global `Command::Health` (status
+     or health without a watch ID). Require
+     `global_health_receiver_can_run_before_the_owner_drains_ready_work`:
+     the receiver can observe the reply while the next queued request is
+     pending. This is not a latency bound or evidence of notification
+     delivery. Check that per-watch requests and `inspect` are unchanged.
+   - Verify `detect-failures --help` on the release Watcher. This opt-in
+     v2 detector samples one source via `WatchHealth`, **not** the global
+     path. Neither change fixes launch suppression when the shared sender
+     is unready. Run the `failure_detector` binary tests and the Windows
+     `stall_gate` cases `scheduled_failure_detector_alerts_once_then_recovers_on_idle`
+     and `failure_detector_refuses_self_and_bounds_unanswered_health`.
+     Require one alert when the sampled failure count reaches at least
+     three, quiet repeats across an observer update, and one recovery
+     after a new idle commit. Check receipt and separate inbox, no private output, self
+     refusal, missing or unanswered health, blocked versus paused sources
+     and removal. No automatic enrollment or independent owner monitoring.
+     Check the [detector inventory](../guide/src/guides/watcher-installation.md#maintain-versioned-detector-commands)
+     before rollback or cleanup: record changes do not rewrite commands,
+     and RC7 lacks the detector.
+   - Exercise row and byte thresholds and recovery. Global status and
+     health must report `result.value.retention.warning` at either limit
+     without adding a blocking diagnostic or degrading `inspect`. Verify
+     `maintenance-deferred` and incomplete startup reconciliation still
+     block readiness.
+   - Require hosted `TELEX_PG_REQUIRE=1` passes for
+     `postgres_on_deliver_wake_on_cc_pushes_live_cc_without_replay`,
+     `postgres_on_deliver_failed_cc_retry_survives_later_accepted_cc`,
+     `postgres_disposition_and_unrelated_ack_share_lock_order` and
+     `postgres_repairs_missing_deliveries_in_message_order`. Check both
+     contention cases, no duplicate ACK for consumed deliveries and
+     ordered primary and CC repair. Only the `postgres_cc_retry_handler`
+     child is intentionally ignored in the CC trio. Investigate any
+     missing first-CC marker; it does not diagnose a runtime fault.
+2. **Compare the pinned contracts.** Check [versions](#tag-and-version-convention),
+   both locks, the independent skill-only plugin and the RC7 fixture:
+   station-intent schema 1, IPC 1.7, bridge 2, minimum plugin `0.1.0`.
+   Compare Windows x64 `--release --locked` builds of the final SHA,
+   RC7 and RC5 (`654399fa1e8df647b0ef899f32b21081ef2f6b55`). Use CLI
+   `--features entra` and Watcher `--no-default-features --features
+   sqlite,postgres,entra`, without `history-search`. Record build IDs and
+   compare `--json version` and `--json handoff-info` against the
+   [full managed contract](../guide/src/guides/operating.md#rc5-to-rc6-and-back).
+   Require RC5's managed source probe and `compatible_release` to accept
+   RC8 and reject IPC minor and capability order drift. Stop on mismatch.
+   These checks do not verify signed bytes or live continuity.
+3. **Authorize one tag run.** Reconfirm reviewed `main`, matching package
+   and tag, no existing tag, draft or release, and Latest `v0.3.2`. Require
+   a separate tag decision for that exact SHA. Before protected
+   `windows-signing` approval, the maintainer checks repository, workflow,
+   ref, SHA and run. Require timestamped trusted signatures with the
+   approved profile EKU and post-signing hashes for both executables.
+   Require [native proofs](#immutable-candidate-proof) on the **same SHA,
+   run and attempt**: Windows x64 install, upgrade, file observer,
+   inherited-profile bridge and Watcher archive; Linux x64 install and
+   upgrade and the separate PostgreSQL proof against that Linux archive.
+   Linux is evidence only. No Mac or Windows ARM64 build.
+4. **Bind draft and public bytes.** Attest
+   `telex-v0.4.0-rc.8-x86_64-pc-windows-msvc.zip` on GitHub. Permit only
+   that ZIP and its `.sha256` sidecar. Before finalization verify draft
+   notes, executable hashes, source, run, attempt, native receipts and
+   downloaded asset bytes. Recheck the draft ID, asset IDs, body and Latest.
+   [Verify the public pair](release-signing.md#verify-the-published-windows-rc)
+   against `draft-verification-v0.4.0-rc.8`, including tag-bound attestation,
+   manifest, both signatures, prerelease status and unchanged Latest.
+   On failure [stop and retain evidence](#failed-rc1-tag-run).
+
+Neither merge nor publication authorizes a trial. Keep the RC5 service
+entry and launcher pinned. Require separate approvals and the
+[RC8 trial precautions](../releases/v0.4.0-rc.8.md) for both legs, including
+whole-registry row and byte headroom. No live switch to stable or 0.5.
 
 ### Windows x64 RC7
 
@@ -640,6 +726,7 @@ authentication/identity checks to make a release proof pass.
 
 ## Pre-cut checklist
 
+For `v0.4.0-rc.8` use the [RC8 checklist](#windows-x64-rc8) instead.
 For `v0.4.0-rc.7` use the [RC7 checklist](#windows-x64-rc7) instead.
 For `v0.4.0-rc.6` use the [RC6 checklist](#windows-x64-rc6) instead.
 For `v0.4.0-rc.5` use the [RC5 checklist](#windows-x64-rc5) instead.

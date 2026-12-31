@@ -591,7 +591,9 @@ update and resume the authorized alert watch without replacing its state.
 Require a fresh successful attempt on the new revision. If the destination
 lacks the command (including RC7), retain the last supporting bundle; do
 not blindly repoint the watch. Before `gc --remove-bundle TAG`, verify no
-registration command or working directory references `versions/<tag>`.
+inventoried command or working directory references `versions/<tag>`.
+Include paused and terminal watches. Exclude only historical removed
+watches confirmed to have no pending work.
 
 - The first sample with an active, eligible, degraded v2 source and **at
   least three consecutive failed attempts** emits `watcher.detector.failing`

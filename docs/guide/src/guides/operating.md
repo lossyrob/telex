@@ -518,7 +518,7 @@ before downtime. The example in step 5 is demand-only.
 #### Backout and later RCs
 
 For every RC leg, [inventory versioned detector commands](watcher-installation.md#maintain-versioned-detector-commands)
-alongside the record pins, including paused watches. A selector change
+alongside the record pins, including paused and terminal watches. A selector change
 does not rewrite `registration.command`. Keep the referenced binaries and
 check alert-detector support before switching; a rollback target may lack
 `detect-failures`. After each leg, recheck the selected executable and
@@ -1484,8 +1484,10 @@ eligible alert watches only with a verified compatible executable.
 Ordinary `gc`, including `--force`, lists every retained bundled version with
 `action: keep` and a reason. It also retains an interrupted Watcher directory.
 Before stopping the exact Watcher owner, [inventory all affected installations](watcher-installation.md#maintain-versioned-detector-commands).
-Require **no registration `command` or working directory referencing
-`versions/<tag>`**, including paused watches and arguments omitted by `list`.
+Require **no inventoried `command` or working directory referencing
+`versions/<tag>`**. Include paused and terminal watches and arguments
+omitted by `list`. Exclude only historical removed watches confirmed to
+have no pending work.
 `gc --dry-run` does not prove this. Retain the bundle on any doubt; do not
 delete the last compatible detector. GC is disabled while service-enrolled.
 After the operator stops the owner, preserves registry/receipts and removes
@@ -1502,7 +1504,8 @@ operator's confirmation that the named bundle is no longer pinned or running.
 Do not delete `versions/` files manually.
 
 **After rolling back to a pre-bundle binary such as v0.3.0-rc.3, do not run that old
-binary's `gc` while any record points into `versions/`.** It ignores additive
+binary's `gc` while any installation record, inventoried detector command
+or working directory points into `versions/`.** It ignores additive
 bundle metadata and can delete pinned companions. Use the retained bundle-aware
 Telex's absolute path for deliberate cleanup, still respecting its active-version
 protection.

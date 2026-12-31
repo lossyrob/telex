@@ -513,9 +513,12 @@ use `telex --json watcher list --all` and `telex --json watcher show ID`.
 Save IDs, lifecycle, `registration.executable`, `registration.workingDirectory`,
 revision, state hash and pending operations privately. The projection omits
 arguments: check the original registration files for every `command` element
-that references `versions/<tag>`. Include paused watches. For a stopped owner
-use the saved inventory, not a new launch. Keep all referenced bundles if
-the inventory is incomplete. Do not switch with unresolved sends or in-flight
+that references `versions/<tag>`. Include paused and terminal watches.
+Exclude a historical removed watch from the path inventory only after
+`telex --json watcher show ID` and `telex --json watcher pending ID`
+confirm no running attempt or pending operation. Removal alone is not proof.
+For a stopped owner use the saved inventory, not a new launch. Keep all
+referenced bundles if the inventory is incomplete. Do not switch with unresolved sends or in-flight
 attempts in a Windows RC leg.
 
 After each successful selector change, run `telex --json watcher inspect`
@@ -558,7 +561,7 @@ If a monitoring gap is authorized instead, pause the observer before the
 switch and record the gap. After rollback, recheck compatibility and fresh
 commits before claiming coverage. Do not start a stopped owner for this
 check. Before [named GC](operating.md#retain-and-remove-a-bundled-version),
-repeat the inventory and confirm no registration command or working directory
+repeat the inventory and confirm no inventoried command or working directory
 still depends on the named version.
 
 ### Interrupted switch
