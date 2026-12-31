@@ -220,7 +220,14 @@ prerelease's published release assets; preparation/build-only artifacts are not
 installable through this public release path. Replace `<tag>` with the
 prerelease tag and read its notes under `docs/releases/<tag>.md` first.
 
-For a **portable-only** installation on a supported target, use
+**RC9 on Windows x64:** a fresh portable install uses a new root. For an
+existing root, the only supported IPC 1.7/1.8 trial is an approved
+[offline round trip](../guides/operating.md#rc9-offline-maintenance)
+from a verified portable 1.7 pair. Do not cross by ordinary upgrade,
+rollback or `install.ps1`, even if accepted and even without Watcher.
+Stay on the approved pair if enrolled. Return cannot restore supervision.
+
+For other **portable-only** upgrades on a supported target, use
 `telex upgrade --version <tag>`.
 This selects the release immediately; it neither enrolls nor enables a
 service. If the requested target is absent the updater refuses the release

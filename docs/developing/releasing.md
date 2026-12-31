@@ -86,7 +86,8 @@ Mac jobs or signing rehearsal. Keep the following evidence separate.
    evidence of a public RC8 bundle. Require independent review and green
    routine Windows CI on the PR and final SHA, including Watcher archive
    and required InstalledCurrent PostgreSQL coverage. Confirm on final source:
-   - Run both Windows `installation` tests matching `rc_offline_switch_`.
+   - Run both Windows `installation` tests matching `rc_offline_switch_`
+     and the CLI unit test `recheck_rejects_new_work_even_at_the_admitted_revision`.
      Require refusal for removed-watch pending sends and in-flight attempts
      in both directions, before a marker or selector change. Check the
      locked recheck, unchanged previous selection, record and registry on
@@ -94,11 +95,12 @@ Mac jobs or signing rehearsal. Keep the following evidence separate.
      use the same build under different tags, not two signed releases.
    - Run `send_only_health_`, `send_only_proof_` and
      `sqlite_watcher_send_only_readiness_requires_every_live_lease`.
-     Verify 1.7 refusal, authenticated exact-group proof without unrelated
-     counts, loss and recovery, including a recheck at unchanged revision.
+     Verify 1.7 leaves the sender group unready (`unsupported-capability`,
+     no detector launches), authenticated exact-group proof without
+     unrelated counts, loss and recovery.
      Check the `TELEX_PG_REQUIRE=1` Watcher matrix for actual PostgreSQL
      execution, not a skip. A shared connection can still delay readiness.
-2. **Managed refusal, not compatibility.** Check [coupled versions](#tag-and-version-convention)
+2. **Unsigned pre-tag checks.** Check [coupled versions](#tag-and-version-convention)
    and both locks. Compare Windows x64 `--release --locked` source builds
    of RC5 (`654399fa1e8df647b0ef899f32b21081ef2f6b55`), RC8 and final RC9
    using CLI `--features entra` and Watcher `--no-default-features
@@ -109,11 +111,18 @@ Mac jobs or signing rehearsal. Keep the following evidence separate.
    station-intent schema 1, bridge 2 and minimum plugin `0.1.0`.
    `check_send_only_members_v1` is optional at handshake but required by
    RC9 Watcher. Retain the RC8 fixture and historical binary pins.
-   In isolation, check RC5's staging contract with RC9 metadata:
-   `compatible_release` must reject the IPC minor before recording approval.
-   Include a matching 1.7 control and reject capability reordering. Do not
-   count a download or trust failure as an IPC refusal, or a source check
-   as a signed staging attempt.
+   - **Managed refusal:** exercise RC5's staging contract in isolation
+     with RC9 metadata. `compatible_release` must reject the IPC minor
+     before recording approval. Include a matching 1.7 control and reject
+     capability reordering. A download or trust failure is not an IPC refusal.
+   - **Offline round trip:** reuse those actual RC8 and final RC9 builds
+     in one isolated portable scope with a stopped bundle-following Watcher
+     record. Run the versioned RC9 CLI both ways, as target then source.
+     On each leg require pending-send refusal without a marker or changes
+     to the selector, previous tag, record or registry. With a quiet fixture
+     verify RC8 to RC9 and back, matching pins on the original registry
+     without launching either role. Record both build IDs and hashes. This
+     unsigned source proof is neither signed staging nor field continuity.
 3. **Signed release.** Follow the [Windows RC gates](#windows-x64-release-candidates)
    for a separate exact-SHA tag decision and protected `windows-signing`
    approval. Require both timestamped signatures, expected profile EKU,
@@ -857,11 +866,11 @@ The scoped send-only membership check moves daemon IPC from 1.7 to 1.8.
 It is optional at handshake and does not change the ordered required
 capabilities, station-intent schema, bridge or minimum plugin. Managed
 handoff requires identical IPC minors: **do not use the 1.7 handoff procedure
-to upgrade to 1.8 or roll back across this boundary**. For a release after
-RC8, verify an offline switch to a matched 1.8 daemon and Watcher and an
-offline rollback to the previous matched pair. Verify pending-send refusal
-on both legs using the fixed versioned CLI as target, then source. RC8
-and earlier CLIs, including RC4, lack the guard. Verify that 1.7 enrollment
+to upgrade to 1.8 or roll back across this boundary**. Before tagging RC9,
+require the [unsigned two-build round trip and RC5 contract refusal](#windows-x64-rc9).
+The versioned RC9 CLI must refuse pending sends both as target and as
+source. RC8 and earlier CLIs, including RC4, lack the guard. Only in a
+separately authorized post-publication trial verify signed 1.7 enrollment
 refuses 1.8 staging without changing the selector or launcher. Do not
 assume an approved 1.8 enrollment anchor exists. An old client can still
 request status from a new daemon, but that does not give it scoped readiness.

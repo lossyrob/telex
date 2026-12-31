@@ -669,7 +669,7 @@ enrollments see [managed upgrade and recovery](#managed-upgrade-and-recovery-gat
 An ordinary portable upgrade does **not** enroll the service. To remain
 on the portable RC, no cutover is required. For the IPC 1.7/1.8 boundary
 use only [RC9 offline maintenance](#rc9-offline-maintenance), not ordinary
-rollback. An unversioned `telex upgrade`
+upgrade or rollback. An unversioned `telex upgrade`
 requests stable Latest, even when it is older. For an ordinary portable
 return to a verified compatible installed tag, coordinate the drain and
 use `telex rollback --version <prior>`; it does not restore launcher bytes.
@@ -1070,22 +1070,61 @@ with the offline Watcher guard and the first with daemon IPC 1.8. An
 RC5-anchored 1.7 service cannot stage RC9, even with `--no-switch`, or
 switch live in either direction. Keep the original RC5 entry and launcher
 pinned. Do not force an upgrade, copy approvals or re-enroll. Do not assume
-an approved 1.8 enrollment anchor. The RC9 Watcher refuses 1.7; an older Watcher
-on 1.8 still collects full status.
+an approved 1.8 enrollment anchor. On 1.7, RC9 Watcher can start but
+sender health reports `unsupported-capability`: the group stays unready
+and detectors cannot launch. Report the mismatch instead of restarting or
+retrying registration. An older Watcher on 1.8 still collects full status.
 
 These are limits for a **separately authorized Windows x64 offline trial**,
 not permission for downtime, service removal, monitoring or cleanup. Start
-in isolation. Require a verified portable starting point and a proven
-return plan. An enrolled scope needs a separately approved return to its
-anchor and [exit to portable operation](#backout-and-later-rcs) first.
-Confirm task and registration removal; disabling alone is insufficient.
-Stop if the exit or either bundle cannot be verified.
+in isolation from a verified portable 1.7 pair. Do not cross 1.7/1.8 by
+ordinary upgrade, rollback or `install.ps1` over an existing root, even
+if the command permits it and even without Watcher. A fresh install in
+a new root is separate. **Return restores only the portable 1.7 pair.**
+It cannot undo a service exit. Restoring supervision requires separate
+approval and qualification for a new enrollment.
 
-Before **each** leg, including return:
+**Before exiting or staging**, verify the exact default user layout
+(`%LOCALAPPDATA%\telex`, its `run` directory, `%USERPROFILE%\.telex`
+and its `config.toml`) or the [isolated layout](#isolated-test-scope)
+(`install`, `run`, `home` and `config.toml` under one private directory).
+Reject redirected paths. Check **all** profiles, including unused ones,
+for `password_env`. If any uses it or the layout does not qualify, stay
+on 1.7. Even portable `--no-switch` staging can replace the launcher.
+Verify both published releases online and inventory all roles, guards
+and Watcher state before interrupting anything.
+
+**If enrolled, stop here unless the operator independently approved exit.**
+First require a verified return to RC5 under the existing enrollment.
+Follow the [maintenance barrier](#desktop-maintenance-barrier) and use
+only the original pinned RC5 entry for `service disable` and
+`--json service status`. Verify a disabled task and confirmed supervisor,
+daemon and Watcher exits. If needed, run `service settle` after exit and
+recheck RC5 selection, pins and no pending handoff. Only then use
+`service remove --restore-portable`. **Stop at verified portable RC5**:
+confirm task and registration removal, RC5 selected, and the launcher
+and versioned CLI still matching the approved RC5 hash. Do not continue
+to RC4 or stable. Restore authorized portable attendance and verify
+delivery before considering a separate trial. Defer on any uncertainty.
+
+**Portable trial only.** Record the verified install root as `$root`
+and the original selected 1.7 tag as `$prior`, not a value inferred
+from `previous`. Keep the
+independently approved CLI SHA-256 values `$priorHash` and `$rc9Hash`
+outside the installation. Require the original launcher to match the
+signed prior CLI and retain both complete bundles for recovery.
+
+```powershell
+$rc9 = Join-Path $root 'versions\v0.4.0-rc.9\telex.exe'
+$launcher = Join-Path $root 'bin\telex.exe'
+$priorExe = Join-Path $root "versions\$prior\telex.exe"
+```
+
+Before **each** leg, including return, run commands individually and
+stop on errors, unverified changes or warnings:
 
 1. Verify both published bundles online against their own approved commits,
-   attestations, checksums and timestamped signatures. Check installed
-   manifests, build IDs and both executable hashes. Keep both versions.
+   attestations, checksums and timestamped signatures. Keep both versions.
    Apply the [Desktop maintenance barrier](#desktop-maintenance-barrier).
    Account for every original session, guard, intent and lease. Defer for
    pull waits, missing guards, uncertain ownership or a pending handoff.
@@ -1095,27 +1134,62 @@ Before **each** leg, including return:
    [Inventory detector commands](watcher-installation.md#maintain-versioned-detector-commands)
    and check compatibility in both directions. Require row and byte
    headroom and no unfinished work before stopping the verified owner
-   with approval. Confirm `unowned`
-   and check [stopped handoff status](#backout-and-later-rcs) on the same
+   with approval. Confirm `unowned` and check
+   [stopped handoff status](#backout-and-later-rcs) on the same
    registry: `runtimeId: null`, `summary.pending: 0` **including removed
    watches**, and `summary.inFlight: 0`. Preflight alone is insufficient.
    Resolve uncertainty on the original owner; never replay, re-register,
    rewind or delete state to pass a check.
-3. Require no service, an unchanged source selection, confirmed daemon
-   exit and a free endpoint. Do not drain a late peer. Portable staging
-   may replace the launcher even with `--no-switch`. Verify the RC9
-   launcher and PATH before entry. Invoke the verified installed
-   `versions\v0.4.0-rc.9\telex.exe` directly for
-   `rollback --offline-from SOURCE --version TARGET`: RC9 is the **target**
-   on entry and the **source** on return. Pass `--watcher-record PATH`
-   for the exact stopped record both ways. RC8 and earlier CLIs lack the
-   guard. A third CLI cannot switch two older versions.
+3. Require no service, the expected source selection and this root's
+   `bin\telex.exe` first on PATH. **First entry only**, with RC9 absent,
+   use the verified prior CLI and verified extracted RC9 `$bundle`:
+   `& $priorExe --json upgrade --from $bundle --version v0.4.0-rc.9 --no-switch`.
+   Never restage or overwrite a version. Verify unchanged selection,
+   both raw manifests (explicit bootstrap admission `1`), build IDs and
+   installed CLI and Watcher hashes. If only the launcher is still at
+   `$priorHash`, clear the blocker and use
+   `& $rc9 --json service refresh-launcher --version v0.4.0-rc.9 --expect-current $prior --expect-sha256 $priorHash --source-sha256 $rc9Hash`
+   before entry. Check launcher signature, `$rc9Hash`, PATH resolution
+   and dispatch to the expected source. Stop before drain on any mismatch.
+4. With a Watcher, check preflight for the destination and recheck stopped
+   counts. Set `$pins = @('--watcher-record', $record)` for the exact
+   absolute record path both ways, or `$pins = @()` only with no record. If the
+   identified portable daemon is running, use its verified source CLI
+   (`$priorExe` on entry, `$rc9` on return) for `--json daemon stop --drain`
+   once. Require confirmed exit and a free endpoint. Never drain a late peer.
+5. Run **only the applicable command**, from the verified versioned RC9
+   CLI. RC8 and earlier CLIs lack the guard. A third CLI cannot switch
+   two older versions.
+   - Entry (RC9 as target): `& $rc9 --json rollback --offline-from $prior --version v0.4.0-rc.9 @pins`
+   - Return (RC9 as source): `& $rc9 --json rollback --offline-from v0.4.0-rc.9 --version $prior @pins`
 
 After **each** leg, verify selection, matching daemon and Watcher pins,
 unchanged registry and saved state before resuming authorized roles.
-The switch does not update the launcher or start either role. Restore and
-verify the original signed launcher on return. On refusal or uncertainty,
-inspect selection, launcher, record and handoff state before acting.
+The switch does not update the launcher or start either role. On refusal
+or uncertainty, inspect selection, launcher, record and handoff state
+before acting.
+
+**After confirming `$prior` is selected again**, restore the launcher
+from that installed version while the barrier is still in place. Run
+the versioned RC9 CLI, not the launcher. Stop on any mismatch:
+
+```powershell
+if ((Get-FileHash -LiteralPath $rc9).Hash -ne $rc9Hash -or
+    (Get-FileHash -LiteralPath $priorExe).Hash -ne $priorHash) { throw 'Unexpected CLI' }
+$observed = (Get-FileHash -LiteralPath $launcher).Hash
+if ($observed -ne $rc9Hash) { throw 'Unexpected launcher' }
+& $rc9 --json service refresh-launcher --version $prior --expect-current $prior `
+  --expect-sha256 $observed --source-sha256 $priorHash
+if ($LASTEXITCODE -or (Get-Command telex).Source -ne $launcher -or
+    (Get-FileHash -LiteralPath $launcher).Hash -ne $priorHash -or
+    (Get-AuthenticodeSignature -LiteralPath $launcher).Status -ne 'Valid') { throw 'Check launcher' }
+& $launcher --json version
+```
+
+Require the approved prior publisher, selected tag, executable and build ID.
+Never substitute a new digest to bypass a refusal.
+
+**After both entry and return**, release the barrier only on the verified pair.
 [Restore attendance](#restore-desktop-attendance) in the original sessions,
 including after backout. Check the original guards and record any gap or
 replacement as a break in continuity. Verify fresh idle push and matching
@@ -1466,6 +1540,9 @@ None of these delete durable messages; a later attach or wait resumes against th
 retained buffer.
 
 ## Upgrading the binary
+
+For the Windows IPC 1.7/1.8 boundary use only
+[RC9 offline maintenance](#rc9-offline-maintenance), not the commands below.
 
 Release installs use a versioned layout instead of overwriting the binary on
 `PATH` in place. A stable launcher lives under the install root's `bin/`, immutable

@@ -268,9 +268,12 @@ enrollment to the operator. For RC4 backout, first verify RC5 is selected
 under enrollment. Only the pinned RC5 entry should settle or remove that
 registration. Stop if the selection or launcher hash is uncertain.
 IPC 1.7 enrollment cannot stage or switch to 1.8. Stay on the approved
-pair and refer any offline exit to the operator. RC8 and earlier CLIs,
-including RC4, lack the offline pending-send guard. A switch to a guarded
-bundle and back requires its verified versioned CLI in both directions.
+pair and refer any offline exit to the operator. The RC9 trial requires
+a verified portable start and matched offline return. It cannot restore
+enrollment. Do not cross this boundary by ordinary upgrade, rollback or
+installation over an existing root, even without Watcher. RC8 and earlier
+CLIs lack the offline pending-send guard. The operator must use the
+verified versioned RC9 CLI as target on entry and source on return.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
 guarded start once. Do not repeat the upgrade or loop on attach.
@@ -458,6 +461,12 @@ For an operator-supplied absolute record use `telex watcher --record PATH`
 before each verb. Check `result.value.state` and `installation.management`,
 not just exit status. Reuse the existing owner. Never create a private copy
 or stop a shared runtime for a single watch.
+
+If sender health reports `unsupported-capability` requiring IPC 1.8,
+the affected group is unready and its detectors cannot launch. This is
+not a startup failure. Report the mismatched pair to the operator and
+check the original source directly. Do not retry registration, restart,
+upgrade or re-enroll to fix it.
 
 On a managed installation, `telex watcher register FILE` starts the owner
 if authorized. If the Watcher is enrolled in the Windows service, only the
