@@ -216,13 +216,12 @@ Reconcile the final revision and counts with the saved inventory. Stop
 on an in-flight operation, interrupted switch or unexplained difference.
 
 `watcher preflight` checks compatibility, not quiescence. Repeat the stopped
-check before **each** offline switch, including backout. The versioned CLI
-running `rollback --offline-from` enforces the counts with `--watcher-record`
-only if it includes the offline safety fix. Do not rely on older CLIs,
-including RC5 in this example, to reject pending sends on removed watches.
-For a transition to a fixed RC, invoke that RC directly as the target on
-the way in and as the source on the way back. An unrelated third version
-cannot guard a switch between two older versions.
+check before **each** offline switch, including backout. Do not rely on
+RC5 through RC8 to reject pending sends on removed watches. Check
+`& $entry rollback --help` on the verified versioned CLI: builds with the
+guard describe pending sends and in-flight attempts under `--offline-from`.
+Invoke that CLI directly as the target on the way in and as the source on
+the way back. The switch refuses a caller that is neither source nor target.
 
 **Stage in portable mode.** Follow step 4 below with the saved hashes and
 verified RC5 bundle. This local install does not add a managed receipt.

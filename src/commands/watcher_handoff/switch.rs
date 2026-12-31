@@ -26,6 +26,21 @@ struct Pending {
     runtime_id: Option<String>,
 }
 
+impl Pending {
+    fn check_revision(&self, observed: &HandoffState, require_quiet: bool) -> Result<()> {
+        // Staging a send does not advance the registry revision.
+        if require_quiet {
+            check_quiet_registry(observed)?;
+        }
+        ensure!(
+            observed.summary.registry_id == self.registry_id
+                && observed.summary.registry_revision == self.revision,
+            "registry identity or revision changed during Watcher handoff"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) struct Switch {
     installation: Installation,
     pending: Pending,
@@ -118,11 +133,11 @@ impl Reservation {
             None => preflight(&self.installation, &self.to).await?,
         };
         if let Some(owner) = &self.expected_owner {
-            check_quiet_registry(&plan.state)?;
             ensure!(
                 &plan.state.runtime_id == owner,
                 "Watcher is not the admitted owner; offline switches require a stopped Watcher"
             );
+            check_quiet_registry(&plan.state)?;
         }
         ensure!(
             expected_hash == plan.manifest_hash,
@@ -164,33 +179,45 @@ impl Reservation {
 fn check_quiet_registry(state: &HandoffState) -> Result<()> {
     ensure!(
         state.summary.pending == 0 && state.summary.in_flight == 0,
-        "managed handoff requires no pending sends (including removed watches) or in-flight attempts"
+        "Watcher switch requires no pending sends (including removed watches) or in-flight attempts"
     );
     Ok(())
 }
 
 #[test]
-fn bound_registry_must_be_quiet_even_without_active_watches() {
+fn recheck_rejects_new_work_even_at_the_admitted_revision() {
     let mut state = HandoffState {
-        installation: "enrolled".into(),
+        installation: "before".into(),
         runtime_id: None,
         summary: crate::watcher_installation::RegistrySummary {
             registry_id: "original".into(),
             registry_revision: 1,
             active: 0,
             paused: 0,
-            pending: 1,
+            pending: 0,
             in_flight: 0,
             profiles: Default::default(),
             requires_shared_observations: false,
         },
     };
-    assert!(check_quiet_registry(&state).is_err());
+    let pending = Pending {
+        version: 1,
+        from: "old".into(),
+        to: "new".into(),
+        before: state.installation.clone(),
+        after: "after".into(),
+        manifest_hash: "manifest".into(),
+        registry_id: state.summary.registry_id.clone(),
+        revision: state.summary.registry_revision,
+        runtime_id: None,
+    };
+    pending.check_revision(&state, true).unwrap();
+    state.summary.pending = 1;
+    assert!(pending.check_revision(&state, true).is_err());
+    pending.check_revision(&state, false).unwrap();
     state.summary.pending = 0;
     state.summary.in_flight = 1;
-    assert!(check_quiet_registry(&state).is_err());
-    state.summary.in_flight = 0;
-    assert!(check_quiet_registry(&state).is_ok());
+    assert!(pending.check_revision(&state, true).is_err());
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -375,15 +402,7 @@ impl Switch {
     }
 
     fn check_revision(&self, observed: &HandoffState) -> Result<()> {
-        if self.require_quiet {
-            check_quiet_registry(observed)?;
-        }
-        ensure!(
-            observed.summary.registry_id == self.pending.registry_id
-                && observed.summary.registry_revision == self.pending.revision,
-            "registry identity or revision changed during Watcher handoff"
-        );
-        Ok(())
+        self.pending.check_revision(observed, self.require_quiet)
     }
 
     async fn stop(&self, timeout_ms: u64) -> Result<()> {
