@@ -18,14 +18,15 @@ matching the binary architecture (x64 or ARM64). The installer does not
 elevate or install system prerequisites. Use the versioned installer for
 a new portable root only if it has no service enrollment.
 
-**RC5, RC6 and RC7 target Windows x64 only.** Without upgrade consent, stay on
+**RC5 through RC8 target Windows x64 only.** Without upgrade consent, stay on
 your current version and keep portable or demand-only operation unchanged.
-Do not select portable RC6 or RC7 to prepare for the
+Do not select portable RC6, RC7 or RC8 to prepare for the
 [managed trial](../guides/operating.md#windows-x64-rc-trial): that can
 replace the RC5 launcher. The
 [RC5 to RC6 round trip](../guides/operating.md#rc5-to-rc6-and-back) covers
-that pair only. Do not substitute RC7. Read the
+that pair only. Do not substitute RC7 or RC8. Read the
 [RC7 notes](https://github.com/lossyrob/telex/blob/v0.4.0-rc.7/docs/releases/v0.4.0-rc.7.md)
+or [RC8 notes](https://github.com/lossyrob/telex/blob/v0.4.0-rc.8/docs/releases/v0.4.0-rc.8.md)
 before considering a separate trial.
 
 For the RC5 to RC6 trial, start on verified RC5 and
@@ -225,7 +226,7 @@ instead of installing another platform's binary. For the RC5 service trial,
 [download and verify first](../guides/operating.md#windows-x64-rc-trial);
 do not use this shortcut or the fresh-install commands. If you already
 selected RC5 this way, use [portable RC recovery](../guides/operating.md#already-selected-a-portable-rc).
-If already on portable RC6 or RC7, stay portable. The RC5 recovery steps
+If already on portable RC6, RC7 or RC8, stay portable. The RC5 recovery steps
 do not cover those starting points.
 For a fresh portable install, pin both the installer source and the
 requested version:
