@@ -267,6 +267,10 @@ on the original selection. Leave `service verify-anchor` and offline
 enrollment to the operator. For RC4 backout, first verify RC5 is selected
 under enrollment. Only the pinned RC5 entry should settle or remove that
 registration. Stop if the selection or launcher hash is uncertain.
+IPC 1.7 enrollment cannot stage or switch to 1.8. Stay on the approved
+pair and refer any offline exit to the operator. RC8 and earlier CLIs,
+including RC4, lack the offline pending-send guard. A switch to a guarded
+bundle and back requires its verified versioned CLI in both directions.
 On `switch_pending`, inspect the existing handoff. If interrupted with no
 supervisor and the task is still enabled and desired running, use the same
 guarded start once. Do not repeat the upgrade or loop on attach.

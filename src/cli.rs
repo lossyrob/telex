@@ -716,6 +716,7 @@ pub struct UpgradeArgs {
 #[derive(Args)]
 pub struct RollbackArgs {
     /// Windows RC cutover only: require this current tag and an idle endpoint. Never drain or start.
+    /// A recorded Watcher must be stopped with no pending sends (even on removed watches) or in-flight attempts.
     #[cfg(windows)]
     #[arg(long, requires = "version", conflicts_with = "skip_drain")]
     pub offline_from: Option<String>,
