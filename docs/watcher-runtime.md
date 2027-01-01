@@ -694,6 +694,15 @@ before polling the client. Restart therefore queries an interrupted operation;
 it never assumes that a staged event was unsent. Exact retry preserves the
 request, operation ID, event ID, sequence, state, and client recovery handle.
 
+Both automatic budgets start their five-minute windows at event preparation.
+If `pending ID` shows `staged`, zero `sendBudget.used` and zero
+`reconciliationBudget.used`, the deadline can expire before the first intent.
+`send-retry-exhausted` in that case does not mean a send failed or a push was
+lost. By contrast, `query-required` can mean a send was admitted but its outcome
+is unknown. Check `health` and `inspect` for sender and owner readiness. For a
+blocked operation, use `reconcile-now ID` to obtain exact receipt evidence;
+zero attempts alone never authorize a retry grant.
+
 Matching durable acceptance commits state, sequence, receipt evidence, and the
 attempt together. Occupancy, push, consumption, and disposition remain separate
 diagnostic axes. A local commit failure retains the pending operation for
@@ -766,8 +775,11 @@ Membership checks, event preparation, sends and receipt lookups run outside
 the registry owner's management loop. During routine refresh, inspection keeps
 the last verified readiness for up to one client timeout (15 seconds). Startup,
 a revision change or a sender failure has no grace period. New detector launches
-and automatic recovery wait for the check; results for an older revision cannot
-certify a newer one, but verified senders can make progress between checks.
+and automatic recovery wait for the check across all stores. A member can still
+show `senderReady` while its profile is no longer `ready`. When a check for the
+current revision finishes, pending operations get a recovery turn before the
+next periodic refresh, even if the next scheduler tick runs late. This does not
+extend deadlines or let an older revision certify a newer one.
 Management and already-running detector completions can still proceed.
 Local registry I/O, including lock contention, can still delay management.
 
