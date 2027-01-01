@@ -24,6 +24,8 @@ pub(crate) struct Clients {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    #[cfg(test)]
+    pub barrier_profile: Option<String>,
 }
 
 impl Clients {
@@ -37,6 +39,8 @@ impl Clients {
             reconciliation_needed: true,
             #[cfg(test)]
             reconcile_barrier: None,
+            #[cfg(test)]
+            barrier_profile: None,
         }
     }
 
@@ -101,13 +105,20 @@ impl Clients {
         }
     }
 
+    #[cfg(test)]
+    async fn wait_at_barrier(&mut self, profile: Option<&str>) {
+        if self.barrier_profile.as_deref() == profile {
+            if let Some((reached, resume)) = self.reconcile_barrier.take() {
+                reached.send(()).unwrap();
+                resume.await.unwrap();
+            }
+        }
+    }
+
     pub async fn reconcile(&mut self, watches: &[Watch]) {
         self.reconciliation_needed = false;
         #[cfg(test)]
-        if let Some((reached, resume)) = self.reconcile_barrier.take() {
-            reached.send(()).unwrap();
-            resume.await.unwrap();
-        }
+        self.wait_at_barrier(None).await;
         let mut desired: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for watch in watches {
             if let Some(registration) = &watch.registration {
@@ -151,6 +162,8 @@ impl Clients {
             if !processed.insert(store.clone()) {
                 continue;
             }
+            #[cfg(test)]
+            self.wait_at_barrier(Some(profile)).await;
             let aliases: Vec<_> = desired
                 .keys()
                 .filter(|name| {

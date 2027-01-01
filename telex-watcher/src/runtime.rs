@@ -423,12 +423,8 @@ impl Runtime {
                     self.refresh_health(HealthRefresh::Fresh)?;
                 }
                 _ = tick.tick() => {
-                    #[cfg(windows)]
-                    if let Some(grant) = &self.grant {
-                        if !grant.authorized()? {
-                            self.stopping = true;
-                            continue;
-                        }
+                    if !self.scheduling_authorized()? {
+                        continue;
                     }
                     let now = now_ms();
                     lock(&self.registry)?.coalesce(now)?;
@@ -456,6 +452,16 @@ impl Runtime {
         Ok(())
     }
 
+    fn scheduling_authorized(&mut self) -> Result<bool> {
+        #[cfg(windows)]
+        if let Some(grant) = &self.grant {
+            if !grant.authorized()? {
+                self.stopping = true;
+            }
+        }
+        Ok(!self.stopping)
+    }
+
     fn apply_membership(&mut self, revision: u64, watches: Vec<Watch>) -> Result<()> {
         // Only bind IDs from the checked snapshot. IDs cannot be reused and
         // the profile and sender are immutable across registration changes.
@@ -468,6 +474,15 @@ impl Runtime {
         }
         self.reconciled_registry_revision = Some(revision);
         self.refreshing_since = None;
+        // A late tick can already be due for another refresh. Give pending work
+        // one normal turn now, including operations staged during the check.
+        if !self.clients.reconciliation_needed
+            && lock(&self.registry)?.revision()? == revision
+            && self.scheduling_authorized()?
+        {
+            let current = lock(&self.registry)?.list()?;
+            self.schedule_recoveries(&current)?;
+        }
         Ok(())
     }
 
@@ -528,6 +543,18 @@ impl Runtime {
 
     fn schedule_ready(&mut self) -> Result<()> {
         let watches = lock(&self.registry)?.list()?;
+        self.schedule_recoveries(&watches)?;
+        if self
+            .quiesce_until
+            .is_some_and(|until| until > tokio::time::Instant::now())
+        {
+            return Ok(());
+        }
+        self.quiesce_until = None;
+        self.launch_due(&watches)
+    }
+
+    fn schedule_recoveries(&mut self, watches: &[Watch]) -> Result<()> {
         let start = self
             .last_recovery
             .as_ref()
@@ -546,14 +573,7 @@ impl Runtime {
                 }
             }
         }
-        if self
-            .quiesce_until
-            .is_some_and(|until| until > tokio::time::Instant::now())
-        {
-            return Ok(());
-        }
-        self.quiesce_until = None;
-        self.launch_due(&watches)
+        Ok(())
     }
 
     fn launch_due(&mut self, watches: &[Watch]) -> Result<()> {

@@ -345,7 +345,7 @@ require a running owner; `run` (or no command) starts that owner.
 | `list [FILTERS]`, `show ID [FILTERS]` | Inspect effective policy, revision, lifecycle, sequence high-water marks, pending identity, recurrence, and attempt summary. |
 | `pause ID`, `resume ID` | Pause execution or explicitly resume a corrected watch. Pending operations refuse both except an individual restore-review resume. |
 | `update ID FILE [--state-file FILE]` | Replace mutable registration policy; preserve committed state unless a state file is supplied. |
-| `reconcile-now ID` | Query the exact pending operation, including on a removed tombstone. |
+| `reconcile-now ID` | Record the result of an exact receipt query, including on a removed tombstone. This can commit state and resume an eligible watch; it is not a preview. |
 | `grant-reconciliation ID --attempts N --seconds N` | Grant finite query-only recovery for `receipt-outcome-unresolved`. |
 | `grant-send-retry ID --attempts N --seconds N` | Grant finite exact-send retry only after the required authoritative proof. |
 | `close-not-accepted ID` | Close a definitively permanent pre-acceptance rejection without advancing state. |
@@ -694,6 +694,15 @@ before polling the client. Restart therefore queries an interrupted operation;
 it never assumes that a staged event was unsent. Exact retry preserves the
 request, operation ID, event ID, sequence, state, and client recovery handle.
 
+Both automatic budgets start their five-minute windows at event preparation.
+If `pending ID` shows `staged`, zero `sendBudget.used` and zero
+`reconciliationBudget.used`, the deadline can expire before the first intent.
+`send-retry-exhausted` in that case does not mean a send failed or a push was
+lost. By contrast, `query-required` can mean a send was admitted but its outcome
+is unknown. Check `health ID` and `inspect` for sender and owner readiness.
+Zero attempts alone never authorize a retry grant. See
+[recovery decisions](#recovery-decisions) before taking action.
+
 Matching durable acceptance commits state, sequence, receipt evidence, and the
 attempt together. Occupancy, push, consumption, and disposition remain separate
 diagnostic axes. A local commit failure retains the pending operation for
@@ -732,10 +741,14 @@ cancellation and compensation evidence and keeps affected senders non-ready.
 Startup, registry changes, periodic reconciliation, and membership loss drive
 repair without force takeover. Graceful shutdown detaches known senders.
 
-Use `senderReady` for the sender, `productionReady` for the runtime, and
-`inspect` for the owner state. The membership `degraded` flag is diagnostic,
-not a readiness check. Older builds, including v0.4.0-rc.2, can set it after
-a successful reconciliation even when the sender is ready.
+Use `senderReady` from `health ID` for the watch's sender. It requires a ready
+profile, a matching bound logical store and a ready member for that sender.
+In runtime `health`, `senders[].membership[].senderReady` is only the member
+observation. It can remain true while the profile's `ready` is false.
+Use `productionReady` for the runtime and `inspect` for the owner state.
+The membership `degraded` flag is diagnostic, not a readiness check. Older
+builds, including v0.4.0-rc.2, can set it after a successful reconciliation
+even when the sender is ready.
 
 ### Daemon and backend outages
 
@@ -766,8 +779,12 @@ Membership checks, event preparation, sends and receipt lookups run outside
 the registry owner's management loop. During routine refresh, inspection keeps
 the last verified readiness for up to one client timeout (15 seconds). Startup,
 a revision change or a sender failure has no grace period. New detector launches
-and automatic recovery wait for the check; results for an older revision cannot
-certify a newer one, but verified senders can make progress between checks.
+and automatic recovery wait for the check across all stores. When a check for
+the current revision finishes, Watcher runs one recovery pass before the next
+periodic refresh, even if the next scheduler tick runs late. The pass respects
+backoff and admits due operations only while recovery slots are free. Sends
+also require a ready profile and sender. A pass does not guarantee every
+operation a slot, extend deadlines or let an older revision certify a newer one.
 Management and already-running detector completions can still proceed.
 Local registry I/O, including lock contention, can still delay management.
 
@@ -993,13 +1010,28 @@ expired budgets still need the ordinary proof-gated management grants.
 
 ### Recovery decisions
 
-Start with `status`, `show ID`, `attempts ID`, `pending ID` and
-`receipt-evidence OPERATION_ID`; retain the exact runtime/watch/operation IDs.
+Start with read-only `show ID`, `attempts ID`, `pending ID` and
+`receipt-evidence OPERATION_ID`. Retain the exact runtime, watch and operation
+IDs. Use the latest evidence for that operation; do not repeat a conclusive
+query. After `outcome-unknown` or `recovery-unavailable`, inspect `pending`,
+`events` and receipt evidence again before deciding whether to act.
+
+For `send-retry-exhausted`, first check whether the latest retained evidence
+already proves authoritative absence or transient pre-acceptance rejection.
+If so, a finite send grant needs no new query. Without retry proof,
+`grant-send-retry` is refused with `wrong-recovery-proof`;
+`close-not-accepted` requires permanent rejection.
+
+If the operation is still `staged` with no proof, only an authorized
+`reconcile-now ID` can establish the outcome before a send grant.
+**This is a mutation.** Matching acceptance can commit the frozen state and
+resume the watch. An authoritative `not-recorded` result leaves it paused at
+`send-retry-exhausted` and permits a separate finite send grant.
 
 | Observation | Supported response |
 | --- | --- |
 | Runtime died idle or mid-detector | Restart the same registry. In-flight work becomes interrupted; containment must be proven ended before another launch. No missed-cadence replay. |
-| Staged send or local acceptance commit interrupted | Query the exact operation with `reconcile-now ID`. Matching durable acceptance commits its frozen state once; authoritative absence alone permits exact retry. Never re-register or invent an operation ID. |
+| Staged send or local acceptance commit interrupted | Inspect the exact operation and let automatic receipt recovery proceed if active. Never re-register or invent an operation ID. |
 | `receipt-outcome-unresolved` | Inspect retained evidence; grant finite query-only attempts if appropriate. Unknown/expired client history is not absence. |
 | `send-retry-exhausted` | Require authoritative retry proof before a finite `grant-send-retry`; never grant around identity/store uncertainty. |
 | Permanent rejection | Correct the external cause, audit `close-not-accepted`, then resume. The allocated sequence stays reserved. |
