@@ -428,9 +428,22 @@ async fn sqlite_watcher_progress_between_superseded_membership_checks() {
     feature = "sqlite",
     any(windows, target_os = "linux", target_os = "macos")
 ))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sqlite_watcher_staged_admission_at_membership_boundary() {
+mod membership_admission {
+    use super::*;
     use crate::isolation;
+
+    async fn hold_check(runtime: &mut Runtime) -> oneshot::Sender<()> {
+        let (reached, observed) = oneshot::channel();
+        let (resume, released) = oneshot::channel();
+        runtime.clients.reconcile_barrier = Some((reached, released));
+        runtime.clients.barrier_profile = Some("other".into());
+        runtime.schedule(true).unwrap();
+        tokio::time::timeout(DURABLE_MANAGEMENT_HANG_GUARD, observed)
+            .await
+            .unwrap()
+            .unwrap();
+        resume
+    }
 
     async fn finish_check(runtime: &mut Runtime) {
         let (clients, revision, watches) = runtime.membership.join_next().await.unwrap().unwrap();
@@ -496,182 +509,265 @@ async fn sqlite_watcher_staged_admission_at_membership_boundary() {
         );
     }
 
-    let _lock = isolation::ENV_LOCK.lock().await;
-    let iso = isolation::Isolation::with_live_leases("wr-admit");
-    let _restore = iso.apply_env();
-    let local = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
-    let other = telex::profiles::implicit_sqlite(Some(iso.root.join("other.db").to_str().unwrap()));
-    iso.write_config(&telex::profiles::ConfigFile {
-        default: None,
-        backends: BTreeMap::from([("local".into(), local.clone()), ("other".into(), other)]),
-    });
-    let store = telex::profiles::build(&local, None).await.unwrap();
-    store.init_schema().await.unwrap();
-    let (mut runtime, _management) = Runtime::open(RuntimeConfig::installed(
-        iso.root.join("registry.sqlite"),
-        iso.trusted_root(),
-    ))
-    .unwrap();
-    {
-        let mut registry = lock(&runtime.registry).unwrap();
-        registry
-            .start_runtime(&runtime.id, now_ms(), |_| true)
-            .unwrap();
-        for (id, profile) in [("source", "local"), ("unrelated", "other")] {
-            let registration = protocol_v2::parse_registration(
-                &serde_json::to_vec(&json!({
-                    "schemaVersion":2,"id":id,"command":["unused"],"initialState":0,
-                    "backendProfile":profile,"sender":format!("service:{id}"),
-                    "target":"agent:recipient","intervalSeconds":30,"timeoutSeconds":5
-                }))
-                .unwrap(),
-                &iso.root,
-            )
-            .unwrap();
-            registry.register(registration, now_ms()).unwrap();
+    async fn ready(
+        iso: &isolation::Isolation,
+    ) -> (Runtime, LocalManagement, Arc<dyn telex::backend::Backend>) {
+        let local = telex::profiles::implicit_sqlite(Some(iso.db_path.to_str().unwrap()));
+        let other =
+            telex::profiles::implicit_sqlite(Some(iso.root.join("other.db").to_str().unwrap()));
+        iso.write_config(&telex::profiles::ConfigFile {
+            default: None,
+            backends: BTreeMap::from([("local".into(), local.clone()), ("other".into(), other)]),
+        });
+        let store = telex::profiles::build(&local, None).await.unwrap();
+        store.init_schema().await.unwrap();
+        let (mut runtime, management) = Runtime::open(RuntimeConfig::installed(
+            iso.root.join("registry.sqlite"),
+            iso.trusted_root(),
+        ))
+        .unwrap();
+        {
+            let mut registry = lock(&runtime.registry).unwrap();
+            registry
+                .start_runtime(&runtime.id, now_ms(), |_| true)
+                .unwrap();
+            for (id, profile) in [("source", "local"), ("unrelated", "other")] {
+                let registration = protocol_v2::parse_registration(
+                    &serde_json::to_vec(&json!({
+                        "schemaVersion":2,"id":id,"command":["unused"],"initialState":0,
+                        "backendProfile":profile,"sender":format!("service:{id}"),
+                        "target":"agent:recipient","intervalSeconds":30,"timeoutSeconds":5
+                    }))
+                    .unwrap(),
+                    &iso.root,
+                )
+                .unwrap();
+                registry.register(registration, now_ms()).unwrap();
+            }
+            registry
+                .change("unrelated", Change::Pause, now_ms())
+                .unwrap();
         }
-        registry
-            .change("unrelated", Change::Pause, now_ms())
-            .unwrap();
+        runtime.schedule(false).unwrap();
+        finish_check(&mut runtime).await;
+        assert!(health(&mut runtime).await.production_ready);
+        (runtime, management, store)
     }
-    runtime.schedule(false).unwrap();
-    finish_check(&mut runtime).await;
-    assert!(health(&mut runtime).await.production_ready);
 
-    // The source has finished its check, but a different store is still checking.
-    let (attempt, op) = prepare(&runtime, now_ms()).await;
-    let (reached, observed) = oneshot::channel();
-    let (resume, released) = oneshot::channel();
-    runtime.clients.reconcile_barrier = Some((reached, released));
-    runtime.clients.barrier_profile = Some("other".into());
-    runtime.schedule(true).unwrap();
-    tokio::time::timeout(DURABLE_MANAGEMENT_HANG_GUARD, observed)
-        .await
-        .unwrap()
-        .unwrap();
-    runtime
-        .finish_preparation(vec![(attempt, Ok(op.clone()))])
-        .unwrap();
-    runtime.refreshing_since = Some(tokio::time::Instant::now() - crate::client::CLIENT_TIMEOUT);
-    runtime.schedule(true).unwrap();
-    let stale = health(&mut runtime).await;
-    assert_eq!(stale.reconciled_registry_revision, None);
-    let local = stale
-        .senders
-        .iter()
-        .find(|s| s.backend_profile == "local")
-        .unwrap();
-    assert!(!local.ready && local.membership[0].sender_ready);
-    assert!(runtime.recoveries.is_empty());
-    resume.send(()).unwrap();
-    finish_check(&mut runtime).await;
-    assert!(runtime.clients.health["local"].ready);
-
-    // Even if the next tick is already due for another refresh, the completed
-    // check must have given the staged operation a turn before that tick.
-    runtime.schedule(true).unwrap();
-    assert!(
-        runtime.membership.is_empty(),
-        "refresh overtook a ready send"
-    );
-    accepted(&mut runtime, &op).await;
-    runtime.schedule(true).unwrap();
-    finish_check(&mut runtime).await;
-    assert!(runtime.recoveries.is_empty());
-
-    // Lose the actual sender lease at renewal commit, after lifecycle validation.
-    let (attempt, second) = prepare(&runtime, now_ms()).await;
-    let db = rusqlite::Connection::open(&iso.db_path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER lose_source AFTER UPDATE OF heartbeat_at_ms ON leases
-         WHEN NEW.address='service:source' AND NEW.owner_instance_id IS NOT NULL
-         BEGIN
-            UPDATE leases SET owner_instance_id=NULL, daemon_fence_token=daemon_fence_token+1
-            WHERE address=NEW.address AND lease_epoch=NEW.lease_epoch
-              AND owner_instance_id=NEW.owner_instance_id;
-         END;",
-    )
-    .unwrap();
-    runtime.schedule(true).unwrap();
-    runtime
-        .finish_preparation(vec![(attempt, Ok(second.clone()))])
-        .unwrap();
-    finish_check(&mut runtime).await;
-    assert!(!runtime.clients.health["local"].ready);
-    assert!(runtime.clients.health["other"].ready);
-    runtime.schedule(false).unwrap();
-    assert!(runtime.recoveries.is_empty());
-    {
+    fn assert_not_admitted(runtime: &Runtime, iso: &isolation::Isolation, op: &Operation) {
+        assert!(runtime.recoveries.is_empty());
+        assert!(!runtime.recovering.contains(&op.watch_id));
         let registry = lock(&runtime.registry).unwrap();
-        let pending = registry.operation(&second.operation_id).unwrap().unwrap();
+        let pending = registry.operation(&op.operation_id).unwrap().unwrap();
         assert_eq!(pending.status, OperationStatus::Staged);
         assert_eq!(
             (pending.send_budget.used, pending.reconciliation_budget.used),
             (0, 0)
         );
-        assert_eq!(registry.get("source").unwrap().unwrap().state, json!(1));
-    }
-    db.execute_batch("DROP TRIGGER lose_source").unwrap();
-    runtime.schedule(true).unwrap();
-    finish_check(&mut runtime).await;
-    accepted(&mut runtime, &second).await;
-
-    // A prepared result can itself be older than both deadlines when the owner
-    // next runs. Even a ready profile must not renew or charge those budgets.
-    let (attempt, expired) = prepare(&runtime, now_ms() - 300_000).await;
-    runtime.schedule(true).unwrap();
-    runtime
-        .finish_preparation(vec![(attempt, Ok(expired.clone()))])
+        assert_eq!(
+            registry.get(&op.watch_id).unwrap().unwrap().state,
+            op.prior_state
+        );
+        let audit = rusqlite::Connection::open_with_flags(
+            iso.root.join("registry.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
         .unwrap();
-    finish_check(&mut runtime).await;
-    assert!(runtime.recoveries.is_empty());
-    {
-        let mut registry = lock(&runtime.registry).unwrap();
-        let pending = registry.operation(&expired.operation_id).unwrap().unwrap();
-        let watch = registry.get("source").unwrap().unwrap();
-        assert_eq!(
-            watch.blocked_reason,
-            Some(BlockedReason::SendRetryExhausted)
-        );
-        assert_eq!(pending.status, OperationStatus::Staged);
-        assert_eq!(
-            (pending.send_budget.used, pending.reconciliation_budget.used),
-            (0, 0)
-        );
-        assert!(pending.last_evidence.is_none());
-        assert_eq!(watch.state, json!(2));
-        let grant = registry
-            .change(
-                "source",
-                Change::GrantSendRetry {
-                    attempts: 1,
-                    seconds: 30,
-                },
-                now_ms(),
+        let intents: u64 = audit
+            .query_row(
+                "SELECT COUNT(*) FROM watcher_v2_audits
+                 WHERE action IN ('send-intent','query-intent')
+                   AND json_extract(data,'$.operationId')=?1",
+                [&op.operation_id],
+                |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(grant.refusal, Some(Refusal::WrongRecoveryProof));
+        assert_eq!(intents, 0);
     }
-    let messages = store
-        .export(Some("agent:recipient"), None, 0)
-        .await
-        .unwrap();
-    assert_eq!(messages.len(), 2);
-    for event in [op, second] {
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|message| message.metadata == event.envelope.metadata)
-                .count(),
-            1
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_watcher_superseded_check_leaves_admission_to_changed_revision_tick() {
+        let _lock = isolation::ENV_LOCK.lock().await;
+        let iso = isolation::Isolation::with_live_leases("wr-stale");
+        let _restore = iso.apply_env();
+        let (mut runtime, _management, _store) = ready(&iso).await;
+        let (attempt, op) = prepare(&runtime, now_ms()).await;
+        let resume = hold_check(&mut runtime).await;
+        runtime
+            .finish_preparation(vec![(attempt, Ok(op.clone()))])
+            .unwrap();
+        let result = runtime.mutate("unrelated", Change::Remove).unwrap();
+        assert!(matches!(result, Response::Mutation(m) if m.refusal.is_none()));
+        resume.send(()).unwrap();
+        finish_check(&mut runtime).await;
+        assert!(runtime.clients.health["local"].ready);
+        assert_ne!(
+            runtime.reconciled_registry_revision,
+            Some(lock(&runtime.registry).unwrap().revision().unwrap())
         );
+        assert_not_admitted(&runtime, &iso, &op);
+
+        runtime.schedule(true).unwrap();
+        assert!(runtime.membership.is_empty());
+        accepted(&mut runtime, &op).await;
+        assert!(runtime
+            .clients
+            .shutdown()
+            .await
+            .iter()
+            .all(|outcome| outcome.ready));
     }
-    assert!(runtime
-        .clients
-        .shutdown()
-        .await
-        .iter()
-        .all(|outcome| outcome.ready));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_watcher_stopping_owner_cannot_admit_after_current_check() {
+        let _lock = isolation::ENV_LOCK.lock().await;
+        let iso = isolation::Isolation::with_live_leases("wr-stop");
+        let _restore = iso.apply_env();
+        let (mut runtime, _management, _store) = ready(&iso).await;
+        let (attempt, op) = prepare(&runtime, now_ms()).await;
+        let resume = hold_check(&mut runtime).await;
+        runtime
+            .finish_preparation(vec![(attempt, Ok(op.clone()))])
+            .unwrap();
+        assert!(matches!(
+            runtime.manage(Command::Shutdown).await.unwrap(),
+            Response::Stopping
+        ));
+        resume.send(()).unwrap();
+        finish_check(&mut runtime).await;
+        assert!(runtime.clients.health["local"].ready);
+        assert_eq!(
+            runtime.reconciled_registry_revision,
+            Some(lock(&runtime.registry).unwrap().revision().unwrap())
+        );
+        assert_not_admitted(&runtime, &iso, &op);
+        assert!(runtime
+            .clients
+            .shutdown()
+            .await
+            .iter()
+            .all(|outcome| outcome.ready));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_watcher_staged_admission_at_membership_boundary() {
+        let _lock = isolation::ENV_LOCK.lock().await;
+        let iso = isolation::Isolation::with_live_leases("wr-admit");
+        let _restore = iso.apply_env();
+        let (mut runtime, _management, store) = ready(&iso).await;
+
+        // The source has finished its check, but a different store is still checking.
+        let (attempt, op) = prepare(&runtime, now_ms()).await;
+        let resume = hold_check(&mut runtime).await;
+        runtime
+            .finish_preparation(vec![(attempt, Ok(op.clone()))])
+            .unwrap();
+        runtime.refreshing_since =
+            Some(tokio::time::Instant::now() - crate::client::CLIENT_TIMEOUT);
+        runtime.schedule(true).unwrap();
+        let stale = health(&mut runtime).await;
+        assert_eq!(stale.reconciled_registry_revision, None);
+        let local = stale
+            .senders
+            .iter()
+            .find(|s| s.backend_profile == "local")
+            .unwrap();
+        assert!(!local.ready && local.membership[0].sender_ready);
+        assert_not_admitted(&runtime, &iso, &op);
+        resume.send(()).unwrap();
+        finish_check(&mut runtime).await;
+        assert!(runtime.clients.health["local"].ready);
+
+        // Even if the next tick is already due for another refresh, the completed
+        // check must have given the staged operation a turn before that tick.
+        runtime.schedule(true).unwrap();
+        assert!(
+            runtime.membership.is_empty(),
+            "refresh overtook a ready send"
+        );
+        accepted(&mut runtime, &op).await;
+        runtime.schedule(true).unwrap();
+        finish_check(&mut runtime).await;
+        assert!(runtime.recoveries.is_empty());
+
+        // Lose the actual sender lease at renewal commit, after lifecycle validation.
+        let (attempt, second) = prepare(&runtime, now_ms()).await;
+        let db = rusqlite::Connection::open(&iso.db_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER lose_source AFTER UPDATE OF heartbeat_at_ms ON leases
+             WHEN NEW.address='service:source' AND NEW.owner_instance_id IS NOT NULL
+             BEGIN
+                UPDATE leases SET owner_instance_id=NULL, daemon_fence_token=daemon_fence_token+1
+                WHERE address=NEW.address AND lease_epoch=NEW.lease_epoch
+                  AND owner_instance_id=NEW.owner_instance_id;
+             END;",
+        )
+        .unwrap();
+        runtime.schedule(true).unwrap();
+        runtime
+            .finish_preparation(vec![(attempt, Ok(second.clone()))])
+            .unwrap();
+        finish_check(&mut runtime).await;
+        assert!(!runtime.clients.health["local"].ready);
+        assert!(runtime.clients.health["other"].ready);
+        runtime.schedule(false).unwrap();
+        assert_not_admitted(&runtime, &iso, &second);
+        db.execute_batch("DROP TRIGGER lose_source").unwrap();
+        runtime.schedule(true).unwrap();
+        finish_check(&mut runtime).await;
+        accepted(&mut runtime, &second).await;
+
+        // A prepared result can itself be older than both deadlines when the owner
+        // next runs. Even a ready profile must not renew or charge those budgets.
+        let (attempt, expired) = prepare(&runtime, now_ms() - 300_000).await;
+        runtime.schedule(true).unwrap();
+        runtime
+            .finish_preparation(vec![(attempt, Ok(expired.clone()))])
+            .unwrap();
+        finish_check(&mut runtime).await;
+        assert_not_admitted(&runtime, &iso, &expired);
+        {
+            let mut registry = lock(&runtime.registry).unwrap();
+            let pending = registry.operation(&expired.operation_id).unwrap().unwrap();
+            let watch = registry.get("source").unwrap().unwrap();
+            assert_eq!(
+                watch.blocked_reason,
+                Some(BlockedReason::SendRetryExhausted)
+            );
+            assert!(pending.last_evidence.is_none());
+            let grant = registry
+                .change(
+                    "source",
+                    Change::GrantSendRetry {
+                        attempts: 1,
+                        seconds: 30,
+                    },
+                    now_ms(),
+                )
+                .unwrap();
+            assert_eq!(grant.refusal, Some(Refusal::WrongRecoveryProof));
+        }
+        let messages = store
+            .export(Some("agent:recipient"), None, 0)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        for event in [op, second] {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.metadata == event.envelope.metadata)
+                    .count(),
+                1
+            );
+        }
+        assert!(runtime
+            .clients
+            .shutdown()
+            .await
+            .iter()
+            .all(|outcome| outcome.ready));
+    }
 }
 
 #[tokio::test]
