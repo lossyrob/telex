@@ -3059,3 +3059,21 @@ An authenticated successor may still have no restored stations. Native adapters
 must supply an independent activation source and must not turn a missing or
 disabled registration into permission to start locally. Watcher enrollment and
 coordinated selector changes are separate work, not implied by daemon ownership.
+
+## 0059 - Recover a verified Windows scope at sign-in only by separate consent
+
+**Decision.** Amend 0058's demand-only trigger policy for verified Windows
+x64 0.4.0 RC10 and later 0.4.0 candidates, and exactly 0.4.0 stable.
+Portable remains the default. A separately enrolled fixed task still starts
+on demand. Only `--recover-on-login` adds one non-repeating trigger for the
+enrolled SID. It runs the same action with the same owner election. Signing
+in cannot change intent, issue a generation, reset a budget or reauthorize
+a withdrawn station or Watcher. No timer, machine service or startup before login.
+
+**Consequences.** Proof of a signed published anchor is mandatory even
+without Watcher. The private entry records this proof separately from the
+legacy upgrade grant. The v3 supervisor journal and IPC stay unchanged.
+Old strict index readers refuse the new field; keep the matching entry for
+withdrawal. Fixed entries never switch in place. Changing version or trigger
+consent requires verified offline removal and fresh enrollment. See the
+[operator procedure](../guide/src/guides/operating.md#verified-windows-enrollment).

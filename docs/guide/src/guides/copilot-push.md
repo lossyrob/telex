@@ -385,7 +385,8 @@ to another owner; do not force takeover. Confirm actual delivery with a
 new pushed turn and acknowledge on that same backend.
 
 Check `telex --json daemon status` on Windows. In `managed` mode, the service
-owns the process outside the agent's job. There is no automatic login start.
+owns the process outside the agent's job. Only [separately approved login recovery](operating.md#verified-windows-enrollment)
+can request startup at sign-in. This does not prove attendance.
 For an enabled service still requesting `running`, `copilot resume` can
 request the task. On `activation_due`, use `telex service start --expect-generation N`
 with `N` from `managed.generation` in the service status, verify

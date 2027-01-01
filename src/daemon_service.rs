@@ -2175,6 +2175,44 @@ mod tests {
     }
 
     #[test]
+    fn fixed_login_consent_round_trips_separately_from_the_upgrade_grant() -> Result<()> {
+        let pin = serde_json::from_value(super::super::journal_fixture()["selection"].clone())?;
+        let mut entry = Entry {
+            id: "a".repeat(64),
+            sid: "S-1-5-21-1-2-3-1001".into(),
+            home: PathBuf::from(r"C:\fixture\home"),
+            run_dir: PathBuf::from(r"C:\fixture\run"),
+            config: PathBuf::from(r"C:\fixture\config.toml"),
+            entry: pin,
+            manifest_digest: "d".repeat(64),
+            archive_sha256: None,
+            fixed_anchor: None,
+            phase: Phase::Registered,
+        };
+        let legacy = serde_json::to_value(&entry)?;
+        assert!(legacy.get("fixed_anchor").is_none());
+        assert!(
+            !serde_json::from_value::<Entry>(legacy)?
+                .task()?
+                .recover_on_login
+        );
+        entry.fixed_anchor = Some(FixedAnchor {
+            archive_sha256: "e".repeat(64),
+            recover_on_login: true,
+        });
+        let mut value = serde_json::to_value(&entry)?;
+        let stored: Entry = serde_json::from_value(value.clone())?;
+        assert!(stored.task()?.recover_on_login && stored.archive_sha256.is_none());
+        assert!(verify_handoff_anchor(&stored).is_err());
+        value["fixed_anchor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("recover_on_login");
+        assert!(serde_json::from_value::<Entry>(value).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn managed_trial_approval_binds_scope_time_and_exact_anchor_and_successor() -> Result<()> {
         use crate::{bundle, install};
 

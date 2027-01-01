@@ -1301,6 +1301,33 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn login_recovery_is_separate_from_watcher_and_upgrade_consent() {
+        let parse = |options: &[&str]| {
+            Cli::try_parse_from(
+                ["telex", "service", "install"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+        };
+        assert!(parse(&["--recover-on-login"]).is_err());
+        assert!(parse(&[
+            "--experimental-windows",
+            "--recover-on-login",
+            "--allow-upgrades"
+        ])
+        .is_err());
+        for (options, login) in [
+            (vec!["--experimental-windows"], false),
+            (vec!["--experimental-windows", "--recover-on-login"], true),
+        ] {
+            assert!(matches!(parse(&options).unwrap().command,
+                Command::Service(ServiceCmd::Install { recover_on_login, allow_upgrades: false, watcher_record: None, .. })
+                if recover_on_login == login));
+        }
+    }
+
     #[test]
     fn hidden_daemon_subcommands_parse() {
         assert!(matches!(

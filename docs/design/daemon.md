@@ -143,8 +143,8 @@ complete within the readiness window" as not-ready and retries within backoff.
 ### 2.4 Managed ownership
 
 The auto-spawn path above is the **portable** default. The Windows implementation
-of ADR 0058 allows an [opt-in Windows x64 daemon trial](../guide/src/guides/operating.md#windows-x64-rc-trial)
-in numeric `rc.N` builds. Isolated paths are the default. The ordinary
+of ADRs 0058 and 0059 supports [verified Windows x64 enrollment](../guide/src/guides/operating.md#verified-windows-enrollment)
+from 0.4.0 RC10 and for exactly 0.4.0 stable. Isolated paths are the default. The ordinary
 account layout additionally requires `--existing-user`. For migration,
 `rollback --offline-from TAG --version TARGET` holds exclusive selector
 admission and the endpoint through publication without draining or launching
@@ -269,12 +269,15 @@ outage (`activation_unconfirmed`) and an externally disabled task
 The action executes the fixed versioned CLI directly with an enrollment ID,
 not a shell command. It restores the private scope rather than a terminal's
 environment. Task Scheduler uses the user's interactive token without stored
-credentials, at least privilege, **only on demand**. Creation and subsequent
-inspection require zero triggers and no scheduler restart policy.
+credentials, at least privilege, **on demand by default**. Creation and
+inspection require no scheduler restart policy and no triggers except for
+the separately enrolled `--recover-on-login` choice: one enabled, same-SID
+logon trigger without repetition, delay, expiry or catch-up. Its action
+shares demand's generation check, owner election and existing retry limits.
 The task ignores overlapping activations, requests priority 5 (normal),
 runs on battery, has no execution
 time limit and does not wake the computer. After a reboot or loss of the
-supervisor, an agent can request startup. There is no automatic login,
+supervisor, an agent can request startup. There is no pre-login,
 post-logout or sleep guarantee.
 
 The owner rechecks the generation at least once per 500 ms wait interval, even
@@ -299,9 +302,19 @@ do not require the lost image to run. While enrolled,
 the preview refuses GC, unverified sources and incompatible selector changes.
 Only the authenticated managed handoff may upgrade or roll back.
 
-**Selector handoff.** The enrollment version remains the fixed recovery
+**Fixed enrollment.** RC10 and subsequent 0.4.0 candidates and exactly
+0.4.0 stable require a public release matching the running tag and release
+channel, hosted workflow attestation, both signatures and a matching
+installed bundle before registration. The owner-private index records
+`fixed_anchor` (archive digest and login choice), not the legacy upgrade
+grant. Activation requires the original manifest digest and CLI hash;
+the 24-hour proof is for enrollment only. These entries refuse managed
+upgrades. Disable and remove using their own versioned entry before an
+offline transition. The enrollment journal is unchanged.
+
+**Legacy RC selector handoff.** The enrollment version remains the fixed recovery
 entry, separate from the selected daemon. Retain that entry and its launcher.
-Only signed Windows x64 `v0.4.0-rc.N` trials with N at least 5 can opt in.
+Only legacy signed Windows x64 RC5 through RC9 builds can opt in.
 Before maintenance, run `service verify-anchor` from the independently
 verified, extracted release. It checks the public tag, archive checksum,
 workflow attestation and both signed programs without contacting the service.
@@ -413,7 +426,11 @@ and a private versioned installation. Native definition tests use in-memory
 Task Scheduler XML; automated tests do not register a task. Standard-user
 registration, demand start, lock, requester job closure, no-client delivery,
 clean stop and agent restart still require interactive qualification. Confirm
-that signing in alone does not start anything. Also verify that the foreground action
+that signing in starts nothing by default. With the opt-in, test repeated
+logons and simultaneous demand, identity drift, survival of the old child,
+withdrawal of each role and exhaustion across reboot. Check both backends,
+independent Watcher receipts and actual pushed turns and ACKs after recovery.
+Also verify that the foreground action
 does not leave a visible console and that an orphaned task can be diagnosed
 and removed with independent ownership evidence after loss of the home.
 There is no force-delete path. Application readiness, delivery and restored
@@ -432,7 +449,7 @@ withdraws its restart permission. Service stop suspends both roles and leaves
 the per-role choice intact. A Watcher receipt proves durable acceptance, not
 an attended bridge, a delivered turn or a recipient ACK.
 
-For local testing only, an unsigned source build can use package metadata
+For legacy RC1-9 testing only, an unsigned source build can use package metadata
 `+local.<full Git revision>` matching both the checkout and compiled build ID.
 Verify both executable hashes independently. The local version occupies a
 different directory and is not a public artifact. Public RC binaries cannot
@@ -490,15 +507,16 @@ launch permits or administrative capabilities. A skipped case is not a pass.
 
 | Boundary | Required observation |
 |---|---|
-| Enrollment and authority | Installation alone leaves the scope portable. Explicit enrollment creates a disabled, demand-only user registration. Verify the effective principal, action, ACL, priority and limits. Refuse a changed action, wrong account, unsupported host and partial registration without starting a private replacement. |
+| Enrollment and authority | Installation alone leaves the scope portable. Explicit enrollment creates a disabled user registration, demand-only by default. Verify the effective principal, action, ACL, triggers, priority and limits. Refuse a changed action, wrong account, unsupported host and partial registration without starting a private replacement. |
 | Caller lifetime | From a kill-on-close job, request startup concurrently with a second agent. Confirm one supervisor and one authenticated instance. Close the job, then the terminal and Desktop; another client must still exchange a fresh message. Check console visibility, battery operation and behavior while locked. |
 | No connected clients | Opt in a stopped bundled Watcher separately. Gate two detectors until both creators exit. Require two accepted receipts and exact inbox rows, not turns or ACKs. Withdraw one route, switch, then verify only the other delivers. Stop the role; daemon demand must not restart it. |
 | Loss and withdrawal | Kill the exact child, then separately lose the owner with the child surviving. Check bounded retries and same-child adoption. Repeat after exhaustion, stop and disable, including stale agent commands. Inspection must not change native last-run evidence. |
 | Returning agent | Reboot without a scheduled startup. Confirm no activation on sign-in. From a newly prompted agent, inspect, demand the verified task, check the supervisor and authenticated daemon, and re-arm only authorized stations. Check buffered work, a fresh exchange and recipient-specific ACKs independently on SQLite and PostgreSQL. |
+| Opted-in login | With a verified fixed release, test sign-in before enable, while running, after stop, after disable, with Watcher withdrawn and after retry exhaustion. Compare generation, role intent and charged starts. Repeat sign-in and race demand: require one verified owner and no budget renewal. |
 | Attendance | Lose the daemon during two waits. Distinguish original-waiter delivery from explicit re-arm. Include a live foreign lease, detach, transfer and expired authorization. For push require an actual unprompted turn on the loaded original bridge and the matching ACK; a probe or inbox row is insufficient. |
 | Maintenance and removal | Use two distinct compatible signed releases. Interrupt the requester on both sides of selector commit, then repeat with owner loss and withdrawal. Stop and disable from the original entry after switching. Refuse a foreign peer. Damage the settled manifest and separately the Watcher executable, then verify offline recovery, including a crash before pin publication. Remove only the exact disabled registration and check that data and portable operation survive. |
 
-**Supervisor upgrades.** A normal switch retains the enrollment entry.
+**Legacy supervisor upgrades.** A normal switch retains the enrollment entry.
 Test an older entry against a newer compatible target and reject a different
 `managedRuntime.version` before drain. To replace the entry itself, use the
 original trusted CLI to disable, settle and remove the old registration,
@@ -506,7 +524,10 @@ then install the verified new version and explicitly enroll again. Never
 overwrite the task action, rewrite the contract number or issue a receipt
 manually to make a test pass.
 
-**Opt-in Windows exercise.** `tests\windows_native_demand.ps1` has no
+**Legacy Windows exercise.** `tests\windows_native_demand.ps1` uses a
+standalone CLI and cannot verify or enroll a fixed RC10 or stable bundle.
+For fixed entries use the [verified enrollment procedure](../guide/src/guides/operating.md#verified-windows-enrollment)
+on the approved host and apply the matrix above. The script has no
 registration by default. `-JobControl` uses only an isolated requester and
 job object. Use `-Native` only in a disposable Windows VM with a supported
 private desktop route, a signed-in non-elevated test account, Windows
@@ -548,13 +569,11 @@ verify removal, retain the printed
 private root and task identity for operator inspection. This exercise does
 not establish reboot, lock, bridge or cross-version behavior.
 
-Use `cargo build --locked --release --features entra --bin telex` for the
-Windows x64 RC rehearsal. Do not enable debug assertions. A local build
-does not substitute for the exact signed artifact. Build two real revisions separately to
-compare build IDs, member hashes and contract metadata, and run the
-single-build exercise against each. The nonpublishing release workflow
-dispatch does not produce the tag-only release attestation. These checks
-cannot replace a switch between two independently authenticated releases.
+Use release-mode builds to compare build IDs, member hashes and contract
+metadata. A signed rehearsal can establish offline artifact identity but
+cannot produce the tag-only release attestation. Before publication test
+refusal, not a bypass. Exercise native enrollment on the published signed
+RC before stable and verify the actual stable tag again after publication.
 
 For a future **macOS** adapter, evaluate a per-user LaunchAgent in the
 signed-in user's GUI domain with fixed `ProgramArguments`, no shell, no

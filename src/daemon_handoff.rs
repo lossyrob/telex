@@ -170,6 +170,7 @@ fn receipt_digest(pin: &SelectionToken) -> Result<String> {
     Ok(receipt.manifest_sha256)
 }
 
+#[cfg(feature = "self-update")]
 pub(crate) fn compatible_release(manifest: &install::VersionManifest) -> Result<()> {
     service::require_trial_tag(&manifest.tag)?;
     compatible_contract(manifest)

@@ -25,8 +25,9 @@ index or damaged record returns nonzero with `mode: unknown`. A known scope
 with different caller settings returns an informational diagnostic (exit 0),
 not an authenticated peer. Always inspect `reason` and `authenticated` before
 assuming readiness. An older CLI with no `mode` field does not establish
-portable ownership or authorize a drain. Only the [opt-in Windows x64 RC trial](#windows-x64-rc-trial)
-opens daemon enrollment outside validation builds. A managed scope rejects `daemon stop --drain` even when
+portable ownership or authorize a drain. See [verified Windows enrollment](#verified-windows-enrollment)
+or the [earlier Windows x64 RC trial](#windows-x64-rc-trial).
+A managed scope rejects `daemon stop --drain` even when
 offline. Do not escalate a refusal into a service stop. A service operator
 can explicitly use `telex service stop` to withdraw restart permission for
 **all sessions and stores in the scope** until `service start`. This guards
@@ -51,6 +52,83 @@ inspection failed, not that the enrollment record is corrupt. `task_disabled`
 can mean the task was disabled outside Telex. Leave it disabled and ask
 the operator to reconcile it. None authorizes a private launch.
 
+### Verified Windows enrollment
+
+**Portable is the default.** Starting with Windows x64 0.4.0 RC10 and
+for exactly 0.4.0 stable, a separately approved signed public release
+can own a per-user daemon outside the requesting job. Installing or
+verifying files never enrolls a service. The selected CLI becomes the
+fixed task entry. It cannot upgrade, roll back or collect versions under
+enrollment. Do not use `--allow-upgrades`.
+
+Use a non-elevated interactive PowerShell 7.4+ terminal outside Copilot.
+Start with an [isolated scope](#isolated-test-scope): use just the private
+directory and path settings there, **not the RC5 commands**. Use a
+disposable store. Keep an existing RC5 service intact if you need its
+supervision: a second install root alone does not isolate the home,
+configuration, runtime or store. For a separately approved default-layout
+installation use `--existing-user` consistently on verify, preview and
+install. Do not use redirected paths, a shared registry or `password_env`
+in any profile. Require the x64 Visual C++ runtime and system GitHub CLI.
+
+1. Verify the exact published release and reviewed commit, ZIP, sidecar,
+   hosted release-workflow attestation for that tag and both timestamped
+   signatures and publisher identities **before execution**. Require a
+   prerelease for RC10 and a non-prerelease for `v0.4.0`. Dispatch
+   artifacts, drafts and source builds cannot enroll. Set `$bundle` to
+   the verified extraction directory and `$tag` to the exact approved
+   tag. Run individually; stop on any error or unexpected output:
+
+   ```powershell
+   $PSNativeCommandUseErrorActionPreference = $true
+   $root = $env:TELEX_INSTALL_ROOT # isolated scope
+   $entry = Join-Path $root "versions\$tag\telex.exe"
+   $source = Join-Path $bundle 'telex.exe'
+   & $source --json service verify-anchor
+   # Fresh, empty isolated installation only. Skip for a staged transition.
+   & $source --json upgrade --from $bundle --version $tag --root $root
+   & $entry --json version
+   ```
+
+   Require the approved archive digest and matching installed hashes, build
+   ID, manifest and `current_watcher`. Verify `bin\telex.exe` matches this
+   CLI and resolves first on PATH. The private approval lasts 24 hours
+   for enrollment, not for subsequent restarts. Refresh it only from the
+   verified extraction in the same scope. It grants no permission to switch.
+2. Confirm the endpoint is free, no task or enrollment remains and no
+   handoff is pending. The daemon and any Watcher must be stopped. Verify
+   the [stopped Watcher](#backout-and-later-rcs) including its registry
+   identity and revision, zero in-flight attempts and zero pending sends
+   (including removed watches). Prepare a new v2 record only if explicitly
+   requested; never recreate an existing registry.
+3. Choose each permission separately. By default the task has no trigger
+   and supervises only messaging. Add `--recover-on-login` to **both**
+   preview and install only if this user wants sign-in recovery. Add
+   `--watcher-record <absolute-path>` to **install only** for an explicitly
+   authorized, stopped, bundle-following Watcher. The record alone does
+   not grant supervised startup.
+
+   ```powershell
+   & $entry --json service preview
+   & $entry --json service install --experimental-windows
+   & $entry --json service status
+   ```
+
+   Require the exact executable, `task: Disabled`, `fixed_anchor: true`,
+   `allow_upgrades: false` and the expected `recover_on_login`. If a role
+   must remain withdrawn, omit its enrollment or confirm `service watcher-stop`
+   **before** enabling. Follow the [disabled registration checks](#check-the-disabled-registration).
+   Only `service enable` authorizes initial startup. Verify authenticated
+   readiness and each authorized role independently.
+4. Sign-in can request only the previously enabled, running scope. It does
+   not re-enable a task, reset retries, override `service stop` or restart a
+   withdrawn Watcher. Demand remains available. `service disable` stops
+   both roles and disables the trigger. To change trigger consent, disable,
+   confirm exit, remove and enroll again. Verify actual bridge delivery and
+   ACKs separately; no login, background task or receipt establishes attendance.
+
+For maintenance see [offline transition and backout](#offline-transition-and-backout).
+
 ### Windows x64 RC trial
 
 RC5 and RC6 target **Windows x64 only**. GitHub Latest stays `v0.3.2`.
@@ -72,10 +150,7 @@ cannot load a bridge or attend a conversation.
 PowerShell lifecycle hooks remain enabled by default. On each Windows
 trial machine [opt out explicitly](#windows-trial-hook-opt-out) before cutover.
 Numeric `rc.N` builds on Windows x64 require explicit consent. The version
-gate is not proof of origin. Stable builds currently support portable
-operation, not Windows demand activation. `service status` remains
-available, but `service preview` refuses activation on unsupported builds.
-See [leaving the trial](#leaving-the-trial-for-portable-use) before changing release series.
+gate is not proof of origin. Stable releases remain portable by default.
 
 Use a non-elevated PowerShell outside an agent. For bootstrap, download
 [the RC5 ZIP](https://github.com/lossyrob/telex/releases/download/v0.4.0-rc.5/telex-v0.4.0-rc.5-x86_64-pc-windows-msvc.zip)
@@ -667,12 +742,16 @@ Never roll back a database to undo a CLI switch. Use offline maintenance
 for a demand-only registration or incompatible release. For eligible
 enrollments see [managed upgrade and recovery](#managed-upgrade-and-recovery-gated-windows-preview).
 
-#### Leaving the trial for portable use
+### Offline transition and backout
 
 **This ends supervision.** An RC5 or RC6 task entry cannot accept stable
 or another RC series, even after a managed switch to a later 0.4 RC. If
 you need supervision, keep the verified trial. Do not install over it or
-remove enrollment to bypass a refusal.
+remove enrollment to bypass a refusal. RC5 cannot stage IPC 1.8 even
+with `--no-switch`. Use an isolated scope for [verified Windows enrollment](#verified-windows-enrollment)
+instead. A portable return does not restore the original task. Fresh RC5
+enrollment requires separate verification, consent and support for that
+exact release; it is not part of this procedure.
 
 1. Before approving downtime, independently verify both complete releases,
    including publisher, signatures, checksums and workflow attestations.
@@ -680,28 +759,39 @@ remove enrollment to bypass a refusal.
    Retain the original entry, launcher hashes, role intent and backups.
 2. Resolve any [interrupted switch](#interrupted-switch-and-offline-recovery)
    first. If another version is selected, return to the verified anchor
-   under enrollment. Follow the [backout checks](#backout-and-later-rcs)
-   for the maintenance barrier, inventory, withdrawal, confirmed exit and
-   removal with the pinned entry. Keep both roles stopped.
-3. Only after confirmed removal, stage the verified destination in portable
-   mode. `--no-switch` can still replace the launcher. Verify its hash,
+   under enrollment. Follow the [RC5 exit barrier](#rc9-offline-maintenance)
+   for the inventory, withdrawal, confirmed exit and removal with the pinned
+   entry. Stop at verified portable RC5. Do not continue without separate
+   approval for a portable transition.
+3. For an approved **portable** 1.7 or 1.8 pair use the
+   [offline maintenance checks](#rc9-offline-maintenance) on both legs
+   with the verified RC10 or stable destination in place of RC9. No direct
+   transition from 1.6 or earlier. Verify the destination anchor before
+   downtime. Stage from the original CLI with `upgrade --from $bundle
+   --version $tag --no-switch` once. Require the documented files-only
+   notice. Verify the destination launcher hash,
    the unchanged selection and explicit bootstrap admission on both sides.
    Require a free endpoint and successful preflight of the exact stopped,
    bundle-following Watcher record, if present. Require zero pending sends
    and in-flight attempts, including removed watches.
 4. Run `rollback --offline-from <selected-RC> --version <destination>`
-   from the **selected versioned RC**, not the stable CLI. Pass
+   from the **new versioned CLI**, as target on entry and source on
+   return. Pass
    `--watcher-record <record>` in both directions if moving a record.
-   For backout after selection, first use that same RC as the **target**
-   to [refresh its launcher](#existing-desktop-conversations) with the
-   approved hashes, then reverse the tags from that RC executable.
+   Before backout from a new enrollment, use its pinned entry to disable,
+   confirm both exits and `service remove --restore-portable`. Reverse
+   the tags from the new executable. After return or abandoned staging,
+   restore the original launcher with the new CLI's hash-guarded
+   `service refresh-launcher` as in RC9 maintenance.
    Never use `previous` to infer the direction.
 5. Verify the selector, launcher, registry identity, revision and pins
    before restoring only authorized portable operation and
    [attendance](#restore-desktop-attendance). A return to the RC is
    still portable; re-enrollment requires fresh approval. If a switch
-   is interrupted, inspect the selector and recover the original record
-   before any further switch. Stop on uncertain ownership or evidence.
+   is interrupted, inspect `current` and the handoff marker. Use
+   `watcher --record <path> recover` with the original record before
+   any further switch. Never roll back a database. Stop on uncertain
+   ownership or evidence.
 
 #### Already selected a portable RC
 
