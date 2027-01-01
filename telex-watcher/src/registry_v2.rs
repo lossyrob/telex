@@ -1426,7 +1426,9 @@ impl Registry {
     }
 
     fn retention_subtotal(&self, watch_id: Option<&str>) -> Result<(u64, u64)> {
-        const TOTALS: &str = "SELECT count(*),coalesce(sum(length(CAST(data AS BLOB))),0)";
+        // A direct column argument lets SQLite count serialized bytes from
+        // record headers without fetching payloads from overflow pages.
+        const TOTALS: &str = "SELECT count(*),coalesce(sum(octet_length(data)),0)";
         let mut rows = 0_u64;
         let mut bytes = 0_u64;
         for (table, key) in [
@@ -1462,9 +1464,11 @@ impl Registry {
         mut bytes: u64,
     ) -> Result<Retention> {
         if watch_id.is_none() {
-            let (count,size): (u64,u64) = self.connection.query_row(
-                "SELECT count(*),coalesce(sum(length(CAST(data AS BLOB))),0) FROM watcher_v2_runtimes",
-                [], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            let (count, size): (u64, u64) = self.connection.query_row(
+                "SELECT count(*),coalesce(sum(octet_length(data)),0) FROM watcher_v2_runtimes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             rows += count;
             bytes += size;
         }

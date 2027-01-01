@@ -267,6 +267,7 @@ impl Runtime {
         let (heartbeat_error, mut heartbeat_failure) = mpsc::channel(1);
         let mut heartbeat = HeartbeatTask(Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 let update = (|| -> Result<()> {
@@ -285,7 +286,7 @@ impl Runtime {
                                 .push(RuntimeDiagnostic::MembershipReconciliationPending);
                         }
                     }
-                    health.retention = registry.retention(None)?;
+                    health.retention = registry.tick_retention()?;
                     registry.save_runtime(&health)
                 })();
                 if let Err(error) = update {
