@@ -92,6 +92,34 @@ async fn release_trial_preview_and_refusals_do_not_register() {
         limit,
     );
     assert_eq!(with_watcher.code, Some(1), "{with_watcher:?}");
+    let fixed = env!("CARGO_PKG_VERSION") == "0.4.0"
+        || env!("CARGO_PKG_VERSION")
+            .strip_prefix("0.4.0-rc.")
+            .is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n >= 10));
+    if fixed {
+        assert!(shared.stderr.contains("use isolated install"), "{shared:?}");
+        assert_eq!(preview.code, Some(1), "{preview:?}");
+        assert!(
+            preview.stderr.contains("use isolated install"),
+            "{preview:?}"
+        );
+        iso.config_path = iso.root.join("config.toml");
+        let no_consent = iso.run_cli(["service", "install"], limit);
+        assert!(
+            no_consent.stderr.contains("--experimental-windows"),
+            "{no_consent:?}"
+        );
+        let unproved = iso.run_cli(["service", "install", "--experimental-windows"], limit);
+        assert_eq!(unproved.code, Some(1), "{unproved:?}");
+        let version = iso.run_cli(["--json", "version"], limit);
+        version.assert_success("inspect fixed release capabilities");
+        let info: serde_json::Value = serde_json::from_str(&version.stdout).unwrap();
+        assert_eq!(info["managedRuntime"]["guardHandoff"], false);
+        assert!(!iso.install_root.join("managed-entry.json").exists());
+        assert!(!iso.home.join("managed-runtime").exists());
+        assert!(iso.cap_json().is_none());
+        return;
+    }
     if env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
         assert!(
             with_watcher.stderr.contains("use isolated install"),
@@ -157,7 +185,7 @@ async fn release_trial_preview_and_refusals_do_not_register() {
 #[cfg(all(windows, target_arch = "x86_64", not(debug_assertions)))]
 #[tokio::test]
 async fn release_trial_offline_switch_refuses_late_owner_and_backs_out_without_launch() {
-    if !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") {
+    if !env!("CARGO_PKG_VERSION_PRE").starts_with("rc.") && env!("CARGO_PKG_VERSION") != "0.4.0" {
         return;
     }
     let _guard = ENV_LOCK.lock().await;

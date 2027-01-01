@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 const INDEX: &str = "managed-entry.json";
 const ANCHOR_CACHE: &str = "verified-anchors";
+pub(crate) const STABLE_ANCHOR: &str = "v0.4.0";
+const BUILD_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +52,7 @@ impl AnchorApproval {
                 && self.archive_sha256.len() == 64
                 && self.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 && self.bundle.build_id == pin.build_id,
-            "stale or mismatched trial evidence; repeat service verify-anchor before enrollment"
+            "stale or mismatched release evidence; repeat service verify-anchor before enrollment"
         );
         Ok(())
     }
@@ -101,7 +103,7 @@ fn prepare_anchor_storage(home: &Path, run: &Path) -> Result<(PathBuf, PathBuf)>
 
 #[cfg(feature = "self-update")]
 async fn verify_anchor(existing: bool) -> Result<String> {
-    handoff_build()?;
+    anchor_build()?;
     platform::require_interactive_user()?;
     let root = crate::install::default_install_root()?;
     let home = crate::config::telex_home()?;
@@ -134,7 +136,7 @@ async fn verify_anchor(existing: bool) -> Result<String> {
 }
 
 fn approve_anchor(entry: &Entry) -> Result<String> {
-    handoff_build()?;
+    anchor_build()?;
     verify_trial_entry(entry)?;
     let pin = &entry.entry;
     let cache = anchor_cache(&entry.run_dir, false)
@@ -144,8 +146,16 @@ fn approve_anchor(entry: &Entry) -> Result<String> {
         65536,
     )?)?;
     proof.check_manifest_binding(entry, crate::model::now_ms())?;
-    super::handoff::verify_approved_bundle(pin, &entry.manifest_digest)?;
+    super::handoff::verify_anchor_bundle(pin, &entry.manifest_digest)?;
     Ok(proof.archive_sha256)
+}
+
+// The original archive_sha256 field is an RC handoff grant. Keep proof of a
+// fixed release separate so neither old nor new readers can infer that grant.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedAnchor {
+    archive_sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +178,8 @@ struct Entry {
     manifest_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_anchor: Option<FixedAnchor>,
     phase: Phase,
 }
 
@@ -550,6 +562,7 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
                 .join("manifest.json"),
         )?,
         archive_sha256: None,
+        fixed_anchor: None,
         entry: pin,
         sid: paths.singleton.user_identity.clone(),
         phase: Phase::Preparing,
@@ -571,25 +584,52 @@ fn demand_build() -> Result<()> {
                 target_os = "windows",
                 target_arch = "x86_64",
                 feature = "sqlite"
-            )) && release_candidate(env!("CARGO_PKG_VERSION_PRE"))),
-        "experimental demand activation requires the Windows x64 release candidate"
+            )) && (fixed_anchor_tag(BUILD_TAG) || legacy_trial_build())),
+        "demand activation requires a Windows x64 release candidate or qualified 0.4.0"
     );
     Ok(())
 }
 
-fn release_candidate(prerelease: &str) -> bool {
-    prerelease
-        .strip_prefix("rc.")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+fn trial_number(tag: &str) -> Option<u64> {
+    let n = tag.strip_prefix("v0.4.0-rc.")?;
+    if n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+fn fixed_anchor_tag(tag: &str) -> bool {
+    tag == STABLE_ANCHOR || trial_number(tag).is_some_and(|n| n >= 10)
+}
+
+fn fixed_build() -> bool {
+    !cfg!(debug_assertions) && fixed_anchor_tag(BUILD_TAG)
+}
+
+fn legacy_trial_build() -> bool {
+    let tag = if local_trial_build() {
+        BUILD_TAG.split_once('+').map_or(BUILD_TAG, |(tag, _)| tag)
+    } else {
+        BUILD_TAG
+    };
+    matches!(trial_number(tag), Some(1..=9))
+}
+
+fn anchor_build() -> Result<()> {
+    if !fixed_build() {
+        return handoff_build();
+    }
+    demand_build()?;
+    ensure!(
+        cfg!(all(not(debug_assertions), feature = "self-update")),
+        "verified enrollment requires a release build with self-update"
+    );
+    Ok(())
 }
 
 pub(crate) fn require_trial_tag(tag: &str) -> Result<()> {
     ensure!(
-        tag.strip_prefix("v0.4.0-rc.").is_some_and(|n| {
-            !n.starts_with('0')
-                && n.bytes().all(|b| b.is_ascii_digit())
-                && n.parse::<u64>().is_ok_and(|rc| rc >= 5)
-        }),
+        trial_number(tag).is_some_and(|rc| rc >= 5),
         "managed handoff requires a numeric v0.4.0-rc.5 or later trial"
     );
     Ok(())
@@ -612,7 +652,11 @@ fn trial_build() -> Result<()> {
         )),
         "managed handoff requires the Windows x64 release build"
     );
-    require_trial_tag(concat!("v", env!("CARGO_PKG_VERSION")))
+    ensure!(
+        !fixed_anchor_tag(BUILD_TAG),
+        "fixed service anchors cannot change versions under enrollment"
+    );
+    require_trial_tag(BUILD_TAG)
 }
 
 // An unsigned source trial must occupy its own immutable version slot.
@@ -715,7 +759,7 @@ fn verify_trial_entry(entry: &Entry) -> Result<()> {
         pin.package_version == env!("CARGO_PKG_VERSION")
             && pin.tag == concat!("v", env!("CARGO_PKG_VERSION"))
             && pin.build_id == crate::install::BUILD_ID,
-        "use the selected versioned RC executable and its matching launcher"
+        "use the selected versioned executable and its matching launcher"
     );
     verify_recorded_layout(
         &pin.trusted_root,
@@ -730,6 +774,7 @@ fn verify_handoff_anchor(entry: &Entry) -> Result<()> {
     trial_build()?;
     ensure!(
         entry.phase == Phase::Registered
+            && entry.fixed_anchor.is_none()
             && entry
                 .archive_sha256
                 .as_deref()
@@ -775,8 +820,19 @@ pub(super) fn verify_settled_side(
 }
 
 fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
+    if let Some(proof) = &entry.fixed_anchor {
+        ensure!(fixed_build(), "use the enrolled fixed release");
+        demand_build()?;
+        verify_trial_entry(entry)?;
+        verify_fixed_selection(entry, state, proof)?;
+        return Ok(());
+    }
     if !cfg!(debug_assertions) {
         demand_build()?;
+        ensure!(
+            !fixed_anchor_tag(BUILD_TAG),
+            "missing fixed release enrollment evidence"
+        );
         if entry.archive_sha256.is_some() {
             verify_handoff_anchor(entry)?;
             if let Some(pending) = &state.pending {
@@ -803,6 +859,21 @@ fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn verify_fixed_selection(entry: &Entry, state: &Enrollment, proof: &FixedAnchor) -> Result<()> {
+    ensure!(
+        entry.phase == Phase::Registered
+            && entry.archive_sha256.is_none()
+            && proof.archive_sha256.len() == 64
+            && proof.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && state.selection == entry.entry
+            && state.selected_digest == entry.manifest_digest
+            && state.pending.is_none(),
+        "fixed release enrollment changed or has a pending switch"
+    );
+    verify_selection(state)?;
+    super::handoff::verify_anchor_cli(&entry.entry, &entry.manifest_digest)
 }
 
 /// The operator has already drained the portable owner. A late caller must
@@ -1025,7 +1096,15 @@ async fn install(
     if trial {
         verify_trial_entry(&entry)?;
     }
-    if allow_upgrades {
+    if fixed_build() {
+        ensure!(
+            !allow_upgrades,
+            "fixed service anchors cannot opt into managed upgrades"
+        );
+        entry.fixed_anchor = Some(FixedAnchor {
+            archive_sha256: approve_anchor(&entry)?,
+        });
+    } else if allow_upgrades {
         entry.archive_sha256 = Some(approve_anchor(&entry)?);
     }
     crate::commands::watcher_handoff::switch::Switch::check_pending(
@@ -1043,7 +1122,9 @@ async fn install(
                 .join(crate::bundle::WATCHER_DIRECTORY)
                 .join(crate::bundle::watcher_name());
             let _witness = bootstrap::open_windows_witness(&program)?;
-            if allow_upgrades {
+            if entry.fixed_anchor.is_some() {
+                super::handoff::verify_anchor_bundle(&entry.entry, &entry.manifest_digest)?;
+            } else if allow_upgrades {
                 super::handoff::verify_approved_bundle(&entry.entry, &entry.manifest_digest)?;
             } else if !cfg!(debug_assertions) && !local_trial_build() {
                 crate::bundle::verify_signature(&entry.entry.target_exe)?;
@@ -1664,7 +1745,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 &json!({"verified_anchor":true, "archive_sha256":digest,
                 "tag":concat!("v", env!("CARGO_PKG_VERSION")), "valid_hours":24}),
                 || {
-                    println!("Verified signed trial anchor for enrollment within 24 hours; service unchanged.")
+                    println!(
+                        "Verified signed anchor for enrollment within 24 hours; service unchanged."
+                    )
                 },
             );
             return Ok(0);
@@ -1688,7 +1771,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         }
         ServiceCmd::Preview { existing_user, .. } => {
             demand_build()?;
-            existing_user.then_some(true)
+            (*existing_user || fixed_build()).then_some(*existing_user)
         }
         ServiceCmd::Enable | ServiceCmd::Start { .. } | ServiceCmd::WatcherStart => {
             demand_build()?;
@@ -1799,13 +1882,18 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             allow_upgrades,
         } => {
             let entry = proposed(&paths, &root)?;
-            if existing_user || allow_upgrades {
+            let fixed = fixed_build();
+            if existing_user || allow_upgrades || fixed {
                 platform::require_interactive_user()?;
                 reject_managed_switch(&root)?;
                 verify_trial_entry(&entry)?;
                 verify_consumers(&entry.entry, &entry.entry, None)?;
             }
-            if allow_upgrades {
+            ensure!(
+                !(fixed && allow_upgrades),
+                "fixed service anchors cannot opt into managed upgrades"
+            );
+            if allow_upgrades || fixed {
                 approve_anchor(&entry)?;
             }
             let task = entry.task()?;
@@ -1948,6 +2036,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     let (mut out, exit) =
                         report(&state, &entry.phase, native, entry.verify_image().is_ok()).await;
                     out["allow_upgrades"] = json!(entry.archive_sha256.is_some());
+                    out["fixed_anchor"] = json!(entry.fixed_anchor.is_some());
                     emit(ctx.fmt, &out, || {
                         println!("Managed upgrades: {}", out["allow_upgrades"]);
                         println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
@@ -2015,10 +2104,20 @@ mod tests {
     }
 
     #[test]
-    fn release_consent_is_not_inherited_by_stable_or_nightly_builds() {
-        assert!(release_candidate("rc.2"));
-        for other in ["", "dev", "rc", "rc.", "rc.1.dev", "nightly.1"] {
-            assert!(!release_candidate(other));
+    fn fixed_enrollment_is_scoped_to_the_complete_candidate_and_exact_stable() {
+        for tag in ["v0.4.0-rc.10", "v0.4.0-rc.11", "v0.4.0"] {
+            assert!(fixed_anchor_tag(tag), "{tag}");
+        }
+        for other in [
+            "v0.4.0-rc.9",
+            "v0.4.0-rc.010",
+            "v0.4.0-rc.10+local.1",
+            "v0.4.0+local.1",
+            "v0.4.0-nightly.1",
+            "v0.4.1",
+            "v0.5.0-rc.10",
+        ] {
+            assert!(!fixed_anchor_tag(other), "{other}");
         }
     }
 
@@ -2146,10 +2245,26 @@ mod tests {
         let entry = Entry::load(&root)?;
         assert!(entry.archive_sha256.is_none());
         assert!(verify_handoff_anchor(&entry).is_err());
-        let state = read(&paths)?;
+        let mut state = read(&paths)?;
         assert!(!state.enabled && !state.running && state.watcher.is_none());
         assert!(watcher::request(&paths, state.generation, true).is_err());
         assert!(verify_demand_scope(&entry, &state).is_err());
+        // Exercise the post-verification binding without manufacturing a signed cache.
+        let fixed = FixedAnchor {
+            archive_sha256: proof.archive_sha256.clone(),
+        };
+        verify_fixed_selection(&entry, &state, &fixed)?;
+        state.selected_digest = "changed".into();
+        assert!(verify_fixed_selection(&entry, &state, &fixed).is_err());
+        state.selected_digest = entry.manifest_digest.clone();
+        state.selection.protocol_minor -= 1;
+        assert!(verify_fixed_selection(&entry, &state, &fixed).is_err());
+        state.selection = entry.entry.clone();
+        let cli = std::fs::read(&entry.entry.target_exe)?;
+        std::fs::write(&entry.entry.target_exe, b"changed in place")?;
+        assert!(verify_fixed_selection(&entry, &state, &fixed).is_err());
+        std::fs::write(&entry.entry.target_exe, cli)?;
+        verify_fixed_selection(&entry, &state, &fixed)?;
         assert!(reject_managed_switch(&root).is_err());
         super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
         let before = std::fs::read(directory(&paths).join(super::super::RECORD))?;
@@ -2228,7 +2343,7 @@ mod tests {
         assert!(verify_handoff_anchor(&entry).is_err());
         assert_eq!(
             verify_demand_scope(&entry, &state).is_ok(),
-            release_candidate(env!("CARGO_PKG_VERSION_PRE"))
+            legacy_trial_build()
         );
         state.selection.tag = "different".into();
         assert!(verify_demand_scope(&entry, &state).is_err());

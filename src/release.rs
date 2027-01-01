@@ -120,9 +120,7 @@ pub fn current_target() -> Option<(&'static str, ArchiveKind)> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Release {
     pub tag_name: String,
-    #[serde(default)]
     pub draft: bool,
-    #[serde(default)]
     pub prerelease: bool,
     #[serde(default)]
     pub assets: Vec<Asset>,

@@ -450,7 +450,7 @@ pub struct ExportArgs {
 #[derive(Subcommand)]
 #[cfg(windows)]
 pub enum ServiceCmd {
-    /// From the signed, extracted Windows trial bundle, verify and cache its public release before maintenance.
+    /// From the extracted Windows bundle, verify the signed public release before enrollment.
     #[cfg(all(windows, feature = "self-update"))]
     VerifyAnchor {
         /// Bind verification to this user's default installation instead of an isolated trial.
@@ -459,20 +459,20 @@ pub enum ServiceCmd {
     },
     /// Inspect the demand-only action without registering a task.
     Preview {
-        /// Check the selected RC, launcher and consumers for the normal user scope.
+        /// Check the selected release, launcher and consumers for the normal user scope.
         #[arg(long)]
         existing_user: bool,
-        /// Require a matching preverified Windows trial bundle for managed upgrades.
+        /// Legacy RC handoff only. Fixed service anchors reject this flag.
         #[arg(long)]
         allow_upgrades: bool,
     },
-    /// Windows RC maintenance: replace only the idle launcher from an approved installed image.
+    /// Windows maintenance: replace only the idle launcher from an approved installed image.
     #[cfg(windows)]
     RefreshLauncher {
         /// The exact tag that must still be selected.
         #[arg(long)]
         expect_current: String,
-        /// The staged RC or the selected predecessor to restore.
+        /// The staged release or the selected predecessor to restore.
         #[arg(long)]
         version: String,
         #[arg(long)]
@@ -482,13 +482,13 @@ pub enum ServiceCmd {
     },
     /// Register a disabled task for this selected installation.
     Install {
-        /// Opt into the Windows x64 RC daemon (isolated installation by default).
+        /// Opt into the Windows x64 daemon. RC10 and 0.4.0 require service verify-anchor.
         #[arg(long)]
         experimental_windows: bool,
-        /// Enroll for compatible Windows trial upgrades; requires prior service verify-anchor.
+        /// Legacy RC handoff only. Fixed service anchors reject this flag.
         #[arg(long, requires = "experimental_windows")]
         allow_upgrades: bool,
-        /// Include this user's ordinary installation and all its stations in the trial.
+        /// Include this user's ordinary installation and all its stations instead of an isolated scope.
         #[arg(long, requires = "experimental_windows")]
         existing_user: bool,
         /// Also supervise this stopped, bundled v2 Watcher installation.
@@ -715,7 +715,7 @@ pub struct UpgradeArgs {
 
 #[derive(Args)]
 pub struct RollbackArgs {
-    /// Windows RC cutover only: require this current tag and an idle endpoint. Never drain or start.
+    /// Windows offline cutover: require this current tag and an idle endpoint. Never drain or start.
     /// A recorded Watcher must be stopped with no pending sends (even on removed watches) or in-flight attempts.
     #[cfg(windows)]
     #[arg(long, requires = "version", conflicts_with = "skip_drain")]
