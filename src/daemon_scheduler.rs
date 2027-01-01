@@ -1,4 +1,4 @@
-//! Native adapter for a demand-only per-user task. The scheduler
+//! Native adapter for a per-user demand task with optional sign-in recovery. The scheduler
 //! owns activation only: never use its Running state as a readiness check.
 use anyhow::{ensure, Context, Result};
 use windows::core::{Interface, BSTR};
@@ -9,13 +9,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Variant::VARIANT;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Task {
     pub name: String,
     pub sid: String,
     pub executable: String,
     pub arguments: String,
     pub directory: String,
+    pub recover_on_login: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +121,15 @@ impl Task {
             settings.SetRunOnlyIfNetworkAvailable(false.into())?;
             settings.SetWakeToRun(false.into())?;
             settings.SetAllowDemandStart(true.into())?;
+            settings.SetStartWhenAvailable(false.into())?;
             settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+            if self.recover_on_login {
+                let trigger = definition.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
+                trigger.SetEnabled(true.into())?;
+                trigger.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+                let logon: ILogonTrigger = trigger.cast()?;
+                logon.SetUserId(&BSTR::from(&self.sid))?;
+            }
             let action: IExecAction = definition.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
             action.SetPath(&BSTR::from(&self.executable))?;
             action.SetArguments(&BSTR::from(&self.arguments))?;
@@ -155,6 +164,7 @@ impl Task {
                     && field(|p| settings.ExecutionTimeLimit(p))? == "PT0S"
                     && field(|p| settings.RestartCount(p))? == 0
                     && field(|p| settings.AllowDemandStart(p))?.as_bool()
+                    && !field(|p| settings.StartWhenAvailable(p))?.as_bool()
                     && !field(|p| settings.DisallowStartIfOnBatteries(p))?.as_bool()
                     && !field(|p| settings.StopIfGoingOnBatteries(p))?.as_bool()
                     && !field(|p| settings.RunOnlyIfIdle(p))?.as_bool()
@@ -162,10 +172,33 @@ impl Task {
                     && !field(|p| settings.WakeToRun(p))?.as_bool(),
                 "scheduled task limits or conditions changed"
             );
+            let triggers = definition.Triggers()?;
             ensure!(
-                field(|p| definition.Triggers()?.Count(p))? == 0,
-                "managed task must have no automatic triggers"
+                field(|p| triggers.Count(p))? == i32::from(self.recover_on_login),
+                "scheduled triggers differ from enrollment"
             );
+            if self.recover_on_login {
+                let trigger = triggers.get_Item(1)?;
+                ensure!(
+                    field(|p| trigger.Type(p))? == TASK_TRIGGER_LOGON,
+                    "expected a user sign-in trigger"
+                );
+                let logon: ILogonTrigger = trigger.cast()?;
+                let repeat = trigger.Repetition()?;
+                let delay = field(|p| logon.Delay(p))?;
+                ensure!(
+                    field(|p| trigger.Enabled(p))?.as_bool()
+                        && self.matches_user(field(|p| logon.UserId(p))?)?
+                        && field(|p| trigger.StartBoundary(p))?.is_empty()
+                        && field(|p| trigger.EndBoundary(p))?.is_empty()
+                        && field(|p| trigger.ExecutionTimeLimit(p))? == "PT0S"
+                        && (delay.is_empty() || delay == "PT0S")
+                        && field(|p| repeat.Interval(p))?.is_empty()
+                        && field(|p| repeat.Duration(p))?.is_empty()
+                        && !field(|p| repeat.StopAtDurationEnd(p))?.as_bool(),
+                    "scheduled sign-in recovery changed"
+                );
+            }
             Ok(())
         }
     }
@@ -321,6 +354,7 @@ mod tests {
             executable: "telex.exe".into(),
             directory: "fixture".into(),
             arguments: "daemon activate fixture".into(),
+            recover_on_login: false,
         };
         let owner = BSTR::from(format!("O:{}", task.sid));
         let observed = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)";
@@ -376,6 +410,7 @@ mod tests {
                 .into(),
             directory: dir.to_string_lossy().trim_start_matches(r"\\?\").into(),
             arguments: "inert".into(),
+            recover_on_login: false,
         };
         eprintln!("Disabled test task: {}", task.name);
         ensure!(
@@ -451,6 +486,7 @@ mod tests {
             executable: r"C:\Program Files\Telex\telex.exe".into(),
             directory: r"C:\Program Files\Telex".into(),
             arguments: "daemon activate fixture".into(),
+            recover_on_login: false,
         };
         let owner = BSTR::from(format!("O:{}", task.sid));
         let acl = BSTR::from(task.dacl());
@@ -471,6 +507,35 @@ mod tests {
             let copy = service.NewTask(0)?;
             copy.SetXmlText(&field(|p| def.XmlText(p))?)?;
             task.verify(&copy)?;
+            let login = Task {
+                recover_on_login: true,
+                ..task.clone()
+            };
+            assert!(login.verify(&copy).is_err());
+            let proposed = login.definition(&service)?;
+            let recovered = service.NewTask(0)?;
+            recovered.SetXmlText(&field(|p| proposed.XmlText(p))?)?;
+            login.verify(&recovered)?;
+            assert!(task.verify(&recovered).is_err());
+            let triggers = recovered.Triggers()?;
+            let trigger = triggers.get_Item(1)?;
+            let logon: ILogonTrigger = trigger.cast()?;
+            trigger.SetEnabled(false.into())?;
+            assert!(login.verify(&recovered).is_err());
+            trigger.SetEnabled(true.into())?;
+            logon.SetUserId(&BSTR::from("S-1-5-18"))?;
+            assert!(login.verify(&recovered).is_err());
+            logon.SetUserId(&BSTR::from(&task.sid))?;
+            login.verify(&recovered)?;
+            triggers.Create(TASK_TRIGGER_LOGON)?;
+            assert!(login.verify(&recovered).is_err());
+            triggers.Remove(&VARIANT::from(2))?;
+            login.verify(&recovered)?;
+            trigger.Repetition()?.SetInterval(&BSTR::from("PT5M"))?;
+            assert!(login.verify(&recovered).is_err());
+            triggers.Clear()?;
+            triggers.Create(TASK_TRIGGER_TIME)?;
+            assert!(login.verify(&recovered).is_err());
             copy.Settings()?.SetPriority(7)?;
             assert!(task.verify(&copy).is_err());
             copy.Settings()?.SetPriority(5)?;

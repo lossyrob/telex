@@ -156,6 +156,7 @@ fn approve_anchor(entry: &Entry) -> Result<String> {
 #[serde(deny_unknown_fields)]
 struct FixedAnchor {
     archive_sha256: String,
+    recover_on_login: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -198,6 +199,34 @@ fn action_path(path: &Path) -> Result<String> {
 }
 
 impl Entry {
+    fn recover_on_login(&self) -> bool {
+        self.fixed_anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.recover_on_login)
+    }
+
+    fn approve(&mut self, allow_upgrades: bool, recover_on_login: bool) -> Result<()> {
+        if fixed_build() {
+            ensure!(
+                !allow_upgrades,
+                "fixed service anchors cannot opt into managed upgrades"
+            );
+            self.fixed_anchor = Some(FixedAnchor {
+                archive_sha256: approve_anchor(self)?,
+                recover_on_login,
+            });
+        } else {
+            ensure!(
+                !recover_on_login,
+                "login recovery requires a verified fixed service release"
+            );
+            if allow_upgrades {
+                self.archive_sha256 = Some(approve_anchor(self)?);
+            }
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
         fs::replace_owner_only_file_atomic(
             &self.entry.trusted_root.join(INDEX),
@@ -217,6 +246,7 @@ impl Entry {
             executable: action_path(&self.entry.target_exe)?,
             directory: action_path(&self.entry.trusted_root)?,
             arguments: format!("daemon activate {}", self.id),
+            recover_on_login: self.recover_on_login(),
         })
     }
 
@@ -350,18 +380,24 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
         std::env::args_os().skip(1).eq(["daemon", "activate", id]),
         "activation requires the exact scheduled arguments"
     );
-    platform::require_interactive_user()?;
     let paths = DaemonPaths::current()?;
     let state = read(&paths)?;
+    let Some(generation) = activation_generation(&state, id)? else {
+        return Ok(());
+    };
+    require_activation_environment()?;
+    supervise(generation, "managed", Some(id)).await?;
+    Ok(())
+}
+
+// Demand and sign-in run the same task. Neither is an operator start:
+// never issue a generation, renew a budget or change either role's intent.
+fn activation_generation(state: &Enrollment, id: &str) -> Result<Option<u64>> {
     ensure!(
         state.registration.as_deref() == Some(id),
         "unknown activation"
     );
-    if !state.running || !state.enabled || state.exhausted {
-        return Ok(());
-    }
-    supervise(state.generation, "managed", Some(id)).await?;
-    Ok(())
+    Ok((state.running && state.enabled && !state.exhausted).then_some(state.generation))
 }
 
 fn indexed(root: &Path) -> Result<bool> {
@@ -1088,6 +1124,7 @@ async fn install(
     record: Option<PathBuf>,
     trial: bool,
     allow_upgrades: bool,
+    recover_on_login: bool,
 ) -> Result<()> {
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
@@ -1096,17 +1133,7 @@ async fn install(
     if trial {
         verify_trial_entry(&entry)?;
     }
-    if fixed_build() {
-        ensure!(
-            !allow_upgrades,
-            "fixed service anchors cannot opt into managed upgrades"
-        );
-        entry.fixed_anchor = Some(FixedAnchor {
-            archive_sha256: approve_anchor(&entry)?,
-        });
-    } else if allow_upgrades {
-        entry.archive_sha256 = Some(approve_anchor(&entry)?);
-    }
+    entry.approve(allow_upgrades, recover_on_login)?;
     crate::commands::watcher_handoff::switch::Switch::check_pending(
         &crate::install::layout_for_root(root),
         record.as_deref(),
@@ -1880,8 +1907,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         ServiceCmd::Preview {
             existing_user,
             allow_upgrades,
+            recover_on_login,
         } => {
-            let entry = proposed(&paths, &root)?;
+            let mut entry = proposed(&paths, &root)?;
             let fixed = fixed_build();
             if existing_user || allow_upgrades || fixed {
                 platform::require_interactive_user()?;
@@ -1889,20 +1917,15 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 verify_trial_entry(&entry)?;
                 verify_consumers(&entry.entry, &entry.entry, None)?;
             }
-            ensure!(
-                !(fixed && allow_upgrades),
-                "fixed service anchors cannot opt into managed upgrades"
-            );
-            if allow_upgrades || fixed {
-                approve_anchor(&entry)?;
-            }
+            entry.approve(allow_upgrades, recover_on_login)?;
             let task = entry.task()?;
             emit(
                 ctx.fmt,
-                &json!({"executable":task.executable,"interactive":true,"activation":"on_demand","allow_upgrades":allow_upgrades}),
+                &json!({"executable":task.executable,"interactive":true,"activation":"on_demand",
+                    "recover_on_login":task.recover_on_login,"allow_upgrades":allow_upgrades}),
                 || {
                     println!(
-                        "Current user, on demand: {}. Managed upgrades: {allow_upgrades}",
+                        "Current user, on demand: {}. Login recovery: {recover_on_login}. Managed upgrades: {allow_upgrades}",
                         task.executable
                     );
                 },
@@ -1913,6 +1936,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             watcher_record,
             experimental_windows,
             allow_upgrades,
+            recover_on_login,
             ..
         } => {
             install(
@@ -1921,12 +1945,15 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 watcher_record,
                 experimental_windows,
                 allow_upgrades,
+                recover_on_login,
             )
             .await?;
             emit(
                 ctx.fmt,
-                &json!({"success":true,"allow_upgrades":allow_upgrades}),
-                || println!("Registered disabled demand task. Managed upgrades: {allow_upgrades}"),
+                &json!({"success":true,"allow_upgrades":allow_upgrades,"recover_on_login":recover_on_login}),
+                || {
+                    println!("Registered disabled demand task. Login recovery: {recover_on_login}. Managed upgrades: {allow_upgrades}")
+                },
             );
             return Ok(0);
         }
@@ -2037,7 +2064,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                         report(&state, &entry.phase, native, entry.verify_image().is_ok()).await;
                     out["allow_upgrades"] = json!(entry.archive_sha256.is_some());
                     out["fixed_anchor"] = json!(entry.fixed_anchor.is_some());
+                    out["recover_on_login"] = json!(entry.recover_on_login());
                     emit(ctx.fmt, &out, || {
+                        println!("Login recovery: {}", entry.recover_on_login());
                         println!("Managed upgrades: {}", out["allow_upgrades"]);
                         println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
                             out["task"], entry.phase, out["entry_verified"], state.running, out["readiness"], state.exhausted);
@@ -2119,6 +2148,30 @@ mod tests {
         ] {
             assert!(!fixed_anchor_tag(other), "{other}");
         }
+    }
+
+    #[test]
+    fn login_uses_running_intent_without_renewing_either_budget() -> Result<()> {
+        let mut state: Enrollment = serde_json::from_value(super::super::journal_fixture())?;
+        state.pending = None;
+        state.enabled = true;
+        state.running = true;
+        let id = "fixture";
+        assert!(activation_generation(&state, "stale").is_err());
+        assert_eq!(activation_generation(&state, id)?, None);
+        state.exhausted = false;
+        state.starts = crate::daemon::CRASHLOOP_MAX - 1;
+        let before = serde_json::to_value(&state)?;
+        for _ in 0..3 {
+            assert_eq!(activation_generation(&state, id)?, Some(state.generation));
+        }
+        assert_eq!(serde_json::to_value(&state)?, before);
+        assert!(state.agent_reset_used && !state.watcher.as_ref().unwrap().desired);
+        state.running = false;
+        assert_eq!(activation_generation(&state, id)?, None);
+        state.enabled = false;
+        assert_eq!(activation_generation(&state, id)?, None);
+        Ok(())
     }
 
     #[test]
@@ -2252,6 +2305,7 @@ mod tests {
         // Exercise the post-verification binding without manufacturing a signed cache.
         let fixed = FixedAnchor {
             archive_sha256: proof.archive_sha256.clone(),
+            recover_on_login: false,
         };
         verify_fixed_selection(&entry, &state, &fixed)?;
         state.selected_digest = "changed".into();
@@ -2659,11 +2713,19 @@ mod tests {
         let mut state = read(&paths)?;
         let mut requests = 0;
         let offline = lock(&paths, "owner.lock")?;
+        let login = activation_generation(&state, &entry.id)?.unwrap();
+        assert!(super::super::elect(&paths, login, Some(&entry.id)).is_err());
         assert!(!demand(&paths, &state, |_| panic!(
             "must not request a competing owner"
         ))?);
         assert_eq!(read(&paths)?.starts, state.starts);
         drop(offline);
+        let (owner, _) = super::super::elect(&paths, login, Some(&entry.id))?;
+        assert!(!demand(&paths, &state, |_| panic!(
+            "login already elected"
+        ))?);
+        assert!(super::super::elect(&paths, login, Some(&entry.id)).is_err());
+        drop(owner);
         demand(&paths, &state, |task| {
             assert_eq!(task.name, entry.task()?.name);
             assert_eq!(task.arguments, format!("daemon activate {}", entry.id));

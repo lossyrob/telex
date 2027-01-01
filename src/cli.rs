@@ -457,7 +457,7 @@ pub enum ServiceCmd {
         #[arg(long)]
         existing_user: bool,
     },
-    /// Inspect the demand-only action without registering a task.
+    /// Inspect the proposed service action without registering a task.
     Preview {
         /// Check the selected release, launcher and consumers for the normal user scope.
         #[arg(long)]
@@ -465,6 +465,9 @@ pub enum ServiceCmd {
         /// Legacy RC handoff only. Fixed service anchors reject this flag.
         #[arg(long)]
         allow_upgrades: bool,
+        /// Also request recovery at this user's sign-in, only while intent is running.
+        #[arg(long, conflicts_with = "allow_upgrades")]
+        recover_on_login: bool,
     },
     /// Windows maintenance: replace only the idle launcher from an approved installed image.
     #[cfg(windows)]
@@ -491,6 +494,13 @@ pub enum ServiceCmd {
         /// Include this user's ordinary installation and all its stations instead of an isolated scope.
         #[arg(long, requires = "experimental_windows")]
         existing_user: bool,
+        /// Also recover at this user's sign-in. Never resume a stopped or exhausted scope.
+        #[arg(
+            long,
+            requires = "experimental_windows",
+            conflicts_with = "allow_upgrades"
+        )]
+        recover_on_login: bool,
         /// Also supervise this stopped, bundled v2 Watcher installation.
         #[arg(long)]
         watcher_record: Option<PathBuf>,
@@ -509,7 +519,7 @@ pub enum ServiceCmd {
     },
     /// Withdraw permission to restart and drain the daemon.
     Stop,
-    /// Stop and disable the verified demand-only task.
+    /// Stop and disable the verified task, including any sign-in trigger.
     Disable,
     /// Settle an interrupted handoff with both roles offline, without starting either.
     Settle,
