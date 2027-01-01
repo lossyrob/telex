@@ -348,7 +348,9 @@ recovery; reinstalling is not a drop-in replacement for reload.
    unknown attendance and its backend-specific reason. Respect stops, drains,
    withdrawal and handoff. On Windows, `telex --json daemon status` reports
    the ownership mode. In managed mode Windows owns the process outside
-   Copilot. Signing in does not start it. Inspect `telex --json service status`.
+   Copilot. Inspect `telex --json service status`. Sign-in recovery requires
+   `recover_on_login: true` on a fixed entry. It never resets retries,
+   reverses withdrawal or proves a live binding.
    If the task is verified, enabled and `managed.desired` is `running`,
    use `telex service start --expect-generation N` on `activation_due`,
    with `N` from `managed.generation`. For `restart_exhausted`, fix the cause
@@ -703,8 +705,8 @@ Start with `telex --json watcher inspect`, not a new runtime. For an explicit
 installation put `--record PATH` after `watcher` on every command. Check
 `result.value.installation.management` and `result.value.state`. On a managed
 installation, `telex watcher register FILE` handles authorized startup and
-reuse. After reboot an enrolled Watcher cannot wake agents until daemon
-demand and Watcher readiness. Use the guarded service recovery above for
+reuse. After reboot an enrolled Watcher needs daemon activation and Watcher
+readiness. Use the guarded service recovery above for
 an eligible scope. Report a stopped or exhausted role; do not replace it.
 An externally managed installation needs its existing operator-run
 owner. If verification fails, report it rather than starting another copy.

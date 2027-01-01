@@ -21,15 +21,35 @@ pub(super) fn require_official_source(config: &release::FetchConfig) -> Result<(
     Ok(())
 }
 
+fn matches_published_release(
+    release: &release::Release,
+    requested: Option<&str>,
+    prerelease: bool,
+) -> bool {
+    !release.draft && release.prerelease == prerelease && requested == Some(&release.tag_name)
+}
+
 pub(super) fn require_public_trial(
     release: &release::Release,
     requested: Option<&str>,
 ) -> Result<()> {
     ensure!(
-        !release.draft && release.prerelease && requested == Some(&release.tag_name),
+        matches_published_release(release, requested, true),
         "managed trial requires the exact published prerelease"
     );
     crate::daemon::managed::service::require_trial_tag(&release.tag_name)
+}
+
+fn require_public_anchor(release: &release::Release, tag: &str) -> Result<()> {
+    if tag == crate::daemon::managed::service::STABLE_ANCHOR {
+        ensure!(
+            matches_published_release(release, Some(tag), false),
+            "service enrollment requires the exact published stable release"
+        );
+        Ok(())
+    } else {
+        require_public_trial(release, Some(tag))
+    }
 }
 
 pub(crate) async fn authenticate_anchor(cache: &Path) -> Result<(String, bundle::BundleManifest)> {
@@ -37,7 +57,7 @@ pub(crate) async fn authenticate_anchor(cache: &Path) -> Result<(String, bundle:
     let directory = executable.parent().context("missing anchor directory")?;
     ensure!(
         executable.file_name() == Some(install::exe_name().as_ref()),
-        "run the extracted trial CLI"
+        "run the extracted release CLI"
     );
     let _image = bootstrap::open_windows_witness(&executable)?;
     verify_signature(&executable)?;
@@ -45,7 +65,7 @@ pub(crate) async fn authenticate_anchor(cache: &Path) -> Result<(String, bundle:
     require_official_source(&config)?;
     let tag = concat!("v", env!("CARGO_PKG_VERSION"));
     let published = release::discover_release(&config, Some(tag)).await?;
-    require_public_trial(&published, Some(tag))?;
+    require_public_anchor(&published, tag)?;
     let (target, kind) = release::current_target().context("unknown managed target")?;
     let asset = release::select_asset(&published.asset_names(), tag, target, kind)?;
     let bytes = super::download_verified(&config, tag, &asset).await?;
@@ -56,7 +76,7 @@ pub(crate) async fn authenticate_anchor(cache: &Path) -> Result<(String, bundle:
     ensure!(
         proof.archive.bundle.build_id == install::BUILD_ID
             && bundle::BundleManifest::read(directory)? == proof.archive.bundle,
-        "extracted bundle differs from the published trial"
+        "extracted bundle differs from the published release"
     );
     Ok((proof.archive.digest, proof.archive.bundle))
 }
@@ -424,13 +444,65 @@ mod tests {
     }
 
     #[test]
+    fn stable_anchor_metadata_is_not_a_managed_upgrade_grant() -> Result<()> {
+        let tag = "v0.4.0";
+        let target = "x86_64-pc-windows-msvc";
+        let kind = release::ArchiveKind::Zip;
+        let mut published: release::Release = serde_json::from_value(serde_json::json!({
+            "tag_name":tag, "draft":false, "prerelease":false,
+            "assets":[{"name":"telex-v0.4.0-x86_64-pc-windows-msvc.zip"},
+                      {"name":"telex-v0.4.0-x86_64-pc-windows-msvc.zip.sha256"}]
+        }))?;
+        require_public_anchor(&published, tag)?;
+        release::select_asset(&published.asset_names(), tag, target, kind)?;
+        assert!(require_public_trial(&published, Some(tag)).is_err());
+        assert!(!matches_published_release(&published, None, false));
+        published.draft = true;
+        assert!(require_public_anchor(&published, tag).is_err());
+        published.draft = false;
+        published.prerelease = true;
+        assert!(require_public_anchor(&published, tag).is_err());
+        published.prerelease = false;
+        for other in [
+            "main",
+            "v0.4.0-rc.7",
+            "v0.4.0+local",
+            "v0.4.1",
+            "v0.5.0-rc.1",
+        ] {
+            published.tag_name = other.into();
+            assert!(require_public_anchor(&published, tag).is_err(), "{other}");
+            assert!(require_public_anchor(&published, other).is_err(), "{other}");
+        }
+        published.tag_name = "v0.4.0-rc.10".into();
+        published.prerelease = true;
+        require_public_anchor(&published, &published.tag_name)?;
+        assert!(require_public_anchor(&published, tag).is_err());
+        for incomplete in [
+            serde_json::json!({"tag_name":tag,"prerelease":false}),
+            serde_json::json!({"tag_name":tag,"draft":false}),
+        ] {
+            assert!(serde_json::from_value::<release::Release>(incomplete).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn managed_staging_refuses_mirrors_and_unsigned_images() {
-        let config = release::FetchConfig {
+        let mut config = release::FetchConfig {
             repo: REPO.into(),
-            api_base: "https://example.invalid".into(),
+            api_base: "https://api.github.com".into(),
             download_base: "https://github.com".into(),
             token: None,
         };
+        require_official_source(&config).unwrap();
+        config.api_base = "https://example.invalid".into();
+        assert!(require_official_source(&config).is_err());
+        config.api_base = "https://api.github.com".into();
+        config.download_base = "https://example.invalid".into();
+        assert!(require_official_source(&config).is_err());
+        config.download_base = "https://github.com".into();
+        config.repo = "fixture/other".into();
         assert!(require_official_source(&config).is_err());
         assert!(verify_signature(&std::env::current_exe().unwrap()).is_err());
     }

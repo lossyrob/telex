@@ -239,7 +239,9 @@ unconsumed counts.
 Station cleanup ends at `station stop`. Never follow it with a daemon-wide
 stop as routine cleanup. On Windows, inspect `telex --json daemon status`.
 For `mode: managed` (Windows preview), the agent requests startup and
-Windows owns the process outside the agent's job. There is no login start.
+Windows owns the process outside the agent's job. Only a verified fixed
+entry with `recover_on_login: true` requests recovery at sign-in. This
+never changes intent, resets retries or proves attendance.
 Inspect `telex --json service status`. If the verified task is enabled and
 `managed.desired` is `running`, `attach` can request startup. On
 `activation_due`, run `telex service start --expect-generation N` using

@@ -170,8 +170,13 @@ fn receipt_digest(pin: &SelectionToken) -> Result<String> {
     Ok(receipt.manifest_sha256)
 }
 
+#[cfg(feature = "self-update")]
 pub(crate) fn compatible_release(manifest: &install::VersionManifest) -> Result<()> {
     service::require_trial_tag(&manifest.tag)?;
+    compatible_contract(manifest)
+}
+
+fn compatible_contract(manifest: &install::VersionManifest) -> Result<()> {
     let current = install::current_source_metadata();
     ensure!(
         manifest.tag.strip_prefix('v') == Some(manifest.package_version.as_str())
@@ -184,7 +189,7 @@ pub(crate) fn compatible_release(manifest: &install::VersionManifest) -> Result<
                 == current.application_bootstrap_admission_version
             && manifest.copilot_bridge_protocol == current.copilot_bridge_protocol
             && manifest.min_compatible_plugin_version == current.min_compatible_plugin_version,
-        "incompatible trial release, storage, IPC, bootstrap or bridge contract"
+        "incompatible release, storage, IPC, bootstrap or bridge contract"
     );
     Ok(())
 }
@@ -193,11 +198,15 @@ pub(crate) fn compatible_release(manifest: &install::VersionManifest) -> Result<
 // damaged. Verify the CLI against the authenticated manifest, not its sibling.
 pub(super) fn verify_release_cli(pin: &SelectionToken, digest: &str) -> Result<()> {
     service::require_trial_tag(&pin.tag)?;
+    verify_anchor_cli(pin, digest)
+}
+
+pub(super) fn verify_anchor_cli(pin: &SelectionToken, digest: &str) -> Result<()> {
     let manifest = verified_manifest(pin, digest)?;
-    compatible_release(&manifest)?;
+    compatible_contract(&manifest)?;
     let bundle = manifest
         .bundle
-        .context("missing authenticated trial bundle")?;
+        .context("missing authenticated release bundle")?;
     bundle.validate(&pin.build_id)?;
     let cli = bundle
         .members
@@ -228,8 +237,13 @@ fn managed_pending_settlement_preserves_withdrawal_and_refuses_unrelated_sides()
     value["pending"]["repair_required"] = json!(false);
     value["pending"]["offline_rescue"] = json!(false);
     let mut state: Enrollment = serde_json::from_value(value).unwrap();
-    let pending = state.pending.take().unwrap();
+    let mut pending = state.pending.take().unwrap();
     pending.verify_scope(&state).unwrap();
+    for tag in ["v0.4.0", "v0.5.0-rc.1"] {
+        pending.target.tag = tag.into();
+        assert!(pending.verify_scope(&state).is_err(), "{tag}");
+    }
+    pending.target.tag = "v0.4.0-rc.6".into();
     state.generation += 1;
     pending.verify_scope(&state).unwrap();
     state.running = true;
@@ -243,9 +257,14 @@ fn managed_pending_settlement_preserves_withdrawal_and_refuses_unrelated_sides()
 }
 
 pub(super) fn verify_approved_bundle(pin: &SelectionToken, digest: &str) -> Result<()> {
+    service::require_trial_tag(&pin.tag)?;
+    verify_anchor_bundle(pin, digest)
+}
+
+pub(super) fn verify_anchor_bundle(pin: &SelectionToken, digest: &str) -> Result<()> {
     verify_bundle(pin, digest)?;
     let layout = install::layout_for_root(&pin.trusted_root);
-    compatible_release(&install::read_manifest(&layout, &pin.tag)?)?;
+    compatible_contract(&install::read_manifest(&layout, &pin.tag)?)?;
     let directory = layout.versions_dir.join(&pin.tag);
     for name in bundle::member_names() {
         bundle::verify_signature_offline(&bundle::BundleManifest::member_path(

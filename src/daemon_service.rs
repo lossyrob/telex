@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 const INDEX: &str = "managed-entry.json";
 const ANCHOR_CACHE: &str = "verified-anchors";
+pub(crate) const STABLE_ANCHOR: &str = "v0.4.0";
+const BUILD_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +52,19 @@ impl AnchorApproval {
                 && self.archive_sha256.len() == 64
                 && self.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 && self.bundle.build_id == pin.build_id,
-            "stale or mismatched trial evidence; repeat service verify-anchor before enrollment"
+            "stale or mismatched release evidence; repeat service verify-anchor before enrollment"
+        );
+        Ok(())
+    }
+
+    fn check_manifest_binding(&self, entry: &Entry, now: i64) -> Result<()> {
+        self.check(entry, now)?;
+        let pin = &entry.entry;
+        let layout = crate::install::layout_for_root(&pin.trusted_root);
+        let manifest = crate::install::read_manifest(&layout, &pin.tag)?;
+        ensure!(
+            manifest.bundle.as_ref() == Some(&self.bundle),
+            "installed bundle differs from attested anchor"
         );
         Ok(())
     }
@@ -89,7 +103,7 @@ fn prepare_anchor_storage(home: &Path, run: &Path) -> Result<(PathBuf, PathBuf)>
 
 #[cfg(feature = "self-update")]
 async fn verify_anchor(existing: bool) -> Result<String> {
-    handoff_build()?;
+    anchor_build()?;
     platform::require_interactive_user()?;
     let root = crate::install::default_install_root()?;
     let home = crate::config::telex_home()?;
@@ -122,7 +136,7 @@ async fn verify_anchor(existing: bool) -> Result<String> {
 }
 
 fn approve_anchor(entry: &Entry) -> Result<String> {
-    handoff_build()?;
+    anchor_build()?;
     verify_trial_entry(entry)?;
     let pin = &entry.entry;
     let cache = anchor_cache(&entry.run_dir, false)
@@ -131,15 +145,18 @@ fn approve_anchor(entry: &Entry) -> Result<String> {
         &cache.join(format!("{}.json", pin.tag)),
         65536,
     )?)?;
-    proof.check(entry, crate::model::now_ms())?;
-    let layout = crate::install::layout_for_root(&pin.trusted_root);
-    let manifest = crate::install::read_manifest(&layout, &pin.tag)?;
-    ensure!(
-        manifest.bundle.as_ref() == Some(&proof.bundle),
-        "installed bundle differs from attested anchor"
-    );
-    super::handoff::verify_approved_bundle(pin, &entry.manifest_digest)?;
+    proof.check_manifest_binding(entry, crate::model::now_ms())?;
+    super::handoff::verify_anchor_bundle(pin, &entry.manifest_digest)?;
     Ok(proof.archive_sha256)
+}
+
+// The original archive_sha256 field is an RC handoff grant. Keep proof of a
+// fixed release separate so neither old nor new readers can infer that grant.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedAnchor {
+    archive_sha256: String,
+    recover_on_login: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -162,6 +179,8 @@ struct Entry {
     manifest_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_anchor: Option<FixedAnchor>,
     phase: Phase,
 }
 
@@ -180,6 +199,34 @@ fn action_path(path: &Path) -> Result<String> {
 }
 
 impl Entry {
+    fn recover_on_login(&self) -> bool {
+        self.fixed_anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.recover_on_login)
+    }
+
+    fn approve(&mut self, allow_upgrades: bool, recover_on_login: bool) -> Result<()> {
+        if fixed_build() {
+            ensure!(
+                !allow_upgrades,
+                "fixed service anchors cannot opt into managed upgrades"
+            );
+            self.fixed_anchor = Some(FixedAnchor {
+                archive_sha256: approve_anchor(self)?,
+                recover_on_login,
+            });
+        } else {
+            ensure!(
+                !recover_on_login,
+                "login recovery requires a verified fixed service release"
+            );
+            if allow_upgrades {
+                self.archive_sha256 = Some(approve_anchor(self)?);
+            }
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
         fs::replace_owner_only_file_atomic(
             &self.entry.trusted_root.join(INDEX),
@@ -199,6 +246,7 @@ impl Entry {
             executable: action_path(&self.entry.target_exe)?,
             directory: action_path(&self.entry.trusted_root)?,
             arguments: format!("daemon activate {}", self.id),
+            recover_on_login: self.recover_on_login(),
         })
     }
 
@@ -332,18 +380,24 @@ pub(crate) async fn activate(id: &str) -> Result<()> {
         std::env::args_os().skip(1).eq(["daemon", "activate", id]),
         "activation requires the exact scheduled arguments"
     );
-    platform::require_interactive_user()?;
     let paths = DaemonPaths::current()?;
     let state = read(&paths)?;
+    let Some(generation) = activation_generation(&state, id)? else {
+        return Ok(());
+    };
+    require_activation_environment()?;
+    supervise(generation, "managed", Some(id)).await?;
+    Ok(())
+}
+
+// Demand and sign-in run the same task. Neither is an operator start:
+// never issue a generation, renew a budget or change either role's intent.
+fn activation_generation(state: &Enrollment, id: &str) -> Result<Option<u64>> {
     ensure!(
         state.registration.as_deref() == Some(id),
         "unknown activation"
     );
-    if !state.running || !state.enabled || state.exhausted {
-        return Ok(());
-    }
-    supervise(state.generation, "managed", Some(id)).await?;
-    Ok(())
+    Ok((state.running && state.enabled && !state.exhausted).then_some(state.generation))
 }
 
 fn indexed(root: &Path) -> Result<bool> {
@@ -544,6 +598,7 @@ fn new_entry(paths: &DaemonPaths, pin: SelectionToken) -> Result<Entry> {
                 .join("manifest.json"),
         )?,
         archive_sha256: None,
+        fixed_anchor: None,
         entry: pin,
         sid: paths.singleton.user_identity.clone(),
         phase: Phase::Preparing,
@@ -565,25 +620,52 @@ fn demand_build() -> Result<()> {
                 target_os = "windows",
                 target_arch = "x86_64",
                 feature = "sqlite"
-            )) && release_candidate(env!("CARGO_PKG_VERSION_PRE"))),
-        "experimental demand activation requires the Windows x64 release candidate"
+            )) && (fixed_anchor_tag(BUILD_TAG) || legacy_trial_build())),
+        "demand activation requires a Windows x64 release candidate or qualified 0.4.0"
     );
     Ok(())
 }
 
-fn release_candidate(prerelease: &str) -> bool {
-    prerelease
-        .strip_prefix("rc.")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+fn trial_number(tag: &str) -> Option<u64> {
+    let n = tag.strip_prefix("v0.4.0-rc.")?;
+    if n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+fn fixed_anchor_tag(tag: &str) -> bool {
+    tag == STABLE_ANCHOR || trial_number(tag).is_some_and(|n| n >= 10)
+}
+
+fn fixed_build() -> bool {
+    !cfg!(debug_assertions) && fixed_anchor_tag(BUILD_TAG)
+}
+
+fn legacy_trial_build() -> bool {
+    let tag = if local_trial_build() {
+        BUILD_TAG.split_once('+').map_or(BUILD_TAG, |(tag, _)| tag)
+    } else {
+        BUILD_TAG
+    };
+    matches!(trial_number(tag), Some(1..=9))
+}
+
+fn anchor_build() -> Result<()> {
+    if !fixed_build() {
+        return handoff_build();
+    }
+    demand_build()?;
+    ensure!(
+        cfg!(all(not(debug_assertions), feature = "self-update")),
+        "verified enrollment requires a release build with self-update"
+    );
+    Ok(())
 }
 
 pub(crate) fn require_trial_tag(tag: &str) -> Result<()> {
     ensure!(
-        tag.strip_prefix("v0.4.0-rc.").is_some_and(|n| {
-            !n.starts_with('0')
-                && n.bytes().all(|b| b.is_ascii_digit())
-                && n.parse::<u64>().is_ok_and(|rc| rc >= 5)
-        }),
+        trial_number(tag).is_some_and(|rc| rc >= 5),
         "managed handoff requires a numeric v0.4.0-rc.5 or later trial"
     );
     Ok(())
@@ -606,7 +688,11 @@ fn trial_build() -> Result<()> {
         )),
         "managed handoff requires the Windows x64 release build"
     );
-    require_trial_tag(concat!("v", env!("CARGO_PKG_VERSION")))
+    ensure!(
+        !fixed_anchor_tag(BUILD_TAG),
+        "fixed service anchors cannot change versions under enrollment"
+    );
+    require_trial_tag(BUILD_TAG)
 }
 
 // An unsigned source trial must occupy its own immutable version slot.
@@ -709,7 +795,7 @@ fn verify_trial_entry(entry: &Entry) -> Result<()> {
         pin.package_version == env!("CARGO_PKG_VERSION")
             && pin.tag == concat!("v", env!("CARGO_PKG_VERSION"))
             && pin.build_id == crate::install::BUILD_ID,
-        "use the selected versioned RC executable and its matching launcher"
+        "use the selected versioned executable and its matching launcher"
     );
     verify_recorded_layout(
         &pin.trusted_root,
@@ -724,6 +810,7 @@ fn verify_handoff_anchor(entry: &Entry) -> Result<()> {
     trial_build()?;
     ensure!(
         entry.phase == Phase::Registered
+            && entry.fixed_anchor.is_none()
             && entry
                 .archive_sha256
                 .as_deref()
@@ -769,8 +856,19 @@ pub(super) fn verify_settled_side(
 }
 
 fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
+    if let Some(proof) = &entry.fixed_anchor {
+        ensure!(fixed_build(), "use the enrolled fixed release");
+        demand_build()?;
+        verify_trial_entry(entry)?;
+        verify_fixed_selection(entry, state, proof)?;
+        return Ok(());
+    }
     if !cfg!(debug_assertions) {
         demand_build()?;
+        ensure!(
+            !fixed_anchor_tag(BUILD_TAG),
+            "missing fixed release enrollment evidence"
+        );
         if entry.archive_sha256.is_some() {
             verify_handoff_anchor(entry)?;
             if let Some(pending) = &state.pending {
@@ -797,6 +895,21 @@ fn verify_demand_scope(entry: &Entry, state: &Enrollment) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn verify_fixed_selection(entry: &Entry, state: &Enrollment, proof: &FixedAnchor) -> Result<()> {
+    ensure!(
+        entry.phase == Phase::Registered
+            && entry.archive_sha256.is_none()
+            && proof.archive_sha256.len() == 64
+            && proof.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && state.selection == entry.entry
+            && state.selected_digest == entry.manifest_digest
+            && state.pending.is_none(),
+        "fixed release enrollment changed or has a pending switch"
+    );
+    verify_selection(state)?;
+    super::handoff::verify_anchor_cli(&entry.entry, &entry.manifest_digest)
 }
 
 /// The operator has already drained the portable owner. A late caller must
@@ -1011,6 +1124,7 @@ async fn install(
     record: Option<PathBuf>,
     trial: bool,
     allow_upgrades: bool,
+    recover_on_login: bool,
 ) -> Result<()> {
     platform::require_interactive_user()?;
     let _selector = SelectorAdmission::exclusive_async(root.to_owned()).await?;
@@ -1019,9 +1133,7 @@ async fn install(
     if trial {
         verify_trial_entry(&entry)?;
     }
-    if allow_upgrades {
-        entry.archive_sha256 = Some(approve_anchor(&entry)?);
-    }
+    entry.approve(allow_upgrades, recover_on_login)?;
     crate::commands::watcher_handoff::switch::Switch::check_pending(
         &crate::install::layout_for_root(root),
         record.as_deref(),
@@ -1037,7 +1149,9 @@ async fn install(
                 .join(crate::bundle::WATCHER_DIRECTORY)
                 .join(crate::bundle::watcher_name());
             let _witness = bootstrap::open_windows_witness(&program)?;
-            if allow_upgrades {
+            if entry.fixed_anchor.is_some() {
+                super::handoff::verify_anchor_bundle(&entry.entry, &entry.manifest_digest)?;
+            } else if allow_upgrades {
                 super::handoff::verify_approved_bundle(&entry.entry, &entry.manifest_digest)?;
             } else if !cfg!(debug_assertions) && !local_trial_build() {
                 crate::bundle::verify_signature(&entry.entry.target_exe)?;
@@ -1658,7 +1772,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 &json!({"verified_anchor":true, "archive_sha256":digest,
                 "tag":concat!("v", env!("CARGO_PKG_VERSION")), "valid_hours":24}),
                 || {
-                    println!("Verified signed trial anchor for enrollment within 24 hours; service unchanged.")
+                    println!(
+                        "Verified signed anchor for enrollment within 24 hours; service unchanged."
+                    )
                 },
             );
             return Ok(0);
@@ -1680,12 +1796,9 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             );
             experimental_windows.then_some(*existing_user)
         }
-        ServiceCmd::Preview {
-            existing_user: true,
-            ..
-        } => {
+        ServiceCmd::Preview { existing_user, .. } => {
             demand_build()?;
-            Some(true)
+            (*existing_user || fixed_build()).then_some(*existing_user)
         }
         ServiceCmd::Enable | ServiceCmd::Start { .. } | ServiceCmd::WatcherStart => {
             demand_build()?;
@@ -1794,24 +1907,25 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
         ServiceCmd::Preview {
             existing_user,
             allow_upgrades,
+            recover_on_login,
         } => {
-            let entry = proposed(&paths, &root)?;
-            if existing_user || allow_upgrades {
+            let mut entry = proposed(&paths, &root)?;
+            let fixed = fixed_build();
+            if existing_user || allow_upgrades || fixed {
                 platform::require_interactive_user()?;
                 reject_managed_switch(&root)?;
                 verify_trial_entry(&entry)?;
                 verify_consumers(&entry.entry, &entry.entry, None)?;
             }
-            if allow_upgrades {
-                approve_anchor(&entry)?;
-            }
+            entry.approve(allow_upgrades, recover_on_login)?;
             let task = entry.task()?;
             emit(
                 ctx.fmt,
-                &json!({"executable":task.executable,"interactive":true,"activation":"on_demand","allow_upgrades":allow_upgrades}),
+                &json!({"executable":task.executable,"interactive":true,"activation":"on_demand",
+                    "recover_on_login":task.recover_on_login,"allow_upgrades":allow_upgrades}),
                 || {
                     println!(
-                        "Current user, on demand: {}. Managed upgrades: {allow_upgrades}",
+                        "Current user, on demand: {}. Login recovery: {recover_on_login}. Managed upgrades: {allow_upgrades}",
                         task.executable
                     );
                 },
@@ -1822,6 +1936,7 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
             watcher_record,
             experimental_windows,
             allow_upgrades,
+            recover_on_login,
             ..
         } => {
             install(
@@ -1830,12 +1945,15 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                 watcher_record,
                 experimental_windows,
                 allow_upgrades,
+                recover_on_login,
             )
             .await?;
             emit(
                 ctx.fmt,
-                &json!({"success":true,"allow_upgrades":allow_upgrades}),
-                || println!("Registered disabled demand task. Managed upgrades: {allow_upgrades}"),
+                &json!({"success":true,"allow_upgrades":allow_upgrades,"recover_on_login":recover_on_login}),
+                || {
+                    println!("Registered disabled demand task. Login recovery: {recover_on_login}. Managed upgrades: {allow_upgrades}")
+                },
             );
             return Ok(0);
         }
@@ -1945,7 +2063,10 @@ pub(crate) async fn run(ctx: &Ctx, cmd: ServiceCmd) -> Result<i32> {
                     let (mut out, exit) =
                         report(&state, &entry.phase, native, entry.verify_image().is_ok()).await;
                     out["allow_upgrades"] = json!(entry.archive_sha256.is_some());
+                    out["fixed_anchor"] = json!(entry.fixed_anchor.is_some());
+                    out["recover_on_login"] = json!(entry.recover_on_login());
                     emit(ctx.fmt, &out, || {
+                        println!("Login recovery: {}", entry.recover_on_login());
                         println!("Managed upgrades: {}", out["allow_upgrades"]);
                         println!("Task: {}, registration: {:?}, entry verified: {}, requested running: {}, readiness: {}, exhausted: {}",
                             out["task"], entry.phase, out["entry_verified"], state.running, out["readiness"], state.exhausted);
@@ -1983,12 +2104,112 @@ mod tests {
     use super::*;
     use anyhow::bail;
 
+    fn fixture_approval(
+        entry: &Entry,
+        bundle: crate::bundle::BundleManifest,
+    ) -> Result<AnchorApproval> {
+        Ok(AnchorApproval {
+            tag: entry.entry.tag.clone(),
+            version: super::super::CONTRACT_VERSION,
+            journal: super::super::JOURNAL.into(),
+            host: fs::host_id()?,
+            sid: entry.sid.clone(),
+            root: entry.entry.trusted_root.clone(),
+            home: entry.home.clone(),
+            run_dir: entry.run_dir.clone(),
+            config: entry.config.clone(),
+            verified_ms: 500,
+            archive_sha256: "a".repeat(64),
+            bundle,
+        })
+    }
+
+    fn fixture_watcher(home: &Path) -> Result<watcher::Role> {
+        Ok(serde_json::from_value(json!({
+            "path": home.join("missing.json"), "registry":home.join("watch.sqlite"),
+            "fingerprint":"missing", "desired":true, "starts":0,
+            "child":null, "permit":null, "ready":false
+        }))?)
+    }
+
     #[test]
-    fn release_consent_is_not_inherited_by_stable_or_nightly_builds() {
-        assert!(release_candidate("rc.2"));
-        for other in ["", "dev", "rc", "rc.", "rc.1.dev", "nightly.1"] {
-            assert!(!release_candidate(other));
+    fn fixed_enrollment_is_scoped_to_the_complete_candidate_and_exact_stable() {
+        for tag in ["v0.4.0-rc.10", "v0.4.0-rc.11", "v0.4.0"] {
+            assert!(fixed_anchor_tag(tag), "{tag}");
         }
+        for other in [
+            "v0.4.0-rc.9",
+            "v0.4.0-rc.010",
+            "v0.4.0-rc.10+local.1",
+            "v0.4.0+local.1",
+            "v0.4.0-nightly.1",
+            "v0.4.1",
+            "v0.5.0-rc.10",
+        ] {
+            assert!(!fixed_anchor_tag(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn login_uses_running_intent_without_renewing_either_budget() -> Result<()> {
+        let mut state: Enrollment = serde_json::from_value(super::super::journal_fixture())?;
+        state.pending = None;
+        state.enabled = true;
+        state.running = true;
+        let id = "fixture";
+        assert!(activation_generation(&state, "stale").is_err());
+        assert_eq!(activation_generation(&state, id)?, None);
+        state.exhausted = false;
+        state.starts = crate::daemon::CRASHLOOP_MAX - 1;
+        let before = serde_json::to_value(&state)?;
+        for _ in 0..3 {
+            assert_eq!(activation_generation(&state, id)?, Some(state.generation));
+        }
+        assert_eq!(serde_json::to_value(&state)?, before);
+        assert!(state.agent_reset_used && !state.watcher.as_ref().unwrap().desired);
+        state.running = false;
+        assert_eq!(activation_generation(&state, id)?, None);
+        state.enabled = false;
+        assert_eq!(activation_generation(&state, id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_login_consent_round_trips_separately_from_the_upgrade_grant() -> Result<()> {
+        let pin = serde_json::from_value(super::super::journal_fixture()["selection"].clone())?;
+        let mut entry = Entry {
+            id: "a".repeat(64),
+            sid: "S-1-5-21-1-2-3-1001".into(),
+            home: PathBuf::from(r"C:\fixture\home"),
+            run_dir: PathBuf::from(r"C:\fixture\run"),
+            config: PathBuf::from(r"C:\fixture\config.toml"),
+            entry: pin,
+            manifest_digest: "d".repeat(64),
+            archive_sha256: None,
+            fixed_anchor: None,
+            phase: Phase::Registered,
+        };
+        let legacy = serde_json::to_value(&entry)?;
+        assert!(legacy.get("fixed_anchor").is_none());
+        assert!(
+            !serde_json::from_value::<Entry>(legacy)?
+                .task()?
+                .recover_on_login
+        );
+        entry.fixed_anchor = Some(FixedAnchor {
+            archive_sha256: "e".repeat(64),
+            recover_on_login: true,
+        });
+        let mut value = serde_json::to_value(&entry)?;
+        let stored: Entry = serde_json::from_value(value.clone())?;
+        assert!(stored.task()?.recover_on_login && stored.archive_sha256.is_none());
+        assert!(verify_handoff_anchor(&stored).is_err());
+        value["fixed_anchor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("recover_on_login");
+        assert!(serde_json::from_value::<Entry>(value).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2017,21 +2238,8 @@ mod tests {
         );
         let mut entry = new_entry(&paths, anchor.clone())?;
         entry.config = base.join("config.toml");
-        let approval = AnchorApproval {
-            tag: anchor.tag.clone(),
-            version: super::super::CONTRACT_VERSION,
-            journal: super::super::JOURNAL.into(),
-            host: fs::host_id()?,
-            sid: entry.sid.clone(),
-            root: root.clone(),
-            home: entry.home.clone(),
-            run_dir: entry.run_dir.clone(),
-            config: entry.config.clone(),
-            verified_ms: 500,
-            archive_sha256: "a".repeat(64),
-            bundle: metadata.bundle.clone().unwrap(),
-        };
-        approval.check(&entry, 500)?;
+        let approval = fixture_approval(&entry, metadata.bundle.clone().unwrap())?;
+        approval.check_manifest_binding(&entry, 500)?;
         assert!(approval.check(&entry, 499).is_err());
         assert!(approval.check(&entry, 86_400_500).is_err());
         entry.run_dir = base.join("other");
@@ -2061,11 +2269,130 @@ mod tests {
         proof["journal"] = json!("different");
         fs::replace_owner_only_file_atomic(&receipt, &serde_json::to_vec(&proof)?)?;
         assert!(verify_approval(&entry, &successor, &digest).is_err());
+
+        // Even a matching receipt cannot extend the pinned entry's release series.
+        proof["journal"] = json!(super::super::JOURNAL);
+        for tag in ["v0.4.0", "v0.5.0-rc.1"] {
+            let target = install_trial(tag, metadata.clone())?;
+            let dir = layout.versions_dir.join(tag);
+            let digest = bundle::file_sha256(&dir.join("manifest.json"))?;
+            proof["tag"] = json!(tag);
+            proof["manifest_sha256"] = json!(digest);
+            fs::write_owner_only_file_exact(
+                &dir.join("managed-release.json"),
+                &serde_json::to_vec(&proof)?,
+            )?;
+            let error = verify_approval(&entry, &target, &digest).unwrap_err();
+            assert!(error.to_string().contains("v0.4.0-rc.5"), "{tag}: {error}");
+        }
         metadata.copilot_bridge_protocol += 1;
         let wrong = install_trial("v0.4.0-rc.7", metadata)?;
         let digest =
             bundle::file_sha256(&layout.versions_dir.join(&wrong.tag).join("manifest.json"))?;
         assert!(super::super::handoff::verify_release_cli(&wrong, &digest).is_err());
+        std::fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "sqlite", not(debug_assertions)))]
+    #[tokio::test]
+    async fn stable_anchor_evidence_never_grants_service_or_switch_authority() -> Result<()> {
+        use crate::{bundle, install};
+
+        let temp = std::env::temp_dir().join(random_token("telex-anchor-scope")?);
+        let base = fs::ensure_owner_private_dir(&temp)?;
+        let root = fs::ensure_owner_private_dir(&base.join("install"))?;
+        let home = fs::ensure_owner_private_dir(&base.join("home"))?;
+        let layout = install::layout_for_root(&root);
+        let paths = DaemonPaths::for_key(
+            crate::daemon::SingletonKey::from_parts(
+                platform::current_user_identity()?,
+                &home,
+                crate::daemon_ipc::PROTOCOL_MAJOR,
+            ),
+            base.join("run"),
+        );
+        let tag = "v0.4.0";
+        let (source, mut metadata) = install::tests::bundled_source(&base);
+        metadata.package_version = "0.4.0".into();
+        install::install_binary(&layout, tag, &source, "fixture", true, Some(metadata))?;
+        let entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+        let dir = layout.versions_dir.join(tag);
+        let bundle = bundle::BundleManifest::read(source.parent().unwrap())?;
+        let mut proof = fixture_approval(&entry, bundle.clone())?;
+        // Binding evidence is synthetic. Inert bytes must never pass Windows trust.
+        proof.check_manifest_binding(&entry, 500)?;
+        proof.bundle.verify(&dir, &entry.entry.build_id, true)?;
+        assert!(bundle::verify_signature_offline(&entry.entry.target_exe).is_err());
+        assert!(approve_anchor(&entry).is_err());
+        assert!(!indexed(&root)? && !enrolled(&paths)?);
+        assert!(!dir.join("managed-release.json").exists());
+        proof.bundle.members[0].sha256 = "0".repeat(64);
+        assert!(proof.check_manifest_binding(&entry, 500).is_err());
+        proof.bundle = bundle;
+
+        // Exercise the record writer with a fake disabled task, never Task Scheduler.
+        register(&paths, entry, None, |_| Ok(State::Disabled))?;
+        let entry = Entry::load(&root)?;
+        assert!(entry.archive_sha256.is_none());
+        assert!(verify_handoff_anchor(&entry).is_err());
+        let mut state = read(&paths)?;
+        assert!(!state.enabled && !state.running && state.watcher.is_none());
+        assert!(watcher::request(&paths, state.generation, true).is_err());
+        assert!(verify_demand_scope(&entry, &state).is_err());
+        // Exercise the post-verification binding without manufacturing a signed cache.
+        let fixed = FixedAnchor {
+            archive_sha256: proof.archive_sha256.clone(),
+            recover_on_login: false,
+        };
+        verify_fixed_selection(&entry, &state, &fixed)?;
+        state.selected_digest = "changed".into();
+        assert!(verify_fixed_selection(&entry, &state, &fixed).is_err());
+        state.selected_digest = entry.manifest_digest.clone();
+        state.selection.protocol_minor -= 1;
+        assert!(verify_fixed_selection(&entry, &state, &fixed).is_err());
+        state.selection = entry.entry.clone();
+        let cli = std::fs::read(&entry.entry.target_exe)?;
+        std::fs::write(&entry.entry.target_exe, b"changed in place")?;
+        assert!(verify_fixed_selection(&entry, &state, &fixed).is_err());
+        std::fs::write(&entry.entry.target_exe, cli)?;
+        verify_fixed_selection(&entry, &state, &fixed)?;
+        assert!(reject_managed_switch(&root).is_err());
+        super::super::withdraw(&paths, Instant::now() + Duration::from_secs(1))?;
+        let before = std::fs::read(directory(&paths).join(super::super::RECORD))?;
+        proof.check_manifest_binding(&entry, 501)?;
+        let withdrawn = read(&paths)?;
+        assert!(demand(&paths, &withdrawn, |_| panic!("withdrawn task")).is_err());
+        assert!(check_agent_start(
+            &withdrawn,
+            &ServiceCmd::Start {
+                expect_generation: Some(withdrawn.generation),
+            }
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(directory(&paths).join(super::super::RECORD))?,
+            before
+        );
+        assert!(Entry::load(&root)?.archive_sha256.is_none());
+        remove(&paths, entry, |_| Ok(State::Missing))?;
+
+        // A separate Watcher opt-in can be withdrawn before any activation.
+        let entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
+        register(&paths, entry, Some(fixture_watcher(&home)?), |_| {
+            Ok(State::Disabled)
+        })?;
+        let entry = Entry::load(&root)?;
+        let state = read(&paths)?;
+        assert!(state.watcher.as_ref().unwrap().desired);
+        watcher::request(&paths, state.generation, false)?;
+        proof.check_manifest_binding(&entry, 502)?;
+        assert!(watcher::request(&paths, state.generation, true).is_err());
+        let state = read(&paths)?;
+        assert!(!state.enabled && !state.running && !state.watcher.unwrap().desired);
+        assert!(entry.archive_sha256.is_none());
+        remove(&paths, entry, |_| Ok(State::Missing))?;
+        assert!(!indexed(&root)? && !enrolled(&paths)?);
         std::fs::remove_dir_all(temp)?;
         Ok(())
     }
@@ -2098,17 +2425,17 @@ mod tests {
         );
         let mut entry = new_entry(&paths, bootstrap::resolve_installed_current(&root)?)?;
         entry.config = base.join("config.toml");
-        let role = serde_json::from_value(json!({
-            "path": home.join("missing.json"), "registry":home.join("watch.sqlite"),
-            "fingerprint":"missing", "desired":true, "starts":0,
-            "child":null, "permit":null, "ready":false
-        }))?;
-        register(&paths, entry, Some(role), |_| Ok(State::Disabled))?;
+        register(&paths, entry, Some(fixture_watcher(&home)?), |_| {
+            Ok(State::Disabled)
+        })?;
         let entry = Entry::load(&root)?;
         let mut state = super::super::read_record(&paths)?;
+        assert!(!state.running && !state.enabled);
+        assert!(entry.archive_sha256.is_none());
+        assert!(verify_handoff_anchor(&entry).is_err());
         assert_eq!(
             verify_demand_scope(&entry, &state).is_ok(),
-            release_candidate(env!("CARGO_PKG_VERSION_PRE"))
+            legacy_trial_build()
         );
         state.selection.tag = "different".into();
         assert!(verify_demand_scope(&entry, &state).is_err());
@@ -2424,11 +2751,19 @@ mod tests {
         let mut state = read(&paths)?;
         let mut requests = 0;
         let offline = lock(&paths, "owner.lock")?;
+        let login = activation_generation(&state, &entry.id)?.unwrap();
+        assert!(super::super::elect(&paths, login, Some(&entry.id)).is_err());
         assert!(!demand(&paths, &state, |_| panic!(
             "must not request a competing owner"
         ))?);
         assert_eq!(read(&paths)?.starts, state.starts);
         drop(offline);
+        let (owner, _) = super::super::elect(&paths, login, Some(&entry.id))?;
+        assert!(!demand(&paths, &state, |_| panic!(
+            "login already elected"
+        ))?);
+        assert!(super::super::elect(&paths, login, Some(&entry.id)).is_err());
+        drop(owner);
         demand(&paths, &state, |task| {
             assert_eq!(task.name, entry.task()?.name);
             assert_eq!(task.arguments, format!("daemon activate {}", entry.id));
@@ -2437,11 +2772,7 @@ mod tests {
         })?;
         assert_eq!(requests, 1);
         // A missing optional installation must not block a verified task.
-        state.watcher = Some(serde_json::from_value(json!({
-            "path": home.join("missing-record.json"), "registry":home.join("watch.sqlite"),
-            "fingerprint":"unavailable", "desired":true, "starts":0,
-            "child":null, "permit":null, "ready":false
-        }))?);
+        state.watcher = Some(fixture_watcher(&home)?);
         save(&paths, &state)?;
         assert!(demand(&paths, &state, |_| {
             requests += 1;

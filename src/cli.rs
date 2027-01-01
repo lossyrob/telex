@@ -450,29 +450,32 @@ pub struct ExportArgs {
 #[derive(Subcommand)]
 #[cfg(windows)]
 pub enum ServiceCmd {
-    /// From the signed, extracted Windows trial bundle, verify and cache its public release before maintenance.
+    /// From the extracted Windows bundle, verify the signed public release before enrollment.
     #[cfg(all(windows, feature = "self-update"))]
     VerifyAnchor {
         /// Bind verification to this user's default installation instead of an isolated trial.
         #[arg(long)]
         existing_user: bool,
     },
-    /// Inspect the demand-only action without registering a task.
+    /// Inspect the proposed service action without registering a task.
     Preview {
-        /// Check the selected RC, launcher and consumers for the normal user scope.
+        /// Check the selected release, launcher and consumers for the normal user scope.
         #[arg(long)]
         existing_user: bool,
-        /// Require a matching preverified Windows trial bundle for managed upgrades.
+        /// Legacy RC handoff only. Fixed service anchors reject this flag.
         #[arg(long)]
         allow_upgrades: bool,
+        /// Also request recovery at this user's sign-in, only while intent is running.
+        #[arg(long, conflicts_with = "allow_upgrades")]
+        recover_on_login: bool,
     },
-    /// Windows RC maintenance: replace only the idle launcher from an approved installed image.
+    /// Windows maintenance: replace only the idle launcher from an approved installed image.
     #[cfg(windows)]
     RefreshLauncher {
         /// The exact tag that must still be selected.
         #[arg(long)]
         expect_current: String,
-        /// The staged RC or the selected predecessor to restore.
+        /// The staged release or the selected predecessor to restore.
         #[arg(long)]
         version: String,
         #[arg(long)]
@@ -482,15 +485,22 @@ pub enum ServiceCmd {
     },
     /// Register a disabled task for this selected installation.
     Install {
-        /// Opt into the Windows x64 RC daemon (isolated installation by default).
+        /// Opt into the Windows x64 daemon. RC10 and 0.4.0 require service verify-anchor.
         #[arg(long)]
         experimental_windows: bool,
-        /// Enroll for compatible Windows trial upgrades; requires prior service verify-anchor.
+        /// Legacy RC handoff only. Fixed service anchors reject this flag.
         #[arg(long, requires = "experimental_windows")]
         allow_upgrades: bool,
-        /// Include this user's ordinary installation and all its stations in the trial.
+        /// Include this user's ordinary installation and all its stations instead of an isolated scope.
         #[arg(long, requires = "experimental_windows")]
         existing_user: bool,
+        /// Also recover at this user's sign-in. Never resume a stopped or exhausted scope.
+        #[arg(
+            long,
+            requires = "experimental_windows",
+            conflicts_with = "allow_upgrades"
+        )]
+        recover_on_login: bool,
         /// Also supervise this stopped, bundled v2 Watcher installation.
         #[arg(long)]
         watcher_record: Option<PathBuf>,
@@ -509,7 +519,7 @@ pub enum ServiceCmd {
     },
     /// Withdraw permission to restart and drain the daemon.
     Stop,
-    /// Stop and disable the verified demand-only task.
+    /// Stop and disable the verified task, including any sign-in trigger.
     Disable,
     /// Settle an interrupted handoff with both roles offline, without starting either.
     Settle,
@@ -715,7 +725,7 @@ pub struct UpgradeArgs {
 
 #[derive(Args)]
 pub struct RollbackArgs {
-    /// Windows RC cutover only: require this current tag and an idle endpoint. Never drain or start.
+    /// Windows offline cutover: require this current tag and an idle endpoint. Never drain or start.
     /// A recorded Watcher must be stopped with no pending sends (even on removed watches) or in-flight attempts.
     #[cfg(windows)]
     #[arg(long, requires = "version", conflicts_with = "skip_drain")]
@@ -1289,6 +1299,33 @@ mod tests {
             !commands.contains("copilot"),
             "top-level help leaked copilot adapter:\n{help}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn login_recovery_is_separate_from_watcher_and_upgrade_consent() {
+        let parse = |options: &[&str]| {
+            Cli::try_parse_from(
+                ["telex", "service", "install"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+        };
+        assert!(parse(&["--recover-on-login"]).is_err());
+        assert!(parse(&[
+            "--experimental-windows",
+            "--recover-on-login",
+            "--allow-upgrades"
+        ])
+        .is_err());
+        for (options, login) in [
+            (vec!["--experimental-windows"], false),
+            (vec!["--experimental-windows", "--recover-on-login"], true),
+        ] {
+            assert!(matches!(parse(&options).unwrap().command,
+                Command::Service(ServiceCmd::Install { recover_on_login, allow_upgrades: false, watcher_record: None, .. })
+                if recover_on_login == login));
+        }
     }
 
     #[test]

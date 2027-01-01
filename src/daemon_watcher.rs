@@ -41,8 +41,9 @@ impl Role {
         installation.preflight()?;
         let observed = watcher_handoff::state(&installation).await?;
         ensure!(
-            observed.runtime_id.is_none() && observed.summary.in_flight == 0,
-            "stop the exact Watcher before enrollment"
+            observed.runtime_id.is_none() && observed.summary.in_flight == 0
+                && observed.summary.pending == 0,
+            "stop the exact Watcher and resolve pending sends, including removed watches, before enrollment"
         );
         Ok(Self {
             path,
