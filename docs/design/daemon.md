@@ -3190,7 +3190,7 @@ explicit `pending` withdrawal, sec. 18.2.3); every GC reason is state-scoped and
 | armed but never finalized | `pending` carrying an armed proof | `STATION_INTENT_ARMED_PENDING_TTL` (24 h) since `armed.armed_at_ms` |
 | terminal past its TTL | persisted `unverifiable` / `insecure` / `revoked` | `STATION_INTENT_UNVERIFIABLE_TTL` (7 d) since the transition |
 | credential file gone | finalized intents | `STATION_INTENT_CREDENTIAL_MISSING_TTL` (15 min) since the producer was last **proven** |
-| foreign host/boot with a dead producer | finalized intents | immediate (it can never be restored here) |
+| foreign host/boot with a dead producer | finalized intents | immediate, except for the bounded Windows return below |
 | producer dead and unproven past its TTL | finalized intents | `STATION_INTENT_UNVERIFIABLE_TTL` since last **proven** |
 | unreadable past its TTL | manifests that fail validation, **except** an unsupported schema version | `STATION_INTENT_UNVERIFIABLE_TTL` |
 
@@ -3357,6 +3357,24 @@ attempt with no budget left. In every case the operation returns an explicit inc
 error and publishes no further state — no idle marking, no `record_definite_session_end`, no `Ack`.
 
 ### 18.3 What restoration requires
+
+**Windows return after reboot.** A daemon that verifies a live, armed Windows
+push bridge, its host anchor and current lease can record a bounded return
+proof in the owner-private V1 `evidence` block. The proof binds the intent
+generation, original producer, arming, session, address and store key, plus
+the logical store ID, owner and epoch. The daemon refreshes it on the evidence
+cadence. GC can keep a matching same-host intent for 15 minutes from that
+probe. A retry or bridge notification cannot extend that window.
+
+The returning bridge can stage a candidate, not change the old descriptor.
+Older V1 writers discard the nested proof on rewrite; an old or missing proof
+does not qualify. Only the daemon can commit the replacement. It verifies the
+new peer and host, checks for withdrawal and claims only the original logical
+store and lease generation under the backend transaction. An unowned row must
+still have exactly that epoch. A fresh lease waits; a changed epoch refuses
+even if released. After the second withdrawal check, the daemon rechecks the
+live intent under its write lock, persists the new descriptor, and publishes
+the member before releasing the lock. It does not start a guard or service.
 
 In order, and all fail-closed:
 

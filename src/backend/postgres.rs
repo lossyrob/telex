@@ -1959,11 +1959,12 @@ impl Backend for PgBackend {
         })
     }
 
-    async fn claim_epoch_lease(
+    async fn claim_epoch_lease_checked(
         &self,
         address: &str,
         owner_instance_id: &str,
         liveness_window_secs: i64,
+        predecessor: Option<(&str, &str, i64)>,
     ) -> Result<EpochClaimResult> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
@@ -1977,6 +1978,17 @@ impl Backend for PgBackend {
             )
             .await?;
 
+        if let Some((store, old, epoch)) = predecessor {
+            if !current.as_ref().is_some_and(|row| {
+                row.get::<_, Option<i64>>("lease_epoch") == Some(epoch)
+                    && row.get::<_, Option<&str>>("owner_instance_id").is_none_or(|owner| owner == old)
+            }) || tx.query_opt(
+                "SELECT 1 FROM application_store_identity WHERE singleton=1 AND logical_store_id=$1",
+                &[&store],
+            ).await?.is_none() {
+                return Err(super::HandoffRefusal::WrongGeneration.into());
+            }
+        }
         let result = if let Some(row) = current {
             let lease_epoch: Option<i64> = row.get("lease_epoch");
             let current_owner: Option<String> = row.get("owner_instance_id");

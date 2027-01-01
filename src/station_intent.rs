@@ -445,7 +445,7 @@ impl CredentialDescriptorV1 {
 /// finalize just proved. Keeping them apart is what lets the refresh rule below be stated — and
 /// tested — as "the recorded identity is replaced by this captured one", with no way to
 /// accidentally overwrite the parts of the descriptor a capture knows nothing about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProducerIdentity {
     pub pid: u32,
     pub start_time: u64,
@@ -578,6 +578,22 @@ pub struct IntentEvidence {
     pub next_attempt_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_latency_ms: Option<i64>,
+    // Nested deliberately: a V1 writer that does not understand this proof drops it.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reboot: Option<RebootEvidence>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebootEvidence {
+    pub binding: String,
+    pub verified_ms: i64,
+    pub logical_store_id: String,
+    pub owner: String,
+    pub epoch: i64,
+    // Keep the old descriptor unreconcilable until the daemon proves the new peer and epoch.
+    pub candidate: Option<(ProducerIdentity, u32)>,
 }
 
 impl IntentEvidence {
@@ -967,6 +983,45 @@ pub struct StationIntentV1 {
 }
 
 impl StationIntentV1 {
+    #[cfg(windows)]
+    pub(crate) fn reboot_binding(&self, generation: u64) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            generation,
+            &self.singleton_hash,
+            &self.store_key,
+            &self.session_id,
+            &self.address,
+            self.created_at_ms,
+            &self.armed,
+            &self.handler,
+            &self.producer,
+        ))
+        .map_err(|e| IntentError::Json(e.to_string()))?;
+        Ok(platform_fs::sha256_hex(&bytes))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reboot_evidence(
+        &self,
+        host: &str,
+        boot: &str,
+        now: i64,
+    ) -> Option<&RebootEvidence> {
+        let proof = self.evidence.reboot.as_ref()?;
+        let age = now.checked_sub(proof.verified_ms)?;
+        (self.is_reconcilable()
+            && self.armed.is_some()
+            && self.handler.kind == crate::handler_kinds::COPILOT_PUSH_HANDLER_KIND
+            && self.producer.host_id == host
+            && self.producer.boot_id != boot
+            && !proof.logical_store_id.is_empty()
+            && !proof.owner.is_empty()
+            && proof.epoch > 0
+            && (0..=STATION_INTENT_CREDENTIAL_MISSING_TTL.as_millis() as i64).contains(&age)
+            && proof.binding == self.reboot_binding(self.generation).ok()?)
+        .then_some(proof)
+    }
+
     pub fn id(&self) -> IntentId {
         IntentId::derive(&self.store_key, &self.session_id, &self.address)
     }
@@ -1826,6 +1881,18 @@ impl IntentStore {
         mode: IntentLockMode,
         mutate: impl FnOnce(&mut StationIntentV1) -> bool,
     ) -> Result<Option<StationIntentV1>> {
+        self.update_and_commit(id, mode, mutate, || {})
+    }
+
+    /// Publish a member only after its verified replacement descriptor is durable, still
+    /// under the same lock that excludes a concurrent withdrawal.
+    pub(crate) fn update_and_commit(
+        &self,
+        id: &IntentId,
+        mode: IntentLockMode,
+        mutate: impl FnOnce(&mut StationIntentV1) -> bool,
+        commit: impl FnOnce(),
+    ) -> Result<Option<StationIntentV1>> {
         let _lock = self.lock_intent_for(id, mode)?;
         let mut intent = self.load(id)?;
         if !mutate(&mut intent) {
@@ -1833,6 +1900,7 @@ impl IntentStore {
         }
         intent.generation = intent.generation.saturating_add(1);
         self.write_atomic_held(&intent)?;
+        commit();
         Ok(Some(intent))
     }
 
@@ -2796,7 +2864,8 @@ impl IntentStore {
     ///   *proven* ([`StationIntentV1::last_proven_ms`]), not from manifest age — a bridge reload
     ///   makes the registry momentarily absent on a binding that may have been live for days.
     /// * An intent whose identity belongs to another host or boot *and* whose producer is provably
-    ///   dead is removed immediately: it can never be restored here.
+    ///   dead is removed immediately, except for a recently proven Windows bridge returning
+    ///   on this host. Its original descriptor still cannot claim on a different boot.
     /// * A finalized intent whose producer is provably dead expires after
     ///   [`STATION_INTENT_UNVERIFIABLE_TTL`], so a session that died without `sessionEnd` cannot
     ///   wedge its binding forever.
@@ -3035,6 +3104,10 @@ impl IntentStore {
             return None;
         };
         if !intent.matches_local_identity(host, boot) && producer_dead {
+            #[cfg(windows)]
+            if intent.reboot_evidence(host, boot, now_ms).is_some() {
+                return None;
+            }
             return Some("foreign host/boot identity with a dead producer".to_string());
         }
         if producer_dead && unproven_ms > STATION_INTENT_UNVERIFIABLE_TTL.as_millis() as i64 {
@@ -3229,6 +3302,8 @@ mod tests {
             last_success_ms: Some(1_500),
             producer_verified_ms: Some(1_500),
             recovery_latency_ms: Some(500),
+            #[cfg(windows)]
+            reboot: None,
         };
         intent
     }
@@ -5874,6 +5949,8 @@ mod tests {
             producer_verified_ms: None,
             next_attempt_ms: Some(now + 1_000),
             recovery_latency_ms: None,
+            #[cfg(windows)]
+            reboot: None,
         };
         store.write_atomic(&orphan).expect("write orphan");
 

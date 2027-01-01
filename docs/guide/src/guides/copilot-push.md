@@ -670,15 +670,29 @@ The bridge uses the session ID from `joinSession()` for both the CLI argument
 and the CLI child's environment. Desktop can omit the shell's session ID or
 inherit one from a different launcher. The CLI still requires those two
 inputs to agree, a live armed intent, an exited producer, a newer host
-process and an authenticated successor on the same machine, boot and
-executable path. A runtime upgrade that changes that path requires explicit
-recovery. The CLI updates only the producer. The daemon still checks withdrawal
-and lease ownership before delivering. This does not start a daemon, re-arm a
-watch or turn bridge readiness into evidence of attendance. If the launcher
-is unavailable or verification fails, check the session log. Only a CLI that
-ran can write `bridgeReady` diagnostics (`no_cold_binding` includes warm
-reloads). Verify ownership and attendance before
-using `copilot resume` with the original options.
+process and an authenticated successor on the same machine and executable
+path. A runtime upgrade that changes that path requires explicit recovery.
+On the same boot the CLI can refresh the producer directly.
+
+**After a Windows reboot**, the original conversation must load its own
+bridge. The bridge and daemon may return in either order. Within 15 minutes
+of the last successful pre-reboot bridge and lease proof, the CLI can submit
+the new producer for daemon verification. A matching daemon must have
+recorded that proof **before** shutdown. The daemon checks the live bridge
+and host, the original store and lease generation, and withdrawal before
+restoring push. Its normal backlog delivery can then start the first turn
+without another prompt. A fresh lease can delay recovery. An unloaded
+conversation cannot receive a turn. This does not start a service, enable
+hooks or recreate `watch-bridge`.
+
+Check `bridgeReady` in the hook log and run `copilot push-status` in the
+original session for each backend and address. A reachable bridge without
+`attended_push: true` is not coverage. An expired or missing proof, a changed
+executable or a recorded `SessionEnd` needs explicit `copilot resume` with
+the original options, **only after** confirming continued ownership and
+authorization. Never undo a stop, disable, detach or transfer. Verify a
+new pushed turn and its ACK. Check separately for an existing guard before
+starting one approved replacement. A bridge cannot grant that approval.
 
 On Windows, the optional `sessionStart` hook checks this session's existing live
 or previously armed push intents. It verifies the current bridge, refreshes its
@@ -742,6 +756,14 @@ offers the native reload tool. The first ordinary user prompt must cause the
 fixture model to request that tool in response to the hook; the test acknowledges
 only after a separate pushed `user.message`. It does not restart the desktop UI
 or prove a model will obey the instruction when the tool is refused or absent.
+
+For a separate simulated reboot, run
+`python -B .\tests\bridge_windows_reboot.py $versionedTelexExe` with Node on PATH.
+It uses a disposable SQLite store by default. Add `--pg-bin <directory>`
+with `initdb.exe` and `pg_ctl.exe` to use a fresh password-protected loopback
+PostgreSQL cluster instead. The fixture changes the prior boot identity and
+checks queued and fresh pushes in both startup orders using an SDK stub.
+It does not reboot Windows or demonstrate Desktop startup discovery.
 
 `--busy-background` holds an attached shell across a blocked stop and checks
 that two deferred messages and a later notification each become a distinct

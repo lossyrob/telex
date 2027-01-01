@@ -1603,6 +1603,7 @@ async fn register_member_reconciled(
     state: &Arc<DaemonState>,
     intent: &StationIntentV1,
     argv: Vec<String>,
+    predecessor: Option<(&str, &str, i64)>,
 ) -> IntentOutcome {
     let backend = match backend_open_existing_only(state, &intent.store_key).await {
         // A store that genuinely does not exist is terminal: reconciliation is open-existing-only
@@ -1650,6 +1651,12 @@ async fn register_member_reconciled(
 
     if let Some(existing) = state.get_member(&intent.store_key, &intent.session_id, &intent.address)
     {
+        if predecessor.is_some() {
+            return IntentOutcome::terminal(
+                IntentRecoveryState::OwnershipConflict,
+                "member_changed",
+            );
+        }
         match backend
             .heartbeat_epoch(
                 &intent.address,
@@ -1718,24 +1725,42 @@ async fn register_member_reconciled(
         }
     }
 
-    if let Err(e) = backend
-        .ensure_address(
-            &intent.address,
-            intent.description.as_deref(),
-            intent.scope.as_deref(),
-            intent.tags.as_deref(),
-        )
-        .await
+    if predecessor.is_none()
+        && backend
+            .ensure_address(
+                &intent.address,
+                intent.description.as_deref(),
+                intent.scope.as_deref(),
+                intent.tags.as_deref(),
+            )
+            .await
+            .is_err()
     {
-        let _ = e;
         return IntentOutcome::failed("ensure_address_failed");
     }
 
-    let (claimed_lease_epoch, claimed_owner_instance_id) = match backend
-        .claim_epoch_lease(&intent.address, &state.instance_id, liveness_window_secs())
-        .await
-    {
+    let claim = match predecessor {
+        Some(_) => {
+            backend
+                .claim_epoch_lease_checked(
+                    &intent.address,
+                    &state.instance_id,
+                    liveness_window_secs(),
+                    predecessor,
+                )
+                .await
+        }
+        None => {
+            backend
+                .claim_epoch_lease(&intent.address, &state.instance_id, liveness_window_secs())
+                .await
+        }
+    };
+    let (claimed_lease_epoch, claimed_owner_instance_id) = match claim {
         Ok(EpochClaimResult::Claimed(claimed)) => (claimed.lease_epoch, claimed.owner_instance_id),
+        Ok(EpochClaimResult::AlreadyOwned { .. }) if predecessor.is_some() => {
+            return IntentOutcome::DeferredLease;
+        }
         Ok(EpochClaimResult::AlreadyOwned {
             lease_epoch,
             owner_instance_id,
@@ -1777,6 +1802,12 @@ async fn register_member_reconciled(
                 }
                 return IntentOutcome::failed("epoch_claim_lost");
             }
+        }
+        Err(e) if e.is::<crate::backend::HandoffRefusal>() => {
+            return IntentOutcome::terminal(
+                IntentRecoveryState::OwnershipConflict,
+                "predecessor_changed",
+            );
         }
         Err(_) => return IntentOutcome::failed("epoch_claim_failed"),
     };
@@ -1850,7 +1881,16 @@ async fn register_member_reconciled(
     let published = record.clone();
     // The last gate before an armed push member exists: a withdrawal that landed anywhere in the
     // chain above must beat this publication, and the lease claimed for it has to go back.
-    match commit_member_if_intent_live(state, intent, || state.insert_member(published)) {
+    let commit = || state.insert_member(published);
+    #[cfg(windows)]
+    let committed = if predecessor.is_some() {
+        commit_reboot_producer(state, intent, commit)
+    } else {
+        commit_member_if_intent_live(state, intent, commit)
+    };
+    #[cfg(not(windows))]
+    let committed = commit_member_if_intent_live(state, intent, commit);
+    match committed {
         Ok(true) => {}
         Ok(false) => {
             let _ = backend
@@ -1921,6 +1961,55 @@ fn max_watermark(existing: Option<i64>, from_intent: Option<i64>) -> Option<i64>
     }
 }
 
+#[cfg(windows)]
+fn commit_reboot_producer(
+    state: &DaemonState,
+    verified: &StationIntentV1,
+    commit: impl FnOnce(),
+) -> std::result::Result<bool, String> {
+    managed::check_attendance(&state.paths).map_err(|e| e.to_string())?;
+    let store = state.intent_store_readonly()?.ok_or("missing scope")?;
+    let peer = &verified.producer;
+    store
+        .update_and_commit(
+            &verified.id(),
+            station_intent::IntentLockMode::AfterProof,
+            |current| {
+                if state.is_draining()
+                    || current.generation == u64::MAX
+                    || current.generation != verified.generation
+                    || current.evidence.reboot != verified.evidence.reboot
+                {
+                    return false;
+                }
+                let Some((candidate, host_pid)) = current
+                    .reboot_evidence(&peer.host_id, &peer.boot_id, now_ms())
+                    .and_then(|proof| proof.candidate.clone())
+                else {
+                    return false;
+                };
+                if !peer.names_same_process(&candidate)
+                    || !crate::session_watch::process_alive_with_start_time(
+                        peer.pid,
+                        Some(peer.start_time),
+                    )
+                    || crate::session_watch::capture_process_start_time(host_pid)
+                        .is_none_or(|start| start > peer.start_time)
+                {
+                    return false;
+                }
+                current.apply_producer_identity(&candidate);
+                current.evidence.reboot = None;
+                current.updated_at_ms = now_ms();
+                true
+            },
+            commit,
+        )
+        .map_err(|e| e.to_string())?
+        .map(|_| true)
+        .ok_or_else(|| "reboot binding changed".into())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The guard-free inner routine
 // ---------------------------------------------------------------------------------------------
@@ -1942,19 +2031,58 @@ pub async fn reconcile_intent_locked(
         return IntentOutcome::terminal(intent.state, "not_reconcilable");
     }
 
-    // Host/boot binding. This closes both the Linux boot-relative `(pid, start_time)`
-    // reproducibility hole and the synced/network-home hole: an intent written by another machine
-    // or another boot can never be restored here.
-    match local_identity() {
-        Ok((host, boot)) => {
-            if !intent.matches_local_identity(host, boot) {
-                return IntentOutcome::terminal(
-                    IntentRecoveryState::Unverifiable,
-                    "foreign_host_or_boot",
-                );
-            }
-        }
+    // Never probe the old descriptor on a new boot. Only an authenticated Windows bridge
+    // can stage a new identity; it stays inert until both the probe and fenced claim succeed.
+    let (host, boot) = match local_identity() {
+        Ok(local) => local,
         Err(code) => return IntentOutcome::terminal(IntentRecoveryState::Unverifiable, code),
+    };
+    #[cfg(windows)]
+    let staged;
+    #[cfg(windows)]
+    let (intent, predecessor) = if !intent.matches_local_identity(host, boot) {
+        if managed::check_attendance(&state.paths).is_err() {
+            return IntentOutcome::terminal(
+                IntentRecoveryState::Unverifiable,
+                "managed_attendance_blocked",
+            );
+        }
+        let proof = intent.reboot_evidence(host, boot, now_ms());
+        let Some((proof, candidate)) = proof
+            .and_then(|p| Some((p, &p.candidate.as_ref()?.0)))
+            .filter(|(_, p)| {
+                p.host_id == *host
+                    && p.boot_id == *boot
+                    && p.exe_path == intent.producer.exe_path
+                    && p.start_time > intent.producer.start_time
+            })
+        else {
+            return IntentOutcome::terminal(
+                IntentRecoveryState::Unverifiable,
+                "foreign_host_or_boot",
+            );
+        };
+        staged = {
+            let mut refreshed = intent.clone();
+            refreshed.apply_producer_identity(candidate);
+            refreshed
+        };
+        (
+            &staged,
+            Some((
+                proof.logical_store_id.as_str(),
+                proof.owner.as_str(),
+                proof.epoch,
+            )),
+        )
+    } else {
+        (intent, None)
+    };
+    #[cfg(not(windows))]
+    let predecessor = None;
+    #[cfg(not(windows))]
+    if !intent.matches_local_identity(host, boot) {
+        return IntentOutcome::terminal(IntentRecoveryState::Unverifiable, "foreign_host_or_boot");
     }
 
     if !handler_kinds::handler_kind_registered(&intent.handler.kind) {
@@ -2019,6 +2147,12 @@ pub async fn reconcile_intent_locked(
     // be repaired rather than short-circuited.
     if let Some(existing) = state.get_member(&intent.store_key, &intent.session_id, &intent.address)
     {
+        if predecessor.is_some() {
+            return IntentOutcome::terminal(
+                IntentRecoveryState::OwnershipConflict,
+                "member_changed",
+            );
+        }
         if existing.on_deliver.is_some()
             && !existing.idle
             && existing.on_deliver.as_deref() == Some(argv.as_slice())
@@ -2058,7 +2192,20 @@ pub async fn reconcile_intent_locked(
     };
     drop(secret);
 
-    let outcome = register_member_reconciled(&state, intent, argv).await;
+    #[cfg(windows)]
+    if predecessor.is_some()
+        && !probe.lifecycle.as_ref().is_some_and(|host| {
+            intent
+                .evidence
+                .reboot
+                .as_ref()
+                .and_then(|p| p.candidate.as_ref())
+                .is_some_and(|(_, pid)| *pid == host.pid)
+        })
+    {
+        return IntentOutcome::failed("reboot_host_unverified");
+    }
+    let outcome = register_member_reconciled(&state, intent, argv, predecessor).await;
     if outcome.is_success() {
         anchor_bridge_host(&state, intent, probe.lifecycle);
         let key = IntentKey::from_intent(intent);
@@ -2456,13 +2603,16 @@ pub async fn reconcile_once_until(
         for (position, intent) in wave {
             let state = state.clone();
             handles.push(tokio::spawn(async move {
+                #[cfg(windows)]
+                let mut intent = intent;
                 // The acquiring half of the two-level API: take the per-station admission guard,
                 // then call the guard-free inner routine.
                 //
                 // Guard *acquisition* is inside the timeout, not just the reconcile: `register_member`
                 // holds this same guard across backend work, so an unbounded wait here would let one
                 // slow station stall the wave and consume the entire pass budget.
-                let outcome = match tokio::time::timeout(RECONCILE_PER_INTENT_TIMEOUT, async {
+                let deadline = tokio::time::Instant::now() + RECONCILE_PER_INTENT_TIMEOUT;
+                let outcome = match tokio::time::timeout_at(deadline, async {
                     let admission = state
                         .delivery_admission(
                             &intent.store_key,
@@ -2472,7 +2622,21 @@ pub async fn reconcile_once_until(
                         )
                         .await;
                     let _guard = admission.lock().await;
-                    reconcile_intent_locked(state.clone(), &intent).await
+                    let outcome = reconcile_intent_locked(state.clone(), &intent).await;
+                    #[cfg(windows)]
+                    if outcome.is_success() {
+                        // An optional proof timeout must not turn working attendance into a failure.
+                        if tokio::time::timeout_at(
+                            deadline,
+                            record_reboot_evidence(&state, &mut intent),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            state.push_recent_error("StationIntent", "reboot evidence timed out");
+                        }
+                    }
+                    outcome
                 })
                 .await
                 {
@@ -2572,6 +2736,77 @@ pub async fn reconcile_once_until(
 
 fn publish(state: &Arc<DaemonState>, report: &ReconcileReport) {
     let _ = state.intents.report_tx.send(report.clone());
+}
+
+/// An anchored member alone isn't proof that its producer is still running. Re-probe
+/// on the evidence cadence, inside the existing per-binding admission and time budget.
+#[cfg(windows)]
+async fn record_reboot_evidence(state: &DaemonState, intent: &mut StationIntentV1) {
+    if intent.handler.kind != handler_kinds::COPILOT_PUSH_HANDLER_KIND
+        || intent.armed.is_none()
+        || !local_identity().is_ok_and(|(host, boot)| intent.matches_local_identity(host, boot))
+    {
+        return;
+    }
+    let Some(member) = state.get_member(&intent.store_key, &intent.session_id, &intent.address)
+    else {
+        return;
+    };
+    if member.idle
+        || member.on_deliver.is_none()
+        || member.owner_instance_id != state.instance_id
+        || !member.watch_pids.iter().any(|watch| watch.binding_lifetime)
+    {
+        return;
+    }
+    let Ok(binding) = intent.reboot_binding(intent.generation) else {
+        return;
+    };
+    if intent.evidence.reboot.as_ref().is_some_and(|p| {
+        p.binding == binding
+            && p.owner == member.owner_instance_id
+            && p.epoch == member.lease_epoch
+            && now_ms().saturating_sub(p.verified_ms) < EVIDENCE_REFRESH_INTERVAL.as_millis() as i64
+    }) {
+        return;
+    }
+    let Ok(secret) = resolve_credential(intent) else {
+        return;
+    };
+    let Ok(probe) = probe_producer(intent, &secret).await else {
+        return;
+    };
+    let Some(host) = probe.lifecycle else { return };
+    if !member.watch_pids.iter().any(|watch| {
+        watch.binding_lifetime && watch.pid == host.pid && watch.start_time == host.start_time
+    }) {
+        return;
+    }
+    let Ok(backend) = state.backend_for(&intent.store_key).await else {
+        return;
+    };
+    let Ok((logical_store_id, Some(lease), now, None)) = tokio::try_join!(
+        backend.logical_store_id(),
+        backend.get_lease(&intent.address),
+        backend.durable_clock_now_ms(),
+        backend.detach_tombstone(&intent.session_id, &intent.address),
+    ) else {
+        return;
+    };
+    if lease.owner_instance_id.as_ref() != Some(&member.owner_instance_id)
+        || lease.lease_epoch != Some(member.lease_epoch)
+        || lease.heartbeat_at_ms <= now.saturating_sub(liveness_window_secs().saturating_mul(1000))
+    {
+        return;
+    }
+    intent.evidence.reboot = Some(station_intent::RebootEvidence {
+        binding,
+        verified_ms: probe.verified_at_ms,
+        logical_store_id,
+        owner: member.owner_instance_id,
+        epoch: member.lease_epoch,
+        candidate: None,
+    });
 }
 
 /// The report an admin caller receives when its own outer bound fires before the pass answers.
@@ -2745,8 +2980,18 @@ async fn apply_outcome(
         producer_verified_ms: entry.producer_verified_ms,
         next_attempt_ms: persisted_next_attempt_ms,
         recovery_latency_ms: entry.recovery_latency_ms,
+        #[cfg(windows)]
+        reboot: intent.evidence.reboot.clone(),
     };
-    if evidence_write_due(&intent.evidence, &evidence, now)
+    #[cfg(windows)]
+    let new_proof = evidence
+        .reboot
+        .as_ref()
+        .is_some_and(|proof| Some(proof.verified_ms) > intent.evidence.last_success_ms);
+    #[cfg(not(windows))]
+    let new_proof = false;
+    if new_proof
+        || evidence_write_due(&intent.evidence, &evidence, now)
         || refreshed_watermark != intent.cc_watermark_ms
     {
         let mut updated = intent.clone();
@@ -3306,6 +3551,8 @@ mod tests {
             producer_verified_ms: Some(900),
             next_attempt_ms: None,
             recovery_latency_ms: Some(10),
+            #[cfg(windows)]
+            reboot: None,
         };
         let mut next = base.clone();
         next.attempts = 4;

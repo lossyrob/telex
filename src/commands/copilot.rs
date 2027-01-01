@@ -191,7 +191,7 @@ async fn run_command(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
             let result = record_ready_bridge(&session, pid, host_pid).await;
             let (reason_code, detail) = match &result {
                 Ok(0) => ("no_refresh_needed", None),
-                Ok(_) => ("producer_refreshed", None),
+                Ok(_) => ("producer_submitted", None),
                 Err(error) => ("recovery_deferred", Some(error.to_string())),
             };
             write_hook_log_best_effort(&HookLogEvent {
@@ -1101,6 +1101,15 @@ fn finalize_probed_intent(
     };
     let updated = store
         .update_with_lock(id, lock_mode, |intent| {
+            // Only explicit attach/resume with a current member can override a prior boot.
+            // Hooks must not bypass staged bridge recovery or its epoch check.
+            #[cfg(windows)]
+            if intent.is_reconcilable()
+                && !intent.matches_local_identity(&identity.host_id, &identity.boot_id)
+                && member.is_none()
+            {
+                return false;
+            }
             if expected.is_some_and(|prior| !same_intent_authorization(prior, intent)) {
                 return false;
             }
@@ -3300,12 +3309,16 @@ async fn watch_bridge(ctx: &Ctx, window: Option<Duration>) -> Result<i32> {
 
 #[cfg(windows)]
 fn newer_watch_process(intent: &StationIntentV1, successor: &ProducerIdentity) -> bool {
+    intent.producer.boot_id == successor.boot_id && later_local_bridge(intent, successor)
+}
+
+#[cfg(windows)]
+fn later_local_bridge(intent: &StationIntentV1, successor: &ProducerIdentity) -> bool {
     let old = &intent.producer;
     old.pid != 0
         && old.start_time != 0
         && old.start_time < successor.start_time
         && old.host_id == successor.host_id
-        && old.boot_id == successor.boot_id
         && old.exe_path == successor.exe_path
 }
 
@@ -3356,11 +3369,47 @@ fn cold_bridge_candidate(
     }
     anyhow::ensure!(
         host_start <= successor.start_time
-            && newer_watch_process(previous, successor)
+            && later_local_bridge(previous, successor)
+            && (previous.producer.boot_id == successor.boot_id
+                || previous
+                    .reboot_evidence(&successor.host_id, &successor.boot_id, now_ms())
+                    .is_some())
             && previous_bridge_exited(previous)?,
         "cannot verify cold successor"
     );
     Ok(true)
+}
+
+#[cfg(windows)]
+fn stage_reboot_bridge(
+    store: &crate::station_intent::IntentStore,
+    previous: &StationIntentV1,
+    producer: &ProducerIdentity,
+    host_pid: u32,
+) -> Result<StationIntentV1> {
+    let generation = previous
+        .generation
+        .checked_add(1)
+        .context("intent generation exhausted")?;
+    let binding = previous.reboot_binding(generation)?;
+    store
+        .update_with_lock(&previous.id(), IntentLockMode::AfterProof, |current| {
+            if !same_intent_authorization(previous, current) {
+                return false;
+            }
+            let Some(mut proof) = current
+                .reboot_evidence(&producer.host_id, &producer.boot_id, now_ms())
+                .cloned()
+            else {
+                return false;
+            };
+            proof.binding = binding;
+            proof.candidate = Some((producer.clone(), host_pid));
+            current.evidence.reboot = Some(proof);
+            current.evidence.clear_descriptor_ladder();
+            true
+        })?
+        .context("prior-boot binding changed, expired or was withdrawn")
 }
 
 #[cfg(windows)]
@@ -3459,9 +3508,11 @@ async fn record_ready_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
         env_nonempty("COPILOT_AGENT_SESSION_ID").as_deref() == Some(session),
         "bridge session differs from the current Copilot session"
     );
-    let Some((store, mine)) = recoverable_intents(session)? else {
-        return Ok(0);
-    };
+    let (store, mine) = recoverable_intents(session)?.context("no local intent scope")?;
+    anyhow::ensure!(
+        !mine.is_empty(),
+        "no recoverable push intent; check for withdrawal or session end"
+    );
     let registry = read_bridge_registry(session)?.context("bridge registry disappeared")?;
     anyhow::ensure!(
         pid != host_pid && registry.pid == Some(pid) && registry.lifecycle_pid == Some(host_pid),
@@ -3536,6 +3587,8 @@ async fn record_ready_bridge(session: &str, pid: u32, host_pid: u32) -> Result<u
             // attach, start a daemon, take a lease or re-arm a stopped watch.
             let result = if let Some(member) = member.as_ref() {
                 finalize_probed_intent(&store, &id, &producer, Some(member), Some(previous))
+            } else if previous.producer.boot_id != producer.boot_id {
+                stage_reboot_bridge(&store, previous, &producer, host_pid)
             } else {
                 refresh_watch_producer(&store, previous, &producer)
             };
@@ -3717,13 +3770,26 @@ async fn push_status(ctx: &Ctx) -> Result<i32> {
             "daemon absent; check for a stop or drain before authorizing recovery in this session",
         ),
         None if status.is_none() => (None, status_error),
-        None => (
-            Some(false),
-            intent.map_or(
-                "no current member or indexed intent; check backend, address and withdrawal",
-                |i| i.recovery_hint(),
-            ),
-        ),
+        None => {
+            let detail = match intent {
+                Some(i) if i.failure_code.as_deref() == Some("foreign_host_or_boot") =>
+                    "prior or foreign producer cannot attend; verify the original session loaded its bridge and check ownership before recovery",
+                Some(i) if !matches!(i.state, crate::daemon_ipc::IntentRecoveryState::Revoked | crate::daemon_ipc::IntentRecoveryState::Tombstoned) => i.recovery_hint(),
+                _ => match tokio::time::timeout(
+                    proof_timeout,
+                    crate::profiles::read_withdrawal_proof(&profile, db, &session, address),
+                ).await {
+                    Ok(Ok(Some(t))) if t.reason == "SessionEnd" =>
+                        "session ended; verify ownership and authorization in the original session before explicit copilot resume",
+                    Ok(Ok(Some(_))) => "binding withdrawn; do not resume automatically",
+                    Ok(Ok(None)) if intent.is_some() => "binding revoked; do not resume automatically",
+                    Ok(Ok(None)) =>
+                        "no member or indexed intent; verify the original backend, address, ownership and authorization before explicit copilot resume",
+                    _ => "withdrawal could not be verified; do not resume",
+                },
+            };
+            (Some(false), detail)
+        }
         Some(m)
             if !m.push_registered
                 || m.station_health != crate::daemon_ipc::StationHealth::AttendedPush =>
@@ -8070,6 +8136,78 @@ mod tests {
             change(&mut changed);
             assert!(!newer_watch_process(&previous, &changed));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebooted_bridge_retains_only_recent_armed_local_intent() {
+        let (dir, store, mut prior, mut successor) = watch_rotation_fixture();
+        let old = ForeignProcess::spawn().unwrap();
+        prior.producer.pid = old.pid;
+        prior.producer.start_time = old.start_time;
+        prior.producer.exe_path = old.exe.clone();
+        successor.exe_path = old.exe.clone();
+        successor.boot_id = "next-boot".into();
+        let host_start = old.start_time + 1;
+        successor.start_time = host_start + 1;
+        drop(old);
+        assert!(cold_bridge_candidate(&prior, host_start, &successor).is_err());
+        prior.evidence.reboot = Some(crate::station_intent::RebootEvidence {
+            binding: prior.reboot_binding(prior.generation).unwrap(),
+            verified_ms: prior.updated_at_ms,
+            logical_store_id: "fixture".into(),
+            owner: "original".into(),
+            epoch: 7,
+            candidate: None,
+        });
+        store.write_atomic(&prior).unwrap();
+        let now = prior.updated_at_ms + 3_000;
+        let gc = |now| {
+            store
+                .gc_complete_local(now, Some("host"), Some("next-boot"))
+                .unwrap()
+        };
+        assert!(
+            gc(now).removed.is_empty(),
+            "lost prior-boot intent before discovery"
+        );
+        assert!(cold_bridge_candidate(&prior, host_start, &successor).unwrap());
+        assert!(!newer_watch_process(&prior, &successor));
+        let staged = stage_reboot_bridge(&store, &prior, &successor, 42).unwrap();
+        assert_eq!(staged.producer, prior.producer);
+        assert_eq!(
+            staged
+                .reboot_evidence("host", "next-boot", now)
+                .unwrap()
+                .candidate
+                .as_ref(),
+            Some(&(successor.clone(), 42))
+        );
+        assert!(stage_reboot_bridge(&store, &prior, &successor, 42).is_err());
+        assert!(finalize_probed_intent(&store, &prior.id(), &successor, None, None).is_err());
+        let mut changed = staged.clone();
+        changed.generation += 1;
+        assert!(changed.reboot_evidence("host", "next-boot", now).is_none());
+        changed = staged.clone();
+        changed.address.push('x');
+        assert!(changed.reboot_evidence("host", "next-boot", now).is_none());
+        assert!(staged
+            .reboot_evidence("foreign", "next-boot", now)
+            .is_none());
+        let mut old_writer = serde_json::to_value(&staged).unwrap();
+        let unknown = old_writer["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reboot")
+            .unwrap();
+        old_writer["reboot"] = unknown;
+        let downgraded: StationIntentV1 = serde_json::from_value(old_writer).unwrap();
+        assert!(downgraded.extra.contains_key("reboot"));
+        assert!(downgraded
+            .reboot_evidence("host", "next-boot", now)
+            .is_none());
+        assert_eq!(gc(now + 900_000).removed, vec![prior.id()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

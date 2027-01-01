@@ -319,9 +319,22 @@ pub trait Backend: Send + Sync {
     /// compile without behavioral parity.
     async fn claim_epoch_lease(
         &self,
+        address: &str,
+        owner_instance_id: &str,
+        liveness_window_secs: i64,
+    ) -> Result<EpochClaimResult> {
+        self.claim_epoch_lease_checked(address, owner_instance_id, liveness_window_secs, None)
+            .await
+    }
+
+    /// A returning recipient may follow only this logical store, predecessor and epoch.
+    /// A release preserves the epoch. Check under the claim transaction, never as a preflight.
+    async fn claim_epoch_lease_checked(
+        &self,
         _address: &str,
         _owner_instance_id: &str,
         _liveness_window_secs: i64,
+        _predecessor: Option<(&str, &str, i64)>,
     ) -> Result<EpochClaimResult> {
         bail!("claim_epoch_lease: not supported by this backend")
     }
