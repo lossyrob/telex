@@ -272,6 +272,9 @@ impl Registry {
         let mut candidates = Vec::new();
         let mut last_watch = None;
         for (watch, last, running, failure) in watches {
+            // Attempt IDs are JSON strings. Unary + removes the column's TEXT
+            // affinity so SQLite can seek the affinity-less json_extract index
+            // instead of reading every operation of the watch for each attempt.
             let mut query = tx.prepare(
                 "SELECT a.id,a.watch_id,json_extract(a.data,'$.outcome'),
                        json_extract(a.data,'$.diagnosticCategory'),length(CAST(a.data AS BLOB))
@@ -286,8 +289,8 @@ impl Registry {
                     ORDER BY started DESC,id DESC LIMIT 1 OFFSET ?2)
                   AND a.id IS NOT ?4 AND a.id IS NOT ?5 AND a.id IS NOT ?6
                   AND NOT EXISTS (
-                    SELECT 1 FROM watcher_v2_operations o
-                    WHERE o.watch_id=a.watch_id AND json_extract(o.data,'$.attemptId')=a.id
+                    SELECT 1 FROM watcher_v2_operations o INDEXED BY watcher_v2_operation_attempt
+                    WHERE o.watch_id=a.watch_id AND json_extract(o.data,'$.attemptId') = +a.id
                       AND json_extract(o.data,'$.status') NOT IN
                         ('accepted','closed-not-accepted','removed-not-recorded','removed-rejected'))
                 ORDER BY a.started,a.id LIMIT ?3",

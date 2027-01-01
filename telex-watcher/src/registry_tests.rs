@@ -625,6 +625,18 @@ fn maintenance_large_history_makes_bounded_progress_and_deadline_rolls_back() {
     registry
         .finish_direct(&prototype.id, json!({"cursor":2}), false, 3001)
         .unwrap();
+    // A watch-only lookup would scan these operations for every candidate.
+    registry
+        .connection
+        .execute_batch(
+            "WITH RECURSIVE n(k) AS (SELECT 2 UNION ALL SELECT k+1 FROM n WHERE k<512)
+             INSERT INTO watcher_v2_operations
+             SELECT 'op-'||k,'history',k,'event-'||k,
+                    json_object('attemptId','other-'||k,'status','accepted') FROM n;
+             INSERT INTO watcher_v2_operations VALUES('pending','history',513,'pending-event',
+                 json_object('attemptId','bulk-000001','status','query-required'));",
+        )
+        .unwrap();
     registry.connection.execute(
         "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM n WHERE value<50000)
          INSERT INTO watcher_v2_attempts(id,watch_id,started,data)
@@ -649,6 +661,8 @@ fn maintenance_large_history_makes_bounded_progress_and_deadline_rolls_back() {
     );
     let report = registry.compact().unwrap();
     assert_eq!(report.attempts_deleted, 256);
+    require_attempt(&registry.connection, "bulk-000001")
+        .expect("unresolved operation pins attempt");
     assert!(
         registry.last_compaction_vm_checks < 200,
         "selection scanned historical rows: {}",
@@ -2252,6 +2266,61 @@ fn retention_counts_scoped_bytes_and_global_history() {
     assert_eq!((all.rows, all.bytes, all.warning), (12, total_bytes, true));
     let stats = all.compaction.unwrap();
     assert_eq!((stats.attempts, stats.runtimes), (5, 4));
+}
+
+#[test]
+fn retention_counts_large_operation_bytes_without_reading_overflow_pages() {
+    fn take_cache_misses(connection: &Connection) -> i32 {
+        let (mut misses, mut high) = (0, 0);
+        // SAFETY: the connection remains open and both outputs live for this call.
+        let result = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                connection.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                &mut misses,
+                &mut high,
+                1,
+            )
+        };
+        assert_eq!(result, rusqlite::ffi::SQLITE_OK);
+        misses
+    }
+
+    let fixture = Fixture::new();
+    let mut registry = fixture.open();
+    let data = serde_json::to_string(&"\u{2603}".repeat(120_000)).unwrap();
+    // Keep overflow pages in the WAL so direct file reads can't bypass the pager.
+    registry
+        .connection
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=8;")
+        .unwrap();
+    registry
+        .connection
+        .execute(
+            "INSERT INTO watcher_v2_operations VALUES('op','watch',1,'event',?1)",
+            [&data],
+        )
+        .unwrap();
+    let first = registry.tick_retention().unwrap();
+    assert_eq!((first.rows, first.bytes), (1, data.len() as u64));
+    registry
+        .connection
+        .execute(
+            "UPDATE watcher_v2_operations SET data=?1",
+            [format!("  {data}")],
+        )
+        .unwrap();
+    take_cache_misses(&registry.connection);
+    for retained in [
+        registry.tick_retention().unwrap(),
+        registry.retention(None).unwrap(),
+        registry.retention(Some("watch")).unwrap(),
+    ] {
+        assert_eq!((retained.rows, retained.bytes), (1, data.len() as u64 + 2));
+    }
+    // One payload read alone would need more than 80 default 4 KiB pages.
+    let misses = take_cache_misses(&registry.connection);
+    assert!(misses < 64, "retention loaded {misses} pages");
 }
 
 #[test]

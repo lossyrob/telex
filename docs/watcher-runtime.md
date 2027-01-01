@@ -850,8 +850,9 @@ interruption rolls back the batch. Automatic maintenance exposes
 `maintenance-deferred` in runtime health and backs off for one minute without
 stopping heartbeat, management or scheduling; manual `compact` reports
 `compaction-budget-exceeded`. Other registry errors remain fatal. Selection uses
-per-watch indexed seeks and rotates between watches instead of rescanning all
-completed history. This is a cooperative SQL-work bound, not a
+per-watch indexed seeks, looks up linked operations by attempt ID and rotates
+between watches. Marking an attempt compacted still rewrites the linked
+operation's JSON. This is a cooperative SQL-work bound, not a
 hard wall-clock latency guarantee: filesystem synchronization, contention and
 the registry's five-second SQLite busy timeout can add time while the owner
 holds its registry mutex. No unbounded drain holds the lock. `compact` runs
@@ -879,12 +880,13 @@ advisory, not an admission limit or a reason to set `productionReady` false.
 Older runtimes can also report `retention-warning` in `diagnostics`.
 `maintenance-deferred` still blocks readiness even during a capacity warning.
 
-`retention.bytes` counts live serialized JSON, not disk usage. It excludes
-SQLite page overhead, indexes, free pages and sidecars.
-Only scheduler ticks can reuse non-runtime row and byte totals, and only
-while SQLite reports no changes other than the owner's single-row runtime
-saves. Each tick still counts runtime JSON before saving health and reads
-current compaction statistics. Requests and heartbeats always scan afresh.
+`retention.bytes` counts serialized JSON bytes, excluding SQLite page overhead,
+indexes, free pages and sidecars. SQLite reads column sizes without loading
+large payloads from overflow pages. Fresh totals still scale with row count.
+Scheduler ticks and heartbeats can reuse non-runtime totals only while SQLite
+reports no changes other than the owner's single-row runtime saves. Both still
+count runtime JSON before saving health and read current compaction statistics.
+Explicit requests always count afresh. Missed heartbeats are not replayed.
 
 `compact` deletes only eligible history. It cannot remove permanent evidence
 or guarantee a smaller file or a cleared warning. An operator-approved
