@@ -142,6 +142,24 @@ async fn epoch_leases_and_ack_fence(store: Store) {
         other => panic!("expected first epoch claim, got {other:?}"),
     };
     assert_eq!(first.lease_epoch, 1);
+    let store_id = b.logical_store_id().await.unwrap();
+    let previous = Some((store_id.as_str(), "owner-a", first.lease_epoch));
+    for wrong in [
+        ("other-store", "owner-a", first.lease_epoch),
+        (store_id.as_str(), "other-owner", first.lease_epoch),
+    ] {
+        assert!(b
+            .claim_epoch_lease_checked(addr, "returning", 0, Some(wrong))
+            .await
+            .unwrap_err()
+            .is::<telex::backend::HandoffRefusal>());
+    }
+    assert!(matches!(
+        b.claim_epoch_lease_checked(addr, "returning", 15, previous)
+            .await
+            .unwrap(),
+        EpochClaimResult::AlreadyOwned { .. }
+    ));
     assert!(b
         .heartbeat_epoch(addr, "owner-a", first.lease_epoch)
         .await
@@ -184,7 +202,11 @@ async fn epoch_leases_and_ack_fence(store: Store) {
         .release_epoch_lease(addr, "owner-a", first.lease_epoch)
         .await
         .unwrap());
-    let second = match b.claim_epoch_lease(addr, "owner-b", 15).await.unwrap() {
+    let second = match b
+        .claim_epoch_lease_checked(addr, "owner-b", 15, previous)
+        .await
+        .unwrap()
+    {
         EpochClaimResult::Claimed(claimed) => claimed,
         other => panic!("expected successor claim after release, got {other:?}"),
     };
@@ -194,6 +216,12 @@ async fn epoch_leases_and_ack_fence(store: Store) {
         b.reset_epoch_lease(addr).await.unwrap(),
         Some(second.lease_epoch)
     );
+    // Even a released successor cannot be reclaimed with the first owner's evidence.
+    assert!(b
+        .claim_epoch_lease_checked(addr, "returning", 0, previous)
+        .await
+        .unwrap_err()
+        .is::<telex::backend::HandoffRefusal>());
     let third = match b.claim_epoch_lease(addr, "owner-c", 15).await.unwrap() {
         EpochClaimResult::Claimed(claimed) => claimed,
         other => panic!("expected successor claim after reset, got {other:?}"),

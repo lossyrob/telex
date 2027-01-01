@@ -387,9 +387,16 @@ recovery; reinstalling is not a drop-in replacement for reload.
    `target` from the intact pinned entry while stopped. Record or verification
    tool damage requires manual repair. Never force a takeover.
    Verify `authenticated: true` and `managed.supervisor_pid`, then check
-   `copilot push-status` on each original binding. Resume only a missing,
+   `copilot push-status` on each original binding. After a Windows reboot,
+   the original conversation must load its own bridge. The bridge and
+   daemon can return in either order within 15 minutes of the last verified
+   bridge and lease proof. The daemon can then deliver buffered work without
+   a prompt. Neither login nor `bridge_reachable: true` proves attendance.
+   A missing proof or `SessionEnd` needs explicit recovery. Resume only a missing,
    still-owned binding with its original backend, address and options.
-   Do not undo stop, disable or Watcher withdrawal.
+   Never undo a stop, disable, detach, transfer or Watcher withdrawal.
+   Verify a distinct pushed turn and ACK. No guard survives reboot; check
+   for an existing guard before starting one approved replacement.
    For authorized managed upgrades use `telex upgrade --version TAG` for
    a new compatible public trial or `telex rollback --version TAG` for an
    approved staged target. Pull waits, recipients without eligible unlimited

@@ -2286,19 +2286,36 @@ impl Backend for SqliteBackend {
 
     // ---- epoch-aware lease / delivery fence --------------------------
 
-    async fn claim_epoch_lease(
+    async fn claim_epoch_lease_checked(
         &self,
         address: &str,
         owner_instance_id: &str,
         liveness_window_secs: i64,
+        predecessor: Option<(&str, &str, i64)>,
     ) -> Result<EpochClaimResult> {
+        let predecessor =
+            predecessor.map(|(store, old, epoch)| (store.to_owned(), old.to_owned(), epoch));
         let (addr, owner, window) = (
             address.to_owned(),
             owner_instance_id.to_owned(),
             liveness_window_secs,
         );
         self.run(move |c| {
-            with_immediate_transaction(c, |c| claim_epoch_inner(c, &addr, &owner, window))
+            with_immediate_transaction(c, |c| {
+                if let Some((store, old, epoch)) = predecessor {
+                    let matches: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM leases, application_store_identity
+                         WHERE singleton=1 AND logical_store_id=?1 AND address=?2
+                           AND lease_epoch=?3 AND (owner_instance_id IS NULL OR owner_instance_id=?4))",
+                        params![store, addr, epoch, old],
+                        |row| row.get(0),
+                    )?;
+                    if !matches {
+                        return Err(super::HandoffRefusal::WrongGeneration.into());
+                    }
+                }
+                claim_epoch_inner(c, &addr, &owner, window)
+            })
         })
         .await
     }
